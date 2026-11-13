@@ -1,3 +1,9 @@
+# Keep the HTML documentation searchable; Markdown exports remain accessible to readers and AI tools.
+User-agent: YandexBot
+User-agent: YandexComBot
+Disallow: /docs/index.md
+Disallow: /docs/*/index.md
+
 User-agent: *
 Disallow:
 
