@@ -1,11 +1,7 @@
-# Keep the HTML documentation searchable; Markdown exports remain accessible to readers and AI tools.
-User-agent: YandexBot
-User-agent: YandexComBot
-Disallow: /docs/index.md
-Disallow: /docs/*/index.md
-
+# Keep HTML documentation crawlable and exclude raw Markdown exports from crawler access.
 User-agent: *
-Disallow:
+Disallow: /docs/*.md$
+Disallow: /docs/*.md?
 
 Sitemap: https://hlds-run.github.io/docs/sitemap-index.xml
 Sitemap: https://hlds-run.github.io/docs/sitemap-discovery.xml
