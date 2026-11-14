@@ -1,0 +1,1427 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 02e75d5..d709081 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -815,0 +816,11 @@ dependencies = [
++[[package]]
++name = "cstrike-web"
++version = "0.1.0"
++dependencies = [
++ "gs-common",
++ "gs-formats",
++ "gs-hltv",
++ "serde_json",
++ "wasm-bindgen",
++]
++
+diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
+new file mode 100644
+index 0000000..509a47c
+--- /dev/null
++++ b/crates/cstrike-web/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "cstrike-web"
++description = "Browser-local GoldSrc demo replay adapter"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib", "rlib"]
++
++[dependencies]
++gs-common.workspace = true
++gs-hltv = { workspace = true, features = ["browser-replay"] }
++gs-formats.workspace = true
++serde_json = "1.0"
++wasm-bindgen = "=0.2.130"
++
++[lints]
++workspace = true
+diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
+new file mode 100644
+index 0000000..8df32a1
+--- /dev/null
++++ b/crates/cstrike-web/src/lib.rs
+@@ -0,0 +1,262 @@
++use gs_common::layout::{
++    demo_entry as d, demo_header as h, demo_info as di, entity_state as e, ref_params as rp,
++};
++use gs_hltv::player::DemoPlayer;
++use gs_hltv::{Files, Sys};
++use serde_json::{Value, json};
++use std::cell::RefCell;
++use wasm_bindgen::prelude::*;
++
++struct LocalDemo(RefCell<Option<Vec<u8>>>);
++impl Files for LocalDemo {
++    fn read(&self, name: &str) -> Option<Vec<u8>> {
++        if name == "local.dem" {
++            self.0.borrow_mut().take()
++        } else {
++            None
++        }
++    }
++    fn write(&self, _: &str, _: &[u8]) -> bool {
++        false
++    }
++}
++fn i32_at(bytes: &[u8], at: usize) -> i32 {
++    bytes
++        .get(at..at + 4)
++        .and_then(|b| b.try_into().ok())
++        .map(i32::from_le_bytes)
++        .unwrap_or_default()
++}
++fn f32_at(bytes: &[u8], at: usize) -> f32 {
++    f32::from_bits(i32_at(bytes, at) as u32)
++}
++fn cstr(s: &[u8]) -> String {
++    String::from_utf8_lossy(&s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]).into_owned()
++}
++fn xyz(bytes: &[u8], at: usize) -> Option<[f32; 3]> {
++    let v = [
++        f32_at(bytes, at),
++        f32_at(bytes, at + 4),
++        f32_at(bytes, at + 8),
++    ];
++    v.iter()
++        .all(|f| f.is_finite() && f.abs() <= 1e6)
++        .then_some(v)
++}
++fn header(bytes: &[u8]) -> Result<String, String> {
++    if bytes.len() < h::SIZE || bytes.len() > 128 * 1024 * 1024 || &bytes[..6] != b"HLDEMO" {
++        return Err("Expected a GoldSrc DEM under 128 MiB.".into());
++    }
++    if i32_at(bytes, h::DEMO_PROTOCOL) != 5 || i32_at(bytes, h::NET_PROTOCOL) != 48 {
++        return Err("Only demo protocol 5 / network protocol 48 is supported.".into());
++    }
++    let offset = usize::try_from(i32_at(bytes, h::DIRECTORY_OFFSET))
++        .map_err(|_| "Invalid demo directory")?;
++    if offset < h::SIZE || offset > bytes.len().saturating_sub(4) {
++        return Err("Invalid demo directory".into());
++    }
++    let count = i32_at(bytes, offset);
++    if !(1..=1024).contains(&count) || offset + 4 + count as usize * d::SIZE > bytes.len() {
++        return Err("Invalid demo directory entries".into());
++    }
++    for i in 0..count as usize {
++        let at = offset + 4 + i * d::SIZE;
++        let start =
++            usize::try_from(i32_at(bytes, at + d::OFFSET)).map_err(|_| "Invalid demo entry")?;
++        let length = usize::try_from(i32_at(bytes, at + d::FILE_LENGTH))
++            .map_err(|_| "Invalid demo entry")?;
++        if start < h::SIZE || start > offset || length > offset - start {
++            return Err("Truncated or invalid demo entry".into());
++        }
++    }
++    let map = cstr(&bytes[h::MAP_NAME..h::MAP_NAME + h::PATH_LEN]);
++    Ok(map)
++}
++#[wasm_bindgen]
++pub struct Replay {
++    player: DemoPlayer,
++    map: String,
++    clock: f64,
++    steps: usize,
++}
++#[wasm_bindgen]
++impl Replay {
++    #[wasm_bindgen(constructor)]
++    pub fn new(bytes: Vec<u8>) -> Result<Replay, JsValue> {
++        let map = header(&bytes).map_err(|e| JsValue::from_str(&e))?;
++        let sys = Sys::new(Box::new(LocalDemo(RefCell::new(Some(bytes)))));
++        let mut player = DemoPlayer::new(sys);
++        if !player.load_game("local.dem") {
++            return Err(JsValue::from_str("The demo could not be opened."));
++        }
++        Ok(Self {
++            player,
++            map,
++            clock: 0.,
++            steps: 0,
++        })
++    }
++    /// Run a bounded slice; call from a worker until complete.
++    pub fn step(&mut self, batches: u32) -> Result<bool, JsValue> {
++        for _ in 0..batches.clamp(1, 256) {
++            if self.player.sys.stopped.get() {
++                return Err(JsValue::from_str(
++                    "Demo decoder stopped on invalid or unsupported data.",
++                ));
++            }
++            if !self.player.is_loading() {
++                return Ok(true);
++            }
++            self.steps += 1;
++            if self.steps > 200_000 || self.player.world.sequence_nr > 500_000 {
++                return Err(JsValue::from_str(
++                    "Demo exceeds the replay decoding budget.",
++                ));
++            }
++            self.clock += 0.001;
++            self.player.run_modules(self.clock);
++            self.player.sys.take_log();
++        }
++        Ok(false)
++    }
++    pub fn metadata(&mut self) -> String {
++        let start = self.player.start_time();
++        let end = self.player.end_time();
++        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv}).to_string()
++    }
++    /// Decode only recognized, recorded user messages. No server text or commands are executed.
++    pub fn events(&self) -> String {
++        let world = &self.player.world;
++        let mut events = Vec::<Value>::new();
++        for id in world.frame_ids() {
++            let Some(frame) = world.frame(id) else {
++                continue;
++            };
++            let mut data = frame.user_messages.as_slice();
++            while let Some((&cmd, rest)) = data.split_first() {
++                let Some(msg) = world.user_msg(i32::from(cmd)) else {
++                    break;
++                };
++                let (len, rest) = if msg.size == -1 {
++                    let Some((&n, rest)) = rest.split_first() else {
++                        break;
++                    };
++                    (usize::from(n), rest)
++                } else {
++                    let Ok(n) = usize::try_from(msg.size) else {
++                        break;
++                    };
++                    (n, rest)
++                };
++                let Some(payload) = rest.get(..len) else {
++                    break;
++                };
++                data = &rest[len..];
++                let time = frame.time;
++                let name = cstr(&msg.name);
++                match name.as_str() {
++                    "TeamInfo" if len>=2 => events.push(json!({"time":time,"kind":"team","slot":payload[0],"team":cstr(&payload[1..])})),
++                    "TeamScore" if len>=3 => {
++                        if let Some(end)=payload.iter().position(|&b|b==0) {
++                            if let Some(s)=payload.get(end+1..end+3){events.push(json!({"time":time,"kind":"score","team":cstr(&payload[..end]),"score":i16::from_le_bytes([s[0],s[1]])}));}
++                        }
++                    }
++                    "DeathMsg" if len>=4 => events.push(json!({"time":time,"kind":"death","killer":payload[0],"victim":payload[1],"headshot":payload[2]!=0,"weapon":cstr(&payload[3..])})),
++                    "ScoreInfo" if len>=9 => events.push(json!({"time":time,"kind":"playerScore","slot":payload[0],"kills":i16::from_le_bytes([payload[1],payload[2]]),"deaths":i16::from_le_bytes([payload[3],payload[4]])})),
++                    _=>{}
++                }
++            }
++        }
++        json!(events).to_string()
++    }
++    pub fn frame(&mut self, time: f64) -> String {
++        let Some(id) = self.player.world.frame_by_time(time) else {
++            return "{}".into();
++        };
++        let Some(frame) = self.player.world.uncompressed(id) else {
++            return "{}".into();
++        };
++        let world = &self.player.world;
++        let mut players = Vec::<Value>::new();
++        for entity in &frame.ents {
++            let slot = i32_at(entity, e::NUMBER);
++            if slot < 1 || slot > world.max_clients || i32_at(entity, e::MODELINDEX) <= 0 {
++                continue;
++            }
++            let Some(pos) = xyz(entity, e::ORIGIN) else {
++                continue;
++            };
++            let angles = xyz(entity, e::ANGLES);
++            let history = &world.player_history;
++            let index = history.partition_point(|(seq, _)| *seq <= frame.seqnr);
++            let player = index
++                .checked_sub(1)
++                .and_then(|i| history.get(i))
++                .and_then(|(_, p)| p.get((slot - 1) as usize));
++            let name = player
++                .map(|(n, _)| cstr(n))
++                .filter(|n| !n.is_empty())
++                .unwrap_or_else(|| format!("Player {slot}"));
++            let model = player.map(|(_, m)| cstr(m)).unwrap_or_default();
++            players
++                .push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles}));
++        }
++        let camera = world
++            .frame(id)
++            .and_then(|f| f.demo_info.as_ref())
++            .and_then(|v| xyz(&v[..], di::REF_PARAMS + rp::VIEWORG));
++        json!({"time":frame.time,"players":players,"camera":camera}).to_string()
++    }
++}
++/// Parse original map geometry using the upstream BSP format crate.
++#[wasm_bindgen]
++pub fn map_geometry(bytes: &[u8]) -> Result<String, JsValue> {
++    if bytes.len() > 64 * 1024 * 1024 {
++        return Err(JsValue::from_str("BSP exceeds 64 MiB"));
++    }
++    let bsp = gs_formats::bsp::Bsp::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
++    let Some(world) = bsp.models.first() else {
++        return Err(JsValue::from_str("No world model"));
++    };
++    let from =
++        usize::try_from(world.first_face).map_err(|_| JsValue::from_str("Invalid face range"))?;
++    let count =
++        usize::try_from(world.num_faces).map_err(|_| JsValue::from_str("Invalid face range"))?;
++    let faces = bsp
++        .faces
++        .get(from..from.saturating_add(count))
++        .ok_or_else(|| JsValue::from_str("Invalid face range"))?;
++    let mut polys = Vec::<Value>::new();
++    for face in faces {
++        let Some(plane) = bsp.planes.get(face.plane as usize) else {
++            continue;
++        };
++        let normal = plane.normal[2] * (if face.side == 0 { 1. } else { -1. });
++        let Some(tex) = bsp.texinfo.get(face.texinfo as usize) else {
++            continue;
++        };
++        if normal < 0.6 || tex.flags & gs_formats::bsp::TEX_SPECIAL != 0 {
++            continue;
++        }
++        let vertices = bsp.face_vertices(face).collect::<Vec<_>>();
++        if vertices.len() < 3
++            || !vertices
++                .iter()
++                .flatten()
++                .all(|x| x.is_finite() && x.abs() < 1e6)
++        {
++            continue;
++        }
++        polys.push(json!(vertices));
++    }
++    Ok(json!({"polygons":polys}).to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn rejects_bad_header() {
++        assert!(header(&[0; 544]).is_err());
++    }
++}
+diff --git a/crates/gs-hltv/Cargo.toml b/crates/gs-hltv/Cargo.toml
+index 5787796..c45db1b 100644
+--- a/crates/gs-hltv/Cargo.toml
++++ b/crates/gs-hltv/Cargo.toml
+@@ -8,0 +9,3 @@ publish.workspace = true
++[features]
++browser-replay = []
++
+diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
+index bd20619..f074cef 100644
+--- a/crates/gs-hltv/src/world.rs
++++ b/crates/gs-hltv/src/world.rs
+@@ -144,0 +145,2 @@ pub struct World {
++    #[cfg(feature = "browser-replay")]
++    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
+@@ -201,0 +204,2 @@ impl World {
++            #[cfg(feature = "browser-replay")]
++            player_history: Vec::new(),
+@@ -277,0 +282,2 @@ impl World {
++        #[cfg(feature = "browser-replay")]
++        self.player_history.clear();
+@@ -608,0 +615,7 @@ impl World {
++        #[cfg(feature = "browser-replay")]
++        {
++            let identities: Vec<_> = self.players.iter().map(|p| (p.name.clone(), p.model.clone())).collect();
++            if self.player_history.last().is_none_or(|(_, old)| *old != identities) {
++                self.player_history.push((seq, identities));
++            }
++        }
+diff --git a/crates/gs-net/Cargo.toml b/crates/gs-net/Cargo.toml
+index 3b93eee..55b6e02 100644
+--- a/crates/gs-net/Cargo.toml
++++ b/crates/gs-net/Cargo.toml
+@@ -13 +12,0 @@ log.workspace = true
+-socket2.workspace = true
+@@ -15,0 +15,3 @@ thiserror.workspace = true
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++socket2.workspace = true
++
+diff --git a/crates/gs-net/src/lib.rs b/crates/gs-net/src/lib.rs
+index ea76b1a..3b4b597 100644
+--- a/crates/gs-net/src/lib.rs
++++ b/crates/gs-net/src/lib.rs
+@@ -9,0 +10 @@ pub mod oob;
++#[cfg(not(target_arch = "wasm32"))]
+@@ -13,0 +15 @@ pub use netchan::{Netchan, NetchanError, PacketHeader, Processed, ReceivedFile};
++#[cfg(not(target_arch = "wasm32"))]
+diff --git a/web/README.md b/web/README.md
+new file mode 100644
+index 0000000..91beee1
+--- /dev/null
++++ b/web/README.md
+@@ -0,0 +1,48 @@
++# GoldSrc Replay Lab (experimental)
++
++An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
++pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. The upstream code is MIT-licensed;
++its copyright and license are preserved.
++
++## Status
++
++- Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
++- 2D BSP geometry, recorded entity origins and angles, recorded team/score/death messages,
++  seek, speed, kill navigation and mobile controls.
++- No claim of full POV coverage; no textured 3D rendering, voice, game audio, Steam session,
++  or server connection yet. Only entities actually present in a recorded frame are shown.
++  Player identities are sampled from historical userinfo at frame insertion.
++- The server-side GoldSrc UDP transport cannot run directly in a normal web browser.
++  A separately deployed, authenticated, allowlisted datagram gateway and browser-specific
++  transport adapter are required. Steam-required servers additionally need a legitimate
++  Steam authentication integration. No placeholder authentication or open UDP relay is shipped.
++
++The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
++with an input-size limit, decoding budget, cancellation and timeout. Stock maps are fetched
++from the existing HLDS.run catalog and SHA-256 checked. The stock map version may differ
++from a historical demo; provide the matching map locally. No game assets are bundled.
++The replay does not execute demo console commands or play demo audio.
++
++## Reproduce the build
++
++Clone the upstream at the pinned commit, apply `source.patch` with `git apply --unidiff-zero source.patch`, install Rust 1.96 and
++the `wasm32-unknown-unknown` target, plus wasm-bindgen-cli 0.2.130:
++
++```sh
++cargo build --locked -p cstrike-web --release --target wasm32-unknown-unknown
++wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
++python3 -m http.server 8080 --directory web
++```
++
++Open the development page in a normal browser. No backend is needed for replays.
++
++## Verification
++
++The public test fixture `navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem` from
++[VitalyArt/hltv-demo-parser](https://github.com/VitalyArt/hltv-demo-parser/tree/master/test/phpunit/unit/demos)
++was decoded locally (not redistributed): 28,175 entity frames, 251 DeathMsg records,
++and additional TeamInfo/TeamScore/ScoreInfo records. Browser tests at 1440 and 390 CSS
++pixels opened the real fixture, displayed the stock map and team scores, navigated to
++kill events, sought, and played. The original 2011 BSP was not available; the current
++approved stock Dust2 was used. Native client, WebGPU rendering and real servers have not
++been verified.
+diff --git a/web/app.js b/web/app.js
+new file mode 100644
+index 0000000..3ce2245
+--- /dev/null
++++ b/web/app.js
+@@ -0,0 +1,457 @@
++const $ = (id) => document.getElementById(id),
++  canvas = $("canvas"),
++  ctx = canvas.getContext("2d");
++const assetRoot =
++  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++let worker,
++  generation = 0,
++  meta,
++  events = [],
++  frame,
++  polys = [],
++  manualMap = false,
++  selected = 0,
++  time = 0,
++  playing = false,
++  speed = 1,
++  pending = false,
++  req = 0,
++  drawnReq = 0,
++  requestedTime = NaN,
++  last = 0,
++  timer;
++function clock(t) {
++  t = Math.max(0, Math.floor(t || 0));
++  return (
++    String(Math.floor(t / 60)).padStart(2, "0") +
++    ":" +
++    String(t % 60).padStart(2, "0")
++  );
++}
++function status(s) {
++  $("status").textContent = s;
++}
++function stop() {
++  playing = false;
++  $("play").textContent = "▶ Play";
++}
++function clear() {
++  stop();
++  meta = null;
++  frame = null;
++  events = [];
++  polys = [];
++  selected = 0;
++  pending = false;
++  manualMap = false;
++  $("markers").replaceChildren();
++  $("rosterT").replaceChildren();
++  $("rosterCT").replaceChildren();
++  $("feed").replaceChildren();
++  $("scoreT").textContent = $("scoreCT").textContent = "—";
++  $("mapname").textContent = "NO MAP";
++  $("clock").textContent = "00:00";
++  $("empty").hidden = false;
++  for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = true;
++  draw();
++}
++function restart() {
++  worker?.terminate();
++  worker = new Worker("./worker.js", { type: "module" });
++  worker.onmessage = ({ data: m }) => receive(m);
++  worker.onerror = (e) => {
++    status("Decoder error: " + e.message);
++    clearTimeout(timer);
++    $("progress").hidden = $("cancel").hidden = true;
++  };
++}
++function decode(file) {
++  if (!file) return;
++  if (file.size > 128 * 1024 * 1024) {
++    status("DEM exceeds the 128 MiB limit.");
++    return;
++  }
++  const gen = ++generation;
++  clear();
++  restart();
++  $("empty").textContent = "Decoding local demo…";
++  $("progress").hidden = $("cancel").hidden = false;
++  status("Reading " + file.name);
++  clearTimeout(timer);
++  timer = setTimeout(() => {
++    if (gen === generation) {
++      worker.terminate();
++      clear();
++      status("Decoding timed out. Try a smaller or different demo.");
++      $("progress").hidden = $("cancel").hidden = true;
++    }
++  }, 90000);
++  file
++    .arrayBuffer()
++    .then((bytes) => {
++      if (gen !== generation) return;
++      worker.postMessage({ kind: "load", bytes }, [bytes]);
++    })
++    .catch((e) => status(String(e)));
++}
++function receive(m) {
++  if (m.kind === "progress") {
++    status("Decoding " + m.meta.frames.toLocaleString() + " entity frames…");
++    return;
++  }
++  if (m.kind === "error") {
++    if (m.operation === "frame") pending = false;
++    if (m.operation === "load") {
++      clearTimeout(timer);
++      $("progress").hidden = $("cancel").hidden = true;
++      $("empty").textContent = "Unable to decode demo.";
++    }
++    status(m.message);
++    return;
++  }
++  if (m.kind === "loaded") {
++    clearTimeout(timer);
++    $("progress").hidden = $("cancel").hidden = true;
++    meta = m.meta;
++    events = m.events.sort((a, b) => a.time - b.time);
++    time = meta.start;
++    for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
++    $("seek").min = meta.start;
++    $("seek").max = meta.end;
++    $("seek").value = meta.start;
++    $("mapname").textContent = meta.map;
++    $("empty").hidden = true;
++    status(
++      meta.frames.toLocaleString() +
++        " recorded entity frames · " +
++        (meta.hltv ? "HLTV" : "POV"),
++    );
++    const f = document.createDocumentFragment();
++    for (const e of events.filter((e) => e.kind === "death")) {
++      const mark = document.createElement("span");
++      mark.className = "marker";
++      mark.style.left =
++        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
++      f.append(mark);
++    }
++    $("markers").replaceChildren(f);
++    seek(meta.start);
++    loadStock(meta.map, generation);
++    return;
++  }
++  if (m.kind === "map") {
++    polys = m.map.polygons;
++    draw();
++    status(
++      m.source === "stock"
++        ? "Stock map loaded; exact historical revision not guaranteed."
++        : "Local BSP loaded.",
++    );
++    return;
++  }
++  if (m.kind === "frame") {
++    pending = false;
++    if (m.request >= drawnReq) {
++      drawnReq = m.request;
++      frame = m.frame;
++      updateHUD();
++      draw();
++    }
++    if (requestedTime !== time) request();
++  }
++}
++async function loadStock(name, gen) {
++  if (!/^[a-z0-9_-]+$/i.test(name)) return;
++  try {
++    const manifest = await fetch(assetRoot + "manifest.json").then((r) =>
++      r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
++    );
++    const map = manifest.maps[name.toLowerCase()];
++    if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
++      if (gen === generation && !manualMap)
++        status("Custom map: add the exact BSP for a map background.");
++      return;
++    }
++    const bytes = await fetch(assetRoot + map.bsp).then((r) =>
++      r.ok ? r.arrayBuffer() : Promise.reject(Error("map unavailable")),
++    );
++    const hash = Array.from(
++      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
++    )
++      .map((v) => v.toString(16).padStart(2, "0"))
++      .join("");
++    if (hash !== map.sha256) throw Error("Map hash mismatch");
++    if (gen !== generation || manualMap) return;
++    worker.postMessage({ kind: "map", bytes, source: "stock" }, [bytes]);
++  } catch (e) {
++    if (gen === generation && !manualMap)
++      status("Map unavailable. Add a local BSP. " + e.message);
++  }
++}
++function request() {
++  if (!meta || pending) return;
++  pending = true;
++  requestedTime = time;
++  worker.postMessage({ kind: "frame", time, request: ++req });
++}
++function seek(t) {
++  if (!meta) return;
++  time = Math.max(meta.start, Math.min(meta.end, t));
++  $("seek").value = time;
++  $("time").textContent =
++    clock(time - meta.start) + " / " + clock(meta.end - meta.start);
++  $("clock").textContent = clock(time - meta.start);
++  request();
++}
++function updateHUD() {
++  if (!meta || !frame) return;
++  const now = frame.time ?? time,
++    players = frame.players || [],
++    teams = {},
++    scores = {},
++    stats = {},
++    deaths = [];
++  for (const e of events) {
++    if (e.time > now) break;
++    if (e.kind === "team") teams[e.slot] = e.team;
++    else if (e.kind === "score") scores[e.team] = e.score;
++    else if (e.kind === "playerScore") stats[e.slot] = e;
++    else if (e.kind === "death" && now - e.time < 6) deaths.push(e);
++  }
++  $("scoreT").textContent = scores.TERRORIST ?? "—";
++  $("scoreCT").textContent = scores.CT ?? "—";
++  const group = { TERRORIST: [], CT: [] };
++  for (const p of players) {
++    const team = teams[p.slot];
++    p.team = team || "UNKNOWN";
++    if (team === "TERRORIST" || team === "CT") group[team].push(p);
++  }
++  for (const [team, id] of [
++    ["TERRORIST", "rosterT"],
++    ["CT", "rosterCT"],
++  ]) {
++    const rows = group[team].map((p) => {
++      const b = document.createElement("button");
++      b.className = "player" + (p.slot === selected ? " selected" : "");
++      b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
++      b.dataset.slot = p.slot;
++      const a = document.createElement("span");
++      a.className = "slot";
++      a.textContent = p.slot;
++      const n = document.createElement("span");
++      n.className = "name";
++      n.textContent = p.name;
++      const s = document.createElement("span");
++      s.className = "stat";
++      s.textContent = stats[p.slot]
++        ? stats[p.slot].kills + "/" + stats[p.slot].deaths
++        : "—";
++      b.append(a, n, s);
++      b.onclick = () => {
++        selected = p.slot;
++        updateHUD();
++        draw();
++      };
++      return b;
++    });
++    $(id).replaceChildren(...rows);
++  }
++  $("feed").replaceChildren(
++    ...deaths.slice(-4).map((e) => {
++      const el = document.createElement("div");
++      el.className = "kill";
++      const name = (slot) =>
++        players.find((p) => p.slot === slot)?.name || "Player " + slot;
++      el.textContent =
++        (e.killer ? name(e.killer) : "World") +
++        " · " +
++        e.weapon +
++        " · " +
++        name(e.victim);
++      return el;
++    }),
++  );
++}
++function draw() {
++  const ratio = Math.min(2, devicePixelRatio || 1),
++    w = canvas.clientWidth,
++    h = canvas.clientHeight;
++  if (!w || !h) return;
++  if (
++    canvas.width !== Math.round(w * ratio) ||
++    canvas.height !== Math.round(h * ratio)
++  ) {
++    canvas.width = Math.round(w * ratio);
++    canvas.height = Math.round(h * ratio);
++  }
++  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
++  ctx.clearRect(0, 0, w, h);
++  ctx.fillStyle = "#0c111a";
++  ctx.fillRect(0, 0, w, h);
++  const players = frame?.players || [];
++  let points = polys.length ? polys.flat() : players.map((p) => p.origin);
++  if (!points.length) return;
++  let minX = Infinity,
++    minY = Infinity,
++    maxX = -Infinity,
++    maxY = -Infinity;
++  for (const p of points) {
++    minX = Math.min(minX, p[0]);
++    maxX = Math.max(maxX, p[0]);
++    minY = Math.min(minY, p[1]);
++    maxY = Math.max(maxY, p[1]);
++  }
++  const scale = Math.min(
++      (w * 0.82) / Math.max(500, maxX - minX),
++      (h * 0.88) / Math.max(500, maxY - minY),
++    ),
++    cx = (maxX + minX) / 2,
++    cy = (maxY + minY) / 2;
++  const project = (p) => [
++    w / 2 + (p[0] - cx) * scale,
++    h / 2 - (p[1] - cy) * scale,
++  ];
++  if (polys.length) {
++    ctx.lineWidth = 0.6;
++    ctx.strokeStyle = "#526476";
++    ctx.fillStyle = "#263544";
++    for (const poly of polys) {
++      ctx.beginPath();
++      poly.forEach((p, i) => {
++        const [x, y] = project(p);
++        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
++      });
++      ctx.closePath();
++      ctx.fill();
++      ctx.stroke();
++    }
++  }
++  for (const p of players) {
++    const [x, y] = project(p.origin);
++    const color =
++      p.team === "CT"
++        ? "#78b5e7"
++        : p.team === "TERRORIST"
++          ? "#edb45b"
++          : "#b9c9d6";
++    ctx.globalAlpha = selected && selected !== p.slot ? 0.48 : 1;
++    ctx.strokeStyle = color;
++    ctx.fillStyle = color;
++    ctx.lineWidth = 2;
++    const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
++    ctx.beginPath();
++    ctx.moveTo(x, y);
++    ctx.lineTo(x + Math.cos(angle) * 14, y - Math.sin(angle) * 14);
++    ctx.stroke();
++    ctx.beginPath();
++    ctx.arc(x, y, selected === p.slot ? 7 : 4.5, 0, Math.PI * 2);
++    ctx.fill();
++    ctx.fillStyle = "#0c111a";
++    ctx.font = "bold 8px system-ui";
++    ctx.textAlign = "center";
++    ctx.textBaseline = "middle";
++    ctx.fillText(String(p.slot), x, y);
++    if (selected === p.slot) {
++      ctx.fillStyle = "#fff";
++      ctx.font = "12px system-ui";
++      ctx.fillText(p.name, x, y - 14);
++    }
++  }
++  ctx.globalAlpha = 1;
++}
++function toggle() {
++  if (!meta) return;
++  playing = !playing;
++  if (playing && time >= meta.end) seek(meta.start);
++  $("play").textContent = playing ? "Ⅱ Pause" : "▶ Play";
++  last = performance.now();
++}
++function tick(t) {
++  if (playing && meta) {
++    const dt = Math.min(0.1, (t - last) / 1000);
++    seek(time + dt * speed);
++    if (time >= meta.end) stop();
++  }
++  last = t;
++  requestAnimationFrame(tick);
++}
++function jump(direction) {
++  if (!meta) return;
++  const kills = events.filter((e) => e.kind === "death");
++  const e =
++    direction > 0
++      ? kills.find((e) => e.time > time + 0.25)
++      : kills.findLast((e) => e.time < time - 0.25);
++  if (e) seek(e.time);
++}
++$("demo").onchange = (e) => decode(e.target.files[0]);
++$("bsp").onchange = async (e) => {
++  const file = e.target.files[0];
++  if (!file) return;
++  if (!meta) {
++    status("Open a demo first.");
++    return;
++  }
++  if (file.size > 64 * 1024 * 1024) {
++    status("BSP exceeds 64 MiB.");
++    return;
++  }
++  manualMap = true;
++  const bytes = await file.arrayBuffer();
++  worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
++};
++$("cancel").onclick = () => {
++  ++generation;
++  worker?.terminate();
++  clearTimeout(timer);
++  clear();
++  $("progress").hidden = $("cancel").hidden = true;
++  status("Decoding cancelled.");
++  $("empty").textContent = "Open a demo to watch recorded players.";
++};
++$("play").onclick = toggle;
++$("seek").oninput = (e) => seek(Number(e.target.value));
++$("speed").onchange = (e) => (speed = Number(e.target.value));
++$("prev").onclick = () => jump(-1);
++$("next").onclick = () => jump(1);
++$("reset").onclick = () => {
++  selected = 0;
++  updateHUD();
++  draw();
++};
++$("fullscreen").onclick = () =>
++  document.fullscreenElement
++    ? document.exitFullscreen()
++    : $("viewer").requestFullscreen?.();
++document.addEventListener("keydown", (e) => {
++  if (e.target.matches("input,select,button")) return;
++  if (e.code === "Space") {
++    e.preventDefault();
++    toggle();
++  }
++  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
++    e.preventDefault();
++    seek(time + (e.key === "ArrowLeft" ? -5 : 5));
++  }
++  if (/^[1-9]$/.test(e.key)) {
++    selected = Number(e.key);
++    updateHUD();
++    draw();
++  }
++  if (e.key === "Escape") {
++    selected = 0;
++    updateHUD();
++    draw();
++  }
++});
++new ResizeObserver(draw).observe(canvas);
++document.addEventListener("dragover", (e) => {
++  if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
++});
++document.addEventListener("drop", (e) => {
++  e.preventDefault();
++  const f = e.dataTransfer?.files[0];
++  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
++});
++restart();
++requestAnimationFrame(tick);
+diff --git a/web/index.html b/web/index.html
+new file mode 100644
+index 0000000..8705d66
+--- /dev/null
++++ b/web/index.html
+@@ -0,0 +1,104 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="utf-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <meta name="color-scheme" content="dark" />
++    <title>GoldSrc Replay | HLDS.run</title>
++    <link rel="stylesheet" href="./style.css" />
++  </head>
++  <body>
++    <main>
++      <header>
++        <div>
++          <div class="brand">HLDS.RUN / <span>REPLAY LAB</span></div>
++          <h1>Counter-Strike replay</h1>
++          <p>
++            Powered by the cstrike_rust HLTV decoder. Your demo stays on this
++            device.
++          </p>
++        </div>
++        <a href="https://github.com/moondev10/cstrike_rust">Upstream ↗</a>
++      </header>
++      <section class="import">
++        <label class="file"
++          ><span>Open demo</span
++          ><input id="demo" type="file" accept=".dem" /></label
++        ><label class="file secondary"
++          ><span>Add BSP map</span
++          ><input id="bsp" type="file" accept=".bsp" /></label
++        ><button id="cancel" hidden>Cancel decoding</button
++        ><span id="status" role="status"
++          >Drop a protocol 5 / 48 DEM to start.</span
++        ><progress id="progress" hidden></progress>
++      </section>
++      <section class="viewer" aria-label="Replay viewer" id="viewer">
++        <div class="scoreline">
++          <div class="team t">
++            <span>TERRORISTS</span><strong id="scoreT">—</strong>
++          </div>
++          <div class="stage">
++            <strong id="mapname">NO MAP</strong><span id="clock">00:00</span>
++          </div>
++          <div class="team ct">
++            <strong id="scoreCT">—</strong><span>COUNTER-TERRORISTS</span>
++          </div>
++        </div>
++        <div class="field">
++          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
++          <div class="roster left" id="rosterT"></div>
++          <div class="roster right" id="rosterCT"></div>
++          <div id="feed" aria-live="off"></div>
++          <div id="empty">Open a demo to watch recorded players.</div>
++        </div>
++        <div class="controls">
++          <div id="markers" aria-label="Recorded kill markers"></div>
++          <input
++            id="seek"
++            type="range"
++            min="0"
++            max="0"
++            step=".1"
++            value="0"
++            aria-label="Replay timeline"
++            disabled
++          />
++          <div class="toolbar">
++            <button id="play" disabled>▶ Play</button
++            ><button id="prev" disabled aria-label="Previous kill">
++              ‹ Kill</button
++            ><button id="next" disabled aria-label="Next kill">Kill ›</button
++            ><span id="time">00:00 / 00:00</span
++            ><label
++              >Speed
++              <select id="speed">
++                <option>.25</option>
++                <option>.5</option>
++                <option selected>1</option>
++                <option>2</option>
++                <option>4</option></select
++              >×</label
++            ><button id="reset">All players</button
++            ><button id="fullscreen">Fullscreen</button>
++          </div>
++        </div>
++      </section>
++      <div class="note">
++        <strong>Experimental 2D replay.</strong> Team scores, kills and player
++        positions are decoded from the demo; unavailable fields remain blank.
++        Stock BSP geometry is loaded on demand, but older/custom map revisions
++        may differ. Add the exact BSP if necessary. Textured 3D playback and
++        multiplayer require further porting.
++      </div>
++      <p class="keys">
++        Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc
++        clear selection
++      </p>
++      <footer>
++        MIT-licensed upstream by moondev10. No game audio or executable game
++        assets are bundled.
++      </footer>
++    </main>
++    <script type="module" src="./app.js"></script>
++  </body>
++</html>
+diff --git a/web/package.json b/web/package.json
+new file mode 100644
+index 0000000..3dbc1ca
+--- /dev/null
++++ b/web/package.json
+@@ -0,0 +1,3 @@
++{
++  "type": "module"
++}
+diff --git a/web/style.css b/web/style.css
+new file mode 100644
+index 0000000..c33a798
+--- /dev/null
++++ b/web/style.css
+@@ -0,0 +1,374 @@
++:root {
++  font:
++    15px system-ui,
++    sans-serif;
++  color: #dce4ee;
++  background: #10151d;
++  --muted: #91a0b4;
++  --t: #edb45b;
++  --ct: #78b5e7;
++}
++* {
++  box-sizing: border-box;
++}
++body {
++  margin: 0;
++}
++main {
++  max-width: 1450px;
++  padding: 24px;
++  margin: auto;
++}
++header {
++  display: flex;
++  justify-content: space-between;
++  align-items: flex-start;
++  gap: 12px;
++}
++h1 {
++  font-size: clamp(23px, 3vw, 34px);
++  margin: 7px 0 0;
++  letter-spacing: -0.03em;
++}
++.brand {
++  font-size: 11px;
++  letter-spacing: 0.16em;
++  font-weight: 800;
++  color: #8ce5ad;
++}
++.brand span {
++  color: var(--muted);
++}
++p {
++  color: var(--muted);
++  margin: 6px 0 20px;
++}
++a {
++  color: #8ce5ad;
++  text-decoration: none;
++  white-space: nowrap;
++}
++button,
++.file,
++select {
++  font: inherit;
++  color: inherit;
++  min-height: 44px;
++  background: #223041;
++  border: 1px solid #384b61;
++  border-radius: 6px;
++  padding: 9px 13px;
++  cursor: pointer;
++}
++button:disabled {
++  opacity: 0.42;
++  cursor: default;
++}
++button:hover:not(:disabled),
++.file:hover {
++  background: #324961;
++}
++button:focus-visible,
++input:focus-visible,
++select:focus-visible {
++  outline: 2px solid #8ce5ad;
++  outline-offset: 3px;
++}
++.import {
++  display: flex;
++  gap: 10px;
++  align-items: center;
++  margin-bottom: 14px;
++  flex-wrap: wrap;
++}
++.file {
++  position: relative;
++  display: inline-flex;
++  align-items: center;
++  background: #3d7559;
++  font-weight: 650;
++  overflow: hidden;
++}
++.file.secondary {
++  background: #223041;
++}
++.file input {
++  position: absolute;
++  inset: 0;
++  opacity: 0;
++  width: 100%;
++  cursor: pointer;
++}
++.file:focus-within {
++  outline: 2px solid #8ce5ad;
++}
++#status {
++  color: var(--muted);
++  font-size: 13px;
++}
++progress {
++  width: 160px;
++}
++.viewer {
++  border: 1px solid #334054;
++  border-radius: 12px;
++  overflow: hidden;
++  background: #0b0f16;
++  display: flex;
++  flex-direction: column;
++}
++.scoreline {
++  display: flex;
++  justify-content: center;
++  align-items: stretch;
++  background: #141d29;
++  border-bottom: 1px solid #2b394b;
++  min-height: 64px;
++}
++.team,
++.stage {
++  display: flex;
++  align-items: center;
++  gap: 14px;
++  justify-content: center;
++  padding: 8px 18px;
++  font-size: 12px;
++  font-weight: 700;
++  letter-spacing: 0.06em;
++}
++.team strong {
++  font-size: 30px;
++}
++.t {
++  color: var(--t);
++}
++.ct {
++  color: var(--ct);
++}
++.stage {
++  flex-direction: column;
++  gap: 4px;
++  min-width: 100px;
++  border-inline: 1px solid #2b394b;
++}
++.stage span {
++  font-variant-numeric: tabular-nums;
++  font-size: 18px;
++}
++.field {
++  position: relative;
++  height: min(63vh, 730px);
++  min-height: 340px;
++  overflow: hidden;
++}
++canvas {
++  width: 100%;
++  height: 100%;
++  display: block;
++}
++.roster {
++  position: absolute;
++  bottom: 15px;
++  width: min(23%, 255px);
++  display: grid;
++  gap: 4px;
++  pointer-events: none;
++}
++.roster.left {
++  left: 12px;
++}
++.roster.right {
++  right: 12px;
++}
++.player {
++  display: grid;
++  grid-template-columns: 28px minmax(0, 1fr) auto;
++  align-items: center;
++  text-align: left;
++  background: #182331e8;
++  border: none;
++  border-left: 3px solid var(--team);
++  padding: 5px 8px;
++  pointer-events: auto;
++  font-size: 12px;
++  min-height: 38px;
++  gap: 4px;
++  border-radius: 3px;
++}
++.player.selected {
++  outline: 1px solid #fff;
++}
++.player .slot {
++  color: var(--team);
++  font-weight: 750;
++}
++.player .name {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++.player .stat {
++  font-variant-numeric: tabular-nums;
++  color: #cbd5e1;
++}
++.player.absent {
++  opacity: 0.5;
++}
++.controls {
++  padding: 10px 12px 12px;
++  border-top: 1px solid #2a384a;
++}
++#markers {
++  height: 13px;
++  position: relative;
++  margin: 0 12px;
++}
++.marker {
++  position: absolute;
++  width: 3px;
++  height: 9px;
++  background: #efb16a;
++  border-radius: 2px;
++  top: 2px;
++  transform: translateX(-1px);
++}
++#seek {
++  width: 100%;
++  accent-color: #8ce5ad;
++  margin: 0;
++  min-height: 22px;
++}
++.toolbar {
++  display: flex;
++  gap: 8px;
++  align-items: center;
++  flex-wrap: wrap;
++  margin-top: 8px;
++}
++#time {
++  font-variant-numeric: tabular-nums;
++  margin-right: auto;
++  color: #c9d5e4;
++}
++.toolbar label {
++  font-size: 12px;
++  white-space: nowrap;
++}
++.note {
++  font-size: 13px;
++  color: var(--muted);
++  margin-top: 12px;
++  padding: 12px;
++  border: 1px solid #273547;
++  border-radius: 8px;
++}
++.keys,
++footer {
++  font-size: 12px;
++  color: var(--muted);
++  margin-top: 10px;
++}
++#feed {
++  position: absolute;
++  right: 13px;
++  top: 10px;
++  max-width: 60%;
++  text-align: right;
++  font-size: 12px;
++  display: grid;
++  gap: 3px;
++  pointer-events: none;
++}
++.kill {
++  background: #1b2635cc;
++  padding: 5px;
++  border-radius: 3px;
++}
++#empty {
++  position: absolute;
++  inset: 0;
++  display: grid;
++  place-items: center;
++  pointer-events: none;
++  color: var(--muted);
++  font-size: 14px;
++}
++#empty[hidden] {
++  display: none;
++}
++.viewer:fullscreen .field {
++  flex: 1;
++  height: auto;
++}
++.viewer:fullscreen {
++  height: 100%;
++  border: 0;
++}
++.viewer:fullscreen .controls {
++  padding-bottom: max(12px, env(safe-area-inset-bottom));
++}
++@media (max-width: 700px) {
++  main {
++    padding: 12px;
++  }
++  .team {
++    font-size: 10px;
++    padding: 7px 10px;
++    gap: 5px;
++  }
++  .team strong {
++    font-size: 24px;
++  }
++  .stage {
++    min-width: 85px;
++  }
++  .field {
++    height: 52vh;
++    min-height: 280px;
++  }
++  .roster {
++    width: 33%;
++    bottom: 8px;
++  }
++  .roster.left {
++    left: 6px;
++  }
++  .roster.right {
++    right: 6px;
++  }
++  .player {
++    grid-template-columns: 18px minmax(0, 1fr);
++    padding: 4px;
++    min-height: 32px;
++    font-size: 10px;
++  }
++  .player .stat {
++    display: none;
++  }
++  .toolbar {
++    gap: 5px;
++  }
++  .toolbar button {
++    font-size: 12px;
++    padding: 8px;
++  }
++  .toolbar label {
++    font-size: 11px;
++  }
++  .toolbar select {
++    padding: 4px;
++  }
++  .keys {
++    display: none;
++  }
++  header > a {
++    font-size: 12px;
++  }
++  .scoreline {
++    min-height: 55px;
++  }
++  #feed {
++    font-size: 10px;
++    max-width: 75%;
++  }
++}
+diff --git a/web/worker.js b/web/worker.js
+new file mode 100644
+index 0000000..57c8ea0
+--- /dev/null
++++ b/web/worker.js
+@@ -0,0 +1,48 @@
++import init, { Replay, map_geometry } from "./pkg/cstrike_web.js";
++let decoder,
++  ready = init();
++self.onmessage = async ({ data: m }) => {
++  try {
++    await ready;
++    if (m.kind === "load") {
++      decoder?.free();
++      decoder = new Replay(new Uint8Array(m.bytes));
++      let n = 0;
++      while (!decoder.step(64)) {
++        if (++n % 8 === 0) {
++          self.postMessage({
++            kind: "progress",
++            meta: JSON.parse(decoder.metadata()),
++          });
++          await new Promise((r) => setTimeout(r, 0));
++        }
++      }
++      const meta = JSON.parse(decoder.metadata());
++      if (!meta.frames || !Number.isFinite(meta.end) || meta.end <= meta.start)
++        throw Error("No playable entity frames were decoded.");
++      self.postMessage({
++        kind: "loaded",
++        meta,
++        events: JSON.parse(decoder.events()),
++      });
++    }
++    if (m.kind === "frame" && decoder)
++      self.postMessage({
++        kind: "frame",
++        frame: JSON.parse(decoder.frame(m.time)),
++        request: m.request,
++      });
++    if (m.kind === "map")
++      self.postMessage({
++        kind: "map",
++        map: JSON.parse(map_geometry(new Uint8Array(m.bytes))),
++        source: m.source,
++      });
++  } catch (e) {
++    self.postMessage({
++      kind: "error",
++      message: String(e?.message || e),
++      operation: m.kind,
++    });
++  }
++};
