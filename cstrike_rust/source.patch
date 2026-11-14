@@ -1,8 +1,19 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 02e75d5..d709081 100644
+index 02e75d5..d462ee3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -815,0 +816,11 @@ dependencies = [
+@@ -511,0 +512,10 @@ dependencies = [
++[[package]]
++name = "console_error_panic_hook"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
++dependencies = [
++ "cfg-if",
++ "wasm-bindgen",
++]
++
+@@ -815,0 +826,31 @@ dependencies = [
 +[[package]]
 +name = "cstrike-web"
 +version = "0.1.0"
@@ -14,6 +25,701 @@ index 02e75d5..d709081 100644
 + "wasm-bindgen",
 +]
 +
++[[package]]
++name = "cstrike-web-render"
++version = "0.1.0"
++dependencies = [
++ "console_error_panic_hook",
++ "glam",
++ "gs-assets",
++ "gs-formats",
++ "gs-render",
++ "gs-studio",
++ "gs-world",
++ "image",
++ "js-sys",
++ "serde_json",
++ "wasm-bindgen",
++ "wasm-bindgen-futures",
++ "web-sys",
++ "wgpu",
++]
++
+@@ -1456,0 +1498 @@ dependencies = [
++ "web-time",
+diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
+new file mode 100644
+index 0000000..3f41130
+--- /dev/null
++++ b/crates/cstrike-web-render/Cargo.toml
+@@ -0,0 +1,29 @@
++[package]
++name = "cstrike-web-render"
++description = "Browser canvas adapter for the upstream wgpu GoldSrc renderer"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = ["cdylib"]
++
++[dependencies]
++gs-formats.workspace = true
++gs-assets.workspace = true
++gs-render.workspace = true
++gs-studio.workspace = true
++gs-world.workspace = true
++glam.workspace = true
++wgpu.workspace = true
++image = { workspace = true, features = ["tga", "bmp"] }
++serde_json = "1.0"
++wasm-bindgen = "=0.2.130"
++wasm-bindgen-futures = "0.4"
++js-sys = "0.3"
++console_error_panic_hook = "0.1"
++web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
++
++[lints]
++workspace = true
+diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
+new file mode 100644
+index 0000000..65b2767
+--- /dev/null
++++ b/crates/cstrike-web-render/src/lib.rs
+@@ -0,0 +1,632 @@
++//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
++use glam::Vec3;
++use gs_assets::{MapAssets, RgbaImage, SkyBox};
++use gs_formats::{bsp::Bsp, entities, wad::Wad};
++use gs_render::{
++    BrushInstance, Gpu, RenderMode, Renderer, Scene, StudioDraw, StudioHandle, StudioLight, View,
++};
++use gs_studio::{
++    StudioModel,
++    pose::{
++        AnimState, PlayerGait, PoseParams, entity_rotation, merge_bones, save_bones, setup_bones,
++        setup_player_bones,
++    },
++};
++use js_sys::{Array, Uint8Array};
++use serde_json::Value;
++use std::{collections::HashMap, sync::Arc};
++use wasm_bindgen::prelude::*;
++use web_sys::HtmlCanvasElement;
++
++fn err(e: impl std::fmt::Display) -> JsValue {
++    JsValue::from_str(&e.to_string())
++}
++
++fn brush_instances(entities: &[entities::Entity]) -> Vec<BrushInstance> {
++    // Match the upstream LocalMap viewer's exclusions: invisible volume entities are not world geometry.
++    let invisible = [
++        "func_buyzone",
++        "func_bomb_target",
++        "func_hostage_rescue",
++        "func_escapezone",
++        "func_vip_safetyzone",
++        "func_ladder",
++        "func_mortar_field",
++        "env_bubbles",
++    ];
++    entities
++        .iter()
++        .filter_map(|e| {
++            let model = e.brush_model().filter(|&m| m > 0)?;
++            let class = e.classname();
++            if class.starts_with("trigger_") || invisible.contains(&class) {
++                return None;
++            }
++            let num = |key: &str| {
++                e.get(key)
++                    .and_then(|v| v.parse::<i32>().ok())
++                    .unwrap_or_default()
++            };
++            let mode = num("rendermode");
++            let amount = num("renderamt");
++            if mode != 0 && amount == 0 {
++                return None;
++            }
++            Some(BrushInstance {
++                model,
++                origin: e.vec3("origin").map_or(Vec3::ZERO, Vec3::from),
++                angles: e.vec3("angles").map_or(Vec3::ZERO, Vec3::from),
++                rendermode: RenderMode::from_i32(mode),
++                blend: if mode == 0 {
++                    1.
++                } else {
++                    amount.clamp(0, 255) as f32 / 255.
++                },
++                color: e
++                    .vec3("rendercolor")
++                    .unwrap_or([255.; 3])
++                    .map(|c| c.clamp(0., 255.) as u8),
++                wave: 0.,
++                elsewhere: false,
++            })
++        })
++        .collect()
++}
++
++fn load_map(name: &str, data: &[u8], wad: Vec<u8>, sky: Array) -> Result<MapAssets, JsValue> {
++    if data.len() > 64 * 1024 * 1024 || wad.len() > 64 * 1024 * 1024 {
++        return Err(err("Map asset exceeds 64 MiB"));
++    }
++    let bsp = Bsp::parse(data).map_err(err)?;
++    let entities = entities::parse(&bsp.entities).map_err(err)?;
++    let w = if wad.is_empty() {
++        None
++    } else {
++        Some(Wad::parse(wad).map_err(err)?)
++    };
++    let textures = bsp
++        .textures
++        .iter()
++        .map(|t| {
++            let t = t.as_ref()?;
++            if t.data.is_some() {
++                Some(t.clone())
++            } else {
++                w.as_ref()?.miptex(&t.name)?.ok()
++            }
++        })
++        .collect();
++    let sky = if sky.length() == 6 {
++        let mut faces = Vec::new();
++        for v in sky.iter() {
++            let bytes = Uint8Array::new(&v).to_vec();
++            if bytes.len() > 4 * 1024 * 1024 {
++                return Err(err("Sky face exceeds 4 MiB"));
++            }
++            let decoder = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
++                .map_err(err)?
++                .into_rgba8();
++            let (width, height) = decoder.dimensions();
++            if width > 2048 || height > 2048 {
++                return Err(err("Sky dimensions are too large"));
++            }
++            let mut pixels = decoder.into_raw();
++            for rgba in pixels.chunks_exact_mut(4) {
++                rgba[3] = 255;
++            }
++            faces.push(RgbaImage {
++                width,
++                height,
++                pixels,
++            });
++        }
++        let faces = faces
++            .try_into()
++            .map_err(|_| err("Sky requires six faces"))?;
++        Some(SkyBox {
++            name: name.into(),
++            faces,
++        })
++    } else {
++        None
++    };
++    Ok(MapAssets {
++        name: name.into(),
++        bsp,
++        entities,
++        textures,
++        sky,
++    })
++}
++fn vec3(v: &Value) -> Option<[f32; 3]> {
++    let a = v.as_array()?;
++    if a.len() != 3 {
++        return None;
++    }
++    let r = [
++        a[0].as_f64()? as f32,
++        a[1].as_f64()? as f32,
++        a[2].as_f64()? as f32,
++    ];
++    r.iter()
++        .all(|n| n.is_finite() && n.abs() < 1e6)
++        .then_some(r)
++}
++
++#[wasm_bindgen]
++pub struct BrowserRenderer {
++    canvas: HtmlCanvasElement,
++    surface: wgpu::Surface<'static>,
++    gpu: Gpu,
++    config: wgpu::SurfaceConfiguration,
++    renderer: Renderer,
++    scene: Scene,
++    initial_brushes: Vec<BrushInstance>,
++    spatial: gs_world::World,
++    model_visibility: i32,
++    models: HashMap<String, (Arc<StudioModel>, StudioHandle)>,
++}
++#[wasm_bindgen]
++impl BrowserRenderer {
++    pub async fn create(
++        canvas: HtmlCanvasElement,
++        name: String,
++        bsp: Vec<u8>,
++        wad: Vec<u8>,
++        sky: Array,
++    ) -> Result<BrowserRenderer, JsValue> {
++        let map = load_map(&name, &bsp, wad, sky)?;
++        let instance = Gpu::new_instance();
++        let surface = instance
++            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
++            .map_err(err)?;
++        let gpu = Gpu::new(instance, Some(&surface), &[]).await.map_err(err)?;
++        let size = (canvas.width().max(1), canvas.height().max(1));
++        let mut config = surface
++            .get_default_config(&gpu.adapter, size.0, size.1)
++            .ok_or_else(|| err("Canvas surface is unavailable"))?;
++        config.format = surface
++            .get_capabilities(&gpu.adapter)
++            .formats
++            .into_iter()
++            .find(|f| {
++                matches!(
++                    f,
++                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
++                )
++            })
++            .ok_or_else(|| err("No linear 8-bit canvas format"))?;
++        config.present_mode = wgpu::PresentMode::AutoVsync;
++        surface.configure(&gpu.device, &config);
++        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, 1);
++        renderer.load_map(&map).map_err(err)?;
++        let initial_brushes = brush_instances(&map.entities);
++        let scene = Scene {
++            brushes: initial_brushes.clone(),
++            ..Default::default()
++        };
++        let spatial = gs_world::World::from_bsp(&map.bsp);
++        Ok(Self {
++            canvas,
++            surface,
++            gpu,
++            config,
++            renderer,
++            scene,
++            initial_brushes,
++            spatial,
++            model_visibility: 48,
++            models: HashMap::new(),
++        })
++    }
++    pub fn set_model_visibility(&mut self, value: i32) {
++        self.model_visibility = value.clamp(0, 128);
++    }
++    pub fn set_gamma(&mut self, gamma: f32, brightness: f32) {
++        let settings = gs_render::gamma::GammaSettings {
++            gamma: gamma.clamp(1.8, 3.),
++            brightness: brightness.clamp(0., 2.),
++            ..Default::default()
++        };
++        self.renderer.set_gamma(settings);
++    }
++    pub fn add_model(&mut self, name: String, bytes: Vec<u8>) -> Result<(), JsValue> {
++        if self.models.contains_key(&name) {
++            return Ok(());
++        }
++        if bytes.len() > 16 * 1024 * 1024 {
++            return Err(err("Model exceeds 16 MiB"));
++        }
++        let model = StudioModel::parse(Arc::<[u8]>::from(bytes)).map_err(err)?;
++        if model.needs_texture_model() {
++            return Err(err("External model textures are not loaded"));
++        }
++        let model = Arc::new(model);
++        let handle = self.renderer.upload_studio(model.clone());
++        self.models.insert(name, (model, handle));
++        Ok(())
++    }
++    /// Present one decoded replay frame. Positions and animation fields are recorded data;
++    /// incomplete gait reconstruction is intentionally not claimed as client parity.
++    pub fn draw(
++        &mut self,
++        frame_json: &str,
++        slot: u32,
++        third_person: bool,
++    ) -> Result<u32, JsValue> {
++        let frame: Value = serde_json::from_str(frame_json).map_err(err)?;
++        let players = frame["players"]
++            .as_array()
++            .ok_or_else(|| err("No decoded player list"))?;
++        let target = if slot == 0 {
++            players.first()
++        } else {
++            players
++                .iter()
++                .find(|p| p["slot"].as_u64() == Some(u64::from(slot)))
++        };
++        let Some(target) = target else { return Ok(0) };
++        let origin = vec3(&target["origin"]).ok_or_else(|| err("Missing player origin"))?;
++        let angles = vec3(&target["angles"]).unwrap_or([0.; 3]);
++        let alive = target["solid"].as_i64().is_none_or(|solid| solid != 0);
++        let height = if !alive {
++            -8.
++        } else if target["hull"].as_i64() == Some(1) {
++            12.
++        } else {
++            17.
++        };
++        let mut origin = Vec3::from(origin) + Vec3::Z * height;
++        // Match the upstream HLTV eye prelude: player entity pitch is transmitted negated and divided by three.
++        let model_pitch = (angles[0] + 180.).rem_euclid(360.) - 180.;
++        let pitch = (-3. * model_pitch).clamp(-89., 89.);
++        let mut view_angles = Vec3::new(pitch, angles[1], if alive { 0. } else { 80. });
++        if third_person {
++            view_angles = Vec3::new(12., angles[1], 0.);
++            let (forward, _, _) = gs_render::camera::angle_vectors(view_angles);
++            let desired = origin - forward * 70.;
++            if let Some(hull) = self.spatial.hull(0, 0) {
++                let trace = hull.trace(
++                    origin.to_array(),
++                    desired.to_array(),
++                    desired.to_array(),
++                    gs_world::Variant::Sv,
++                );
++                if !trace.startsolid {
++                    origin = Vec3::from(trace.endpos)
++                        + if trace.fraction < 1. {
++                            forward * 4.
++                        } else {
++                            Vec3::ZERO
++                        };
++                }
++            }
++        }
++        let mut view = View::new(origin, view_angles);
++        view.time = frame["time"].as_f64().unwrap_or_default();
++        if !third_person {
++            if let Some(fov) = target["fov"].as_f64().filter(|v| *v >= 1. && *v <= 179.) {
++                view.fov = fov as f32;
++            }
++        }
++        self.scene.studios.clear();
++        self.scene.brushes.clone_from(&self.initial_brushes);
++        if let Some(entities) = frame["entities"].as_array() {
++            for p in entities {
++                let Some(name) = p["model"].as_str() else {
++                    continue;
++                };
++                let (Some(pos), Some(angles)) = (vec3(&p["origin"]), vec3(&p["angles"])) else {
++                    continue;
++                };
++                let int = |k: &str| p[k].as_i64().unwrap_or_default() as i32;
++                let float = |k: &str| p[k].as_f64().unwrap_or_default() as f32;
++                let mode = int("mode");
++                let blend = if mode == 0 {
++                    1.
++                } else {
++                    int("amount").clamp(0, 255) as f32 / 255.
++                };
++                if let Some(n) = name
++                    .strip_prefix('*')
++                    .and_then(|v| v.parse::<usize>().ok())
++                    .filter(|&n| n > 0 && n < self.spatial.models.len())
++                {
++                    if frame["matchMapCrc"].as_bool() != Some(true) {
++                        continue;
++                    }
++                    let color = p["color"]
++                        .as_array()
++                        .and_then(|v| {
++                            Some([
++                                v.first()?.as_u64()? as u8,
++                                v.get(1)?.as_u64()? as u8,
++                                v.get(2)?.as_u64()? as u8,
++                            ])
++                        })
++                        .unwrap_or([255; 3]);
++                    let brush = BrushInstance {
++                        model: n,
++                        origin: Vec3::from(pos),
++                        angles: Vec3::from(angles),
++                        rendermode: RenderMode::from_i32(mode),
++                        blend,
++                        color,
++                        wave: float("scale"),
++                        elsewhere: false,
++                    };
++                    if let Some(original) = self.scene.brushes.iter_mut().find(|b| b.model == n) {
++                        *original = brush;
++                    } else {
++                        self.scene.brushes.push(brush);
++                    }
++                } else if let Some((model, handle)) = self.models.get(name) {
++                    let rotation = entity_rotation(pos, angles);
++                    let state = AnimState {
++                        sequence: int("sequence"),
++                        frame: float("frame"),
++                        controller: [127; 4],
++                        ..Default::default()
++                    };
++                    let pose = setup_bones(
++                        model,
++                        &state,
++                        &rotation,
++                        &PoseParams {
++                            time: view.time,
++                            interpolate: false,
++                            mirror: false,
++                        },
++                    );
++                    if pose.bones.is_empty() {
++                        continue;
++                    }
++                    let light = self
++                        .renderer
++                        .studio_light(
++                            &gs_render::studio::LightTarget {
++                                origin: pos,
++                                effects: 0,
++                                model_flags: model.flags,
++                                renderfx: 0,
++                                iuser4: 0,
++                            },
++                            &view.light_styles,
++                            [0.; 3],
++                            [0.; 3],
++                            &[],
++                        )
++                        .unwrap_or(StudioLight::FULLBRIGHT);
++                    self.scene.studios.push(StudioDraw {
++                        model: *handle,
++                        bones: pose.bones,
++                        origin: pos,
++                        light,
++                        local_lights: Vec::new(),
++                        body: int("body"),
++                        skin: int("skin"),
++                        rendermode: RenderMode::from_i32(mode),
++                        blend,
++                        view_model: false,
++                        mirrored: false,
++                        shell: None,
++                    });
++                }
++            }
++        }
++        let target_slot = target["slot"].as_u64();
++        for p in players {
++            if !third_person && p["slot"].as_u64() == target_slot {
++                continue;
++            }
++            let Some(name) = p["model"].as_str() else {
++                continue;
++            };
++            let Some((model, handle)) = self.models.get(name) else {
++                continue;
++            };
++            let Some(pos) = vec3(&p["origin"]) else {
++                continue;
++            };
++            let angles = vec3(&p["angles"]).unwrap_or([0.; 3]);
++            let int = |k: &str| p[k].as_i64().unwrap_or_default() as i32;
++            let float = |k: &str| p[k].as_f64().unwrap_or_default() as f32;
++            let mut a = AnimState {
++                sequence: int("sequence"),
++                frame: float("frame"),
++                animtime: float("animtime"),
++                framerate: float("framerate"),
++                ..Default::default()
++            };
++            for (key, dst) in [
++                ("controller", a.controller.as_mut_slice()),
++                ("blending", a.blending.as_mut_slice()),
++            ] {
++                if let Some(v) = p[key].as_array() {
++                    for (x, y) in dst.iter_mut().zip(v) {
++                        *x = y.as_u64().unwrap_or_default().min(255) as u8;
++                    }
++                }
++            }
++            // Use decoded yaw and animation frame. A selected player is not rendered inside its own eyes.
++            let rotation = entity_rotation(pos, [0., angles[1], 0.]);
++            let gseq = int("gaitsequence");
++            let gframes = model
++                .sequences
++                .get(gseq.max(0) as usize)
++                .map(|s| s.numframes.max(1))
++                .unwrap_or(1);
++            let mut gait = PlayerGait {
++                gaitsequence: gseq,
++                last_gaitsequence: gseq,
++                gaityaw: angles[1],
++                gaitframe: (a.frame / 256.).clamp(0., 1.) * (gframes - 1) as f32,
++                ..Default::default()
++            };
++            let pose = setup_player_bones(
++                model,
++                &a,
++                &mut gait,
++                &rotation,
++                &PoseParams {
++                    time: view.time,
++                    interpolate: false,
++                    mirror: false,
++                },
++            );
++            if pose.bones.is_empty() {
++                continue;
++            }
++            let mut light = self
++                .renderer
++                .studio_light(
++                    &gs_render::studio::LightTarget {
++                        origin: pos,
++                        effects: int("effects"),
++                        model_flags: model.flags,
++                        renderfx: 0,
++                        iuser4: 0,
++                    },
++                    &view.light_styles,
++                    [0.; 3],
++                    [0.; 3],
++                    &[],
++                )
++                .unwrap_or(StudioLight::FULLBRIGHT);
++            light.ambient = light.ambient.max(self.model_visibility);
++            if let Some((weapon, weapon_handle)) =
++                p["weapon"].as_str().and_then(|n| self.models.get(n))
++            {
++                let cached = save_bones(model, &pose.bones);
++                let bones = merge_bones(
++                    weapon,
++                    &AnimState::default(),
++                    &cached,
++                    &rotation,
++                    &PoseParams {
++                        time: view.time,
++                        interpolate: false,
++                        mirror: false,
++                    },
++                );
++                if !bones.is_empty() {
++                    self.scene.studios.push(StudioDraw {
++                        model: *weapon_handle,
++                        bones,
++                        origin: pos,
++                        light,
++                        local_lights: Vec::new(),
++                        body: 0,
++                        skin: 0,
++                        rendermode: RenderMode::from_i32(0),
++                        blend: 1.,
++                        view_model: false,
++                        mirrored: false,
++                        shell: None,
++                    });
++                }
++            }
++            self.scene.studios.push(StudioDraw {
++                model: *handle,
++                bones: pose.bones,
++                origin: pos,
++                light,
++                local_lights: Vec::new(),
++                body: int("body"),
++                skin: int("skin"),
++                rendermode: RenderMode::from_i32(0),
++                blend: 1.,
++                view_model: false,
++                mirrored: false,
++                shell: None,
++            });
++        }
++        if !third_person && alive {
++            if let Some((model, handle)) = target["weapon"]
++                .as_str()
++                .and_then(|n| n.strip_prefix("models/p_"))
++                .and_then(|n| self.models.get(&format!("models/v_{n}")))
++            {
++                let idle = model
++                    .sequences
++                    .iter()
++                    .position(|s| s.label.eq_ignore_ascii_case("idle"))
++                    .unwrap_or(0) as i32;
++                let state = AnimState {
++                    sequence: idle,
++                    controller: [127; 4],
++                    ..Default::default()
++                };
++                let rotation = entity_rotation(view.origin.to_array(), view.angles.to_array());
++                let pose = setup_bones(
++                    model,
++                    &state,
++                    &rotation,
++                    &PoseParams {
++                        time: view.time,
++                        interpolate: false,
++                        mirror: false,
++                    },
++                );
++                if !pose.bones.is_empty() {
++                    let mut light = self
++                        .renderer
++                        .studio_light(
++                            &gs_render::studio::LightTarget {
++                                origin: view.origin.to_array(),
++                                effects: 0,
++                                model_flags: model.flags,
++                                renderfx: 0,
++                                iuser4: 0,
++                            },
++                            &view.light_styles,
++                            [0.; 3],
++                            [0.; 3],
++                            &[],
++                        )
++                        .unwrap_or(StudioLight::FULLBRIGHT);
++                    light.ambient = light.ambient.max(self.model_visibility);
++                    self.scene.studios.push(StudioDraw {
++                        model: *handle,
++                        bones: pose.bones,
++                        origin: view.origin.to_array(),
++                        light,
++                        local_lights: Vec::new(),
++                        body: 0,
++                        skin: 0,
++                        rendermode: RenderMode::from_i32(0),
++                        blend: 1.,
++                        view_model: true,
++                        mirrored: false,
++                        shell: None,
++                    });
++                }
++            }
++        }
++        let w = self.canvas.width().max(1);
++        let h = self.canvas.height().max(1);
++        if w != self.config.width || h != self.config.height {
++            self.config.width = w;
++            self.config.height = h;
++            self.surface.configure(&self.gpu.device, &self.config);
++        }
++        let tex = match self.surface.get_current_texture() {
++            wgpu::CurrentSurfaceTexture::Success(f)
++            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
++            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
++                self.surface.configure(&self.gpu.device, &self.config);
++                return Err(err("Canvas surface changed; retry 3D"));
++            }
++            _ => return Err(err("Canvas frame unavailable")),
++        };
++        let target = tex.texture.create_view(&Default::default());
++        self.renderer
++            .render(&target, (w, h), &view, &self.scene, None);
++        self.gpu.queue.present(tex);
++        Ok(self.scene.studios.len() as u32)
++    }
++}
++#[wasm_bindgen(start)]
++pub fn init_panic_hook() {
++    console_error_panic_hook::set_once();
++}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
 index 0000000..509a47c
@@ -42,10 +748,10 @@ index 0000000..509a47c
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..8df32a1
+index 0000000..3181ad6
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,299 @@
 +use gs_common::layout::{
 +    demo_entry as d, demo_header as h, demo_info as di, entity_state as e, ref_params as rp,
 +};
@@ -170,7 +876,7 @@ index 0000000..8df32a1
 +    pub fn metadata(&mut self) -> String {
 +        let start = self.player.start_time();
 +        let end = self.player.end_time();
-+        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv}).to_string()
++        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"mapCrc":self.player.world.server_crc as u32}).to_string()
 +    }
 +    /// Decode only recognized, recorded user messages. No server text or commands are executed.
 +    pub fn events(&self) -> String {
@@ -211,6 +917,12 @@ index 0000000..8df32a1
 +                    }
 +                    "DeathMsg" if len>=4 => events.push(json!({"time":time,"kind":"death","killer":payload[0],"victim":payload[1],"headshot":payload[2]!=0,"weapon":cstr(&payload[3..])})),
 +                    "ScoreInfo" if len>=9 => events.push(json!({"time":time,"kind":"playerScore","slot":payload[0],"kills":i16::from_le_bytes([payload[1],payload[2]]),"deaths":i16::from_le_bytes([payload[3],payload[4]])})),
++                    "SpecHealth2" if len==2 => events.push(json!({"time":time,"kind":"health","slot":payload[1],"health":payload[0]})),
++                    "HLTV" if len==2 && payload[1]&0x80!=0 => events.push(json!({"time":time,"kind":"health","slot":payload[0],"health":payload[1]&0x7f})),
++                    "HLTV" if len==2 => events.push(json!({"time":time,"kind":"fov","slot":payload[0],"fov":if payload[1]==0{90}else{payload[1]}})),
++                    "ScoreAttrib" if len==2 => events.push(json!({"time":time,"kind":"attributes","slot":payload[0],"flags":payload[1]})),
++                    "Account" if len==5 => events.push(json!({"time":time,"kind":"account","slot":payload[0],"money":i32_at(payload,1)})),
++                    "RoundTime" if len==2 => events.push(json!({"time":time,"kind":"roundTime","seconds":i16::from_le_bytes([payload[0],payload[1]])})),
 +                    _=>{}
 +                }
 +            }
@@ -246,14 +958,34 @@ index 0000000..8df32a1
 +                .filter(|n| !n.is_empty())
 +                .unwrap_or_else(|| format!("Player {slot}"));
 +            let model = player.map(|(_, m)| cstr(m)).unwrap_or_default();
-+            players
-+                .push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles}));
++            let weapon = world
++                .replay_model_name(i32_at(entity, e::WEAPONMODEL))
++                .map(cstr);
++            players.push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles,
++                "weapon":weapon,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),
++                "animtime":f32_at(entity,e::ANIMTIME),"framerate":f32_at(entity,e::FRAMERATE),
++                "controller":&entity[e::CONTROLLER..e::CONTROLLER+4],
++                "blending":&entity[e::BLENDING..e::BLENDING+2],
++                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]]),
++                "hull":i32_at(entity,e::USEHULL),"gaitsequence":i32_at(entity,e::GAITSEQUENCE),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]]),"effects":i32_at(entity,e::EFFECTS)}));
 +        }
++        let entities:Vec<Value>=frame.ents.iter().filter_map(|entity| {
++            let slot=i32_at(entity,e::NUMBER);
++            if slot<=world.max_clients{return None}
++            let model=world.replay_model_name(i32_at(entity,e::MODELINDEX)).map(cstr)?;
++            if !(model.starts_with('*')||model.to_ascii_lowercase().ends_with(".mdl")){return None;}
++            let origin=xyz(entity,e::ORIGIN)?;
++            let angles=xyz(entity,e::ANGLES)?;
++            Some(json!({"slot":slot,"model":model,"origin":origin,"angles":angles,
++                "mode":i32_at(entity,e::RENDERMODE),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
++                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),
++                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]])}))
++        }).collect();
 +        let camera = world
 +            .frame(id)
 +            .and_then(|f| f.demo_info.as_ref())
 +            .and_then(|v| xyz(&v[..], di::REF_PARAMS + rp::VIEWORG));
-+        json!({"time":frame.time,"players":players,"camera":camera}).to_string()
++        json!({"time":frame.time,"players":players,"entities":entities,"camera":camera}).to_string()
 +    }
 +}
 +/// Parse original map geometry using the upstream BSP format crate.
@@ -297,7 +1029,18 @@ index 0000000..8df32a1
 +        }
 +        polys.push(json!(vertices));
 +    }
-+    Ok(json!({"polygons":polys}).to_string())
++    let sky = gs_formats::entities::parse(&bsp.entities)
++        .ok()
++        .and_then(|ents| {
++            ents.iter()
++                .find(|e| e.classname() == "worldspawn")
++                .and_then(|e| e.get("skyname"))
++                .map(str::to_owned)
++        });
++    Ok(
++        json!({"polygons":polys,"sky":sky,"mapCrc":gs_formats::bsp::map_crc(bytes).ok()})
++            .to_string(),
++    )
 +}
 +
 +#[cfg(test)]
@@ -317,7 +1060,7 @@ index 5787796..c45db1b 100644
 +browser-replay = []
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..f074cef 100644
+index bd20619..3ddf1ec 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -144,0 +145,2 @@ pub struct World {
@@ -329,7 +1072,14 @@ index bd20619..f074cef 100644
 @@ -277,0 +282,2 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.player_history.clear();
-@@ -608,0 +615,7 @@ impl World {
+@@ -436,0 +443,6 @@ impl World {
++    /// Model name from the recorded resource list (model resource type 2).
++    #[cfg(feature = "browser-replay")]
++    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
++        self.resources.iter().find(|r| r.kind == 2 && r.index == index).map(|r| r.name.as_slice())
++    }
++
+@@ -608,0 +621,7 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            let identities: Vec<_> = self.players.iter().map(|p| (p.name.clone(), p.model.clone())).collect();
@@ -355,45 +1105,94 @@ index ea76b1a..3b4b597 100644
 +#[cfg(not(target_arch = "wasm32"))]
 @@ -13,0 +15 @@ pub use netchan::{Netchan, NetchanError, PacketHeader, Processed, ReceivedFile};
 +#[cfg(not(target_arch = "wasm32"))]
+diff --git a/crates/gs-render/Cargo.toml b/crates/gs-render/Cargo.toml
+index 47806a9..1b6805d 100644
+--- a/crates/gs-render/Cargo.toml
++++ b/crates/gs-render/Cargo.toml
+@@ -19,0 +20 @@ wgpu.workspace = true
++web-time = "1.1"
+diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
+index de4c4b4..4fa30e0 100644
+--- a/crates/gs-render/src/renderer.rs
++++ b/crates/gs-render/src/renderer.rs
+@@ -1131 +1131 @@ impl Renderer {
+-        let start = std::time::Instant::now();
++        let start = web_time::Instant::now();
+@@ -1154 +1154 @@ impl Renderer {
+-        let start = std::time::Instant::now();
++        let start = web_time::Instant::now();
+@@ -1642 +1642 @@ impl Renderer {
+-        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
++        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
+@@ -1728 +1728 @@ impl Renderer {
+-        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
++        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
+@@ -1762 +1762 @@ impl Renderer {
+-            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
++            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
+@@ -1897 +1897 @@ impl Renderer {
+-        let mut upload = Upload { belt: &mut self.belt, encoder };
++        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
+@@ -2260,0 +2261,3 @@ pub(crate) struct Upload<'a> {
++    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
++    pub(crate) queue: &'a wgpu::Queue,
++    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+@@ -2261,0 +2265 @@ pub(crate) struct Upload<'a> {
++    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+@@ -2267,0 +2272,8 @@ impl Upload<'_> {
++        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
++        // Queue writes are issued before the frame submit, so the single-view replay
++        // keeps the same ordered updates without a mapped staging buffer.
++        #[cfg(target_arch = "wasm32")]
++        if !bytes.is_empty() {
++            self.queue.write_buffer(buffer, offset, bytes);
++        }
++        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..91beee1
+index 0000000..b2313ae
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,55 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
-+pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. The upstream code is MIT-licensed;
-+its copyright and license are preserved.
++pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT license are preserved.
 +
 +## Status
 +
 +- Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
-+- 2D BSP geometry, recorded entity origins and angles, recorded team/score/death messages,
++- 2D BSP geometry, recorded player origins and angles, team/score/death messages,
 +  seek, speed, kill navigation and mobile controls.
-+- No claim of full POV coverage; no textured 3D rendering, voice, game audio, Steam session,
-+  or server connection yet. Only entities actually present in a recorded frame are shown.
-+  Player identities are sampled from historical userinfo at frame insertion.
-+- The server-side GoldSrc UDP transport cannot run directly in a normal web browser.
-+  A separately deployed, authenticated, allowlisted datagram gateway and browser-specific
-+  transport adapter are required. Steam-required servers additionally need a legitimate
-+  Steam authentication integration. No placeholder authentication or open UDP relay is shipped.
++- Lazy Rust WebGPU 3D rendering (upstream gs-render, gs-formats, gs-studio and gs-world).
++  Textured BSP, sky, additional WAD import, player models and model poses, recorded world
++  entities, follow/chase cameras, lighting controls, and brush transforms when the
++  recorded geometry CRC matches the loaded BSP.
++- Recorded health, field of view, score attributes and round clock when the demo
++  supplies those messages. Unknown values are not invented.
++- Older or unavailable WebGPU implementations fall back to 2D. Follow view is an
++  approximation of the server-recorded viewpoint, not exact client POV: gait,
++  viewmodel animation, weapon effects, audio, HUD and unrecorded entities are incomplete.
++- No server connection. GoldSrc UDP cannot run directly in a normal web browser.
++  Live HLTV requires a separate datagram gateway and browser transport adapter.
 +
 +The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
-+with an input-size limit, decoding budget, cancellation and timeout. Stock maps are fetched
-+from the existing HLDS.run catalog and SHA-256 checked. The stock map version may differ
-+from a historical demo; provide the matching map locally. No game assets are bundled.
-+The replay does not execute demo console commands or play demo audio.
++with an input-size limit, decoding budget, cancellation and timeout. Stock maps
++are fetched from the existing HLDS.run catalog and SHA-256 checked. No game assets
++are bundled. The stock map version may differ from a historical demo; provide
++the matching map locally. No recorded console commands are executed; demo audio is not played.
 +
 +## Reproduce the build
 +
-+Clone the upstream at the pinned commit, apply `source.patch` with `git apply --unidiff-zero source.patch`, install Rust 1.96 and
++Clone upstream at the pinned commit, apply `source.patch` with
++`git apply --unidiff-zero source.patch`, install Rust 1.96 and
 +the `wasm32-unknown-unknown` target, plus wasm-bindgen-cli 0.2.130:
 +
 +```sh
-+cargo build --locked -p cstrike-web --release --target wasm32-unknown-unknown
++cargo build --locked -p cstrike-web -p cstrike-web-render --release --target wasm32-unknown-unknown
 +wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
++wasm-bindgen --target web --out-dir web/render-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
++gzip -n -9 -c web/render-pkg/cstrike_web_render_bg.wasm > web/render-pkg/cstrike_web_render_bg.wasm.gz
 +python3 -m http.server 8080 --directory web
 +```
 +
@@ -403,18 +1202,19 @@ index 0000000..91beee1
 +
 +The public test fixture `navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem` from
 +[VitalyArt/hltv-demo-parser](https://github.com/VitalyArt/hltv-demo-parser/tree/master/test/phpunit/unit/demos)
-+was decoded locally (not redistributed): 28,175 entity frames, 251 DeathMsg records,
-+and additional TeamInfo/TeamScore/ScoreInfo records. Browser tests at 1440 and 390 CSS
-+pixels opened the real fixture, displayed the stock map and team scores, navigated to
-+kill events, sought, and played. The original 2011 BSP was not available; the current
-+approved stock Dust2 was used. Native client, WebGPU rendering and real servers have not
-+been verified.
++was decoded locally (not redistributed): 28,175 entity frames and 251 kills.
++The approved stock Dust2 geometry CRC matched the recording (1159425449).
++Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels, displayed
++textured 3D geometry, sky, models, health, round clock and scores; camera selection,
++seek, play/pause, lighting controls and return to 2D were tested. Older Chromium 131
++retained 2D playback when the WebGPU feature preflight rejected its implementation.
++Physical Safari, Android GPUs and live servers have not been verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..3ce2245
+index 0000000..1134089
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,767 @@
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas"),
 +  ctx = canvas.getContext("2d");
@@ -437,6 +1237,214 @@ index 0000000..3ce2245
 +  requestedTime = NaN,
 +  last = 0,
 +  timer;
++let mapBytes,
++  mapWad,
++  mapSky,
++  mapManifest,
++  mapAsset,
++  matchMapCrc = false,
++  mode3d = false,
++  chase = false,
++  view3d,
++  viewRequest = 0,
++  preparing3d = false,
++  modelLoading = false,
++  drawing3d = false,
++  drawScheduled = false;
++function dispose3d() {
++  try {
++    view3d?.free();
++  } catch {}
++  view3d = null;
++  delete $("view3d").dataset.renderedModels;
++  delete $("view3d").dataset.replayFrameTime;
++  $("cameraInfo").textContent = "";
++  modelLoading = false;
++  const old = $("canvas3d");
++  old.replaceWith(old.cloneNode(false));
++}
++function reset3d() {
++  viewRequest++;
++  mode3d = false;
++  preparing3d = false;
++  modelLoading = false;
++  dispose3d();
++  $("view3d").hidden = true;
++  $("canvas").hidden = false;
++  $("view2").setAttribute("aria-pressed", "true");
++  $("view3").setAttribute("aria-pressed", "false");
++  $("view3").disabled = true;
++  $("chase").hidden = true;
++  $("lighting").hidden = true;
++  $("reset").textContent = "All players";
++  $("noFrame").hidden = true;
++  mapBytes = null;
++  mapWad = null;
++  mapSky = null;
++  mapManifest = null;
++  mapAsset = null;
++  matchMapCrc = false;
++}
++function setMode3d(value) {
++  mode3d = value;
++  $("view3d").hidden = !value;
++  $("canvas").hidden = value;
++  $("view2").setAttribute("aria-pressed", String(!value));
++  $("view3").setAttribute("aria-pressed", String(value));
++  $("chase").hidden = !value;
++  $("lighting").hidden = !value;
++  $("reset").textContent = value ? "Auto follow" : "All players";
++  draw();
++}
++function resize3d() {
++  const c = $("canvas3d"),
++    dpr = Math.min(1.5, devicePixelRatio || 1);
++  const w = Math.min(1920, Math.max(1, Math.round(c.clientWidth * dpr)));
++  const h = Math.min(1080, Math.max(1, Math.round(c.clientHeight * dpr)));
++  if (c.width !== w) c.width = w;
++  if (c.height !== h) c.height = h;
++}
++async function open3d() {
++  if (!mapBytes || !meta || preparing3d) return;
++  if (view3d) {
++    setMode3d(true);
++    return;
++  }
++  const token = ++viewRequest,
++    gen = generation;
++  preparing3d = true;
++  $("view3").disabled = true;
++  try {
++    if (!navigator.gpu) throw Error("WebGPU is unavailable. Use 2D view.");
++    status("Loading Rust 3D renderer and map textures…");
++    const api = await import("./view3d.js");
++    const wad =
++      mapWad ||
++      (/^maps\/[a-z0-9_-]+\.wad$/i.test(mapAsset?.wad || "")
++        ? await api.fetchAsset(mapManifest, mapAsset.wad).catch(() => null)
++        : null);
++    if (token !== viewRequest || gen !== generation) return;
++    mapWad = wad;
++    const c = $("canvas3d");
++    $("view3d").hidden = false;
++    $("canvas").hidden = true;
++    resize3d();
++    let timeout;
++    const creating = api.createView(
++      c,
++      meta.map,
++      mapBytes,
++      mapWad,
++      mapSky,
++      mapManifest,
++    );
++    creating.then(
++      (r) => {
++        if (token !== viewRequest || gen !== generation)
++          try {
++            r.free();
++          } catch {}
++      },
++      () => {},
++    );
++    let result;
++    try {
++      result = await Promise.race([
++        creating,
++        new Promise((_, reject) => {
++          timeout = setTimeout(
++            () =>
++              reject(
++                Error("3D renderer preparation timed out. Use 2D or retry."),
++              ),
++            45000,
++          );
++        }),
++      ]);
++    } finally {
++      clearTimeout(timeout);
++    }
++    if (token !== viewRequest || gen !== generation) {
++      return;
++    }
++    view3d = result;
++    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
++    view3d.visibility(Number($("visibility3d").value));
++    setMode3d(true);
++    status(
++      "3D ready · " +
++        (matchMapCrc
++          ? "BSP geometry CRC matches recording."
++          : "Map revision not confirmed; dynamic brush transforms disabled."),
++    );
++  } catch (e) {
++    if (token === viewRequest) {
++      viewRequest++;
++      preparing3d = false;
++      dispose3d();
++      setMode3d(false);
++      $("view3").disabled = !mapBytes;
++      status("3D unavailable: " + String(e.message || e));
++    }
++  } finally {
++    if (token === viewRequest) {
++      preparing3d = false;
++      $("view3").disabled = !mapBytes;
++    }
++  }
++}
++function render3d() {
++  if (!view3d || !mode3d || !frame || drawing3d) return;
++  const chosen = selected
++    ? frame.players?.find((p) => p.slot === selected)
++    : frame.players?.[0];
++  $("noFrame").hidden = !!chosen;
++  if (!chosen) return;
++  drawing3d = true;
++  try {
++    resize3d();
++    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
++    $("view3d").dataset.renderedModels = String(count);
++    $("view3d").dataset.replayFrameTime = String(frame.time);
++    $("cameraInfo").textContent =
++      (chase ? "Chase · " : "Follow · ") +
++      chosen.name +
++      " · " +
++      count +
++      " models";
++  } catch (e) {
++    setMode3d(false);
++    status("3D rendering stopped: " + String(e.message || e));
++    dispose3d();
++  } finally {
++    drawing3d = false;
++  }
++  if (view3d && !modelLoading && mode3d) {
++    const instance = view3d;
++    modelLoading = true;
++    instance
++      .loadModels(
++        frame.players || [],
++        frame.entities || [],
++        () => view3d === instance,
++      )
++      .then((changed) => {
++        if (view3d === instance && changed) schedule3d();
++      })
++      .finally(() => {
++        if (view3d === instance) modelLoading = false;
++      });
++  }
++}
++function schedule3d() {
++  if (drawScheduled) return;
++  drawScheduled = true;
++  requestAnimationFrame(() => {
++    drawScheduled = false;
++    render3d();
++  });
++}
++
 +function clock(t) {
 +  t = Math.max(0, Math.floor(t || 0));
 +  return (
@@ -453,6 +1461,7 @@ index 0000000..3ce2245
 +  $("play").textContent = "▶ Play";
 +}
 +function clear() {
++  reset3d();
 +  stop();
 +  meta = null;
 +  frame = null;
@@ -468,6 +1477,7 @@ index 0000000..3ce2245
 +  $("scoreT").textContent = $("scoreCT").textContent = "—";
 +  $("mapname").textContent = "NO MAP";
 +  $("clock").textContent = "00:00";
++  $("roundClock").textContent = "ROUND —";
 +  $("empty").hidden = false;
 +  for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = true;
 +  draw();
@@ -558,6 +1568,9 @@ index 0000000..3ce2245
 +  }
 +  if (m.kind === "map") {
 +    polys = m.map.polygons;
++    mapSky = m.map.sky;
++    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
++    $("view3").disabled = !mapBytes;
 +    draw();
 +    status(
 +      m.source === "stock"
@@ -570,9 +1583,12 @@ index 0000000..3ce2245
 +    pending = false;
 +    if (m.request >= drawnReq) {
 +      drawnReq = m.request;
-+      frame = m.frame;
-+      updateHUD();
-+      draw();
++      const changed = !frame || frame.time !== m.frame.time;
++      frame = changed ? m.frame : frame;
++      if (changed) {
++        updateHUD();
++        draw();
++      }
 +    }
 +    if (requestedTime !== time) request();
 +  }
@@ -599,6 +1615,9 @@ index 0000000..3ce2245
 +      .join("");
 +    if (hash !== map.sha256) throw Error("Map hash mismatch");
 +    if (gen !== generation || manualMap) return;
++    mapBytes = bytes.slice(0);
++    mapManifest = manifest;
++    mapAsset = map;
 +    worker.postMessage({ kind: "map", bytes, source: "stock" }, [bytes]);
 +  } catch (e) {
 +    if (gen === generation && !manualMap)
@@ -627,20 +1646,43 @@ index 0000000..3ce2245
 +    teams = {},
 +    scores = {},
 +    stats = {},
++    health = {},
++    accounts = {},
++    fov = {},
++    attrs = {},
 +    deaths = [];
++  let roundEnd = null;
 +  for (const e of events) {
 +    if (e.time > now) break;
 +    if (e.kind === "team") teams[e.slot] = e.team;
 +    else if (e.kind === "score") scores[e.team] = e.score;
 +    else if (e.kind === "playerScore") stats[e.slot] = e;
++    else if (e.kind === "health") {
++      if (e.slot === 0) {
++        for (let i = 1; i <= 32; i++) health[i] = e.health;
++      } else health[e.slot] = e.health;
++    } else if (e.kind === "fov") {
++      if (e.slot === 0) {
++        for (let i = 1; i <= 32; i++) fov[i] = e.fov;
++      } else fov[e.slot] = e.fov;
++    } else if (e.kind === "account") accounts[e.slot] = e.money;
++    else if (e.kind === "attributes") attrs[e.slot] = e.flags;
++    else if (e.kind === "roundTime" && e.seconds >= 0)
++      roundEnd = e.time + e.seconds;
 +    else if (e.kind === "death" && now - e.time < 6) deaths.push(e);
 +  }
 +  $("scoreT").textContent = scores.TERRORIST ?? "—";
 +  $("scoreCT").textContent = scores.CT ?? "—";
++  $("roundClock").textContent =
++    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —";
 +  const group = { TERRORIST: [], CT: [] };
 +  for (const p of players) {
 +    const team = teams[p.slot];
 +    p.team = team || "UNKNOWN";
++    p.health = health[p.slot] ?? null;
++    p.fov = fov[p.slot] ?? 90;
++    p.account = accounts[p.slot] ?? null;
++    p.flags = attrs[p.slot] ?? null;
 +    if (team === "TERRORIST" || team === "CT") group[team].push(p);
 +  }
 +  for (const [team, id] of [
@@ -664,6 +1706,18 @@ index 0000000..3ce2245
 +        ? stats[p.slot].kills + "/" + stats[p.slot].deaths
 +        : "—";
 +      b.append(a, n, s);
++      const detail = document.createElement("span");
++      detail.className = "detail";
++      detail.textContent =
++        (p.health === null ? "HP —" : "HP " + p.health) +
++        (p.account === null ? "" : " · $" + p.account.toLocaleString("en-US")) +
++        (p.weapon
++          ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
++          : "");
++      if (p.health !== null)
++        b.style.setProperty("--hp", Math.max(0, Math.min(100, p.health)) + "%");
++      if (p.flags !== null && p.flags & 1) b.classList.add("absent");
++      b.append(detail);
 +      b.onclick = () => {
 +        selected = p.slot;
 +        updateHUD();
@@ -690,6 +1744,10 @@ index 0000000..3ce2245
 +  );
 +}
 +function draw() {
++  if (mode3d) {
++    schedule3d();
++    return;
++  }
 +  const ratio = Math.min(2, devicePixelRatio || 1),
 +    w = canvas.clientWidth,
 +    h = canvas.clientHeight;
@@ -785,7 +1843,7 @@ index 0000000..3ce2245
 +}
 +function tick(t) {
 +  if (playing && meta) {
-+    const dt = Math.min(0.1, (t - last) / 1000);
++    const dt = Math.min(0.25, (t - last) / 1000);
 +    seek(time + dt * speed);
 +    if (time >= meta.end) stop();
 +  }
@@ -813,9 +1871,58 @@ index 0000000..3ce2245
 +    status("BSP exceeds 64 MiB.");
 +    return;
 +  }
++  const oldManifest = mapManifest;
++  reset3d();
++  mapManifest = oldManifest;
 +  manualMap = true;
++  const token = viewRequest,
++    gen = generation;
 +  const bytes = await file.arrayBuffer();
++  if (token !== viewRequest || gen !== generation) return;
++  mapBytes = bytes.slice(0);
 +  worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
++};
++$("wad").onchange = async (e) => {
++  const file = e.target.files[0];
++  if (!file || !mapBytes) return;
++  if (file.size > 64 * 1024 * 1024) {
++    status("WAD exceeds 64 MiB.");
++    return;
++  }
++  const was3d = mode3d;
++  const token = ++viewRequest,
++    gen = generation;
++  dispose3d();
++  preparing3d = false;
++  modelLoading = false;
++  setMode3d(false);
++  const bytes = await file.arrayBuffer();
++  if (token !== viewRequest || gen !== generation) return;
++  mapWad = bytes;
++  $("view3").disabled = false;
++  if (was3d) open3d();
++  else status("Local WAD loaded.");
++};
++$("view2").onclick = () => {
++  if (preparing3d) {
++    viewRequest++;
++    preparing3d = false;
++    dispose3d();
++    $("view3").disabled = !mapBytes;
++  }
++  setMode3d(false);
++};
++$("view3").onclick = open3d;
++for (const id of ["gamma3d", "brightness3d", "visibility3d"])
++  $(id).oninput = () => {
++    view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
++    view3d?.visibility(Number($("visibility3d").value));
++    schedule3d();
++  };
++$("chase").onclick = () => {
++  chase = !chase;
++  $("chase").setAttribute("aria-pressed", String(chase));
++  schedule3d();
 +};
 +$("cancel").onclick = () => {
 +  ++generation;
@@ -862,6 +1969,9 @@ index 0000000..3ce2245
 +  }
 +});
 +new ResizeObserver(draw).observe(canvas);
++new ResizeObserver(() => {
++  if (mode3d) schedule3d();
++}).observe($("view3d"));
 +document.addEventListener("dragover", (e) => {
 +  if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
 +});
@@ -874,10 +1984,10 @@ index 0000000..3ce2245
 +requestAnimationFrame(tick);
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..8705d66
+index 0000000..dd1cf61
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,155 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -907,6 +2017,9 @@ index 0000000..8705d66
 +        ><label class="file secondary"
 +          ><span>Add BSP map</span
 +          ><input id="bsp" type="file" accept=".bsp" /></label
++        ><label class="file secondary"
++          ><span>Add WAD</span
++          ><input id="wad" type="file" accept=".wad" /></label
 +        ><button id="cancel" hidden>Cancel decoding</button
 +        ><span id="status" role="status"
 +          >Drop a protocol 5 / 48 DEM to start.</span
@@ -918,7 +2031,9 @@ index 0000000..8705d66
 +            <span>TERRORISTS</span><strong id="scoreT">—</strong>
 +          </div>
 +          <div class="stage">
-+            <strong id="mapname">NO MAP</strong><span id="clock">00:00</span>
++            <strong id="mapname">NO MAP</strong
++            ><span id="roundClock">ROUND —</span
++            ><small>Replay <span id="clock">00:00</span></small>
 +          </div>
 +          <div class="team ct">
 +            <strong id="scoreCT">—</strong><span>COUNTER-TERRORISTS</span>
@@ -926,6 +2041,11 @@ index 0000000..8705d66
 +        </div>
 +        <div class="field">
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
++          <div id="view3d" hidden>
++            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
++            <div id="cameraInfo" role="status"></div>
++            <div id="noFrame" hidden>No recorded player at this time.</div>
++          </div>
 +          <div class="roster left" id="rosterT"></div>
 +          <div class="roster right" id="rosterCT"></div>
 +          <div id="feed" aria-live="off"></div>
@@ -958,17 +2078,58 @@ index 0000000..8705d66
 +                <option>2</option>
 +                <option>4</option></select
 +              >×</label
-+            ><button id="reset">All players</button
++            >
++            <div class="view-switch" role="group" aria-label="Replay view">
++              <button id="view2" aria-pressed="true">2D</button>
++              <button id="view3" disabled aria-pressed="false">3D</button>
++            </div>
++            <button id="chase" hidden aria-pressed="false">Chase camera</button>
++            <details id="lighting" hidden>
++              <summary>Lighting</summary>
++              <label
++                >Gamma
++                <input
++                  id="gamma3d"
++                  type="range"
++                  min="1.8"
++                  max="3"
++                  step=".1"
++                  value="2.2" /></label
++              ><label
++                >Brightness
++                <input
++                  id="brightness3d"
++                  type="range"
++                  min="0"
++                  max="2"
++                  step=".1"
++                  value="0" /></label
++              ><label
++                >Minimum model light
++                <input
++                  id="visibility3d"
++                  type="range"
++                  min="0"
++                  max="128"
++                  step="8"
++                  value="48"
++              /></label>
++            </details>
++            <button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button>
 +          </div>
 +        </div>
 +      </section>
 +      <div class="note">
-+        <strong>Experimental 2D replay.</strong> Team scores, kills and player
-+        positions are decoded from the demo; unavailable fields remain blank.
-+        Stock BSP geometry is loaded on demand, but older/custom map revisions
-+        may differ. Add the exact BSP if necessary. Textured 3D playback and
-+        multiplayer require further porting.
++        <strong>Experimental 2D and 3D replay.</strong> Team scores, kills and
++        player positions are decoded from the demo. 3D uses the original Rust
++        renderer (WebGPU required), with recorded entity positions and
++        approximate spectator camera and model poses. Held/view weapon models
++        use recorded resource IDs where available; in-eye weapon pose is idle,
++        not precise animation. Game effects, audio, exact gait reconstruction
++        and live HLTV are not yet supported. Stock BSP/WAD and models load on
++        demand; older or custom maps may differ. Add matching BSP and WAD
++        locally if necessary.
 +      </div>
 +      <p class="keys">
 +        Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc
@@ -993,10 +2154,10 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..c33a798
+index 0000000..05fde88
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,507 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -1370,6 +2531,292 @@ index 0000000..c33a798
 +    font-size: 10px;
 +    max-width: 75%;
 +  }
++}
++
++#view3d {
++  position: absolute;
++  inset: 0;
++  background: #0b0f16;
++}
++#view3d[hidden],
++#noFrame[hidden],
++#chase[hidden] {
++  display: none;
++}
++#view3d canvas {
++  width: 100%;
++  height: 100%;
++  display: block;
++}
++#cameraInfo {
++  position: absolute;
++  left: 12px;
++  top: 10px;
++  padding: 7px 10px;
++  background: #172333dd;
++  border: 1px solid #495568;
++  border-radius: 4px;
++  color: #e3eaf3;
++  font-size: 12px;
++  pointer-events: none;
++}
++#noFrame {
++  position: absolute;
++  inset: 0;
++  display: grid;
++  place-items: center;
++  background: #111b26dd;
++  color: #e3eaf3;
++}
++.view-switch {
++  display: inline-flex;
++  gap: 2px;
++}
++.view-switch button[aria-pressed="true"],
++#chase[aria-pressed="true"] {
++  background: #3d7559;
++  border-color: #6fb38f;
++}
++.roster,
++#feed {
++  z-index: 2;
++}
++#empty {
++  z-index: 3;
++}
++#canvas[hidden] {
++  display: none;
++}
++
++.player {
++  position: relative;
++  overflow: hidden;
++  padding-bottom: 7px;
++}
++.player .detail {
++  grid-column: 2/-1;
++  color: var(--muted);
++  font-size: 10px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++.player::after {
++  content: "";
++  position: absolute;
++  left: 0;
++  bottom: 0;
++  height: 2px;
++  width: var(--hp, 0%);
++  background: var(--team);
++}
++.stage small {
++  font-size: 9px;
++  color: var(--muted);
++  letter-spacing: 0;
++}
++.stage small span {
++  font-size: 11px;
++}
++#lighting[hidden] {
++  display: none;
++}
++#lighting {
++  position: relative;
++  color: var(--muted);
++  font-size: 12px;
++}
++#lighting[open] {
++  background: #263544;
++  padding: 8px;
++}
++#lighting summary {
++  padding: 10px;
++  cursor: pointer;
++}
++#lighting label {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++}
++#lighting input {
++  width: 85px;
++}
++@media (max-width: 700px) {
++  #cameraInfo {
++    font-size: 9px;
++    max-width: 95%;
++    top: 5px;
++    left: 5px;
++    white-space: nowrap;
++    overflow: hidden;
++    text-overflow: ellipsis;
++  }
++  #feed {
++    top: 38px;
++    right: 5px;
++    max-width: 85%;
++  }
++  .player .detail {
++    grid-column: 2;
++    font-size: 9px;
++  }
++  .stage span {
++    font-size: 13px;
++  }
++}
+diff --git a/web/view3d.js b/web/view3d.js
+new file mode 100644
+index 0000000..c2cb047
+--- /dev/null
++++ b/web/view3d.js
+@@ -0,0 +1,147 @@
++const root =
++  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const MAX_MAP = 64 * 1024 * 1024;
++const PLAYER_MODELS = new Set([
++  "arctic",
++  "gign",
++  "gsg9",
++  "guerilla",
++  "leet",
++  "sas",
++  "terror",
++  "urban",
++  "vip",
++]);
++let rendererModule, initializing;
++export async function fetchAsset(manifest, path, max = MAX_MAP) {
++  const item = manifest?.files?.[path];
++  if (
++    !item ||
++    !Number.isInteger(item.bytes) ||
++    item.bytes < 1 ||
++    item.bytes > max
++  )
++    throw Error("Asset absent from the approved catalog.");
++  const r = await fetch(root + path);
++  if (!r.ok) throw Error("Asset unavailable: " + path);
++  const bytes = new Uint8Array(await r.arrayBuffer());
++  if (bytes.byteLength !== item.bytes)
++    throw Error("Asset size mismatch: " + path);
++  return bytes;
++}
++export async function createView(canvas, mapName, bsp, wad, skyName, manifest) {
++  if (!navigator.gpu)
++    throw Error("WebGPU is not available in this browser. Use 2D view.");
++  // wgpu 30 uses nullable pipeline-layout slots. Older browsers expose WebGPU but
++  // reject them synchronously; preflight before crossing the Rust async boundary.
++  const adapter = await navigator.gpu.requestAdapter();
++  if (!adapter) throw Error("No suitable WebGPU adapter. Use 2D view.");
++  const probe = await adapter.requestDevice();
++  try {
++    probe.createPipelineLayout({ bindGroupLayouts: [null] });
++  } catch {
++    throw Error(
++      "This WebGPU version is too old for the 3D renderer. Use 2D view or update your browser.",
++    );
++  } finally {
++    probe.destroy();
++  }
++  let sky = [];
++  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
++    try {
++      sky = await Promise.all(
++        ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
++          fetchAsset(
++            manifest,
++            "gfx/env/" + skyName + s + ".tga",
++            4 * 1024 * 1024,
++          ),
++        ),
++      );
++    } catch {
++      sky = [];
++    }
++  }
++  if (!initializing)
++    initializing = import("./render-pkg/cstrike_web_render.js")
++      .then(async (m) => {
++        const response = await fetch(
++          "./render-pkg/cstrike_web_render_bg.wasm.gz",
++        );
++        if (!response.ok || !response.body)
++          throw Error("3D renderer package unavailable.");
++        if (typeof DecompressionStream !== "function")
++          throw Error("Browser lacks gzip decoding. Update it or use 2D.");
++        const decoded = await new Response(
++          response.body.pipeThrough(new DecompressionStream("gzip")),
++        ).arrayBuffer();
++        await m.default({ module_or_path: decoded });
++        rendererModule = m;
++      })
++      .catch((e) => {
++        initializing = null;
++        throw e;
++      });
++  await initializing;
++  const renderer = await rendererModule.BrowserRenderer.create(
++    canvas,
++    mapName,
++    new Uint8Array(bsp),
++    wad ? new Uint8Array(wad) : new Uint8Array(),
++    sky,
++  );
++  const added = new Set();
++  return {
++    render(frame, slot, chase) {
++      return renderer.draw(JSON.stringify(frame), slot, chase);
++    },
++    gamma(g, b) {
++      renderer.set_gamma(g, b);
++    },
++    visibility(value) {
++      renderer.set_model_visibility(value);
++    },
++    async loadModels(players, entities, active) {
++      if (!manifest) return false;
++      const paths = new Map();
++      for (const p of players) {
++        if (PLAYER_MODELS.has(p.model))
++          paths.set(
++            p.model,
++            "models/player/" + p.model + "/" + p.model + ".mdl",
++          );
++        if (/^models\/p_[a-z0-9_]+\.mdl$/i.test(p.weapon || "")) {
++          const held = p.weapon.toLowerCase(),
++            view = held.replace("/p_", "/v_");
++          if (manifest.files[held]) paths.set(held, held);
++          if (manifest.files[view]) paths.set(view, view);
++        }
++      }
++      for (const e of entities) {
++        const name = e.model;
++        if (
++          /^models\/(w_[a-z0-9_]+|hostage|chick)\.mdl$/i.test(name || "") &&
++          manifest.files[name.toLowerCase()]
++        )
++          paths.set(name, name.toLowerCase());
++      }
++      const names = [...paths].filter(([name]) => !added.has(name));
++      if (!names.length) return false;
++      for (const [name] of names) added.add(name);
++      await Promise.all(
++        names.map(async ([name, path]) => {
++          try {
++            const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
++            if (active()) renderer.add_model(name, bytes);
++          } catch (e) {
++            if (active()) console.warn("Model omitted:", name, e.message);
++          }
++        }),
++      );
++      return true;
++    },
++    free() {
++      renderer.free();
++    },
++  };
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644

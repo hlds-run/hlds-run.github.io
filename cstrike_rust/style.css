@@ -372,3 +372,136 @@ footer {
     max-width: 75%;
   }
 }
+
+#view3d {
+  position: absolute;
+  inset: 0;
+  background: #0b0f16;
+}
+#view3d[hidden],
+#noFrame[hidden],
+#chase[hidden] {
+  display: none;
+}
+#view3d canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+#cameraInfo {
+  position: absolute;
+  left: 12px;
+  top: 10px;
+  padding: 7px 10px;
+  background: #172333dd;
+  border: 1px solid #495568;
+  border-radius: 4px;
+  color: #e3eaf3;
+  font-size: 12px;
+  pointer-events: none;
+}
+#noFrame {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #111b26dd;
+  color: #e3eaf3;
+}
+.view-switch {
+  display: inline-flex;
+  gap: 2px;
+}
+.view-switch button[aria-pressed="true"],
+#chase[aria-pressed="true"] {
+  background: #3d7559;
+  border-color: #6fb38f;
+}
+.roster,
+#feed {
+  z-index: 2;
+}
+#empty {
+  z-index: 3;
+}
+#canvas[hidden] {
+  display: none;
+}
+
+.player {
+  position: relative;
+  overflow: hidden;
+  padding-bottom: 7px;
+}
+.player .detail {
+  grid-column: 2/-1;
+  color: var(--muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.player::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: var(--hp, 0%);
+  background: var(--team);
+}
+.stage small {
+  font-size: 9px;
+  color: var(--muted);
+  letter-spacing: 0;
+}
+.stage small span {
+  font-size: 11px;
+}
+#lighting[hidden] {
+  display: none;
+}
+#lighting {
+  position: relative;
+  color: var(--muted);
+  font-size: 12px;
+}
+#lighting[open] {
+  background: #263544;
+  padding: 8px;
+}
+#lighting summary {
+  padding: 10px;
+  cursor: pointer;
+}
+#lighting label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#lighting input {
+  width: 85px;
+}
+@media (max-width: 700px) {
+  #cameraInfo {
+    font-size: 9px;
+    max-width: 95%;
+    top: 5px;
+    left: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #feed {
+    top: 38px;
+    right: 5px;
+    max-width: 85%;
+  }
+  .player .detail {
+    grid-column: 2;
+    font-size: 9px;
+  }
+  .stage span {
+    font-size: 13px;
+  }
+}
