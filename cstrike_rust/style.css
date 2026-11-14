@@ -461,25 +461,30 @@ footer {
 #lighting[hidden] {
   display: none;
 }
-#lighting {
+#lighting,
+#audioSettings {
   position: relative;
   color: var(--muted);
   font-size: 12px;
 }
-#lighting[open] {
+#lighting[open],
+#audioSettings[open] {
   background: #263544;
   padding: 8px;
 }
-#lighting summary {
+#lighting summary,
+#audioSettings summary {
   padding: 10px;
   cursor: pointer;
 }
-#lighting label {
+#lighting label,
+#audioSettings label {
   display: flex;
   align-items: center;
   gap: 4px;
 }
-#lighting input {
+#lighting input,
+#audioSettings input {
   width: 85px;
 }
 @media (max-width: 700px) {
@@ -504,4 +509,77 @@ footer {
   .stage span {
     font-size: 13px;
   }
+}
+
+#audioSettings small {
+  display: block;
+  max-width: 180px;
+  line-height: 1.4;
+  margin-top: 4px;
+}
+#audioSettings button {
+  min-height: 32px;
+  padding: 5px 8px;
+  margin-bottom: 5px;
+}
+
+#hudAim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+#classicTarget {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 7px 12px;
+  text-align: center;
+  background: rgba(0, 0, 0, 0.7);
+  font-size: 13px;
+  font-weight: 600;
+  z-index: 3;
+}
+#classicTarget[hidden],
+#classicPlayerLabel[hidden],
+#hudModeLabel[hidden] {
+  display: none;
+}
+#viewer[data-hud-mode="classic"] .roster,
+#viewer[data-hud-mode="clean"] .roster,
+#viewer[data-hud-mode="clean"] #feed,
+#viewer[data-hud-mode="clean"] #cameraInfo,
+#viewer[data-hud-mode="classic"] #cameraInfo {
+  display: none;
+}
+#viewer[data-hud-mode="classic"] .scoreline {
+  background: #0b0b0b;
+  border-color: #333;
+  min-height: 44px;
+}
+#viewer[data-hud-mode="classic"] .team strong {
+  font-size: 23px;
+}
+#viewer[data-hud-mode="clean"] .scoreline {
+  display: none;
+}
+.marker.round-marker {
+  background: #75d7a5;
+  height: 14px;
+  opacity: 0.85;
+}
+.player.not-recorded {
+  opacity: 0.55;
+}
+.death-weapon {
+  color: #d8e0e9;
+  margin: 0 4px;
+}
+#lightingReset {
+  min-height: 32px;
+  padding: 5px 8px;
+  margin-top: 5px;
 }
