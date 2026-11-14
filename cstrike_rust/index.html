@@ -53,6 +53,8 @@
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
+            <canvas id="hudAim" aria-hidden="true"></canvas>
+            <div id="classicTarget" hidden></div>
             <div id="cameraInfo" role="status"></div>
             <div id="noFrame" hidden>No recorded player at this time.</div>
           </div>
@@ -78,6 +80,15 @@
             ><button id="prev" disabled aria-label="Previous kill">
               ‹ Kill</button
             ><button id="next" disabled aria-label="Next kill">Kill ›</button
+            ><button
+              id="prevRound"
+              disabled
+              aria-label="Previous round outcome"
+            >
+              ‹ Round
+            </button>
+            <button id="nextRound" disabled aria-label="Next round outcome">
+              Round ›</button
             ><span id="time">00:00 / 00:00</span
             ><label
               >Speed
@@ -94,6 +105,25 @@
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
             <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <label id="handLabel" hidden
+              >Hand
+              <select id="rightHand" aria-label="View model hand">
+                <option value="right">Right</option>
+                <option value="left">Left</option>
+              </select></label
+            >
+            <label id="hudModeLabel" hidden
+              >HUD
+              <select id="hudMode" aria-label="HUD layout">
+                <option value="broadcast">Broadcast</option>
+                <option value="classic">Classic spectator</option>
+                <option value="clean">Clean</option>
+              </select>
+            </label>
+            <label id="classicPlayerLabel" hidden
+              >Player
+              <select id="classicPlayer" aria-label="Spectator target"></select>
+            </label>
             <details id="lighting" hidden>
               <summary>Lighting</summary>
               <label
@@ -122,8 +152,29 @@
                   min="0"
                   max="128"
                   step="8"
-                  value="48"
+                  value="0"
               /></label>
+              <button id="lightingReset" title="Engine reference defaults">
+                Reset lighting
+              </button>
+            </details>
+            <details id="audioSettings">
+              <summary>Sound effects</summary>
+              <button id="soundToggle" aria-pressed="true" disabled>
+                Sound on
+              </button>
+              <label
+                >Volume
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step=".05"
+                  value=".55"
+                  id="soundVolume"
+                  aria-label="Sound volume"
+              /></label>
+              <small id="soundStatus" role="status">Open a demo</small>
             </details>
             <button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button>
@@ -131,23 +182,22 @@
         </div>
       </section>
       <div class="note">
-        <strong>Experimental 2D and 3D replay.</strong> Team scores, kills and
-        player positions are decoded from the demo. 3D uses the original Rust
-        renderer (WebGPU required), with recorded entity positions and
-        approximate spectator camera and model poses. Held/view weapon models
-        use recorded resource IDs where available; in-eye weapon pose is idle,
-        not precise animation. Game effects, audio, exact gait reconstruction
-        and live HLTV are not yet supported. Stock BSP/WAD and models load on
-        demand; older or custom maps may differ. Add matching BSP and WAD
-        locally if necessary.
+        <strong>Experimental GoldSrc replay.</strong> 3D uses the original Rust
+        renderer with recorded map lighting, model sequences, interpolated
+        transforms, gait reconstruction and recorded client-event weapon
+        animation and effects. Broadcast and classic spectator HUDs show only
+        recorded values; the original client RNG, exact scope graphic,
+        client-only animation and effects, voice/music and live HLTV are not yet
+        reproduced. Stock assets load on demand; older or custom maps may
+        differ. Add matching BSP and WAD locally.
       </div>
       <p class="keys">
-        Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc
-        clear selection
+        Space play/pause · ←/→ seek 5 seconds · 1–9 select player · R next round
+        outcome · Esc clear selection
       </p>
       <footer>
-        MIT-licensed upstream by moondev10. No game audio or executable game
-        assets are bundled.
+        MIT-licensed upstream by moondev10. No game sound files or executable
+        game assets are bundled.
       </footer>
     </main>
     <script type="module" src="./app.js"></script>

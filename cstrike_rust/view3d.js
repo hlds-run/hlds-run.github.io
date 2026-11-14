@@ -95,8 +95,14 @@ export async function createView(canvas, mapName, bsp, wad, skyName, manifest) {
     render(frame, slot, chase) {
       return renderer.draw(JSON.stringify(frame), slot, chase);
     },
+    viewAnimation() {
+      return JSON.parse(renderer.view_animation());
+    },
     gamma(g, b) {
       renderer.set_gamma(g, b);
+    },
+    hand(right) {
+      renderer.set_right_hand(right);
     },
     visibility(value) {
       renderer.set_model_visibility(value);
