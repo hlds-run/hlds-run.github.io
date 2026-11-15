@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 02e75d5..fe4d7f7 100644
+index 02e75d5..2d9cb18 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -511,0 +512,10 @@ dependencies = [
@@ -50,6 +50,18 @@ index 02e75d5..fe4d7f7 100644
 + "gs-studio",
 @@ -1456,0 +1500 @@ dependencies = [
 + "web-time",
+@@ -4111,0 +4156 @@ dependencies = [
++ "wgpu-core-deps-wasm",
+@@ -4135,0 +4181,9 @@ dependencies = [
++[[package]]
++name = "wgpu-core-deps-wasm"
++version = "30.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
++dependencies = [
++ "wgpu-hal",
++]
++
 diff --git a/crates/cs-client/src/events.rs b/crates/cs-client/src/events.rs
 index 33c79a4..0414a96 100644
 --- a/crates/cs-client/src/events.rs
@@ -467,10 +479,10 @@ index d162e0e..7c5189b 100644
 +mod fire_choices;
 diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
 new file mode 100644
-index 0000000..3f41130
+index 0000000..353d78a
 --- /dev/null
 +++ b/crates/cstrike-web-render/Cargo.toml
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,32 @@
 +[package]
 +name = "cstrike-web-render"
 +description = "Browser canvas adapter for the upstream wgpu GoldSrc renderer"
@@ -481,6 +493,9 @@ index 0000000..3f41130
 +
 +[lib]
 +crate-type = ["cdylib"]
++
++[features]
++webgl-fallback = ["wgpu/webgl"]
 +
 +[dependencies]
 +gs-formats.workspace = true
@@ -502,10 +517,10 @@ index 0000000..3f41130
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..1f2ea64
+index 0000000..65e97f2
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,763 @@
+@@ -0,0 +1,813 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +use glam::Vec3;
 +use gs_assets::{MapAssets, RgbaImage, SkyBox};
@@ -719,13 +734,52 @@ index 0000000..1f2ea64
 +        bsp: Vec<u8>,
 +        wad: Vec<u8>,
 +        sky: Array,
++        backend: String,
 +    ) -> Result<BrowserRenderer, JsValue> {
 +        let map = load_map(&name, &bsp, wad, sky)?;
-+        let instance = Gpu::new_instance();
++        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
++        descriptor.backends = match backend.as_str() {
++            "webgpu" => wgpu::Backends::BROWSER_WEBGPU,
++            "webgl2" if cfg!(feature = "webgl-fallback") => wgpu::Backends::GL,
++            _ => return Err(err("Requested browser GPU backend not built")),
++        };
++        let instance = wgpu::Instance::new(descriptor);
 +        let surface = instance
 +            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
 +            .map_err(err)?;
-+        let gpu = Gpu::new(instance, Some(&surface), &[]).await.map_err(err)?;
++        // Browser renderer needs no native plugin/storage/compute features. A WebGL 2
++        // device has zero storage/compute limits, so never request desktop defaults.
++        let gpu = if backend == "webgl2" {
++            let adapter = instance
++                .request_adapter(&wgpu::RequestAdapterOptions {
++                    power_preference: wgpu::PowerPreference::HighPerformance,
++                    force_fallback_adapter: false,
++                    compatible_surface: Some(&surface),
++                    apply_limit_buckets: false,
++                })
++                .await
++                .map_err(err)?;
++            let limits = wgpu::Limits::downlevel_webgl2_defaults()
++                .using_resolution(adapter.limits())
++                .using_alignment(adapter.limits());
++            let (device, queue) = adapter
++                .request_device(&wgpu::DeviceDescriptor {
++                    label: Some("gs-render WebGL 2"),
++                    required_features: wgpu::Features::empty(),
++                    required_limits: limits,
++                    ..Default::default()
++                })
++                .await
++                .map_err(err)?;
++            Gpu {
++                instance,
++                adapter,
++                device,
++                queue,
++            }
++        } else {
++            Gpu::new(instance, Some(&surface), &[]).await.map_err(err)?
++        };
 +        let size = (canvas.width().max(1), canvas.height().max(1));
 +        let mut config = surface
 +            .get_default_config(&gpu.adapter, size.0, size.1)
@@ -744,6 +798,10 @@ index 0000000..1f2ea64
 +        config.present_mode = wgpu::PresentMode::AutoVsync;
 +        surface.configure(&gpu.device, &config);
 +        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, 1);
++        renderer.set_gamma(gs_render::gamma::GammaSettings {
++            brightness: 1.0,
++            ..Default::default()
++        });
 +        renderer.load_map(&map).map_err(err)?;
 +        let initial_brushes = brush_instances(&map.entities);
 +        let scene = Scene {
@@ -765,6 +823,13 @@ index 0000000..1f2ea64
 +            right_hand: true,
 +            models: HashMap::new(),
 +        })
++    }
++    pub fn backend(&self) -> String {
++        match self.gpu.adapter.get_info().backend {
++            wgpu::Backend::BrowserWebGpu => "webgpu".into(),
++            wgpu::Backend::Gl => "webgl2".into(),
++            b => format!("{b:?}"),
++        }
 +    }
 +    pub fn view_animation(&self) -> String {
 +        self.view_animation
@@ -1196,7 +1261,7 @@ index 0000000..1f2ea64
 +                } else {
 +                    self.right_hand
 +                };
-+                let rotation = entity_rotation(view.origin.to_array(), view.angles.to_array());
++                let rotation = gs_render::camera::camera_viewmodel_rotation(&view);
 +                let pose = setup_bones(
 +                    model,
 +                    &state,
@@ -1298,12 +1363,13 @@ index 0000000..e0c91f0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..d45a9c1
+index 0000000..7665a55
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,949 @@
 +use gs_common::layout::{
-+    demo_entry as d, demo_header as h, demo_info as di, entity_state as e, ref_params as rp,
++    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
++    ref_params as rp,
 +};
 +use gs_hltv::player::DemoPlayer;
 +use gs_hltv::world::World;
@@ -1398,6 +1464,8 @@ index 0000000..d45a9c1
 +    clock: f64,
 +    steps: usize,
 +    frame_index: Vec<(f64, usize)>,
++    pov_animations: Vec<(f64, i32, i32)>,
++    pov_fovs: Vec<(f64, f32)>,
 +}
 +#[wasm_bindgen]
 +impl Replay {
@@ -1415,6 +1483,8 @@ index 0000000..d45a9c1
 +            clock: 0.,
 +            steps: 0,
 +            frame_index: Vec::new(),
++            pov_animations: Vec::new(),
++            pov_fovs: Vec::new(),
 +        })
 +    }
 +    /// Run a bounded slice; call from a worker until complete.
@@ -1443,7 +1513,7 @@ index 0000000..d45a9c1
 +    pub fn metadata(&mut self) -> String {
 +        let start = self.player.start_time();
 +        let end = self.player.end_time();
-+        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"mapCrc":self.player.world.server_crc as u32}).to_string()
++        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32}).to_string()
 +    }
 +    /// Decode only recognized, recorded user messages. No server text or commands are executed.
 +    pub fn events(&self) -> String {
@@ -1571,12 +1641,76 @@ index 0000000..d45a9c1
 +                sounds.push(event);
 +            }
 +        }
++        if !world.is_hltv {
++            for id in world.frame_ids() {
++                let Some(f) = world.frame(id) else {
++                    continue;
++                };
++                let Some(info) = f.demo_info.as_ref() else {
++                    continue;
++                };
++                let Some(origin) = xyz(&info[..], di::REF_PARAMS + rp::VIEWORG) else {
++                    continue;
++                };
++                for (kind, data) in demo_fields(&f.demo_data) {
++                    if sounds.len() >= LIMIT {
++                        break;
++                    }
++                    if kind != 8 {
++                        continue;
++                    }
++                    let n = i32_at(data, 4) as usize;
++                    let channel = i32_at(data, 0);
++                    if !(0..=7).contains(&channel) {
++                        continue;
++                    }
++                    let Some(path) = effect_path(&data[8..8 + n]) else {
++                        continue;
++                    };
++                    let volume = f32_at(data, 8 + n);
++                    let attenuation = f32_at(data, 12 + n);
++                    let flags = i32_at(data, 16 + n);
++                    let pitch = i32_at(data, 20 + n);
++                    if !volume.is_finite()
++                        || !attenuation.is_finite()
++                        || !(0..=255).contains(&pitch)
++                    {
++                        continue;
++                    }
++                    sounds.push(json!({"time":f.time,"kind":"sound","source":"recordedLocal","path":path,
++                        "entity":world.player_num+1,"channel":channel,"origin":origin,"volume":volume.clamp(0.,1.),
++                        "attenuation":attenuation.clamp(0.,4.),"pitch":pitch,"flags":flags,"static":false}));
++                }
++            }
++        }
++        let mut local_fire: Vec<f64> = sounds
++            .iter()
++            .filter(|e| {
++                e["source"] == "recordedLocal"
++                    && e["channel"] == 1
++                    && e["path"]
++                        .as_str()
++                        .is_some_and(|p| p.starts_with("sound/weapons/"))
++            })
++            .filter_map(|e| e["time"].as_f64())
++            .collect();
++        local_fire.sort_by(f64::total_cmp);
 +        for event in self.client_event_list() {
 +            if sounds.len() >= LIMIT {
 +                break;
 +            }
 +            if let Some(sound) = event.get("sound").filter(|v| !v.is_null()) {
-+                sounds.push(sound.clone());
++                let time = sound["time"].as_f64().unwrap_or_default();
++                let nearby = local_fire
++                    .get(local_fire.partition_point(|t| *t < time - 0.045))
++                    .is_some_and(|t| *t <= time + 0.045);
++                // Prefer an actual local sample over the duplicate event-derived variant.
++                if world.is_hltv
++                    || sound["entity"].as_i64() != Some(i64::from(world.player_num + 1))
++                    || !nearby
++                {
++                    sounds.push(sound.clone());
++                }
 +            }
 +        }
 +        sounds.sort_by(|a, b| {
@@ -1601,6 +1735,24 @@ index 0000000..d45a9c1
 +                .filter(|(t, _)| t.is_finite())
 +                .collect();
 +            self.frame_index.sort_by(|a, b| a.0.total_cmp(&b.0));
++            if !self.player.world.is_hltv {
++                for (time, id) in &self.frame_index {
++                    let Some(f) = self.player.world.frame(*id) else {
++                        continue;
++                    };
++                    for (kind, data) in demo_fields(&f.demo_data) {
++                        if kind == 7 {
++                            self.pov_animations
++                                .push((*time, i32_at(data, 0), i32_at(data, 4)));
++                        } else if kind == 4 {
++                            let fov = f32_at(data, 28);
++                            if fov.is_finite() && (1.0..179.0).contains(&fov) {
++                                self.pov_fovs.push((*time, fov));
++                            }
++                        }
++                    }
++                }
++            }
 +        }
 +        let split = self.frame_index.partition_point(|(t, _)| *t <= time);
 +        let Some(&(sample_time, id)) = self.frame_index.get(split.saturating_sub(1)) else {
@@ -1752,6 +1904,41 @@ index 0000000..d45a9c1
 +            .frame(id)
 +            .and_then(|f| f.demo_info.as_ref())
 +            .and_then(|v| xyz(&v[..], di::REF_PARAMS + rp::VIEWORG));
++        // Non-HLTV recordings include the actual rendered refdef and viewmodel.
++        // Match DemoPlayer::GetDemoViewInfo by interpolating continuous view
++        // fields, while keeping preceding discrete health/model/intermission.
++        let pov=(!world.is_hltv).then(||{
++            let info=world.frame(id)?.demo_info.as_ref()?;
++            let a=xyz(&info[..],di::REF_PARAMS+rp::VIEWORG)?;
++            let angles=xyz(&info[..],di::REF_PARAMS+rp::VIEWANGLES)?;
++            let gun=xyz(&info[..],di::VIEW)?;
++            let vm=i32_at(&info[..],di::VIEWMODEL);
++            // ref_params_t offsets match gs-client/src/demo.rs::RefParamsRaw.
++            let health=i32_at(&info[..],di::REF_PARAMS+0x8c);
++            let intermission=i32_at(&info[..],di::REF_PARAMS+0x44)!=0;
++            let water=i32_at(&info[..],di::REF_PARAMS+0x54);
++            let view_entity=i32_at(&info[..],di::REF_PARAMS+0xb0);
++            let mut view=a;let mut aim=angles;let mut weapon_origin=gun;
++            if let Some((_,alpha))=next.as_ref()
++                && let Some(n)=self.frame_index.get(split).and_then(|(_,id)|world.frame(*id)).and_then(|f|f.demo_info.as_ref())
++                && let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWORG)
++                && safe_displacement(a,b)
++                && intermission==(i32_at(&n[..],di::REF_PARAMS+0x44)!=0) {
++                view=std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha);
++                if let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWANGLES){aim=std::array::from_fn(|i|lerp_angle(angles[i],b[i],*alpha));}
++                if vm==i32_at(&n[..],di::VIEWMODEL) && let Some(b)=xyz(&n[..],di::VIEW){weapon_origin=std::array::from_fn(|i|gun[i]+(b[i]-gun[i])*alpha);}
++            }
++            let mut client=[0u8;gs_hltv::world::CLIENTDATA_SIZE];
++            let has_client=world.client_data(id,&mut client);
++            let local_fov=self.pov_fovs.partition_point(|(t,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_fovs.get(i)).map(|(_,f)|*f);
++            let fov=local_fov.or_else(||has_client.then(||f32_at(&client,cd::FOV)).filter(|n|n.is_finite()&&(1.0..179.0).contains(n)));
++            let anim=self.pov_animations.partition_point(|(t,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i));
++            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"origin":view,"angles":aim,"gunOrigin":weapon_origin,
++                "viewModel":world.replay_model_name(vm).map(cstr),"viewModelIndex":vm,"health":health,"intermission":intermission,
++                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
++                "weaponAnimationTime":anim.map(|(t,_,_)|*t),"weaponBody":anim.map(|(_,_,b)|*b),
++                "weaponId":has_client.then(||i32_at(&client,cd::M_ID))}))
++        }).flatten();
 +        let lighting=world.replay_lighting_history.iter().rev().find(|l|l.seq<=frame.seqnr).map(|l|{
 +            use gs_common::layout::movevars as mv;
 +            json!({"patterns":l.patterns.iter().map(|p|cstr(p)).collect::<Vec<_>>(),
@@ -1759,8 +1946,55 @@ index 0000000..d45a9c1
 +                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
 +                "zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
 +        });
-+        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"camera":camera,"lighting":lighting}).to_string()
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
++}
++
++/// Extract only bounded, known demo-local payloads, without executing any commands.
++fn demo_fields(mut data: &[u8]) -> Vec<(u8, &[u8])> {
++    let mut fields = Vec::new();
++    while let Some((&kind, rest)) = data.split_first() {
++        let len = match kind {
++            3 => 64,
++            4 => 32,
++            6 => 84,
++            7 => 8,
++            8 => {
++                if rest.len() < 8 {
++                    break;
++                }
++                let len = i32_at(rest, 4);
++                let Ok(n) = usize::try_from(len) else {
++                    break;
++                };
++                if n > 256 {
++                    break;
++                }
++                8 + n + 16
++            }
++            9 => {
++                if rest.len() < 4 {
++                    break;
++                }
++                let Ok(n) = usize::try_from(i32_at(rest, 0)) else {
++                    break;
++                };
++                if n > 65536 {
++                    break;
++                }
++                4 + n
++            }
++            _ => break,
++        };
++        let Some(payload) = rest.get(..len) else {
++            break;
++        };
++        if matches!(kind, 4 | 6 | 7 | 8) {
++            fields.push((kind, payload));
++        }
++        data = &rest[len..];
++    }
++    fields
 +}
 +
 +fn client_event(
@@ -1981,18 +2215,52 @@ index 0000000..d45a9c1
 +        }
 +        polys.push(json!(vertices));
 +    }
-+    let sky = gs_formats::entities::parse(&bsp.entities)
-+        .ok()
-+        .and_then(|ents| {
-+            ents.iter()
-+                .find(|e| e.classname() == "worldspawn")
-+                .and_then(|e| e.get("skyname"))
-+                .map(str::to_owned)
-+        });
-+    Ok(
-+        json!({"polygons":polys,"sky":sky,"mapCrc":gs_formats::bsp::map_crc(bytes).ok()})
-+            .to_string(),
-+    )
++    let entities = gs_formats::entities::parse(&bsp.entities).unwrap_or_default();
++    let sky = entities
++        .iter()
++        .find(|e| e.classname() == "worldspawn")
++        .and_then(|e| e.get("skyname"))
++        .map(str::to_owned);
++    let mut sites = Vec::new();
++    for entity in entities
++        .iter()
++        .filter(|e| matches!(e.classname(), "func_bomb_target" | "info_bomb_target"))
++    {
++        // Only assign letters when the actual BSP names a site; generic target volumes remain "Site".
++        let label = ["targetname", "target"]
++            .iter()
++            .filter_map(|k| entity.get(k))
++            .find_map(|name| {
++                let lower = name.to_ascii_lowercase();
++                match lower.as_str() {
++                    "a" | "tgt_a" | "site_a" | "bombsite_a" | "bomb_target_a" | "bombsitea" => {
++                        Some("A")
++                    }
++                    "b" | "tgt_b" | "site_b" | "bombsite_b" | "bomb_target_b" | "bombsiteb" => {
++                        Some("B")
++                    }
++                    _ => None,
++                }
++            })
++            .unwrap_or("Site");
++        let origin = entity.vec3("origin").unwrap_or([0.; 3]);
++        if let Some(model) = entity.brush_model().and_then(|n| bsp.models.get(n)) {
++            let mins: [f32; 3] = std::array::from_fn(|i| model.mins[i] + origin[i]);
++            let maxs: [f32; 3] = std::array::from_fn(|i| model.maxs[i] + origin[i]);
++            if mins
++                .iter()
++                .chain(maxs.iter())
++                .all(|v| v.is_finite() && v.abs() < 1e6)
++            {
++                sites.push(json!({"label":label,"mins":mins,"maxs":maxs}));
++            }
++        } else if entity.vec3("origin").is_some()
++            && origin.iter().all(|v| v.is_finite() && v.abs() < 1e6)
++        {
++            sites.push(json!({"label":label,"origin":origin}));
++        }
++    }
++    Ok(json!({"polygons":polys,"sites":sites,"sky":sky,"mapCrc":gs_formats::bsp::map_crc(bytes).ok()}).to_string())
 +}
 +
 +#[cfg(test)]
@@ -2018,6 +2286,20 @@ index 0000000..d45a9c1
 +        ] {
 +            assert_eq!(effect_path(bad), None);
 +        }
++    }
++    #[test]
++    fn local_demo_fields_skip_executable_text_and_reject_truncation() {
++        let mut bytes = vec![3];
++        bytes.extend([0u8; 64]);
++        bytes.push(7);
++        bytes.extend(14i32.to_le_bytes());
++        bytes.extend(2i32.to_le_bytes());
++        bytes.push(8);
++        bytes.extend([0u8; 2]);
++        let fields = demo_fields(&bytes);
++        assert_eq!(fields.len(), 1);
++        assert_eq!(fields[0].0, 7);
++        assert_eq!(i32_at(fields[0].1, 0), 14);
 +    }
 +    #[test]
 +    fn rejects_bad_header() {
@@ -2369,6 +2651,56 @@ index 47806a9..1b6805d 100644
 +++ b/crates/gs-render/Cargo.toml
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
+diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
+index 4f38bcf..1076937 100644
+--- a/crates/gs-render/src/camera.rs
++++ b/crates/gs-render/src/camera.rs
+@@ -120,0 +121,45 @@ mod tests {
++
++// HLTV supplies a reconstructed camera, not the client gun angles. Studio
++// entity_rotation inverts pitch (the native client supplies negated gun
++// pitch), so applying it directly to camera angles makes a held model drift
++// twice the vertical turn. Use the actual camera basis for the reconstructed
++// viewmodel. Recorded POV gun angles, when available, are a separate input.
++pub fn camera_viewmodel_rotation(view: &View) -> gs_studio::anim::Mat3x4 {
++    gs_studio::anim::angle_matrix(view.angles.to_array(), view.origin.to_array())
++}
++
++#[cfg(test)]
++mod camera_tests {
++    use super::*;
++    use gs_studio::anim::transform;
++
++    #[test]
++    fn held_model_projection_is_invariant_under_camera_translation_and_rotation() {
++        let local = [[24., -8., -6.], [42., 5., -9.], [60., -3., 3.]];
++        for size in [(1280, 720), (390, 844), (1024, 768)] {
++            let project = |view: &View| {
++                let rotation = camera_viewmodel_rotation(view);
++                let projection = view_projection(view, size.0, size.1);
++                local.map(|p| {
++                    let world = Vec3::from(transform(&rotation, p));
++                    let clip = projection * world.extend(1.);
++                    clip.truncate() / clip.w
++                })
++            };
++            let baseline = project(&View::new(Vec3::ZERO, Vec3::ZERO));
++            for origin in [Vec3::new(340., -512., 64.), Vec3::new(-1024., 750., -256.)] {
++                for angles in [
++                    Vec3::new(55., 30., 0.),
++                    Vec3::new(-63., 210., 0.),
++                    Vec3::new(12., -179., 20.),
++                    Vec3::new(88., 90., -15.),
++                ] {
++                    let actual = project(&View::new(origin, angles));
++                    for (a, b) in actual.into_iter().zip(baseline) {
++                        assert!((a - b).length() < 0.0001, "{angles:?}: {a:?} != {b:?}");
++                    }
++                }
++            }
++        }
++    }
++}
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
 index de4c4b4..4fa30e0 100644
 --- a/crates/gs-render/src/renderer.rs
@@ -2408,10 +2740,10 @@ index de4c4b4..4fa30e0 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..d2c169c
+index 0000000..c42c4b5
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,99 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -2426,22 +2758,28 @@ index 0000000..d2c169c
 +  Textured BSP, sky, additional WAD import, player models, recorded world entities, follow/chase
 +  cameras, lighting controls, and brush transforms when the recorded geometry CRC matches the BSP.
 +- Recorded sky color/direction, light-style patterns, far plane and wave height feed the renderer's
-+  native lighting calculations. The default uses the engine reference gamma table without an
++  native lighting calculations. Replay defaults are gamma 2.2 and brightness 1.0, with no
 +  artificial minimum model-light boost. Controls allow adjustment and reset.
 +- Movement and angle interpolation only between safe matching samples; no interpolation across
 +  teleports, changed model/solid/hull, or gaps. Gait phase is reconstructed using native player-blend
 +  calculations and the model's recorded sequence. Viewmodel animations use recorded client events
 +  and the shared native event choice table, with right/left-hand controls and sniper zoom hiding.
++  The reconstructed first-person weapon uses the camera basis, with projection-invariance
++  regression tests for pitch, yaw, roll, translation and desktop/mobile aspect ratios.
 +- Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
 +  round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
 +  The classic crosshair and geometric scope follow the native HUD rules for known fields.
++  A cached BSP-derived radar shows recorded players, headings and actual bomb-site
++  locations; size, visibility, roster density, bar scale and presentation FPS are configurable.
 +- Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
 +  resolved through the recorded precache and the existing approved catalog. The browser uses
 +  a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
 +  speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
 +  radio speech or arbitrary demo paths are fetched. No game assets are bundled.
-+- Older or unavailable WebGPU implementations fall back to 2D. Sound effects can play in
-+  2D as well. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
++- Older or unavailable WebGPU implementations fall back to the lazy WebGL 2 renderer, then 2D
++  if neither GPU backend is usable. Sound effects can play in
++  2D as well. Local POV reference, recorded viewmodel sequence and FOV fields are
++  decoded when present; exact local-camera rendering is not yet exposed. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
 +  The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
 +  ambient/static sign-on effects and local client information may be absent from HLTV.
 +  Client-event sound/animation variants use the original choice table with a deterministic
@@ -2467,6 +2805,10 @@ index 0000000..d2c169c
 +wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
 +wasm-bindgen --target web --out-dir web/render-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
 +gzip -n -9 -c web/render-pkg/cstrike_web_render_bg.wasm > web/render-pkg/cstrike_web_render_bg.wasm.gz
++cargo build --locked -p cstrike-web-render --features webgl-fallback --release --target wasm32-unknown-unknown
++wasm-bindgen --target web --out-dir web/render-gl-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
++gzip -n -9 -c web/render-gl-pkg/cstrike_web_render_bg.wasm > web/render-gl-pkg/cstrike_web_render_bg.wasm.gz
++node web/split-renderer.mjs
 +node web/test-parity.mjs
 +python3 -m http.server 8080 --directory web
 +```
@@ -2489,17 +2831,26 @@ index 0000000..d2c169c
 +player pairs. Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels,
 +verified textured rendering, actual event-driven viewmodel sequence, camera hand,
 +recorded zoom scope, health, score/round navigation, seek, playback, mute, audio
-+output and 2D return. Desktop reopened the demo. Older Chromium 131 retains the
-+2D fallback when the WebGPU feature preflight rejects its implementation.
++output and 2D return. Desktop reopened the demo. Chromium 131 successfully renders textured 3D through
++WebGL 2 when the modern WebGPU feature preflight rejects its implementation.
++The raster cache remains stable while seeking. The visual regression
++`web/test-viewmodel.mjs` isolates actual weapon pixels by subtracting an
++identical frame without a weapon, then checks the screen-space bounds and
++visible area at five pitch/yaw combinations. With an authorized local BSP,
++WAD, model catalog and Playwright installed, run it independently for
++`BACKEND=webgpu` and `BACKEND=webgl2`. Set `REPLAY_BSP`, `REPLAY_WAD`,
++`REPLAY_ASSETS`, `REPLAY_CATALOG` and optionally `REPLAY_URL`, `CHROMIUM`
++and `CHROMIUM_FLAGS`.
 +Physical Safari, Android GPUs and original Valve client screenshot parity are not
 +yet verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..0ef6ca0
+index 0000000..e7b1e8e
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,989 @@
+@@ -0,0 +1,987 @@
 +import { ReplayAudio } from "./replay-audio.js";
++import { ReplayRadar } from "./replay-radar.js";
 +import {
 +  HudTimeline,
 +  eventIndex,
@@ -2507,8 +2858,8 @@ index 0000000..0ef6ca0
 +  drawClassicAim,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
-+  canvas = $("canvas"),
-+  ctx = canvas.getContext("2d");
++  canvas = $("canvas");
++const radar = new ReplayRadar();
 +const audio = new ReplayAudio((s) => {
 +  const toggle = $("soundToggle"),
 +    label = $("soundStatus");
@@ -2538,6 +2889,10 @@ index 0000000..0ef6ca0
 +  feedSignature = "",
 +  playerSignature = "",
 +  hudMode = "broadcast",
++  radarSize = "small",
++  rosterMode = "full",
++  fpsLimit = 60,
++  lastRenderedAt = 0,
 +  frame,
 +  polys = [],
 +  manualMap = false,
@@ -2573,6 +2928,7 @@ index 0000000..0ef6ca0
 +  delete $("view3d").dataset.renderedModels;
 +  delete $("view3d").dataset.replayFrameTime;
 +  delete $("view3d").dataset.viewAnimation;
++  delete $("view3d").dataset.backend;
 +  $("cameraInfo").textContent = "";
 +  modelLoading = false;
 +  const old = $("canvas3d");
@@ -2595,6 +2951,8 @@ index 0000000..0ef6ca0
 +  $("handLabel").hidden = true;
 +  $("classicPlayerLabel").hidden = true;
 +  $("viewer").dataset.hudMode = "broadcast";
++  $("radarBox").hidden = true;
++  $("observedPlayer").hidden = true;
 +  $("reset").textContent = "All players";
 +  $("noFrame").hidden = true;
 +  mapBytes = null;
@@ -2637,7 +2995,6 @@ index 0000000..0ef6ca0
 +  preparing3d = true;
 +  $("view3").disabled = true;
 +  try {
-+    if (!navigator.gpu) throw Error("WebGPU is unavailable. Use 2D view.");
 +    status("Loading Rust 3D renderer and map textures…");
 +    const api = await import("./view3d.js");
 +    const wad =
@@ -2659,6 +3016,7 @@ index 0000000..0ef6ca0
 +      mapWad,
 +      frame?.lighting?.skyName || mapSky,
 +      mapManifest,
++      $("gpuBackend").value,
 +    );
 +    creating.then(
 +      (r) => {
@@ -2690,12 +3048,15 @@ index 0000000..0ef6ca0
 +      return;
 +    }
 +    view3d = result;
++    $("view3d").dataset.backend = view3d.backend;
 +    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d.visibility(Number($("visibility3d").value));
 +    view3d.hand($("rightHand").value === "right");
 +    setMode3d(true);
 +    status(
 +      "3D ready · " +
++        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
++        " · " +
 +        (matchMapCrc
 +          ? "BSP geometry CRC matches recording."
 +          : "Map revision not confirmed; dynamic brush transforms disabled."),
@@ -2732,6 +3093,11 @@ index 0000000..0ef6ca0
 +    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
 +    $("view3d").dataset.renderedModels = String(count);
 +    $("view3d").dataset.replayFrameTime = String(frame.time);
++    if (!$("radarBox").hidden)
++      radar.draw($("radarCanvas"), frame.players || [], chosen.slot, true, {
++        origin: chosen.origin,
++        angles: chosen.angles,
++      });
 +    $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
 +    drawClassicAim(
 +      $("hudAim"),
@@ -2774,10 +3140,21 @@ index 0000000..0ef6ca0
 +function schedule3d() {
 +  if (drawScheduled) return;
 +  drawScheduled = true;
-+  requestAnimationFrame(() => {
++  const next = (now) => {
++    if (
++      playing &&
++      fpsLimit &&
++      lastRenderedAt &&
++      now - lastRenderedAt < 1000 / fpsLimit - 0.8
++    ) {
++      requestAnimationFrame(next);
++      return;
++    }
 +    drawScheduled = false;
++    lastRenderedAt = now;
 +    render3d();
-+  });
++  };
++  requestAnimationFrame(next);
 +}
 +
 +function clock(t) {
@@ -2809,6 +3186,7 @@ index 0000000..0ef6ca0
 +  audio.setCatalog(null);
 +  $("soundToggle").disabled = true;
 +  polys = [];
++  radar.setMap();
 +  selected = 0;
 +  pending = false;
 +  manualMap = false;
@@ -2925,6 +3303,7 @@ index 0000000..0ef6ca0
 +  }
 +  if (m.kind === "map") {
 +    polys = m.map.polygons;
++    radar.setMap(polys, m.map.sites || []);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
 +    $("view3").disabled = !mapBytes;
@@ -2959,6 +3338,7 @@ index 0000000..0ef6ca0
 +    );
 +    if (gen !== generation) return;
 +    audio.setCatalog(manifest);
++    mapManifest = manifest;
 +    const map = manifest.maps[name.toLowerCase()];
 +    if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
 +      if (gen === generation && !manualMap)
@@ -3004,6 +3384,11 @@ index 0000000..0ef6ca0
 +  $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
 +  $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
 +  $("classicTarget").hidden = !mode3d || hudMode !== "classic";
++  $("radarBox").hidden = !mode3d || hudMode === "clean" || radarSize === "off";
++  $("radarBox").dataset.size = radarSize;
++  $("viewer").dataset.radar = mode3d && hudMode !== "clean" ? radarSize : "off";
++  $("viewer").dataset.rosterMode = rosterMode;
++  $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast";
 +}
 +function choosePlayer(slot) {
 +  selected = slot;
@@ -3103,9 +3488,14 @@ index 0000000..0ef6ca0
 +        const stat = p.kills !== null ? p.kills + "/" + p.deaths : "—";
 +        b.children[0].textContent = p.slot;
 +        b.children[1].textContent = p.name;
-+        b.children[2].textContent = stat;
++        b.children[2].textContent = p.health === null ? "—" : String(p.health);
++        b.children[2].setAttribute(
++          "aria-label",
++          p.health === null ? "Health not recorded" : "HP " + p.health,
++        );
 +        b.children[3].textContent =
-+          (p.health === null ? "HP —" : "HP " + p.health) +
++          "K/D " +
++          stat +
 +          (p.account === null
 +            ? ""
 +            : " · $" + p.account.toLocaleString("en-US")) +
@@ -3159,6 +3549,26 @@ index 0000000..0ef6ca0
 +  }
 +  $("classicPlayer").value = String(selected);
 +  const followed = selected ? visible.get(selected) : players[0];
++  const followedStats = followed ? stats[followed.slot] : null;
++  setText("observedName", followed?.name || "No player recorded");
++  setText(
++    "observedStats",
++    followed
++      ? [
++          followed.health === null ? "HP —" : "HP " + followed.health,
++          followed.weapon?.replace(/^models\/p_/, "").replace(/\.mdl$/, "") ||
++            "Weapon —",
++          followedStats
++            ? "K/D " + followedStats.kills + "/" + followedStats.deaths
++            : "",
++          followed.account === null
++            ? ""
++            : "$" + followed.account.toLocaleString("en-US"),
++        ]
++          .filter(Boolean)
++          .join("   ·   ")
++      : "",
++  );
 +  setText(
 +    "classicTarget",
 +    followed
@@ -3201,91 +3611,7 @@ index 0000000..0ef6ca0
 +    schedule3d();
 +    return;
 +  }
-+  const ratio = Math.min(2, devicePixelRatio || 1),
-+    w = canvas.clientWidth,
-+    h = canvas.clientHeight;
-+  if (!w || !h) return;
-+  if (
-+    canvas.width !== Math.round(w * ratio) ||
-+    canvas.height !== Math.round(h * ratio)
-+  ) {
-+    canvas.width = Math.round(w * ratio);
-+    canvas.height = Math.round(h * ratio);
-+  }
-+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-+  ctx.clearRect(0, 0, w, h);
-+  ctx.fillStyle = "#0c111a";
-+  ctx.fillRect(0, 0, w, h);
-+  const players = frame?.players || [];
-+  let points = polys.length ? polys.flat() : players.map((p) => p.origin);
-+  if (!points.length) return;
-+  let minX = Infinity,
-+    minY = Infinity,
-+    maxX = -Infinity,
-+    maxY = -Infinity;
-+  for (const p of points) {
-+    minX = Math.min(minX, p[0]);
-+    maxX = Math.max(maxX, p[0]);
-+    minY = Math.min(minY, p[1]);
-+    maxY = Math.max(maxY, p[1]);
-+  }
-+  const scale = Math.min(
-+      (w * 0.82) / Math.max(500, maxX - minX),
-+      (h * 0.88) / Math.max(500, maxY - minY),
-+    ),
-+    cx = (maxX + minX) / 2,
-+    cy = (maxY + minY) / 2;
-+  const project = (p) => [
-+    w / 2 + (p[0] - cx) * scale,
-+    h / 2 - (p[1] - cy) * scale,
-+  ];
-+  if (polys.length) {
-+    ctx.lineWidth = 0.6;
-+    ctx.strokeStyle = "#526476";
-+    ctx.fillStyle = "#263544";
-+    for (const poly of polys) {
-+      ctx.beginPath();
-+      poly.forEach((p, i) => {
-+        const [x, y] = project(p);
-+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-+      });
-+      ctx.closePath();
-+      ctx.fill();
-+      ctx.stroke();
-+    }
-+  }
-+  for (const p of players) {
-+    const [x, y] = project(p.origin);
-+    const color =
-+      p.team === "CT"
-+        ? "#78b5e7"
-+        : p.team === "TERRORIST"
-+          ? "#edb45b"
-+          : "#b9c9d6";
-+    ctx.globalAlpha = selected && selected !== p.slot ? 0.48 : 1;
-+    ctx.strokeStyle = color;
-+    ctx.fillStyle = color;
-+    ctx.lineWidth = 2;
-+    const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
-+    ctx.beginPath();
-+    ctx.moveTo(x, y);
-+    ctx.lineTo(x + Math.cos(angle) * 14, y - Math.sin(angle) * 14);
-+    ctx.stroke();
-+    ctx.beginPath();
-+    ctx.arc(x, y, selected === p.slot ? 7 : 4.5, 0, Math.PI * 2);
-+    ctx.fill();
-+    ctx.fillStyle = "#0c111a";
-+    ctx.font = "bold 8px system-ui";
-+    ctx.textAlign = "center";
-+    ctx.textBaseline = "middle";
-+    ctx.fillText(String(p.slot), x, y);
-+    if (selected === p.slot) {
-+      ctx.fillStyle = "#fff";
-+      ctx.font = "12px system-ui";
-+      ctx.fillText(p.name, x, y - 14);
-+    }
-+  }
-+  ctx.globalAlpha = 1;
++  radar.draw(canvas, frame?.players || [], selected);
 +}
 +function updateAudioListener() {
 +  const p =
@@ -3418,6 +3744,28 @@ index 0000000..0ef6ca0
 +$("next").onclick = () => jump(1);
 +$("prevRound").onclick = () => jump(-1, true);
 +$("nextRound").onclick = () => jump(1, true);
++$("radarSize").onchange = (e) => {
++  radarSize = e.target.value;
++  applyHudMode();
++  draw();
++};
++$("rosterMode").onchange = (e) => {
++  rosterMode = e.target.value;
++  applyHudMode();
++};
++$("barsSize").onchange = (e) => {
++  $("viewer").style.setProperty("--bar-scale", e.target.value);
++};
++$("fpsLimit").onchange = (e) => {
++  fpsLimit = Number(e.target.value);
++  lastRenderedAt = 0;
++};
++$("gpuBackend").onchange = () => {
++  if (!mode3d) return;
++  dispose3d();
++  setMode3d(false);
++  void open3d();
++};
 +$("rightHand").onchange = (e) => {
 +  view3d?.hand(e.target.value === "right");
 +  draw();
@@ -3430,7 +3778,7 @@ index 0000000..0ef6ca0
 +$("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
 +$("lightingReset").onclick = () => {
 +  $("gamma3d").value = "2.2";
-+  $("brightness3d").value = "0";
++  $("brightness3d").value = "1.0";
 +  $("visibility3d").value = "0";
 +  $("gamma3d").oninput();
 +};
@@ -3490,10 +3838,10 @@ index 0000000..0ef6ca0
 +requestAnimationFrame(tick);
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f12522b
+index 0000000..fa79e0d
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,261 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -3551,6 +3899,17 @@ index 0000000..f12522b
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
 +            <canvas id="hudAim" aria-hidden="true"></canvas>
 +            <div id="classicTarget" hidden></div>
++            <div id="radarBox" hidden>
++              <div class="radarCaption">RADAR</div>
++              <canvas
++                id="radarCanvas"
++                aria-label="Live recorded player positions"
++              ></canvas>
++            </div>
++            <div id="observedPlayer" hidden>
++              <div id="observedName"></div>
++              <div id="observedStats"></div>
++            </div>
 +            <div id="cameraInfo" role="status"></div>
 +            <div id="noFrame" hidden>No recorded player at this time.</div>
 +          </div>
@@ -3600,6 +3959,14 @@ index 0000000..f12522b
 +              <button id="view2" aria-pressed="true">2D</button>
 +              <button id="view3" disabled aria-pressed="false">3D</button>
 +            </div>
++            <label id="gpuLabel"
++              >Renderer
++              <select id="gpuBackend" aria-label="3D renderer">
++                <option value="auto">Auto (WebGPU → WebGL 2)</option>
++                <option value="webgpu">WebGPU</option>
++                <option value="webgl2">WebGL 2</option>
++              </select>
++            </label>
 +            <button id="chase" hidden aria-pressed="false">Chase camera</button>
 +            <label id="handLabel" hidden
 +              >Hand
@@ -3616,6 +3983,43 @@ index 0000000..f12522b
 +                <option value="clean">Clean</option>
 +              </select>
 +            </label>
++            <details id="observerSettings">
++              <summary>Observer</summary>
++              <label
++                >Radar
++                <select id="radarSize" aria-label="Radar size">
++                  <option value="small">Small</option>
++                  <option value="large">Large</option>
++                  <option value="off">Off</option>
++                </select></label
++              >
++              <label
++                >Roster
++                <select id="rosterMode" aria-label="Roster display">
++                  <option value="full">Full</option>
++                  <option value="compact">Compact</option>
++                  <option value="off">Off</option>
++                </select></label
++              >
++              <label
++                >Bar size
++                <select id="barsSize" aria-label="Roster bar size">
++                  <option value=".7">70%</option>
++                  <option value=".85">85%</option>
++                  <option value="1" selected>100%</option>
++                  <option value="1.2">120%</option>
++                </select></label
++              >
++              <label
++                >FPS limit
++                <select id="fpsLimit" aria-label="Rendering frame rate">
++                  <option value="30">30</option>
++                  <option value="60" selected>60</option>
++                  <option value="120">120</option>
++                  <option value="0">Off</option>
++                </select></label
++              >
++            </details>
 +            <label id="classicPlayerLabel" hidden
 +              >Player
 +              <select id="classicPlayer" aria-label="Spectator target"></select>
@@ -3639,7 +4043,7 @@ index 0000000..f12522b
 +                  min="0"
 +                  max="2"
 +                  step=".1"
-+                  value="0" /></label
++                  value="1.0" /></label
 +              ><label
 +                >Minimum model light
 +                <input
@@ -3650,7 +4054,7 @@ index 0000000..f12522b
 +                  step="8"
 +                  value="0"
 +              /></label>
-+              <button id="lightingReset" title="Engine reference defaults">
++              <button id="lightingReset" title="Replay defaults: gamma 2.2, brightness 1.0">
 +                Reset lighting
 +              </button>
 +            </details>
@@ -4878,12 +5282,251 @@ index 0000000..0e522b0
 +  c.fillRect(cx, cy + dist, 1, len);
 +  canvas.dataset.aim = "crosshair";
 +}
+diff --git a/web/replay-radar.js b/web/replay-radar.js
+new file mode 100644
+index 0000000..3fec46f
+--- /dev/null
++++ b/web/replay-radar.js
+@@ -0,0 +1,215 @@
++// One immutable static raster per map/viewport size. Playback updates only an
++// image blit and the recorded actors, not thousands of BSP face paths each frame.
++export class ReplayRadar {
++  constructor() {
++    this.polygons = [];
++    this.sites = [];
++    this.bounds = null;
++    this.cache = new WeakMap();
++    this.rasters = 0;
++  }
++  setMap(polygons = [], sites = []) {
++    this.polygons = polygons;
++    this.sites = sites;
++    this.cache = new WeakMap();
++    this.bounds = null;
++    let minX = Infinity,
++      minY = Infinity,
++      maxX = -Infinity,
++      maxY = -Infinity;
++    for (const poly of polygons)
++      for (const p of poly) {
++        if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
++        minX = Math.min(minX, p[0]);
++        minY = Math.min(minY, p[1]);
++        maxX = Math.max(maxX, p[0]);
++        maxY = Math.max(maxY, p[1]);
++      }
++    if (Number.isFinite(minX) && maxX > minX && maxY > minY)
++      this.bounds = { minX, minY, maxX, maxY };
++  }
++  projection(width, height, players = [], compact = false) {
++    let b = this.bounds;
++    if (!b) {
++      const points = players
++        .map((p) => p.origin)
++        .filter(
++          (p) =>
++            Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]),
++        );
++      if (!points.length) return null;
++      b = {
++        minX: Math.min(...points.map((p) => p[0])),
++        maxX: Math.max(...points.map((p) => p[0])),
++        minY: Math.min(...points.map((p) => p[1])),
++        maxY: Math.max(...points.map((p) => p[1])),
++      };
++    }
++    const scale = Math.min(
++      (width * (compact ? 0.87 : 0.82)) / Math.max(500, b.maxX - b.minX),
++      (height * (compact ? 0.87 : 0.88)) / Math.max(500, b.maxY - b.minY),
++    );
++    const cx = (b.minX + b.maxX) / 2,
++      cy = (b.minY + b.maxY) / 2;
++    return (p) => [
++      width / 2 + (p[0] - cx) * scale,
++      height / 2 - (p[1] - cy) * scale,
++    ];
++  }
++  raster(canvas, w, h, ratio, project, compact) {
++    const width = Math.round(w * ratio),
++      height = Math.round(h * ratio);
++    let cached = this.cache.get(canvas);
++    if (cached?.width === width && cached?.height === height)
++      return cached.image;
++    const image =
++      typeof OffscreenCanvas === "function"
++        ? new OffscreenCanvas(width, height)
++        : Object.assign(document.createElement("canvas"), { width, height });
++    const c = image.getContext("2d");
++    c.setTransform(ratio, 0, 0, ratio, 0, 0);
++    c.fillStyle = compact ? "#111721" : "#0c111a";
++    c.fillRect(0, 0, w, h);
++    // All upward world faces are projected as actual BSP geometry, not an
++    // externally copied tactical drawing. Interior seam contrast is subdued.
++    c.fillStyle = "#323c4a";
++    c.strokeStyle = "#455262";
++    c.lineWidth = compact ? 0.35 : 0.55;
++    for (const poly of this.polygons) {
++      if (poly.length < 3) continue;
++      c.beginPath();
++      poly.forEach((p, i) => {
++        const [x, y] = project(p);
++        i ? c.lineTo(x, y) : c.moveTo(x, y);
++      });
++      c.closePath();
++      c.fill();
++      if (!compact) c.stroke();
++    }
++    for (const site of this.sites) {
++      let x, y;
++      c.strokeStyle = "#ff9072";
++      c.fillStyle = "#b7443b50";
++      c.lineWidth = compact ? 1 : 1.6;
++      if (site.mins && site.maxs) {
++        const [x0, y0] = project(site.mins),
++          [x1, y1] = project(site.maxs);
++        const left = Math.min(x0, x1),
++          top = Math.min(y0, y1),
++          width = Math.max(6, Math.abs(x1 - x0)),
++          height = Math.max(6, Math.abs(y1 - y0));
++        c.fillRect(left, top, width, height);
++        c.strokeRect(left, top, width, height);
++        x = left + width / 2;
++        y = top + height / 2;
++      } else if (site.origin) {
++        [x, y] = project(site.origin);
++        c.beginPath();
++        c.arc(x, y, compact ? 5 : 9, 0, Math.PI * 2);
++        c.fill();
++        c.stroke();
++      }
++      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
++      c.font = "bold " + (compact ? 10 : 17) + "px system-ui";
++      c.fillStyle = "#ff9e86";
++      c.textAlign = "center";
++      c.textBaseline = "middle";
++      c.fillText(site.label || "Site", x, y);
++    }
++    this.cache.set(canvas, { image, width, height });
++    this.rasters++;
++    return image;
++  }
++  draw(canvas, players, selected, compact = false, camera = null) {
++    const ratio = Math.min(2, devicePixelRatio || 1),
++      w = canvas.clientWidth,
++      h = canvas.clientHeight;
++    if (!w || !h) return;
++    const width = Math.round(w * ratio),
++      height = Math.round(h * ratio);
++    if (canvas.width !== width || canvas.height !== height) {
++      canvas.width = width;
++      canvas.height = height;
++    }
++    const c = canvas.getContext("2d");
++    c.setTransform(ratio, 0, 0, ratio, 0, 0);
++    const project = this.projection(w, h, players, compact);
++    c.fillStyle = compact ? "#111721" : "#0c111a";
++    c.fillRect(0, 0, w, h);
++    if (!project) return;
++    if (this.bounds) {
++      const image = this.raster(canvas, w, h, ratio, project, compact);
++      c.drawImage(image, 0, 0, w, h);
++    }
++    const selectedPlayer =
++      players.find((p) => p.slot === selected) ||
++      (!selected ? players[0] : null);
++    if (camera && selectedPlayer) {
++      const [x, y] = project(camera.origin),
++        yaw = ((camera.angles[1] || 0) * Math.PI) / 180;
++      const r = compact ? 22 : 34;
++      c.beginPath();
++      c.moveTo(x, y);
++      c.arc(x, y, r, -yaw - 0.46, -yaw + 0.46);
++      c.closePath();
++      c.fillStyle = "#d6e5ff29";
++      c.fill();
++    }
++    for (const p of players) {
++      if (!p.origin?.slice(0, 2).every(Number.isFinite)) continue;
++      const [x, y] = project(p.origin),
++        color =
++          p.team === "CT"
++            ? "#78b5e7"
++            : p.team === "TERRORIST"
++              ? "#edb45b"
++              : "#b9c9d6";
++      const chosen = p === selectedPlayer,
++        dead =
++          (p.flags !== null && p.flags & 1) ||
++          (p.health !== null && p.health <= 0) ||
++          p.solid === 0;
++      const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
++      c.globalAlpha = dead ? 0.36 : chosen ? 1 : compact ? 0.88 : 1;
++      const radius = compact ? (chosen ? 5 : 3.5) : chosen ? 7 : 4.5;
++      if (!dead) {
++        c.strokeStyle = color;
++        c.lineWidth = compact ? 1.5 : 2;
++        c.beginPath();
++        c.moveTo(x, y);
++        c.lineTo(
++          x + Math.cos(angle) * (compact ? 9 : 14),
++          y - Math.sin(angle) * (compact ? 9 : 14),
++        );
++        c.stroke();
++      }
++      c.fillStyle = color;
++      c.beginPath();
++      c.arc(x, y, radius, 0, Math.PI * 2);
++      c.fill();
++      if (chosen) {
++        c.strokeStyle = "#fff";
++        c.lineWidth = 1.5;
++        c.beginPath();
++        c.arc(x, y, radius + 2, 0, Math.PI * 2);
++        c.stroke();
++      }
++      if (!compact || chosen) {
++        c.fillStyle = "#0c111a";
++        c.font = "bold " + (compact ? 7 : 8) + "px system-ui";
++        c.textAlign = "center";
++        c.textBaseline = "middle";
++        c.fillText(String(p.slot), x, y);
++      }
++      if (chosen && !compact) {
++        c.fillStyle = "#fff";
++        c.font = "12px system-ui";
++        c.fillText(p.name, x, y - 14);
++      }
++    }
++    c.globalAlpha = 1;
++    canvas.dataset.staticRasters = String(this.rasters);
++    canvas.dataset.players = String(players.length);
++    canvas.dataset.sites = String(this.sites.length);
++  }
++}
+diff --git a/web/split-renderer.mjs b/web/split-renderer.mjs
+new file mode 100644
+index 0000000..c4b729f
+--- /dev/null
++++ b/web/split-renderer.mjs
+@@ -0,0 +1,12 @@
++// Split the larger optional WebGL 2 renderer for bounded static hosting.
++// Reassembly is lossless; only the selected backend's parts are fetched.
++import fs from "node:fs/promises";
++const root = new URL("./render-gl-pkg/", import.meta.url);
++const data = await fs.readFile(new URL("cstrike_web_render_bg.wasm.gz", root));
++const names = [];
++for(let i=0;i<data.length;i+=384*1024) {
++  const name = `renderer-${names.length}.part`;
++  await fs.writeFile(new URL(name, root), data.subarray(i,i+384*1024));
++  names.push(name);
++}
++await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..79db0c5
+index 0000000..8324ece
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,825 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -5469,6 +6112,246 @@ index 0000000..79db0c5
 +  padding: 5px 8px;
 +  margin-top: 5px;
 +}
++
++/* Compact observer panels: recorded health has priority, equipment and score secondary. */
++.viewer {
++  --bar-scale: 1;
++}
++.roster {
++  width: min(calc(23% * var(--bar-scale)), calc(244px * var(--bar-scale)));
++  gap: 3px;
++}
++.player {
++  min-height: calc(40px * var(--bar-scale));
++  padding: 5px 8px 8px;
++  border-left: 3px solid var(--team);
++  background: linear-gradient(
++    100deg,
++    color-mix(in srgb, var(--team) 19%, #111924 81%),
++    #141e2bd9 76%
++  );
++}
++.player .stat {
++  font-size: clamp(12px, calc(20px * var(--bar-scale)), 25px);
++  font-weight: 850;
++  font-variant-numeric: tabular-nums;
++  color: #f5f8fc;
++  line-height: 1;
++}
++.player .name {
++  font-weight: 700;
++}
++.player .detail {
++  font-size: calc(10px * var(--bar-scale));
++  grid-column: 2/-1;
++  color: #c5cfda;
++}
++.player::after {
++  height: 3px;
++  background: var(--team);
++  box-shadow: 0 0 5px color-mix(in srgb, var(--team) 55%, transparent);
++}
++.roster.right .player {
++  border-left: 0;
++  border-right: 3px solid var(--team);
++  background: linear-gradient(
++    260deg,
++    color-mix(in srgb, var(--team) 19%, #111924 81%),
++    #141e2bd9 76%
++  );
++  grid-template-columns: auto minmax(0, 1fr) 25px;
++  text-align: right;
++}
++.roster.right .slot {
++  grid-column: 3;
++  grid-row: 1;
++}
++.roster.right .name {
++  grid-column: 2;
++  grid-row: 1;
++}
++.roster.right .stat {
++  grid-column: 1;
++  grid-row: 1;
++}
++.roster.right .detail {
++  grid-column: 1/3;
++  grid-row: 2;
++}
++.roster.right .player::after {
++  left: auto;
++  right: 0;
++}
++#viewer[data-roster-mode="compact"] .player .detail {
++  display: none;
++}
++#viewer[data-roster-mode="compact"] .player {
++  min-height: 30px;
++}
++#viewer[data-roster-mode="off"] .roster {
++  display: none;
++}
++#radarBox {
++  position: absolute;
++  top: 10px;
++  left: 10px;
++  width: clamp(110px, 22%, 238px);
++  aspect-ratio: 1;
++  z-index: 3;
++  overflow: hidden;
++  border: 1px solid #495568;
++  border-radius: 6px;
++  background: #111721d9;
++  pointer-events: none;
++}
++#radarBox[data-size="large"] {
++  width: clamp(170px, 33%, 340px);
++}
++#radarBox[hidden],
++#observedPlayer[hidden] {
++  display: none;
++}
++#radarCanvas {
++  position: absolute;
++  inset: 0;
++  width: 100%;
++  height: 100%;
++}
++.radarCaption {
++  position: absolute;
++  z-index: 1;
++  top: 4px;
++  left: 6px;
++  font-size: 9px;
++  font-weight: 800;
++  letter-spacing: 0.13em;
++  color: #a8b7c9;
++  text-shadow: 0 1px 3px #000;
++}
++#viewer[data-radar="small"] #cameraInfo,
++#viewer[data-radar="large"] #cameraInfo {
++  top: 8px;
++  left: 50%;
++  transform: translateX(-50%);
++  max-width: 45%;
++  font-size: 10px;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++#observedPlayer {
++  position: absolute;
++  bottom: 10px;
++  left: 50%;
++  transform: translateX(-50%);
++  text-align: center;
++  z-index: 3;
++  max-width: 48%;
++  min-width: 120px;
++  padding: 8px 15px;
++  background: #0d141ee6;
++  border: 1px solid #526276;
++  border-radius: 5px;
++  pointer-events: none;
++}
++#observedName {
++  font-weight: 800;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  font-size: 15px;
++}
++#observedStats {
++  font-size: 11px;
++  color: #c4cfdf;
++  margin-top: 3px;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++#observerSettings {
++  font-size: 12px;
++  color: var(--muted);
++}
++#observerSettings summary {
++  cursor: pointer;
++  padding: 10px;
++}
++#observerSettings[open] {
++  background: #263544;
++  padding: 8px;
++}
++#observerSettings label {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 7px;
++  margin: 3px 0;
++}
++#observerSettings select {
++  min-height: 32px;
++  padding: 4px 8px;
++}
++@media (max-width: 700px) {
++  .roster {
++    width: 30%;
++    gap: 3px;
++  }
++  .player,
++  .roster.right .player {
++    min-height: 31px;
++    padding: 3px 4px 6px;
++  }
++  .player .stat {
++    display: block;
++    font-size: clamp(10px, calc(14px * var(--bar-scale)), 17px);
++  }
++  .player .detail,
++  .roster.right .detail {
++    font-size: 8px;
++  }
++  .roster.right .player {
++    grid-template-columns: auto minmax(0, 1fr) 14px;
++  }
++  .player {
++    grid-template-columns: 14px minmax(0, 1fr) auto;
++  }
++  #radarBox {
++    top: 5px;
++    left: 5px;
++    width: 30%;
++    min-width: 89px;
++  }
++  #radarBox[data-size="large"] {
++    width: 42%;
++    min-width: 120px;
++  }
++  #viewer[data-radar="small"] #cameraInfo,
++  #viewer[data-radar="large"] #cameraInfo {
++    top: 5px;
++    left: auto;
++    right: 5px;
++    transform: none;
++    max-width: 58%;
++    font-size: 9px;
++  }
++  #feed {
++    top: 30px;
++    max-width: 62%;
++  }
++  #observedPlayer {
++    bottom: 6px;
++    max-width: 38%;
++    min-width: 85px;
++    padding: 5px 6px;
++  }
++  #observedName {
++    font-size: 11px;
++  }
++  #observedStats {
++    font-size: 9px;
++  }
++}
 diff --git a/web/test-parity.mjs b/web/test-parity.mjs
 new file mode 100644
 index 0000000..1b8be21
@@ -5600,12 +6483,109 @@ index 0000000..4b2a6ab
 +  interpolated,
 +});
 +replay.free();
+diff --git a/web/test-viewmodel.mjs b/web/test-viewmodel.mjs
+new file mode 100644
+index 0000000..4736f04
+--- /dev/null
++++ b/web/test-viewmodel.mjs
+@@ -0,0 +1,91 @@
++// Run with Playwright, a locally served built Replay Lab, and authorized local
++// Dust II BSP/WAD plus v_ak47/p_ak47 models. No game assets are bundled.
++import { chromium } from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import path from "node:path";
++
++const { REPLAY_BSP, REPLAY_WAD, REPLAY_ASSETS, REPLAY_CATALOG } = process.env;
++assert.ok(REPLAY_BSP && REPLAY_WAD && REPLAY_ASSETS && REPLAY_CATALOG,
++  "Provide local authorized BSP, WAD, models directory root and catalog.");
++const backend = process.env.BACKEND || "webgpu";
++assert.ok(["webgpu", "webgl2"].includes(backend));
++const options = process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean) || [];
++const browser = await chromium.launch({
++  executablePath: process.env.CHROMIUM || undefined,
++  args: options,
++});
++try {
++  const page = await browser.newPage({ viewport: { width: 830, height: 530 } });
++  const errors = [];
++  page.on("pageerror", e => errors.push(e.message));
++  const root = "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++  await page.route(root + "**", async r => {
++    const name = r.request().url().slice(root.length);
++    const file = name === "manifest.json" ? REPLAY_CATALOG :
++      /^models\/[pv]_ak47\.mdl$/.test(name) ? path.join(REPLAY_ASSETS, name) : null;
++    return r.fulfill(file ? {
++      body: await fs.readFile(file),
++      contentType: name === "manifest.json" ? "application/json" : "application/octet-stream",
++      headers: { "Access-Control-Allow-Origin": "*" },
++    } : { status: 404 });
++  });
++  const base = process.env.REPLAY_URL || "http://127.0.0.1:8765/";
++  for (const [url, file] of [["fixture.bsp", REPLAY_BSP], ["fixture.wad", REPLAY_WAD]])
++    await page.route(new URL(url, base).href, r => fs.readFile(file).then(body => r.fulfill({ body })));
++  await page.goto(base);
++  await page.evaluate(async ({ backend, root }) => {
++    document.body.innerHTML = '<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++    const api = await import("./view3d.js");
++    const manifest = await fetch(root + "manifest.json").then(r => r.json());
++    const bsp = await fetch("./fixture.bsp").then(r => r.arrayBuffer());
++    const wad = await fetch("./fixture.wad").then(r => r.arrayBuffer());
++    const view = await api.createView(document.querySelector("#testCanvas"), "de_dust2", bsp, wad, null, manifest, backend);
++    if (view.backend !== backend) throw Error("Unexpected backend: " + view.backend);
++    const target = { slot: 1, origin: [-735, -800, 164], angles: [0, 0, 0], solid: 2, health: 100, weapon: "models/p_ak47.mdl", fov: 90 };
++    await view.loadModels([target], [], () => true);
++    window.drawPose = (pitch, yaw, arm) => view.render({
++      time: 10, players: [{ ...target, angles: [-pitch / 3, yaw, 0], weapon: arm ? target.weapon : null }], entities: [],
++    }, 1, false);
++  }, { backend, root });
++  // Difference against the exact same camera with no viewmodel isolates actual
++  // rendered model pixels from arbitrary BSP geometry, lighting and sky.
++  const poses = [[0, 0], [55, 30], [-63, 210], [88, 90], [0, 180]];
++  let baseline;
++  for (const [pitch, yaw] of poses) {
++    const captures = [];
++    for (const arm of [false, true]) {
++      await page.evaluate(([pitch, yaw, arm]) => window.drawPose(pitch, yaw, arm), [pitch, yaw, arm]);
++      await page.waitForTimeout(100);
++      captures.push((await page.locator("#testCanvas").screenshot()).toString("base64"));
++    }
++    const result = await page.evaluate(async captures => {
++      const decode = async data => {
++        const image = new Image();
++        image.src = "data:image/png;base64," + data;
++        await image.decode();
++        const canvas = new OffscreenCanvas(image.width, image.height);
++        const ctx = canvas.getContext("2d");
++        ctx.drawImage(image, 0, 0);
++        return { width: image.width, height: image.height, bytes: ctx.getImageData(0, 0, image.width, image.height).data };
++      };
++      const [a, b] = await Promise.all(captures.map(decode));
++      let minX=a.width, minY=a.height, maxX=0, maxY=0, pixels=0;
++      for(let y=0;y<a.height;y++) for(let x=0;x<a.width;x++) {
++        const i=(y*a.width+x)*4;
++        const d=.299*Math.abs(a.bytes[i]-b.bytes[i])+.587*Math.abs(a.bytes[i+1]-b.bytes[i+1])+.114*Math.abs(a.bytes[i+2]-b.bytes[i+2]);
++        if(d<=8)continue;
++        minX=Math.min(minX,x); minY=Math.min(minY,y);maxX=Math.max(maxX,x);maxY=Math.max(maxY,y);pixels++;
++      }
++      return { bounds:[minX,minY,maxX,maxY],pixels };
++    }, captures);
++    assert.ok(result.pixels > 25000, "Weapon missing or clipped: " + JSON.stringify(result));
++    baseline ??= result;
++    assert.ok(result.bounds.every((v,i)=>Math.abs(v-baseline.bounds[i])<=7), "Weapon drifts in screen space: " + JSON.stringify({ pitch,yaw,result,baseline }));
++    assert.ok(result.pixels / baseline.pixels > .8, "Unexpected weapon occlusion");
++    console.log(backend, pitch, yaw, result);
++  }
++  assert.deepEqual(errors, []);
++} finally {
++  await browser.close();
++}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..77c65b4
+index 0000000..2f37ea2
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,234 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -5620,7 +6600,7 @@ index 0000000..77c65b4
 +  "urban",
 +  "vip",
 +]);
-+let rendererModule, initializing;
++const initializing = new Map();
 +export async function fetchAsset(manifest, path, max = MAX_MAP) {
 +  const item = manifest?.files?.[path];
 +  if (
@@ -5637,23 +6617,83 @@ index 0000000..77c65b4
 +    throw Error("Asset size mismatch: " + path);
 +  return bytes;
 +}
-+export async function createView(canvas, mapName, bsp, wad, skyName, manifest) {
-+  if (!navigator.gpu)
-+    throw Error("WebGPU is not available in this browser. Use 2D view.");
-+  // wgpu 30 uses nullable pipeline-layout slots. Older browsers expose WebGPU but
-+  // reject them synchronously; preflight before crossing the Rust async boundary.
-+  const adapter = await navigator.gpu.requestAdapter();
-+  if (!adapter) throw Error("No suitable WebGPU adapter. Use 2D view.");
-+  const probe = await adapter.requestDevice();
++async function capableWebGpu() {
++  if (!navigator.gpu) return false;
 +  try {
-+    probe.createPipelineLayout({ bindGroupLayouts: [null] });
++    const adapter = await navigator.gpu.requestAdapter();
++    if (!adapter) return false;
++    const probe = await adapter.requestDevice();
++    try {
++      probe.createPipelineLayout({ bindGroupLayouts: [null] });
++      return true;
++    } finally {
++      probe.destroy();
++    }
 +  } catch {
-+    throw Error(
-+      "This WebGPU version is too old for the 3D renderer. Use 2D view or update your browser.",
-+    );
-+  } finally {
-+    probe.destroy();
++    return false;
 +  }
++}
++async function moduleFor(backend) {
++  if (initializing.has(backend)) return initializing.get(backend);
++  const pkg = backend === "webgl2" ? "render-gl-pkg" : "render-pkg";
++  const promise = (async () => {
++    // Only the chosen GPU implementation is loaded; WebGPU users never pay for
++    // the larger WebGL 2 translation layer.
++    const m = await (backend === "webgl2"
++      ? import("./render-gl-pkg/cstrike_web_render.js")
++      : import("./render-pkg/cstrike_web_render.js"));
++    let compressed;
++    if (backend === "webgl2") {
++      const parts = await fetch("./render-gl-pkg/parts.json").then((r) =>
++        r.ok ? r.json() : null,
++      );
++      if (parts !== null) {
++        if (!Array.isArray(parts) || !parts.length || parts.length > 8 || new Set(parts).size !== parts.length)
++          throw Error("Invalid WebGL renderer manifest");
++        const buffers = await Promise.all(
++          parts.map((name) => {
++            if (!/^renderer-[0-9]+\.part$/.test(name))
++              throw Error("Invalid renderer part name");
++            return fetch("./render-gl-pkg/" + name).then((r) => {
++              if (!r.ok) throw Error("WebGL renderer part unavailable");
++              return r.arrayBuffer();
++            });
++          }),
++        );
++        compressed = new Blob(buffers);
++      }
++    }
++    if (!compressed) {
++      const response = await fetch(
++        "./" + pkg + "/cstrike_web_render_bg.wasm.gz",
++      );
++      if (!response.ok || !response.body)
++        throw Error("3D renderer package unavailable.");
++      compressed = await response.blob();
++    }
++    if (typeof DecompressionStream !== "function")
++      throw Error("Browser lacks gzip decoding. Update it or use 2D.");
++    const decoded = await new Response(
++      compressed.stream().pipeThrough(new DecompressionStream("gzip")),
++    ).arrayBuffer();
++    await m.default({ module_or_path: decoded });
++    return m;
++  })().catch((e) => {
++    initializing.delete(backend);
++    throw e;
++  });
++  initializing.set(backend, promise);
++  return promise;
++}
++export async function createView(
++  canvas,
++  mapName,
++  bsp,
++  wad,
++  skyName,
++  manifest,
++  preference = "auto",
++) {
 +  let sky = [];
 +  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
 +    try {
@@ -5670,36 +6710,57 @@ index 0000000..77c65b4
 +      sky = [];
 +    }
 +  }
-+  if (!initializing)
-+    initializing = import("./render-pkg/cstrike_web_render.js")
-+      .then(async (m) => {
-+        const response = await fetch(
-+          "./render-pkg/cstrike_web_render_bg.wasm.gz",
-+        );
-+        if (!response.ok || !response.body)
-+          throw Error("3D renderer package unavailable.");
-+        if (typeof DecompressionStream !== "function")
-+          throw Error("Browser lacks gzip decoding. Update it or use 2D.");
-+        const decoded = await new Response(
-+          response.body.pipeThrough(new DecompressionStream("gzip")),
-+        ).arrayBuffer();
-+        await m.default({ module_or_path: decoded });
-+        rendererModule = m;
-+      })
-+      .catch((e) => {
-+        initializing = null;
-+        throw e;
-+      });
-+  await initializing;
-+  const renderer = await rendererModule.BrowserRenderer.create(
-+    canvas,
-+    mapName,
-+    new Uint8Array(bsp),
-+    wad ? new Uint8Array(wad) : new Uint8Array(),
-+    sky,
-+  );
++  const gpuOkay = preference !== "webgl2" && (await capableWebGpu());
++  const backends =
++    preference === "webgpu"
++      ? gpuOkay
++        ? ["webgpu"]
++        : []
++      : preference === "webgl2"
++        ? ["webgl2"]
++        : gpuOkay
++          ? ["webgpu", "webgl2"]
++          : ["webgl2"];
++  if (!backends.length)
++    throw Error("WebGPU unavailable or too old. Select WebGL 2 or Auto.");
++  let renderer, lastError, chosen;
++  for (const backend of backends) {
++    try {
++      const m = await moduleFor(backend);
++      renderer = await m.BrowserRenderer.create(
++        canvas,
++        mapName,
++        new Uint8Array(bsp),
++        wad ? new Uint8Array(wad) : new Uint8Array(),
++        sky,
++        backend,
++      );
++      chosen = renderer.backend();
++      if (chosen !== backend) {
++        renderer.free();
++        renderer = null;
++        throw Error("Unexpected GPU backend: " + chosen);
++      }
++      break;
++    } catch (error) {
++      lastError = error;
++      if (backends.at(-1) !== backend) {
++        // A canvas cannot switch context types. Replace only this new replay
++        // canvas (not the user's other canvases) before the second backend.
++        const replacement = canvas.cloneNode(false);
++        canvas.replaceWith(replacement);
++        canvas = replacement;
++      }
++    }
++  }
++  if (!renderer)
++    throw Error(
++      "3D GPU initialization failed: " +
++        String(lastError?.message || lastError || "no backend"),
++    );
 +  const added = new Set();
 +  return {
++    backend: chosen,
 +    render(frame, slot, chase) {
 +      return renderer.draw(JSON.stringify(frame), slot, chase);
 +    },

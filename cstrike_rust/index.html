@@ -55,6 +55,17 @@
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
             <canvas id="hudAim" aria-hidden="true"></canvas>
             <div id="classicTarget" hidden></div>
+            <div id="radarBox" hidden>
+              <div class="radarCaption">RADAR</div>
+              <canvas
+                id="radarCanvas"
+                aria-label="Live recorded player positions"
+              ></canvas>
+            </div>
+            <div id="observedPlayer" hidden>
+              <div id="observedName"></div>
+              <div id="observedStats"></div>
+            </div>
             <div id="cameraInfo" role="status"></div>
             <div id="noFrame" hidden>No recorded player at this time.</div>
           </div>
@@ -104,6 +115,14 @@
               <button id="view2" aria-pressed="true">2D</button>
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
+            <label id="gpuLabel"
+              >Renderer
+              <select id="gpuBackend" aria-label="3D renderer">
+                <option value="auto">Auto (WebGPU → WebGL 2)</option>
+                <option value="webgpu">WebGPU</option>
+                <option value="webgl2">WebGL 2</option>
+              </select>
+            </label>
             <button id="chase" hidden aria-pressed="false">Chase camera</button>
             <label id="handLabel" hidden
               >Hand
@@ -120,6 +139,43 @@
                 <option value="clean">Clean</option>
               </select>
             </label>
+            <details id="observerSettings">
+              <summary>Observer</summary>
+              <label
+                >Radar
+                <select id="radarSize" aria-label="Radar size">
+                  <option value="small">Small</option>
+                  <option value="large">Large</option>
+                  <option value="off">Off</option>
+                </select></label
+              >
+              <label
+                >Roster
+                <select id="rosterMode" aria-label="Roster display">
+                  <option value="full">Full</option>
+                  <option value="compact">Compact</option>
+                  <option value="off">Off</option>
+                </select></label
+              >
+              <label
+                >Bar size
+                <select id="barsSize" aria-label="Roster bar size">
+                  <option value=".7">70%</option>
+                  <option value=".85">85%</option>
+                  <option value="1" selected>100%</option>
+                  <option value="1.2">120%</option>
+                </select></label
+              >
+              <label
+                >FPS limit
+                <select id="fpsLimit" aria-label="Rendering frame rate">
+                  <option value="30">30</option>
+                  <option value="60" selected>60</option>
+                  <option value="120">120</option>
+                  <option value="0">Off</option>
+                </select></label
+              >
+            </details>
             <label id="classicPlayerLabel" hidden
               >Player
               <select id="classicPlayer" aria-label="Spectator target"></select>
@@ -143,7 +199,7 @@
                   min="0"
                   max="2"
                   step=".1"
-                  value="0" /></label
+                  value="1.0" /></label
               ><label
                 >Minimum model light
                 <input
@@ -154,7 +210,7 @@
                   step="8"
                   value="0"
               /></label>
-              <button id="lightingReset" title="Engine reference defaults">
+              <button id="lightingReset" title="Replay defaults: gamma 2.2, brightness 1.0">
                 Reset lighting
               </button>
             </details>
