@@ -1391,3 +1391,30 @@ summary.icon-control::-webkit-details-marker { display:none; }
 }
 
 .flash-indicator{color:#fff7c0;text-shadow:0 0 7px #fff;font-size:13px;font-weight:bold}
+/* Broadcast reference: compact, translucent team strips, large timer and small round label. */
+.scoreline { position:relative; min-height:46px; gap:0; align-items:center; background:#0b131b; }
+.scoreline .team { display:flex; align-items:center; height:36px; width:min(27%,252px); padding:0; border:0; color:white; gap:0; background:#1b2c3dc9; }
+.scoreline .team.ct { background:linear-gradient(90deg,#193449a8,#253747ed); border-left:5px solid #21aee8; }
+.scoreline .team.t { background:linear-gradient(270deg,#4c4027a8,#55442fed); border-right:5px solid #e9a629; }
+.scoreline .team-label { flex:1; text-align:center; font-size:clamp(10px,1.3vw,15px); font-weight:700; letter-spacing:.03em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 6px; }
+.scoreline .team strong { height:100%; min-width:46px; padding:0 8px; display:grid;place-items:center; font-size:25px; font-weight:900; background:#129dd6; }
+.scoreline .team.t strong { background:#bc840b; }
+.scoreline .stage { display:flex; flex-direction:column; justify-content:center;align-items:center; gap:0; min-width:88px; height:36px; padding:0 9px; border:0; background:#17222eea; }
+#roundClock { font-size:20px; font-weight:900; line-height:1; font-variant-numeric:tabular-nums; }
+#roundNumber { font-size:10px; font-weight:600; color:#d5dce5; line-height:1.2; }
+.alive-panel { position:absolute; right:12px; top:5px; background:#121820e0; color:#edf4fc; text-align:center; border-radius:2px; padding:2px 6px; }
+.alive-panel .alive-caption { display:block; font-size:8px; letter-spacing:.05em; text-transform:uppercase; font-weight:700; }
+.alive-panel > div { display:flex; align-items:center; gap:5px; font-size:11px; }
+.alive-panel .alive-count { font-size:15px; color:white; background:#168dc5; border-radius:1px; padding:1px 5px; min-width:22px; }
+.alive-panel .alive-count.t { background:#b7820c; }
+.viewer:fullscreen .scoreline { width:100%; max-width:none; top:6px; opacity:1; min-height:40px; }
+.viewer:fullscreen .scoreline .team { width:min(22%,245px); }
+.viewer:fullscreen #feed { top:54px; }
+#view2,#view3 { min-width:38px; min-height:36px; font-weight:800; padding:0 8px; }
+.scoreboard-tabs { display:flex; gap:3px; padding:5px 8px 0; background:#182636; }
+.scoreboard-tabs button { font-size:11px; color:#b8c5d4; border:0; border-bottom:2px solid transparent; background:transparent; padding:7px 12px; cursor:pointer; }
+.scoreboard-tabs button[aria-selected="true"] { color:#fff; border-bottom-color:#5bb8e8; background:#294158; }
+.scoreboard-hint { font-size:10px; color:#afbece; padding:6px 10px; background:#15202e; }
+@media (max-width:700px) { .scoreline,.viewer:fullscreen .scoreline{min-height:44px;} .scoreline .team,.viewer:fullscreen .scoreline .team{width:30%;height:34px;} .scoreline .team-label{font-size:9px;padding:0 2px;} .scoreline .stage{min-width:62px;height:34px;padding:0 2px;} .scoreline .team strong{min-width:27px;font-size:19px;padding:0 3px;} #roundClock{font-size:16px;} #roundNumber{font-size:8px;} .alive-panel{display:none;} #view2,#view3{min-height:32px;min-width:32px;padding:0 3px;font-size:11px;} .scoreboard-tabs button{font-size:10px;padding:6px 8px;} .scoreboard-hint{font-size:9px;} }
+@media (max-width:700px){.scoreline,.viewer:fullscreen .scoreline{min-height:56px;align-items:flex-start;padding-top:2px;}.alive-panel{display:block;top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);padding:0 4px;}.alive-panel .alive-caption{display:none;}.alive-panel .alive-count{font-size:11px;min-width:16px;padding:0 4px;}.alive-panel>div{font-size:9px;gap:4px;}}
+.scoreboard-panel, .scoreboard-tabs { pointer-events:auto; }
