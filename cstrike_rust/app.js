@@ -67,17 +67,22 @@ let mapBytes,
   viewRequest = 0,
   preparing3d = false,
   modelLoading = false,
-  drawing3d = false,
+  drawing3d = null,
+  renderDirty = false,
   drawScheduled = false;
 function dispose3d() {
   try {
     view3d?.free();
   } catch {}
   view3d = null;
+  drawing3d = null;
+  renderDirty = false;
   delete $("view3d").dataset.renderedModels;
   delete $("view3d").dataset.replayFrameTime;
   delete $("view3d").dataset.viewAnimation;
   delete $("view3d").dataset.backend;
+  delete $("view3d").dataset.thread;
+  delete $("view3d").dataset.renderMs;
   $("cameraInfo").textContent = "";
   modelLoading = false;
   const old = $("canvas3d");
@@ -130,10 +135,13 @@ function resize3d() {
     dpr = Math.min(1.5, devicePixelRatio || 1);
   const w = Math.min(1920, Math.max(1, Math.round(c.clientWidth * dpr)));
   const h = Math.min(1080, Math.max(1, Math.round(c.clientHeight * dpr)));
-  if (c.width !== w) c.width = w;
-  if (c.height !== h) c.height = h;
+  if (view3d?.thread !== "worker") {
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+  }
+  return { width: w, height: h };
 }
-async function open3d() {
+async function open3d(forcedThread) {
   if (!mapBytes || !meta || preparing3d) return;
   if (view3d) {
     setMode3d(true);
@@ -166,6 +174,7 @@ async function open3d() {
       frame?.lighting?.skyName || mapSky,
       mapManifest,
       $("gpuBackend").value,
+      forcedThread === "main" ? "main" : $("renderThread").value,
     );
     creating.then(
       (r) => {
@@ -198,6 +207,7 @@ async function open3d() {
     }
     view3d = result;
     $("view3d").dataset.backend = view3d.backend;
+    $("view3d").dataset.thread = view3d.thread;
     view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d.visibility(Number($("visibility3d").value));
     view3d.hand($("rightHand").value === "right");
@@ -205,6 +215,7 @@ async function open3d() {
     status(
       "3D ready · " +
         (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
+        (view3d.thread === "worker" ? " worker" : " main thread") +
         " · " +
         (matchMapCrc
           ? "BSP geometry CRC matches recording."
@@ -226,61 +237,84 @@ async function open3d() {
     }
   }
 }
-function render3d() {
-  if (!view3d || !mode3d || !frame || drawing3d) return;
-  const chosen = selected
-    ? frame.players?.find((p) => p.slot === selected)
-    : frame.players?.[0];
-  $("noFrame").hidden = !!chosen;
-  if (!chosen) {
-    drawClassicAim($("hudAim"), null, $("canvas3d"), frame.time, [], true);
+async function render3d() {
+  if (!view3d || !mode3d || !frame) return;
+  if (drawing3d) {
+    renderDirty = true;
     return;
   }
-  drawing3d = true;
+  const instance = view3d,
+    snapshot = frame,
+    slot = selected,
+    third = chase;
+  const chosen = slot
+    ? snapshot.players?.find((p) => p.slot === slot)
+    : snapshot.players?.[0];
+  const size = resize3d();
+  $("noFrame").hidden = !!chosen;
+  if (!chosen) {
+    drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
+    return;
+  }
+  drawing3d = instance;
+  renderDirty = false;
   try {
-    resize3d();
-    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
+    const { count, animation, ms } = await instance.render(
+      { ...snapshot, matchMapCrc },
+      slot,
+      third,
+      size,
+    );
+    if (view3d !== instance || !mode3d) return;
     $("view3d").dataset.renderedModels = String(count);
-    $("view3d").dataset.replayFrameTime = String(frame.time);
+    $("view3d").dataset.replayFrameTime = String(snapshot.time);
+    $("view3d").dataset.renderMs = String(ms);
+    $("view3d").dataset.viewAnimation = JSON.stringify(animation);
     if (!$("radarBox").hidden)
-      radar.draw($("radarCanvas"), frame.players || [], chosen.slot, true, {
+      radar.draw($("radarCanvas"), snapshot.players || [], chosen.slot, true, {
         origin: chosen.origin,
         angles: chosen.angles,
       });
-    $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
     drawClassicAim(
       $("hudAim"),
       chosen,
-      $("canvas3d"),
-      frame.time,
+      size,
+      snapshot.time,
       clientIndex.get(chosen.slot) || [],
-      chase || hudMode === "clean",
+      third || hudMode === "clean",
     );
     $("cameraInfo").textContent =
-      (chase ? "Chase · " : "Follow · ") +
+      (third ? "Chase · " : "Follow · ") +
       chosen.name +
       " · " +
       count +
       " models";
   } catch (e) {
-    setMode3d(false);
-    status("3D rendering stopped: " + String(e.message || e));
-    dispose3d();
+    if (view3d === instance) {
+      setMode3d(false);
+      status("3D rendering stopped: " + String(e.message || e));
+      const retryMain = instance.thread === "worker";
+      dispose3d();
+      if (retryMain) void open3d("main");
+    }
   } finally {
-    drawing3d = false;
+    if (drawing3d === instance) {
+      drawing3d = null;
+      if (renderDirty && view3d === instance && mode3d) schedule3d();
+    }
   }
-  if (view3d && !modelLoading && mode3d) {
-    const instance = view3d;
+  if (view3d === instance && !modelLoading && mode3d) {
     modelLoading = true;
     instance
       .loadModels(
-        frame.players || [],
-        frame.entities || [],
+        snapshot.players || [],
+        snapshot.entities || [],
         () => view3d === instance,
       )
       .then((changed) => {
         if (view3d === instance && changed) schedule3d();
       })
+      .catch((e) => console.warn("Model loading failed:", e.message))
       .finally(() => {
         if (view3d === instance) modelLoading = false;
       });
@@ -863,6 +897,9 @@ $("view2").onclick = () => {
 $("view3").onclick = open3d;
 for (const id of ["gamma3d", "brightness3d", "visibility3d"])
   $(id).oninput = () => {
+    $("gammaValue").value = Number($("gamma3d").value).toFixed(1);
+    $("brightnessValue").value = Number($("brightness3d").value).toFixed(1);
+    $("visibilityValue").value = $("visibility3d").value;
     view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d?.visibility(Number($("visibility3d").value));
     schedule3d();
@@ -909,7 +946,7 @@ $("fpsLimit").onchange = (e) => {
   fpsLimit = Number(e.target.value);
   lastRenderedAt = 0;
 };
-$("gpuBackend").onchange = () => {
+$("gpuBackend").onchange = $("renderThread").onchange = () => {
   if (!mode3d) return;
   dispose3d();
   setMode3d(false);

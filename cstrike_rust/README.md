@@ -43,7 +43,11 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   Live HLTV requires a separate datagram gateway and browser transport adapter.
 
 The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
-with an input-size limit, decoding budget, cancellation and timeout. Stock maps
+with an input-size limit, decoding budget, cancellation and timeout. When supported,
+3D initialization, asset decoding, model skinning and rendering run in a separate
+OffscreenCanvas worker. Only one frame request is in flight; newer frame requests
+replace the pending presentation. Model downloads/uploads are bounded to six at a
+time. Main-thread rendering remains available automatically and in Observer settings. Stock maps
 are fetched from the existing HLDS.run catalog and SHA-256 checked. The stock map version
 may differ from a historical demo; provide the matching map locally. No recorded console
 commands are executed. Browser audio starts only after a user gesture.
@@ -95,5 +99,11 @@ WAD, model catalog and Playwright installed, run it independently for
 `BACKEND=webgpu` and `BACKEND=webgl2`. Set `REPLAY_BSP`, `REPLAY_WAD`,
 `REPLAY_ASSETS`, `REPLAY_CATALOG` and optionally `REPLAY_URL`, `CHROMIUM`
 and `CHROMIUM_FLAGS`.
-Physical Safari, Android GPUs and original Valve client screenshot parity are not
-yet verified.
+The worker path is also verified on both GPU backends, including fallback to the
+main thread without OffscreenCanvas transfer. `web/test-render-worker.mjs` uses
+the same environment variables as the visual regression plus `REPLAY_DEM` and
+records frame delivery, UI frame intervals and long tasks. Repeated five-second software-rendered comparisons had variable CPU render-call
+timings and no consistent frame-throughput or UI-frame-interval improvement.
+Worker rendering isolates the UI from CPU-side work; physical
+Safari, Android GPUs, real GPU throughput and original Valve client screenshot
+parity are not yet verified.

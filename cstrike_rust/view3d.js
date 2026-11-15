@@ -60,7 +60,12 @@ async function moduleFor(backend) {
         r.ok ? r.json() : null,
       );
       if (parts !== null) {
-        if (!Array.isArray(parts) || !parts.length || parts.length > 8 || new Set(parts).size !== parts.length)
+        if (
+          !Array.isArray(parts) ||
+          !parts.length ||
+          parts.length > 8 ||
+          new Set(parts).size !== parts.length
+        )
           throw Error("Invalid WebGL renderer manifest");
         const buffers = await Promise.all(
           parts.map((name) => {
@@ -97,31 +102,14 @@ async function moduleFor(backend) {
   initializing.set(backend, promise);
   return promise;
 }
-export async function createView(
+export async function createRawRenderer(
   canvas,
   mapName,
   bsp,
   wad,
-  skyName,
-  manifest,
+  sky,
   preference = "auto",
 ) {
-  let sky = [];
-  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
-    try {
-      sky = await Promise.all(
-        ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
-          fetchAsset(
-            manifest,
-            "gfx/env/" + skyName + s + ".tga",
-            4 * 1024 * 1024,
-          ),
-        ),
-      );
-    } catch {
-      sky = [];
-    }
-  }
   const gpuOkay = preference !== "webgl2" && (await capableWebGpu());
   const backends =
     preference === "webgpu"
@@ -156,12 +144,17 @@ export async function createView(
       break;
     } catch (error) {
       lastError = error;
-      if (backends.at(-1) !== backend) {
+      if (
+        backends.at(-1) !== backend &&
+        typeof canvas.cloneNode === "function"
+      ) {
         // A canvas cannot switch context types. Replace only this new replay
         // canvas (not the user's other canvases) before the second backend.
         const replacement = canvas.cloneNode(false);
         canvas.replaceWith(replacement);
         canvas = replacement;
+      } else if (backends.at(-1) !== backend) {
+        break; // transferred canvases cannot change context type
       }
     }
   }
@@ -170,23 +163,194 @@ export async function createView(
       "3D GPU initialization failed: " +
         String(lastError?.message || lastError || "no backend"),
     );
+  return { renderer, backend: chosen };
+}
+async function workerTransport(canvas, mapName, bsp, wad, sky, preference) {
+  const thread = new Worker(new URL("./render-worker.js", import.meta.url), {
+    type: "module",
+  });
+  let sequence = 0,
+    closed = false;
+  const pending = new Map();
+  function fail(error) {
+    if (closed) return;
+    closed = true;
+    thread.terminate();
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(error);
+    }
+    pending.clear();
+  }
+  thread.onmessage = ({ data }) => {
+    const request = pending.get(data.id);
+    if (!request) return;
+    pending.delete(data.id);
+    clearTimeout(request.timer);
+    data.error
+      ? request.reject(Error(data.error))
+      : request.resolve(data.result);
+  };
+  thread.onerror = (e) => fail(Error(e.message || "Render worker failed"));
+  function call(kind, data, transfer = [], timeout = 15000) {
+    if (closed) return Promise.reject(Error("Render worker closed"));
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timer = setTimeout(
+        () => fail(Error("Render worker timed out")),
+        timeout,
+      );
+      pending.set(id, { resolve, reject, timer });
+      try {
+        thread.postMessage({ id, kind, ...data }, transfer);
+      } catch (e) {
+        fail(e);
+      }
+    });
+  }
+  try {
+    const offscreen = canvas.transferControlToOffscreen();
+    // Transfer copies; retain local BSP/WAD/sky for retries or switching backend.
+    const mapBytes = new Uint8Array(bsp).slice(),
+      wadBytes = wad ? new Uint8Array(wad).slice() : new Uint8Array();
+    const skies = sky.map((s) => s.slice());
+    const init = await call(
+      "init",
+      {
+        canvas: offscreen,
+        mapName,
+        bsp: mapBytes,
+        wad: wadBytes,
+        sky: skies,
+        preference,
+      },
+      [
+        offscreen,
+        mapBytes.buffer,
+        wadBytes.buffer,
+        ...skies.map((s) => s.buffer),
+      ],
+      20000,
+    );
+    return {
+      backend: init.backend,
+      thread: "worker",
+      render(frame, slot, chase, size) {
+        return call("render", { frame, slot, chase, size });
+      },
+      settings(settings) {
+        if (!closed) thread.postMessage({ kind: "settings", settings });
+      },
+      model(name, bytes) {
+        return call("model", { name, bytes }, [bytes.buffer]);
+      },
+      free() {
+        fail(Error("Render worker disposed"));
+      },
+    };
+  } catch (e) {
+    fail(e);
+    throw e;
+  }
+}
+export async function createView(
+  canvas,
+  mapName,
+  bsp,
+  wad,
+  skyName,
+  manifest,
+  preference = "auto",
+  threadPreference = "auto",
+) {
+  let sky = [];
+  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
+    try {
+      sky = await Promise.all(
+        ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
+          fetchAsset(
+            manifest,
+            "gfx/env/" + skyName + s + ".tga",
+            4 * 1024 * 1024,
+          ),
+        ),
+      );
+    } catch {
+      sky = [];
+    }
+  }
+  let transport;
+  if (
+    threadPreference !== "main" &&
+    typeof Worker === "function" &&
+    typeof canvas.transferControlToOffscreen === "function"
+  ) {
+    try {
+      transport = await workerTransport(
+        canvas,
+        mapName,
+        bsp,
+        wad,
+        sky,
+        preference,
+      );
+    } catch (e) {
+      console.warn("Render worker unavailable; using main thread:", e.message);
+      const replacement = canvas.cloneNode(false);
+      canvas.replaceWith(replacement);
+      canvas = replacement;
+    }
+  }
+  if (!transport) {
+    const { renderer, backend } = await createRawRenderer(
+      canvas,
+      mapName,
+      bsp,
+      wad,
+      sky,
+      preference,
+    );
+    transport = {
+      backend,
+      thread: "main",
+      render(frame, slot, chase, size) {
+        const start = performance.now();
+        if (size) renderer.resize(size.width, size.height);
+        return {
+          count: renderer.draw(JSON.stringify(frame), slot, chase),
+          animation: JSON.parse(renderer.view_animation()),
+          ms: performance.now() - start,
+        };
+      },
+      settings(s) {
+        if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
+        if (s.right !== undefined) renderer.set_right_hand(s.right);
+        if (s.visibility !== undefined)
+          renderer.set_model_visibility(s.visibility);
+      },
+      model(name, bytes) {
+        renderer.add_model(name, bytes);
+      },
+      free() {
+        renderer.free();
+      },
+    };
+  }
   const added = new Set();
   return {
-    backend: chosen,
-    render(frame, slot, chase) {
-      return renderer.draw(JSON.stringify(frame), slot, chase);
-    },
-    viewAnimation() {
-      return JSON.parse(renderer.view_animation());
+    backend: transport.backend,
+    thread: transport.thread,
+    render(frame, slot, chase, size) {
+      return transport.render(frame, slot, chase, size);
     },
     gamma(g, b) {
-      renderer.set_gamma(g, b);
+      transport.settings({ gamma: g, brightness: b });
     },
     hand(right) {
-      renderer.set_right_hand(right);
+      transport.settings({ right });
     },
     visibility(value) {
-      renderer.set_model_visibility(value);
+      transport.settings({ visibility: value });
     },
     async loadModels(players, entities, active) {
       if (!manifest) return false;
@@ -215,20 +379,22 @@ export async function createView(
       const names = [...paths].filter(([name]) => !added.has(name));
       if (!names.length) return false;
       for (const [name] of names) added.add(name);
-      await Promise.all(
-        names.map(async ([name, path]) => {
-          try {
-            const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
-            if (active()) renderer.add_model(name, bytes);
-          } catch (e) {
-            if (active()) console.warn("Model omitted:", name, e.message);
-          }
-        }),
-      );
+      // Bound downloads and uploads to six concurrent assets.
+      for (let i = 0; i < names.length; i += 6)
+        await Promise.all(
+          names.slice(i, i + 6).map(async ([name, path]) => {
+            try {
+              const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
+              if (active()) await transport.model(name, bytes);
+            } catch (e) {
+              if (active()) console.warn("Model omitted:", name, e.message);
+            }
+          }),
+        );
       return true;
     },
     free() {
-      renderer.free();
+      transport.free();
     },
   };
 }

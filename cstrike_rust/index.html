@@ -141,6 +141,14 @@
             </label>
             <details id="observerSettings">
               <summary>Observer</summary>
+              <label id="renderThreadLabel"
+                >Render thread
+                <select id="renderThread" aria-label="Render thread">
+                  <option value="auto">Auto</option>
+                  <option value="main">Main thread</option>
+                </select>
+              </label>
+
               <label
                 >Radar
                 <select id="radarSize" aria-label="Radar size">
@@ -183,7 +191,7 @@
             <details id="lighting" hidden>
               <summary>Lighting</summary>
               <label
-                >Gamma
+                >Gamma <output id="gammaValue" for="gamma3d">2.2</output>
                 <input
                   id="gamma3d"
                   type="range"
@@ -193,6 +201,7 @@
                   value="2.2" /></label
               ><label
                 >Brightness
+                <output id="brightnessValue" for="brightness3d">1.0</output>
                 <input
                   id="brightness3d"
                   type="range"
@@ -202,6 +211,7 @@
                   value="1.0" /></label
               ><label
                 >Minimum model light
+                <output id="visibilityValue" for="visibility3d">0</output>
                 <input
                   id="visibility3d"
                   type="range"
@@ -210,7 +220,10 @@
                   step="8"
                   value="0"
               /></label>
-              <button id="lightingReset" title="Replay defaults: gamma 2.2, brightness 1.0">
+              <button
+                id="lightingReset"
+                title="Replay defaults: gamma 2.2, brightness 1.0"
+              >
                 Reset lighting
               </button>
             </details>

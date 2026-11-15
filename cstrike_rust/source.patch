@@ -479,7 +479,7 @@ index d162e0e..7c5189b 100644
 +mod fire_choices;
 diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
 new file mode 100644
-index 0000000..353d78a
+index 0000000..ca81cd1
 --- /dev/null
 +++ b/crates/cstrike-web-render/Cargo.toml
 @@ -0,0 +1,32 @@
@@ -511,16 +511,16 @@ index 0000000..353d78a
 +wasm-bindgen-futures = "0.4"
 +js-sys = "0.3"
 +console_error_panic_hook = "0.1"
-+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
++web-sys = { version = "0.3", features = ["HtmlCanvasElement", "OffscreenCanvas"] }
 +
 +[lints]
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..65e97f2
+index 0000000..5adc8f1
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,813 @@
+@@ -0,0 +1,850 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +use glam::Vec3;
 +use gs_assets::{MapAssets, RgbaImage, SkyBox};
@@ -539,7 +539,8 @@ index 0000000..65e97f2
 +use serde_json::Value;
 +use std::{collections::HashMap, sync::Arc};
 +use wasm_bindgen::prelude::*;
-+use web_sys::HtmlCanvasElement;
++use wasm_bindgen::JsCast;
++use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 +
 +fn err(e: impl std::fmt::Display) -> JsValue {
 +    JsValue::from_str(&e.to_string())
@@ -711,9 +712,35 @@ index 0000000..65e97f2
 +    }
 +}
 +
++enum BrowserCanvas {
++    Html(HtmlCanvasElement),
++    Offscreen(OffscreenCanvas),
++}
++impl BrowserCanvas {
++    fn width(&self) -> u32 {
++        match self { Self::Html(c) => c.width(), Self::Offscreen(c) => c.width() }
++    }
++    fn height(&self) -> u32 {
++        match self { Self::Html(c) => c.height(), Self::Offscreen(c) => c.height() }
++    }
++    fn resize(&self, width: u32, height: u32) {
++        if width != self.width() {
++            match self { Self::Html(c) => c.set_width(width), Self::Offscreen(c) => c.set_width(width) }
++        }
++        if height != self.height() {
++            match self { Self::Html(c) => c.set_height(height), Self::Offscreen(c) => c.set_height(height) }
++        }
++    }
++    fn target(&self) -> wgpu::SurfaceTarget<'static> {
++        match self {
++            Self::Html(c) => wgpu::SurfaceTarget::Canvas(c.clone()),
++            Self::Offscreen(c) => wgpu::SurfaceTarget::OffscreenCanvas(c.clone()),
++        }
++    }
++}
 +#[wasm_bindgen]
 +pub struct BrowserRenderer {
-+    canvas: HtmlCanvasElement,
++    canvas: BrowserCanvas,
 +    surface: wgpu::Surface<'static>,
 +    gpu: Gpu,
 +    config: wgpu::SurfaceConfiguration,
@@ -729,13 +756,20 @@ index 0000000..65e97f2
 +#[wasm_bindgen]
 +impl BrowserRenderer {
 +    pub async fn create(
-+        canvas: HtmlCanvasElement,
++        canvas: JsValue,
 +        name: String,
 +        bsp: Vec<u8>,
 +        wad: Vec<u8>,
 +        sky: Array,
 +        backend: String,
 +    ) -> Result<BrowserRenderer, JsValue> {
++        let canvas = if let Some(c) = canvas.dyn_ref::<OffscreenCanvas>() {
++            BrowserCanvas::Offscreen(c.clone())
++        } else if let Some(c) = canvas.dyn_ref::<HtmlCanvasElement>() {
++            BrowserCanvas::Html(c.clone())
++        } else {
++            return Err(err("Unsupported render canvas"));
++        };
 +        let map = load_map(&name, &bsp, wad, sky)?;
 +        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
 +        descriptor.backends = match backend.as_str() {
@@ -745,7 +779,7 @@ index 0000000..65e97f2
 +        };
 +        let instance = wgpu::Instance::new(descriptor);
 +        let surface = instance
-+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
++            .create_surface(canvas.target())
 +            .map_err(err)?;
 +        // Browser renderer needs no native plugin/storage/compute features. A WebGL 2
 +        // device has zero storage/compute limits, so never request desktop defaults.
@@ -823,6 +857,9 @@ index 0000000..65e97f2
 +            right_hand: true,
 +            models: HashMap::new(),
 +        })
++    }
++    pub fn resize(&self, width: u32, height: u32) {
++        self.canvas.resize(width.max(1), height.max(1));
 +    }
 +    pub fn backend(&self) -> String {
 +        match self.gpu.adapter.get_info().backend {
@@ -2740,10 +2777,10 @@ index de4c4b4..4fa30e0 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..c42c4b5
+index 0000000..6bc0a29
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,109 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -2789,7 +2826,11 @@ index 0000000..c42c4b5
 +  Live HLTV requires a separate datagram gateway and browser transport adapter.
 +
 +The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
-+with an input-size limit, decoding budget, cancellation and timeout. Stock maps
++with an input-size limit, decoding budget, cancellation and timeout. When supported,
++3D initialization, asset decoding, model skinning and rendering run in a separate
++OffscreenCanvas worker. Only one frame request is in flight; newer frame requests
++replace the pending presentation. Model downloads/uploads are bounded to six at a
++time. Main-thread rendering remains available automatically and in Observer settings. Stock maps
 +are fetched from the existing HLDS.run catalog and SHA-256 checked. The stock map version
 +may differ from a historical demo; provide the matching map locally. No recorded console
 +commands are executed. Browser audio starts only after a user gesture.
@@ -2841,14 +2882,20 @@ index 0000000..c42c4b5
 +`BACKEND=webgpu` and `BACKEND=webgl2`. Set `REPLAY_BSP`, `REPLAY_WAD`,
 +`REPLAY_ASSETS`, `REPLAY_CATALOG` and optionally `REPLAY_URL`, `CHROMIUM`
 +and `CHROMIUM_FLAGS`.
-+Physical Safari, Android GPUs and original Valve client screenshot parity are not
-+yet verified.
++The worker path is also verified on both GPU backends, including fallback to the
++main thread without OffscreenCanvas transfer. `web/test-render-worker.mjs` uses
++the same environment variables as the visual regression plus `REPLAY_DEM` and
++records frame delivery, UI frame intervals and long tasks. Repeated five-second software-rendered comparisons had variable CPU render-call
++timings and no consistent frame-throughput or UI-frame-interval improvement.
++Worker rendering isolates the UI from CPU-side work; physical
++Safari, Android GPUs, real GPU throughput and original Valve client screenshot
++parity are not yet verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..e7b1e8e
+index 0000000..05a39dc
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,987 @@
+@@ -0,0 +1,1024 @@
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
 +import {
@@ -2918,17 +2965,22 @@ index 0000000..e7b1e8e
 +  viewRequest = 0,
 +  preparing3d = false,
 +  modelLoading = false,
-+  drawing3d = false,
++  drawing3d = null,
++  renderDirty = false,
 +  drawScheduled = false;
 +function dispose3d() {
 +  try {
 +    view3d?.free();
 +  } catch {}
 +  view3d = null;
++  drawing3d = null;
++  renderDirty = false;
 +  delete $("view3d").dataset.renderedModels;
 +  delete $("view3d").dataset.replayFrameTime;
 +  delete $("view3d").dataset.viewAnimation;
 +  delete $("view3d").dataset.backend;
++  delete $("view3d").dataset.thread;
++  delete $("view3d").dataset.renderMs;
 +  $("cameraInfo").textContent = "";
 +  modelLoading = false;
 +  const old = $("canvas3d");
@@ -2981,10 +3033,13 @@ index 0000000..e7b1e8e
 +    dpr = Math.min(1.5, devicePixelRatio || 1);
 +  const w = Math.min(1920, Math.max(1, Math.round(c.clientWidth * dpr)));
 +  const h = Math.min(1080, Math.max(1, Math.round(c.clientHeight * dpr)));
-+  if (c.width !== w) c.width = w;
-+  if (c.height !== h) c.height = h;
++  if (view3d?.thread !== "worker") {
++    if (c.width !== w) c.width = w;
++    if (c.height !== h) c.height = h;
++  }
++  return { width: w, height: h };
 +}
-+async function open3d() {
++async function open3d(forcedThread) {
 +  if (!mapBytes || !meta || preparing3d) return;
 +  if (view3d) {
 +    setMode3d(true);
@@ -3017,6 +3072,7 @@ index 0000000..e7b1e8e
 +      frame?.lighting?.skyName || mapSky,
 +      mapManifest,
 +      $("gpuBackend").value,
++      forcedThread === "main" ? "main" : $("renderThread").value,
 +    );
 +    creating.then(
 +      (r) => {
@@ -3049,6 +3105,7 @@ index 0000000..e7b1e8e
 +    }
 +    view3d = result;
 +    $("view3d").dataset.backend = view3d.backend;
++    $("view3d").dataset.thread = view3d.thread;
 +    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d.visibility(Number($("visibility3d").value));
 +    view3d.hand($("rightHand").value === "right");
@@ -3056,6 +3113,7 @@ index 0000000..e7b1e8e
 +    status(
 +      "3D ready · " +
 +        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
++        (view3d.thread === "worker" ? " worker" : " main thread") +
 +        " · " +
 +        (matchMapCrc
 +          ? "BSP geometry CRC matches recording."
@@ -3077,61 +3135,84 @@ index 0000000..e7b1e8e
 +    }
 +  }
 +}
-+function render3d() {
-+  if (!view3d || !mode3d || !frame || drawing3d) return;
-+  const chosen = selected
-+    ? frame.players?.find((p) => p.slot === selected)
-+    : frame.players?.[0];
-+  $("noFrame").hidden = !!chosen;
-+  if (!chosen) {
-+    drawClassicAim($("hudAim"), null, $("canvas3d"), frame.time, [], true);
++async function render3d() {
++  if (!view3d || !mode3d || !frame) return;
++  if (drawing3d) {
++    renderDirty = true;
 +    return;
 +  }
-+  drawing3d = true;
++  const instance = view3d,
++    snapshot = frame,
++    slot = selected,
++    third = chase;
++  const chosen = slot
++    ? snapshot.players?.find((p) => p.slot === slot)
++    : snapshot.players?.[0];
++  const size = resize3d();
++  $("noFrame").hidden = !!chosen;
++  if (!chosen) {
++    drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
++    return;
++  }
++  drawing3d = instance;
++  renderDirty = false;
 +  try {
-+    resize3d();
-+    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
++    const { count, animation, ms } = await instance.render(
++      { ...snapshot, matchMapCrc },
++      slot,
++      third,
++      size,
++    );
++    if (view3d !== instance || !mode3d) return;
 +    $("view3d").dataset.renderedModels = String(count);
-+    $("view3d").dataset.replayFrameTime = String(frame.time);
++    $("view3d").dataset.replayFrameTime = String(snapshot.time);
++    $("view3d").dataset.renderMs = String(ms);
++    $("view3d").dataset.viewAnimation = JSON.stringify(animation);
 +    if (!$("radarBox").hidden)
-+      radar.draw($("radarCanvas"), frame.players || [], chosen.slot, true, {
++      radar.draw($("radarCanvas"), snapshot.players || [], chosen.slot, true, {
 +        origin: chosen.origin,
 +        angles: chosen.angles,
 +      });
-+    $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
 +    drawClassicAim(
 +      $("hudAim"),
 +      chosen,
-+      $("canvas3d"),
-+      frame.time,
++      size,
++      snapshot.time,
 +      clientIndex.get(chosen.slot) || [],
-+      chase || hudMode === "clean",
++      third || hudMode === "clean",
 +    );
 +    $("cameraInfo").textContent =
-+      (chase ? "Chase · " : "Follow · ") +
++      (third ? "Chase · " : "Follow · ") +
 +      chosen.name +
 +      " · " +
 +      count +
 +      " models";
 +  } catch (e) {
-+    setMode3d(false);
-+    status("3D rendering stopped: " + String(e.message || e));
-+    dispose3d();
++    if (view3d === instance) {
++      setMode3d(false);
++      status("3D rendering stopped: " + String(e.message || e));
++      const retryMain = instance.thread === "worker";
++      dispose3d();
++      if (retryMain) void open3d("main");
++    }
 +  } finally {
-+    drawing3d = false;
++    if (drawing3d === instance) {
++      drawing3d = null;
++      if (renderDirty && view3d === instance && mode3d) schedule3d();
++    }
 +  }
-+  if (view3d && !modelLoading && mode3d) {
-+    const instance = view3d;
++  if (view3d === instance && !modelLoading && mode3d) {
 +    modelLoading = true;
 +    instance
 +      .loadModels(
-+        frame.players || [],
-+        frame.entities || [],
++        snapshot.players || [],
++        snapshot.entities || [],
 +        () => view3d === instance,
 +      )
 +      .then((changed) => {
 +        if (view3d === instance && changed) schedule3d();
 +      })
++      .catch((e) => console.warn("Model loading failed:", e.message))
 +      .finally(() => {
 +        if (view3d === instance) modelLoading = false;
 +      });
@@ -3714,6 +3795,9 @@ index 0000000..e7b1e8e
 +$("view3").onclick = open3d;
 +for (const id of ["gamma3d", "brightness3d", "visibility3d"])
 +  $(id).oninput = () => {
++    $("gammaValue").value = Number($("gamma3d").value).toFixed(1);
++    $("brightnessValue").value = Number($("brightness3d").value).toFixed(1);
++    $("visibilityValue").value = $("visibility3d").value;
 +    view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d?.visibility(Number($("visibility3d").value));
 +    schedule3d();
@@ -3760,7 +3844,7 @@ index 0000000..e7b1e8e
 +  fpsLimit = Number(e.target.value);
 +  lastRenderedAt = 0;
 +};
-+$("gpuBackend").onchange = () => {
++$("gpuBackend").onchange = $("renderThread").onchange = () => {
 +  if (!mode3d) return;
 +  dispose3d();
 +  setMode3d(false);
@@ -3838,10 +3922,10 @@ index 0000000..e7b1e8e
 +requestAnimationFrame(tick);
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..fa79e0d
+index 0000000..c880dfc
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,274 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -3985,6 +4069,14 @@ index 0000000..fa79e0d
 +            </label>
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
++              <label id="renderThreadLabel"
++                >Render thread
++                <select id="renderThread" aria-label="Render thread">
++                  <option value="auto">Auto</option>
++                  <option value="main">Main thread</option>
++                </select>
++              </label>
++
 +              <label
 +                >Radar
 +                <select id="radarSize" aria-label="Radar size">
@@ -4027,7 +4119,7 @@ index 0000000..fa79e0d
 +            <details id="lighting" hidden>
 +              <summary>Lighting</summary>
 +              <label
-+                >Gamma
++                >Gamma <output id="gammaValue" for="gamma3d">2.2</output>
 +                <input
 +                  id="gamma3d"
 +                  type="range"
@@ -4037,6 +4129,7 @@ index 0000000..fa79e0d
 +                  value="2.2" /></label
 +              ><label
 +                >Brightness
++                <output id="brightnessValue" for="brightness3d">1.0</output>
 +                <input
 +                  id="brightness3d"
 +                  type="range"
@@ -4046,6 +4139,7 @@ index 0000000..fa79e0d
 +                  value="1.0" /></label
 +              ><label
 +                >Minimum model light
++                <output id="visibilityValue" for="visibility3d">0</output>
 +                <input
 +                  id="visibility3d"
 +                  type="range"
@@ -4054,7 +4148,10 @@ index 0000000..fa79e0d
 +                  step="8"
 +                  value="0"
 +              /></label>
-+              <button id="lightingReset" title="Replay defaults: gamma 2.2, brightness 1.0">
++              <button
++                id="lightingReset"
++                title="Replay defaults: gamma 2.2, brightness 1.0"
++              >
 +                Reset lighting
 +              </button>
 +            </details>
@@ -4112,6 +4209,56 @@ index 0000000..3dbc1ca
 +{
 +  "type": "module"
 +}
+diff --git a/web/render-worker.js b/web/render-worker.js
+new file mode 100644
+index 0000000..21525cf
+--- /dev/null
++++ b/web/render-worker.js
+@@ -0,0 +1,44 @@
++import { createRawRenderer } from "./view3d.js";
++let renderer;
++self.onmessage = async ({ data: m }) => {
++  const reply = (result) => {
++    if (m.id !== undefined) postMessage({ id: m.id, result });
++  };
++  try {
++    if (m.kind === "init") {
++      const r = await createRawRenderer(
++        m.canvas,
++        m.mapName,
++        m.bsp,
++        m.wad,
++        m.sky,
++        m.preference,
++      );
++      renderer = r.renderer;
++      reply({ backend: r.backend });
++    } else if (!renderer) throw Error("Renderer unavailable");
++    else if (m.kind === "render") {
++      const start = performance.now();
++      if (m.size) renderer.resize(m.size.width, m.size.height);
++      const count = renderer.draw(JSON.stringify(m.frame), m.slot, m.chase);
++      reply({
++        count,
++        animation: JSON.parse(renderer.view_animation()),
++        ms: performance.now() - start,
++      });
++    } else if (m.kind === "model") {
++      renderer.add_model(m.name, m.bytes);
++      reply(true);
++    } else if (m.kind === "settings") {
++      const s = m.settings;
++      if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
++      if (s.right !== undefined) renderer.set_right_hand(s.right);
++      if (s.visibility !== undefined)
++        renderer.set_model_visibility(s.visibility);
++    }
++  } catch (e) {
++    if (m.id !== undefined)
++      postMessage({ id: m.id, error: String(e?.message || e) });
++    else console.error(e);
++  }
++};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
 index 0000000..efe6d62
@@ -6483,6 +6630,234 @@ index 0000000..4b2a6ab
 +  interpolated,
 +});
 +replay.free();
+diff --git a/web/test-render-worker.mjs b/web/test-render-worker.mjs
+new file mode 100644
+index 0000000..c073e18
+--- /dev/null
++++ b/web/test-render-worker.mjs
+@@ -0,0 +1,222 @@
++// Browser integration/benchmark using a local historical HLTV demo and the
++// existing approved asset catalog. No network media other than authorized
++// local fixtures and no game assets are bundled.
++import { chromium } from "playwright";
++import fs from "node:fs/promises";
++import path from "node:path";
++import assert from "node:assert/strict";
++const { REPLAY_DEM, REPLAY_BSP, REPLAY_WAD, REPLAY_ASSETS, REPLAY_CATALOG } =
++  process.env;
++assert.ok(
++  REPLAY_DEM && REPLAY_BSP && REPLAY_WAD && REPLAY_ASSETS && REPLAY_CATALOG,
++);
++const backend = process.env.BACKEND || "webgpu";
++const base = process.env.REPLAY_URL || "http://127.0.0.1:8080/";
++const assetRoot =
++  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser = await chromium.launch({
++  executablePath: process.env.CHROMIUM || undefined,
++  args: process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean) || [],
++});
++const routeAssets = async (page) =>
++  page.route(assetRoot + "**", async (route) => {
++    const name = route.request().url().slice(assetRoot.length);
++    const local =
++      name === "manifest.json"
++        ? REPLAY_CATALOG
++        : name === "maps/de_dust2.bsp"
++          ? REPLAY_BSP
++          : name === "maps/de_dust2.wad"
++            ? REPLAY_WAD
++            : /^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl)$/.test(
++                  name,
++                )
++              ? path.join(REPLAY_ASSETS, name)
++              : null;
++    const body = local ? await fs.readFile(local).catch(() => null) : null;
++    return route.fulfill(
++      body
++        ? {
++            body,
++            headers: { "Access-Control-Allow-Origin": "*" },
++            contentType:
++              name === "manifest.json"
++                ? "application/json"
++                : "application/octet-stream",
++          }
++        : { status: 404 },
++    );
++  });
++async function open(page) {
++  await routeAssets(page);
++  await page.goto(base);
++  await page.locator("#demo").setInputFiles(REPLAY_DEM);
++  await page
++    .getByText("Stock map loaded; exact historical revision not guaranteed.")
++    .waitFor({ timeout: 90000 });
++  await page.locator("#seek").fill("1500");
++  await page.waitForFunction(
++    () => document.querySelectorAll(".player").length > 0,
++  );
++  await page.locator("#audioSettings summary").click();
++  if ((await page.locator("#soundToggle").innerText()) === "Sound on")
++    await page.locator("#soundToggle").click();
++  await page.locator("#audioSettings summary").click();
++  await page.locator("#view3").click();
++  await page.waitForFunction(
++    () => Number(document.querySelector("#view3d").dataset.renderedModels) > 8,
++    null,
++    { timeout: 60000 },
++  );
++}
++try {
++  const page = await browser.newPage({
++    viewport: { width: 1280, height: 800 },
++  });
++  const errors = [];
++  page.on("pageerror", (e) => errors.push(e.message));
++  await open(page);
++  for (const thread of ["worker", "main"]) {
++    if (thread === "main") {
++      await page.locator("#observerSettings summary").click();
++      await page.locator("#renderThread").selectOption("main");
++      await page.locator("#observerSettings summary").click();
++      await page.waitForFunction(
++        () =>
++          Number(document.querySelector("#view3d").dataset.renderedModels) > 8,
++        null,
++        { timeout: 60000 },
++      );
++    }
++    assert.equal(
++      await page.locator("#view3d").getAttribute("data-thread"),
++      thread,
++    );
++    assert.equal(
++      await page.locator("#view3d").getAttribute("data-backend"),
++      backend,
++    );
++    await page.locator("#seek").fill("1500");
++    await page.waitForFunction(
++      () =>
++        Number(document.querySelector("#view3d").dataset.replayFrameTime) >=
++        1499.9,
++    );
++    await page.evaluate(() => {
++      let last = performance.now();
++      const m = (window.measure = { ui: [], long: [], frames: 0, render: [] });
++      const obs = new PerformanceObserver((list) =>
++        m.long.push(...list.getEntries().map((e) => e.duration)),
++      );
++      obs.observe({ type: "longtask", buffered: false });
++      const frames = new MutationObserver((records) => {
++        for (const r of records)
++          if (r.attributeName === "data-replay-frame-time") {
++            m.frames++;
++            m.render.push(Number(r.target.dataset.renderMs));
++          }
++      });
++      frames.observe(document.querySelector("#view3d"), { attributes: true });
++      function tick(now) {
++        m.ui.push(now - last);
++        last = now;
++        if (window.measure === m) requestAnimationFrame(tick);
++      }
++      requestAnimationFrame(tick);
++      window.endMeasure = () => {
++        obs.disconnect();
++        frames.disconnect();
++        window.measure = null;
++        return m;
++      };
++    });
++    await page.locator("#play").click();
++    await page.waitForTimeout(5000);
++    await page.locator("#play").click();
++    const m = await page.evaluate(() => window.endMeasure());
++    const p95 = (a) =>
++      [...a].filter(Number.isFinite).sort((a, b) => a - b)[
++        Math.floor((a.length - 1) * 0.95)
++      ] || 0;
++    assert.ok(m.frames > 3, "Rendered frames must continue advancing");
++    console.log({
++      backend,
++      thread,
++      uiFrames: m.ui.length,
++      uiP95: p95(m.ui),
++      longTasks: m.long.length,
++      rendered: m.frames,
++      renderP95: p95(m.render),
++    });
++  }
++  assert.deepEqual(errors, []);
++  await page.close();
++  // Simulate older Safari/browser implementations without OffscreenCanvas
++  // transfer. The app must still render the same scenes on the main thread.
++  const legacy = await browser.newPage({
++    viewport: { width: 390, height: 844 },
++    hasTouch: true,
++  });
++  await legacy.addInitScript(() =>
++    Object.defineProperty(
++      HTMLCanvasElement.prototype,
++      "transferControlToOffscreen",
++      { value: undefined },
++    ),
++  );
++  await open(legacy);
++  assert.equal(
++    await legacy.locator("#view3d").getAttribute("data-thread"),
++    "main",
++  );
++  assert.equal(
++    await legacy.locator("#view3d").getAttribute("data-backend"),
++    backend,
++  );
++  assert.ok(
++    await legacy.locator('.stat[aria-label^="HP "]').first().isVisible(),
++    "Mobile observer health remains visible",
++  );
++  await legacy.close();
++  const unsupported = await browser.newPage({
++    viewport: { width: 1024, height: 768 },
++  });
++  await unsupported.addInitScript(() => {
++    Object.defineProperty(
++      HTMLCanvasElement.prototype,
++      "transferControlToOffscreen",
++      { value: undefined },
++    );
++    Object.defineProperty(navigator, "gpu", { value: undefined });
++    const get = HTMLCanvasElement.prototype.getContext;
++    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
++      return ["webgl", "webgl2", "webgpu", "experimental-webgl"].includes(type)
++        ? null
++        : get.call(this, type, ...args);
++    };
++  });
++  await routeAssets(unsupported);
++  await unsupported.goto(base);
++  await unsupported.locator("#demo").setInputFiles(REPLAY_DEM);
++  await unsupported
++    .getByText("Stock map loaded; exact historical revision not guaranteed.")
++    .waitFor({ timeout: 90000 });
++  await unsupported.locator("#view3").click();
++  await unsupported.waitForFunction(
++    () =>
++      document
++        .querySelector("#status")
++        .textContent.startsWith("3D unavailable"),
++    null,
++    { timeout: 60000 },
++  );
++  assert.ok(await unsupported.locator("#canvas").isVisible());
++  await unsupported.locator("#seek").fill("1500");
++  await unsupported.waitForFunction(() =>
++    document.querySelector("#time").textContent.startsWith("23:"),
++  );
++  assert.ok((await unsupported.locator(".player").count()) > 0);
++  await unsupported.close();
++} finally {
++  await browser.close();
++}
 diff --git a/web/test-viewmodel.mjs b/web/test-viewmodel.mjs
 new file mode 100644
 index 0000000..4736f04
@@ -6582,10 +6957,10 @@ index 0000000..4736f04
 +}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..2f37ea2
+index 0000000..12f10fc
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,400 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -6648,7 +7023,12 @@ index 0000000..2f37ea2
 +        r.ok ? r.json() : null,
 +      );
 +      if (parts !== null) {
-+        if (!Array.isArray(parts) || !parts.length || parts.length > 8 || new Set(parts).size !== parts.length)
++        if (
++          !Array.isArray(parts) ||
++          !parts.length ||
++          parts.length > 8 ||
++          new Set(parts).size !== parts.length
++        )
 +          throw Error("Invalid WebGL renderer manifest");
 +        const buffers = await Promise.all(
 +          parts.map((name) => {
@@ -6685,31 +7065,14 @@ index 0000000..2f37ea2
 +  initializing.set(backend, promise);
 +  return promise;
 +}
-+export async function createView(
++export async function createRawRenderer(
 +  canvas,
 +  mapName,
 +  bsp,
 +  wad,
-+  skyName,
-+  manifest,
++  sky,
 +  preference = "auto",
 +) {
-+  let sky = [];
-+  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
-+    try {
-+      sky = await Promise.all(
-+        ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
-+          fetchAsset(
-+            manifest,
-+            "gfx/env/" + skyName + s + ".tga",
-+            4 * 1024 * 1024,
-+          ),
-+        ),
-+      );
-+    } catch {
-+      sky = [];
-+    }
-+  }
 +  const gpuOkay = preference !== "webgl2" && (await capableWebGpu());
 +  const backends =
 +    preference === "webgpu"
@@ -6744,12 +7107,17 @@ index 0000000..2f37ea2
 +      break;
 +    } catch (error) {
 +      lastError = error;
-+      if (backends.at(-1) !== backend) {
++      if (
++        backends.at(-1) !== backend &&
++        typeof canvas.cloneNode === "function"
++      ) {
 +        // A canvas cannot switch context types. Replace only this new replay
 +        // canvas (not the user's other canvases) before the second backend.
 +        const replacement = canvas.cloneNode(false);
 +        canvas.replaceWith(replacement);
 +        canvas = replacement;
++      } else if (backends.at(-1) !== backend) {
++        break; // transferred canvases cannot change context type
 +      }
 +    }
 +  }
@@ -6758,23 +7126,194 @@ index 0000000..2f37ea2
 +      "3D GPU initialization failed: " +
 +        String(lastError?.message || lastError || "no backend"),
 +    );
++  return { renderer, backend: chosen };
++}
++async function workerTransport(canvas, mapName, bsp, wad, sky, preference) {
++  const thread = new Worker(new URL("./render-worker.js", import.meta.url), {
++    type: "module",
++  });
++  let sequence = 0,
++    closed = false;
++  const pending = new Map();
++  function fail(error) {
++    if (closed) return;
++    closed = true;
++    thread.terminate();
++    for (const { reject, timer } of pending.values()) {
++      clearTimeout(timer);
++      reject(error);
++    }
++    pending.clear();
++  }
++  thread.onmessage = ({ data }) => {
++    const request = pending.get(data.id);
++    if (!request) return;
++    pending.delete(data.id);
++    clearTimeout(request.timer);
++    data.error
++      ? request.reject(Error(data.error))
++      : request.resolve(data.result);
++  };
++  thread.onerror = (e) => fail(Error(e.message || "Render worker failed"));
++  function call(kind, data, transfer = [], timeout = 15000) {
++    if (closed) return Promise.reject(Error("Render worker closed"));
++    return new Promise((resolve, reject) => {
++      const id = ++sequence;
++      const timer = setTimeout(
++        () => fail(Error("Render worker timed out")),
++        timeout,
++      );
++      pending.set(id, { resolve, reject, timer });
++      try {
++        thread.postMessage({ id, kind, ...data }, transfer);
++      } catch (e) {
++        fail(e);
++      }
++    });
++  }
++  try {
++    const offscreen = canvas.transferControlToOffscreen();
++    // Transfer copies; retain local BSP/WAD/sky for retries or switching backend.
++    const mapBytes = new Uint8Array(bsp).slice(),
++      wadBytes = wad ? new Uint8Array(wad).slice() : new Uint8Array();
++    const skies = sky.map((s) => s.slice());
++    const init = await call(
++      "init",
++      {
++        canvas: offscreen,
++        mapName,
++        bsp: mapBytes,
++        wad: wadBytes,
++        sky: skies,
++        preference,
++      },
++      [
++        offscreen,
++        mapBytes.buffer,
++        wadBytes.buffer,
++        ...skies.map((s) => s.buffer),
++      ],
++      20000,
++    );
++    return {
++      backend: init.backend,
++      thread: "worker",
++      render(frame, slot, chase, size) {
++        return call("render", { frame, slot, chase, size });
++      },
++      settings(settings) {
++        if (!closed) thread.postMessage({ kind: "settings", settings });
++      },
++      model(name, bytes) {
++        return call("model", { name, bytes }, [bytes.buffer]);
++      },
++      free() {
++        fail(Error("Render worker disposed"));
++      },
++    };
++  } catch (e) {
++    fail(e);
++    throw e;
++  }
++}
++export async function createView(
++  canvas,
++  mapName,
++  bsp,
++  wad,
++  skyName,
++  manifest,
++  preference = "auto",
++  threadPreference = "auto",
++) {
++  let sky = [];
++  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
++    try {
++      sky = await Promise.all(
++        ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
++          fetchAsset(
++            manifest,
++            "gfx/env/" + skyName + s + ".tga",
++            4 * 1024 * 1024,
++          ),
++        ),
++      );
++    } catch {
++      sky = [];
++    }
++  }
++  let transport;
++  if (
++    threadPreference !== "main" &&
++    typeof Worker === "function" &&
++    typeof canvas.transferControlToOffscreen === "function"
++  ) {
++    try {
++      transport = await workerTransport(
++        canvas,
++        mapName,
++        bsp,
++        wad,
++        sky,
++        preference,
++      );
++    } catch (e) {
++      console.warn("Render worker unavailable; using main thread:", e.message);
++      const replacement = canvas.cloneNode(false);
++      canvas.replaceWith(replacement);
++      canvas = replacement;
++    }
++  }
++  if (!transport) {
++    const { renderer, backend } = await createRawRenderer(
++      canvas,
++      mapName,
++      bsp,
++      wad,
++      sky,
++      preference,
++    );
++    transport = {
++      backend,
++      thread: "main",
++      render(frame, slot, chase, size) {
++        const start = performance.now();
++        if (size) renderer.resize(size.width, size.height);
++        return {
++          count: renderer.draw(JSON.stringify(frame), slot, chase),
++          animation: JSON.parse(renderer.view_animation()),
++          ms: performance.now() - start,
++        };
++      },
++      settings(s) {
++        if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
++        if (s.right !== undefined) renderer.set_right_hand(s.right);
++        if (s.visibility !== undefined)
++          renderer.set_model_visibility(s.visibility);
++      },
++      model(name, bytes) {
++        renderer.add_model(name, bytes);
++      },
++      free() {
++        renderer.free();
++      },
++    };
++  }
 +  const added = new Set();
 +  return {
-+    backend: chosen,
-+    render(frame, slot, chase) {
-+      return renderer.draw(JSON.stringify(frame), slot, chase);
-+    },
-+    viewAnimation() {
-+      return JSON.parse(renderer.view_animation());
++    backend: transport.backend,
++    thread: transport.thread,
++    render(frame, slot, chase, size) {
++      return transport.render(frame, slot, chase, size);
 +    },
 +    gamma(g, b) {
-+      renderer.set_gamma(g, b);
++      transport.settings({ gamma: g, brightness: b });
 +    },
 +    hand(right) {
-+      renderer.set_right_hand(right);
++      transport.settings({ right });
 +    },
 +    visibility(value) {
-+      renderer.set_model_visibility(value);
++      transport.settings({ visibility: value });
 +    },
 +    async loadModels(players, entities, active) {
 +      if (!manifest) return false;
@@ -6803,20 +7342,22 @@ index 0000000..2f37ea2
 +      const names = [...paths].filter(([name]) => !added.has(name));
 +      if (!names.length) return false;
 +      for (const [name] of names) added.add(name);
-+      await Promise.all(
-+        names.map(async ([name, path]) => {
-+          try {
-+            const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
-+            if (active()) renderer.add_model(name, bytes);
-+          } catch (e) {
-+            if (active()) console.warn("Model omitted:", name, e.message);
-+          }
-+        }),
-+      );
++      // Bound downloads and uploads to six concurrent assets.
++      for (let i = 0; i < names.length; i += 6)
++        await Promise.all(
++          names.slice(i, i + 6).map(async ([name, path]) => {
++            try {
++              const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
++              if (active()) await transport.model(name, bytes);
++            } catch (e) {
++              if (active()) console.warn("Model omitted:", name, e.message);
++            }
++          }),
++        );
 +      return true;
 +    },
 +    free() {
-+      renderer.free();
++      transport.free();
 +    },
 +  };
 +}
