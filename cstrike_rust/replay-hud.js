@@ -7,6 +7,13 @@ const blank = () => ({
   accounts: {},
   fov: {},
   attrs: {},
+  identities: {},
+  armor: {},
+  activeWeapons: {},
+  ammo: {},
+  weaponList: {},
+  progress: {},
+  bomb: null,
   roundEnd: null,
 });
 const clone = (s) => ({
@@ -17,6 +24,13 @@ const clone = (s) => ({
   accounts: { ...s.accounts },
   fov: { ...s.fov },
   attrs: { ...s.attrs },
+  identities: { ...s.identities },
+  armor: { ...s.armor },
+  activeWeapons: { ...s.activeWeapons },
+  ammo: { ...s.ammo },
+  weaponList: { ...s.weaponList },
+  progress: { ...s.progress },
+  bomb:s.bomb,
   roundEnd: s.roundEnd,
 });
 const byTime = (a, b) => a.time - b.time;
@@ -31,7 +45,14 @@ function upper(events, t) {
   return lo;
 }
 function apply(s, e) {
-  if (e.kind === "team") s.teams[e.slot] = e.team;
+  if(e.kind==="identity"){
+    const old=s.identities[e.slot];
+    if(old!==undefined&&old!==e.userId||!e.connected) {
+      for(const field of ["teams","stats","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress"])delete s[field][e.slot];
+    }
+    s.identities[e.slot]=e.connected?e.userId:0;
+  }
+  else if (e.kind === "team") s.teams[e.slot] = e.team;
   else if (e.kind === "score") s.scores[e.team] = e.score;
   else if (e.kind === "playerScore") s.stats[e.slot] = e;
   else if (e.kind === "health" || e.kind === "fov") {
@@ -41,12 +62,27 @@ function apply(s, e) {
     else m[e.slot] = value;
   } else if (e.kind === "account") s.accounts[e.slot] = e.money;
   else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
+  else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
+  else if(e.kind==="activeWeapon"&&e.slot!=null)s.activeWeapons[e.slot]=e;
+  else if(e.kind==="ammo"&&e.slot!=null)s.ammo[e.slot]={...s.ammo[e.slot],[e.type]:e.count};
+  else if(e.kind==="weaponList")s.weaponList[e.weaponId]=e;
+  else if(e.kind==="progress"&&e.slot!=null){
+    if(e.seconds>0&&Number.isFinite(e.seconds)){
+      const elapsed=e.seconds*Math.max(0,Math.min(100,e.percent||0))/100;
+      s.progress[e.slot]={time:e.time,start:e.time-elapsed,end:e.time+e.seconds-elapsed,total:e.seconds};
+    }else delete s.progress[e.slot];
+  }
+  else if(e.kind==="bombDrop") s.bomb=e;
+  else if(e.kind==="bombPickup") s.bomb=null;
+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;}
+  else if(e.kind==="death")delete s.progress[e.victim];
+
   else if (e.kind === "roundTime" && e.seconds >= 0)
     s.roundEnd = e.time + e.seconds;
 }
 export class HudTimeline {
   constructor(events = []) {
-    this.events = events.filter((e) => e.kind !== "death").sort(byTime);
+    this.events = events.slice().sort(byTime);
     this.deaths = events.filter((e) => e.kind === "death").sort(byTime);
     this.checkpoints = [blank()];
     this.block = 256;
@@ -114,6 +150,37 @@ export class HudTimeline {
     };
   }
 }
+// Distinct observer key numbers, not protocol slots. First five CT players
+// use 1–5, first five T players 6–0. Larger public-server rosters remain
+// clickable; never remove a real player just to fit a competitive layout.
+export function assignObserverKeys(rows) {
+  const keys=new Map();
+  for(const [team,offset] of [["CT",1],["TERRORIST",6]]){
+    const members=rows.filter(p=>p.team===team).sort((a,b)=>a.slot-b.slot);
+    members.forEach((p,i)=>{p.hotkey=i<5?String((offset+i)%10):null;if(p.hotkey!==null)keys.set(p.hotkey,p.slot)});
+  }
+  return keys;
+}
+export function progressAt(state,slot,now){
+  const bar=state.progress?.[slot];
+  if(!bar||now<bar.time||now>=bar.end||bar.total<=0)return null;
+  if(state.deaths?.some(d=>d.victim===slot&&d.time>=bar.time&&d.time<=now))return null;
+  return {fraction:Math.max(0,Math.min(1,(now-bar.start)/bar.total)),remaining:Math.max(0,bar.end-now),total:bar.total};
+}
+export function recordedInventory(mask){
+  if(!Number.isInteger(mask))return null;
+  const ids={1:"p228",3:"scout",4:"hegrenade",5:"xm1014",6:"c4",7:"mac10",8:"aug",9:"smokegrenade",10:"elite",11:"fiveseven",12:"ump45",13:"sg550",14:"galil",15:"famas",16:"usp",17:"glock18",18:"awp",19:"mp5",20:"m249",21:"m3",22:"m4a1",23:"tmp",24:"g3sg1",25:"flashbang",26:"deagle",27:"sg552",28:"ak47",29:"knife",30:"p90"};
+  return Object.entries(ids).filter(([id])=>(mask&(1<<Number(id)))!==0).map(([,name])=>name);
+}
+export function equipmentAt(state,slot){
+  const weapon=state.activeWeapons?.[slot],entry=weapon?state.weaponList?.[weapon.weaponId]:null;
+  // CS 1.6's immutable ammunition shared indices are accepted only for an
+  // actually-recorded weapon id, used where WeaponList was in omitted signon.
+  const csAmmo={1:9,3:2,5:5,7:6,8:4,10:10,11:7,12:6,13:2,14:4,15:4,16:6,17:10,18:1,19:10,20:3,21:5,22:4,23:10,24:2,26:8,27:4,28:2,30:7};
+  const type=entry?.ammoType??csAmmo[weapon?.weaponId];
+  return {armor:state.armor?.[slot]??null,clip:weapon?.clip??null,
+    ammo:type!=null?state.ammo?.[slot]?.[type]??null:null};
+}
 export function eventIndex(events = []) {
   const m = new Map();
   for (const e of events) {
@@ -167,6 +234,41 @@ const DELTA = [
   3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 6, 3, 3, 4, 3,
   3, 3, 4, 3, 3,
 ];
+const scopeAssetRoot="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
+let scopeImage=null,scopeLoading=null;
+export function decodeScopeSprite(bytes) {
+  const view=new DataView(bytes);
+  if(bytes.byteLength<62||view.getUint32(0,true)!==0x50534449||view.getInt32(4,true)!==2||
+     view.getInt32(12,true)!==3||view.getInt32(28,true)!==1)throw Error("Unsupported scope sprite");
+  const count=view.getUint16(40,true),offset=42+count*3;
+  if(count!==256||offset+20>bytes.byteLength||view.getInt32(offset,true)!==0)throw Error("Invalid scope frame");
+  const w=view.getInt32(offset+12,true),h=view.getInt32(offset+16,true);
+  if(w<=0||h<=0||w>512||h>512||offset+20+w*h>bytes.byteLength)throw Error("Invalid scope dimensions");
+  const src=new Uint8Array(bytes),rgba=new Uint8ClampedArray(w*h*4);
+  for(let i=0;i<w*h;i++){
+    const idx=src[offset+20+i],p=42+idx*3,d=i*4;
+    rgba[d]=src[p];rgba[d+1]=src[p+1];rgba[d+2]=src[p+2];rgba[d+3]=idx===255?0:255;
+  }
+  return {width:w,height:h,rgba};
+}
+export function loadScopeSprite(manifest){
+  const path="sprites/sniper_scope.spr",size=manifest?.files?.[path]?.bytes;
+  if(scopeImage)return Promise.resolve(true);
+  if(scopeLoading)return scopeLoading;
+  if(!Number.isInteger(size)||size<=0||size>1024*1024)return Promise.resolve(false);
+  scopeLoading=(async()=>{try{
+    const r=await fetch(scopeAssetRoot+path);
+    if(!r.ok)throw Error("Scope unavailable");
+    const bytes=await r.arrayBuffer();
+    if(bytes.byteLength!==size)throw Error("Scope size mismatch");
+    const decoded=decodeScopeSprite(bytes);
+    const image=typeof OffscreenCanvas==="function"?new OffscreenCanvas(decoded.width,decoded.height):
+      Object.assign(document.createElement("canvas"),{width:decoded.width,height:decoded.height});
+    image.getContext("2d").putImageData(new ImageData(decoded.rgba,decoded.width,decoded.height),0,0);
+    scopeImage=image;return true;
+  }catch{return false;}finally{scopeLoading=null;}})();
+  return scopeLoading;
+}
 // The classic spectator view: native crosshair shape and zoom cutoff, excluding
 // unknown client-only flags and RNG. No made-up clip or armour on HLTV.
 export function drawClassicAim(
@@ -184,6 +286,7 @@ export function drawClassicAim(
     h = canvas.height;
   c.clearRect(0, 0, w, h);
   canvas.dataset.aim = "none";
+  delete canvas.dataset.scopeSprite;
   if (
     clean ||
     !player ||
@@ -207,6 +310,14 @@ export function drawClassicAim(
     c.fillRect(cx, cy + open, 1, h - cy - open);
     c.fillRect(0, cy + 1, cx - open, 1);
     c.fillRect(cx + open, cy + 1, w - cx - open, 1);
+    if(scopeImage){
+      const size=h*7/8;
+      c.save();c.beginPath();c.arc(cx,cy,h*7/16,0,Math.PI*2);c.clip();
+      c.imageSmoothingEnabled=true;
+      c.drawImage(scopeImage,cx-size/2,cy-size/2,size,size);
+      c.restore();
+      canvas.dataset.scopeSprite="stock";
+    } else canvas.dataset.scopeSprite="geometric";
     canvas.dataset.aim = "scope";
     return;
   }

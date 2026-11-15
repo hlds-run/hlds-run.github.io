@@ -29,6 +29,23 @@ export class Replay {
         }
     }
     /**
+     * Exact recorded temporary-entity payloads decoded by the common protocol parser.
+     * The public result is bounded, data-only and has no script evaluation.
+     * @returns {string}
+     */
+    effect_events() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_effect_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Decode only recognized, recorded user messages. No server text or commands are executed.
      * @returns {string}
      */
