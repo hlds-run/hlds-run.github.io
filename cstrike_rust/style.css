@@ -823,3 +823,571 @@ footer {
     font-size: 9px;
   }
 }
+
+/* Replay UI: a neutral CS spectator layout, with real team colors and a
+   compact player panel hierarchy. Icon-only controls retain accessible names. */
+:root {
+  --hud-surface: #101923;
+  --hud-border: #415165;
+  --ct: #85bce7;
+  --t: #dcb06b;
+  --hud-money: #96d49f;
+}
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0,0,0,0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+[hidden] { display: none !important; }
+.ui-icon {
+  width: 21px;
+  height: 21px;
+  flex: 0 0 auto;
+  display: inline-block;
+  vertical-align: middle;
+}
+.icon-control {
+  position: relative;
+  min-width: 40px;
+  width: 40px;
+  min-height: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 !important;
+  border: 1px solid #354354;
+  border-radius: 6px;
+  color: #d9e3ed;
+  background: #192431;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+  flex: 0 0 auto;
+}
+.icon-control:hover:not(:disabled), .icon-control:focus-visible,
+details[open] > .icon-control {
+  background: #293d50;
+  border-color: #70869e;
+}
+.icon-control[aria-pressed="true"], #play:not(:disabled), .file.icon-control:not(.secondary) {
+  color: #effff5;
+  background: #355a49;
+  border-color: #658f75;
+}
+.icon-control:disabled { opacity: .36; cursor: default; }
+summary.icon-control { list-style: none; }
+summary.icon-control::-webkit-details-marker { display:none; }
+.icon-control > .ui-icon { width:21px;height:21px; }
+.file.icon-control { width:44px; height:44px; }
+.file.icon-control input { height:100%; min-height:100%; }
+#cancel.icon-control { color:#f3acac; }
+#time { margin-inline: 5px auto; font-size: 13px; font-weight: 650; color:#d5dfeb; }
+.toolbar {
+  position: relative;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+.toolbar #play { width:46px; }
+.toolbar .view-switch { gap:3px; margin-inline: 4px; }
+.toolbar .speed-label {
+  display:flex;
+  align-items:center;
+  gap:3px;
+  color:#aab8c9;
+  font-size:11px;
+}
+.toolbar .speed-label select {
+  min-height: 38px;
+  padding: 4px 7px;
+  background:#141f2b;
+}
+#observerSettings, #lighting, #audioSettings {
+  position: static;
+  background:none;
+  padding:0;
+}
+#observerSettings[open], #lighting[open], #audioSettings[open] {
+  background:none;
+  padding:0;
+}
+#observerSettings > summary, #lighting > summary, #audioSettings > summary {
+  padding:0;
+}
+.settings-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 9px);
+  width: min(310px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid #4b5c72;
+  border-radius: 8px;
+  background: #141f2bf2;
+  box-shadow: 0 -7px 28px #0006;
+  display: grid;
+  gap: 8px;
+  max-height: min(53vh, 500px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  z-index: 20;
+}
+.settings-popover label, #lighting .settings-popover label, #audioSettings .settings-popover label {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  white-space:normal;
+  font-size:12px;
+}
+.settings-popover select {
+  min-height:34px;
+  max-width: 180px;
+  padding:4px 7px;
+  font-size:12px;
+}
+.settings-popover input[type="range"] { flex: 1; min-width: 60px; max-width: 130px; }
+.observer-advanced { display:grid; gap:7px; }
+.local-resources summary { cursor:pointer; padding:6px 0; color:#acbed1; font-size:12px; }
+.local-resource-buttons { display:flex; gap:8px; padding:7px 0; }
+#lightingReset.icon-control, #audioSettings #soundToggle.icon-control {
+  min-height:36px; width:36px; height:36px; padding:0; margin:0;
+}
+#audioSettings small { max-width:none; }
+.controls {
+  position:relative;
+  z-index:5;
+  padding: 5px 9px 9px;
+  border-top: 1px solid #35465a;
+  background:#121c27;
+}
+#markers { height:11px; margin-inline:3px; }
+#seek { min-height:18px; }
+
+.scoreline {
+  min-height: 56px;
+  align-items:stretch;
+  justify-content:center;
+  background: #0c131d;
+  border-bottom: 1px solid #354354;
+  gap: 0;
+}
+.scoreline .team {
+  width:min(28%, 268px);
+  gap: 12px;
+  justify-content:space-between;
+  padding:7px 13px;
+  background:#172333;
+  border-top: 3px solid currentColor;
+  letter-spacing:.035em;
+}
+.scoreline .team.ct {
+  background: linear-gradient(90deg, #244563, #182938);
+}
+.scoreline .team.t {
+  background: linear-gradient(270deg, #514025, #2d302c);
+}
+.scoreline .team strong {
+  color:#f3f6fa;
+  font-weight:900;
+  font-size: clamp(24px,2.7vw,34px);
+  line-height:1;
+  font-variant-numeric:tabular-nums;
+}
+.team-meta { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.team-meta .team-label { font-weight:800; font-size:clamp(8px,1vw,12px); letter-spacing:.055em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.team.t .team-meta { text-align:right; align-items:flex-end; }
+.alive-count {
+  width:fit-content;
+  min-width:25px;
+  border-radius:3px;
+  padding:2px 6px;
+  background:#090e1780;
+  font-size:11px;
+  font-weight:800;
+  font-variant-numeric:tabular-nums;
+  letter-spacing:0;
+}
+.scoreline .stage {
+  border-inline:1px solid #344354;
+  min-width:120px;
+  padding:5px 14px;
+  gap:2px;
+  background:#0f1926;
+  line-height:1.2;
+}
+#mapname { color:#aab9ca; font-size:10px; text-transform:uppercase; }
+#roundClock { color:#f5f7fb; font-size:18px; font-weight:800; white-space:nowrap; }
+.scoreline .stage small { color:#8d9cb0; }
+.scoreline .stage small span { font-size:10px; }
+
+.roster {
+  width: min(calc(28% * var(--bar-scale, 1)), calc(288px * var(--bar-scale, 1)));
+  gap: 4px;
+  bottom:14px;
+}
+.roster.left { left:12px; }
+.roster.right { right:12px; }
+.player, .roster.right .player {
+  --card-side: #25384a;
+  --row-text:#f0f3f8;
+  min-height: 0;
+  height: auto;
+  grid-template-columns: 24px minmax(0,1fr) 40px;
+  grid-template-rows: 24px 23px;
+  gap: 0;
+  background: #121b26ea;
+  border:0;
+  border-left:3px solid var(--team);
+  box-shadow:0 2px 7px #0005;
+  border-radius:3px;
+  color: var(--row-text);
+  padding: 0 0 3px;
+  overflow:hidden;
+}
+.roster.right .player {
+  grid-template-columns:40px minmax(0,1fr) 24px;
+  border-left:0;
+  border-right:3px solid var(--team);
+}
+.player .slot, .player .name, .player .stat {
+  align-self:stretch;
+  display:flex;
+  align-items:center;
+  background: color-mix(in srgb,var(--team) 20%,#14202d 80%);
+}
+.player .slot {
+  justify-content:center;
+  color:var(--team);
+  font-size:12px;
+  font-weight:900;
+  font-variant-numeric:tabular-nums;
+}
+.player .name {
+  display:block;
+  line-height:24px;
+  font-size:clamp(10px,1vw,14px);
+  padding:0 4px;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.player .stat {
+  justify-content:center;
+  color:#fff;
+  font-variant-numeric:tabular-nums;
+  font-weight:900;
+  font-size:clamp(14px,1.4vw,20px);
+}
+.roster.right .player .slot { grid-column:3;grid-row:1; }
+.roster.right .player .name { grid-column:2;grid-row:1; text-align:right; }
+.roster.right .player .stat { grid-column:1;grid-row:1; }
+.player .detail, .roster.right .player .detail {
+  grid-column:1/-1;
+  grid-row:2;
+  display:grid;
+  grid-template-columns: minmax(32px,1fr) max-content max-content;
+  grid-template-areas:"weapon cash kd";
+  gap:4px;
+  align-items:center;
+  padding:2px 6px;
+  text-overflow:clip;
+  overflow:hidden;
+  white-space:nowrap;
+  font-size:11px;
+  line-height:1;
+}
+.roster.right .player .detail {
+  grid-template-columns:max-content max-content minmax(32px,1fr);
+  grid-template-areas:"kd cash weapon";
+  text-align:right;
+}
+.equipment { grid-area:weapon;display:flex;align-items:center;gap:3px;min-width:0;overflow:hidden;color:#e3eaf3; }
+.roster.right .equipment { flex-direction:row-reverse; }
+.metric { font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.money { grid-area:cash; color:var(--hud-money); }
+.kd { grid-area:kd; color:#c2cedb; border-inline-start:1px solid #5b6d7f6e; padding-left:5px; }
+.roster.right .kd { border-inline-start:0; border-inline-end:1px solid #5b6d7f6e; padding-left:0; padding-right:5px; }
+.weapon-glyph { display:inline-flex; width:70px; height:25px; align-items:center; justify-content:center; min-width:0; color:inherit; }
+.weapon-glyph.small { width:52px; height:16px; }
+.weapon-glyph.small:not(:first-child) { width:16px; min-width:12px; }
+.weapon-glyph svg { width:100%;height:100%;display:block; }
+.weapon-glyph.weapon-text { width:auto; font-size:10px; color:#d5dce7; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.player .dead-icon { width:15px;height:15px;color:#a6afba; }
+.player.absent, .player.not-recorded {
+  opacity: .78;
+  border-color: #718092;
+}
+.player.absent .slot, .player.absent .name, .player.absent .stat,
+.player.not-recorded .slot, .player.not-recorded .name, .player.not-recorded .stat {
+  background:#232b35;
+  color:#9aa8b6;
+}
+.player.selected {
+  outline: 1.5px solid #e6edf8;
+  outline-offset:0;
+  box-shadow:0 0 0 2px #cdd9e824, 0 3px 8px #0008;
+}
+.player::after { height:3px; opacity:.95; box-shadow:none; }
+#viewer[data-roster-mode="compact"] .player,
+#viewer[data-roster-mode="compact"] .roster.right .player { grid-template-rows:24px; }
+#viewer[data-roster-mode="compact"] .player .detail { display:none; }
+
+#observedPlayer {
+  bottom: 14px;
+  min-width: 245px;
+  width: min(33%, 370px);
+  border-radius:4px;
+  border:1px solid #54667b;
+  background:#101a27ed;
+  padding:0;
+  overflow:hidden;
+  box-shadow:0 2px 12px #0005;
+}
+#observedName {
+  font-size:15px;
+  font-weight:850;
+  color:#eef4fb;
+  background:#26384c;
+  text-align:center;
+  line-height:26px;
+  padding-inline:11px;
+}
+#observedStats {
+  margin:0;
+  display:grid;
+  grid-template-columns: minmax(0,1fr) minmax(0,1.1fr) minmax(0,.8fr) minmax(0,1.6fr);
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  padding:7px 8px;
+  white-space:normal;
+  overflow:hidden;
+  text-overflow:clip;
+  font-size:11px;
+}
+#observedStats .metric { grid-area:auto; padding:0; border:0; }
+.follow-hp { color:#fff; font-size:19px; font-weight:900; display:inline-flex; align-items:center; justify-content:center; gap:4px; }
+.follow-hp .ui-icon { width:15px; height:15px; color:#d0dbe7; }
+.follow-equipment { display:flex; align-items:center; justify-content:center; gap:3px; min-width:0; overflow:hidden; color:#e7edf5; }
+.follow-equipment .weapon-glyph { max-width:100%; }
+#observedStats .armor,#observedStats .ammo { font-size:10px; color:#acbdd0; }
+#feed {
+  right:12px;
+  top:12px;
+  max-width:55%;
+}
+.kill {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:5px;
+  min-width:0;
+  padding:5px 7px;
+  background:#111c29dc;
+  border-left:2px solid #73869d;
+  box-shadow:0 1px 5px #0005;
+}
+.kill > span:not(.death-weapon) { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; font-weight:700; }
+.death-weapon { display:inline-flex; align-items:center; flex:0 0 auto; gap:3px; margin:0; color:#e6edf4; }
+.death-weapon .weapon-glyph.small { width:38px; height:14px; }
+.death-weapon .headshot { width:13px;height:13px;color:#ecbd79; }
+
+.viewer:fullscreen {
+  position:relative;
+  width:100%;
+  height:100%;
+  border:0;
+  border-radius:0;
+  background:#080d14;
+}
+.viewer:fullscreen .field {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  min-height:0;
+  flex:none;
+}
+.viewer:fullscreen .scoreline {
+  position:absolute;
+  width:min(740px,96%);
+  top:0;
+  left:50%;
+  transform:translateX(-50%);
+  z-index:6;
+  background:transparent;
+  border:0;
+  pointer-events:none;
+  opacity:.97;
+}
+.viewer:fullscreen .scoreline .team { width: calc(50% - 65px); }
+.viewer:fullscreen .controls {
+  position:absolute;
+  bottom:0;
+  left:0;
+  right:0;
+  width:100%;
+  z-index:8;
+  padding:6px 14px max(9px, env(safe-area-inset-bottom));
+  background:linear-gradient(180deg,#121c27d9,#121c27ef);
+}
+.viewer:fullscreen .roster,
+.viewer:fullscreen #observedPlayer {
+  bottom: calc(var(--hud-controls, 80px) + 10px);
+}
+.viewer:fullscreen #radarBox,
+.viewer:fullscreen #feed,
+.viewer:fullscreen #cameraInfo {
+  top: calc(var(--hud-score, 60px) + 10px);
+}
+.viewer:fullscreen #cameraInfo { left:50%; transform:translateX(-50%); }
+.viewer[data-hud-mode="clean"]:fullscreen .scoreline { display:none; }
+.viewer[data-hud-mode="clean"]:fullscreen #radarBox,
+.viewer[data-hud-mode="clean"]:fullscreen #feed { top:10px; }
+
+@media (max-width: 700px) {
+  .toolbar { gap:3px; margin-top:3px; }
+  .icon-control, #lightingReset.icon-control { min-width:34px; width:34px; min-height:34px;height:34px; }
+  .icon-control > .ui-icon { width:18px;height:18px; }
+  .toolbar #play { width:36px; }
+  .toolbar .view-switch { margin-inline:0; gap:2px; }
+  #time { font-size:11px; margin-inline:2px auto; }
+  .toolbar .speed-label { font-size:0; }
+  .toolbar .speed-label select { min-height:32px; font-size:12px; padding:2px 4px; }
+  .settings-popover { width:min(300px,calc(100vw - 28px)); }
+  .scoreline { min-height:49px; }
+  .scoreline .team { width:36%; padding:5px 5px; gap:4px; border-top-width:2px; }
+  .scoreline .team strong { font-size:24px; }
+  .team-meta .team-label { font-size:8px; }
+  .team-meta { max-width:min(100%,86px); }
+  .alive-count { font-size:9px;min-width:22px;padding:1px 4px; }
+  .scoreline .stage { min-width:80px;padding:4px 5px; }
+  #roundClock { font-size:13px; }
+  #mapname { font-size:8px; }
+  .roster { width:33.5%; gap:3px;bottom:7px; }
+  .roster.left { left:5px; }
+  .roster.right { right:5px; }
+  .player, .roster.right .player {
+    grid-template-columns:17px minmax(0,1fr) 27px;
+    grid-template-rows:19px 17px;
+    padding:0 0 2px;
+  }
+  .roster.right .player { grid-template-columns:27px minmax(0,1fr) 17px; }
+  .player .name { font-size:9px;line-height:19px;padding:0 2px; }
+  .player .slot { font-size:9px; }
+  .player .stat { display:flex;font-size:12px; }
+  .player .detail, .roster.right .player .detail {
+    padding:1px 3px;
+    gap:2px;
+    font-size:8px;
+    grid-template-columns:minmax(18px,1fr) max-content max-content;
+  }
+  .roster.right .player .detail { grid-template-columns:max-content max-content minmax(18px,1fr); }
+  .kd { padding-left:2px; }
+  .roster.right .kd { padding-right:2px; }
+  .player .equipment { gap:1px; }
+  .player .weapon-glyph.small { width:31px;height:12px; }
+  .player .weapon-glyph.small:not(:first-child) { width:11px;min-width:8px; }
+  .player .weapon-text { font-size:7px; }
+  .player .dead-icon { width:11px;height:11px; }
+  .player::after { height:2px; }
+  #observedPlayer { min-width:0; width:30%; bottom:7px; }
+  #observedName { font-size:10px;line-height:18px;padding:0 4px; }
+  #observedStats { grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px; padding:4px; font-size:9px; }
+  #observedStats .follow-hp { font-size:14px;gap:2px; }
+  #observedStats .follow-hp .ui-icon { width:10px;height:10px; }
+  #observedStats .weapon-glyph { max-width:33px;height:15px; }
+  #observedStats .weapon-glyph.small { max-width:12px;height:12px; }
+  #feed { right:5px;top:38px;max-width:58%; }
+  .kill { padding:3px 4px;gap:3px; font-size:9px; }
+  .death-weapon .weapon-glyph.small { width:25px;height:12px; }
+  .death-weapon .headshot { width:10px;height:10px; }
+  .viewer:fullscreen .scoreline { width:min(100%,540px); }
+  .viewer:fullscreen .scoreline .team { width:calc(50% - 42px); }
+  .viewer:fullscreen .controls { padding-inline:6px; }
+  .viewer:fullscreen #cameraInfo { top:calc(var(--hud-score, 49px) + 4px); }
+  .viewer:fullscreen #radarBox, .viewer:fullscreen #feed { top:calc(var(--hud-score, 49px) + 8px); }
+  .viewer:fullscreen .roster, .viewer:fullscreen #observedPlayer { bottom:calc(var(--hud-controls,70px) + 6px); }
+}
+@media (max-width: 390px) {
+  .scoreline .team-label { letter-spacing:0;font-size:7px; }
+  .team.ct .team-meta .team-label { font-size:7px; }
+  .toolbar .icon-control { min-width:31px;width:31px; min-height:32px;height:32px; }
+  .player .detail,.roster.right .player .detail { font-size:7.5px;gap:1px; }
+}
+
+.scoreboard {
+  position:absolute;
+  inset:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:12px;
+  z-index:12;
+  background:#030810b3;
+  pointer-events:none;
+}
+.scoreboard-panel {
+  width:min(820px,96%);
+  max-height:94%;
+  display:flex;
+  flex-direction:column;
+  border:1px solid #536478;
+  border-radius:6px;
+  background:#121d2af5;
+  box-shadow:0 12px 40px #0008;
+  overflow:hidden;
+}
+.scoreboard-heading {
+  background:#203246;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:6px;
+  padding:9px 14px;
+  color:#e7edf5;
+}
+.scoreboard-heading strong { font-size:15px; }
+.scoreboard-heading small { font-size:10px; color:#b3c2d2; }
+.scoreboard-scroll { overflow:auto; max-height:100%; pointer-events:auto; }
+.scoreboard table { border-collapse:collapse; width:100%; color:#e7edf5; font-variant-numeric:tabular-nums; }
+.scoreboard th, .scoreboard td { padding:7px 10px; text-align:right; font-size:12px; border-bottom:1px solid #354354; white-space:nowrap; }
+.scoreboard th { color:#b6c4d5; font-size:10px; text-transform:uppercase; letter-spacing:.03em; background:#0d1621; position:sticky; top:0; z-index:1; }
+.scoreboard th:first-child,.scoreboard td:first-child { text-align:left; }
+.scoreboard th:last-child,.scoreboard td:last-child { text-align:left; }
+.scoreboard td:first-child { max-width:220px; overflow:hidden; text-overflow:ellipsis; }
+.scoreboard tbody tr.ct { background:#29456198; color:#e8f3fb; }
+.scoreboard tbody tr.t { background:#4e3c2598; color:#f5efdf; }
+.scoreboard tbody tr:nth-child(even) { filter:brightness(.93); }
+.scoreboard .scoreboard-money { color:var(--hud-money); }
+.scoreboard td .weapon-glyph { color:#f0f3f8; vertical-align:middle; }
+.viewer:fullscreen .scoreboard { padding-top:calc(var(--hud-score,60px) + 10px);padding-bottom:calc(var(--hud-controls,80px) + 10px); }
+.viewer:fullscreen .scoreboard-panel { max-height:100%; }
+@media (max-width:700px) {
+  .scoreboard { padding:6px; }
+  .scoreboard-panel { width:100%; }
+  .scoreboard-heading { padding:6px; }
+  .scoreboard-heading strong { font-size:12px; }
+  .scoreboard-heading small { font-size:8px; }
+  .scoreboard th,.scoreboard td { padding:5px 3px; font-size:10px; }
+  .scoreboard th { font-size:8px; }
+  .scoreboard td:first-child { max-width:88px; }
+  .scoreboard td .weapon-glyph { width:30px;height:12px; }
+}
+.local-resources { display:flex; align-items:center; gap:7px; }
+.local-resources #localResourcesToggle { min-height:34px;width:34px;height:34px; }
+.local-resources .local-resource-buttons { padding:0; }
+@media (min-width:701px) {
+  .player .metric.kd::before { content:"K/D ";font-size:9px;color:#95a5b7;font-weight:600; }
+  #observedStats .metric.kd::before { content:"K/D ";font-size:9px;color:#a6b5c5; }
+}
+
+.flash-indicator{color:#fff7c0;text-shadow:0 0 7px #fff;font-size:13px;font-weight:bold}

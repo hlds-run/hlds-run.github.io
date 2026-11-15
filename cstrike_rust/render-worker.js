@@ -13,9 +13,10 @@ self.onmessage = async ({ data: m }) => {
         m.wad,
         m.sky,
         m.preference,
+        m.samples,
       );
       renderer = r.renderer;
-      reply({ backend: r.backend });
+      reply({ backend: r.backend, samples: r.samples });
     } else if (!renderer) throw Error("Renderer unavailable");
     else if (m.kind === "render") {
       const start = performance.now();
@@ -24,6 +25,7 @@ self.onmessage = async ({ data: m }) => {
       reply({
         count,
         animation: JSON.parse(renderer.view_animation()),
+        camera: JSON.parse(renderer.camera_pose()),
         ms: performance.now() - start,
       });
     } else if (m.kind === "model") {
