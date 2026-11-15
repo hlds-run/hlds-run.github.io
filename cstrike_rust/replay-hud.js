@@ -3,6 +3,8 @@ const blank = () => ({
   teams: {},
   scores: {},
   stats: {},
+  combat: {},
+  network: {},
   health: {},
   accounts: {},
   fov: {},
@@ -20,6 +22,8 @@ const clone = (s) => ({
   teams: { ...s.teams },
   scores: { ...s.scores },
   stats: { ...s.stats },
+  combat: { ...s.combat },
+  network: { ...s.network },
   health: { ...s.health },
   accounts: { ...s.accounts },
   fov: { ...s.fov },
@@ -48,13 +52,14 @@ function apply(s, e) {
   if(e.kind==="identity"){
     const old=s.identities[e.slot];
     if(old!==undefined&&old!==e.userId||!e.connected) {
-      for(const field of ["teams","stats","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress"])delete s[field][e.slot];
+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress"])delete s[field][e.slot];
     }
     s.identities[e.slot]=e.connected?e.userId:0;
   }
   else if (e.kind === "team") s.teams[e.slot] = e.team;
   else if (e.kind === "score") s.scores[e.team] = e.score;
   else if (e.kind === "playerScore") s.stats[e.slot] = e;
+  else if(e.kind==="ping")s.network[e.slot]={ping:e.ping,loss:e.loss};
   else if (e.kind === "health" || e.kind === "fov") {
     const m = e.kind === "health" ? s.health : s.fov,
       value = e[e.kind];
@@ -74,8 +79,13 @@ function apply(s, e) {
   }
   else if(e.kind==="bombDrop") s.bomb=e;
   else if(e.kind==="bombPickup") s.bomb=null;
-  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;}
-  else if(e.kind==="death")delete s.progress[e.victim];
+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART")s.combat={};}
+  else if(e.kind==="death"){
+    delete s.progress[e.victim];
+    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
+    if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
+    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};}
+  }
 
   else if (e.kind === "roundTime" && e.seconds >= 0)
     s.roundEnd = e.time + e.seconds;
@@ -278,6 +288,7 @@ export function drawClassicAim(
   now,
   eventList = [],
   clean = false,
+  scopeStyle = "vector",
 ) {
   if (canvas.width !== viewSize.width) canvas.width = viewSize.width;
   if (canvas.height !== viewSize.height) canvas.height = viewSize.height;
@@ -305,19 +316,29 @@ export function drawClassicAim(
     c.rect(0, 0, w, h);
     c.arc(cx, cy, (h * 7) / 16, 0, Math.PI * 2);
     c.fill("evenodd");
-    const open = Math.floor((10 * h) / 480);
-    c.fillRect(cx, 0, 1, cy - open);
-    c.fillRect(cx, cy + open, 1, h - cy - open);
-    c.fillRect(0, cy + 1, cx - open, 1);
-    c.fillRect(cx + open, cy + 1, w - cx - open, 1);
-    if(scopeImage){
+    if(scopeStyle==="stock"&&scopeImage){
       const size=h*7/8;
       c.save();c.beginPath();c.arc(cx,cy,h*7/16,0,Math.PI*2);c.clip();
-      c.imageSmoothingEnabled=true;
-      c.drawImage(scopeImage,cx-size/2,cy-size/2,size,size);
-      c.restore();
+      c.imageSmoothingEnabled=true;c.drawImage(scopeImage,cx-size/2,cy-size/2,size,size);c.restore();
       canvas.dataset.scopeSprite="stock";
-    } else canvas.dataset.scopeSprite="geometric";
+    } else {
+      // Resolution-independent optic reticle: retain the original four arms,
+      // graduation dots and small central red dot without stretching a 256px texture.
+      const radius=h*7/16, pixel=Math.max(1,w/Math.max(1,canvas.clientWidth||w));
+      const gap=5*pixel,line=Math.max(1,Math.round(pixel)), centerX=cx+(line%2)*.5,centerY=cy+(line%2)*.5;
+      c.save();c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.clip();
+      c.lineWidth=line;c.strokeStyle="#090909";c.lineCap="butt";
+      c.beginPath();
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        c.moveTo(centerX+dx*gap,centerY+dy*gap);c.lineTo(centerX+dx*radius,centerY+dy*radius);
+      }
+      c.stroke();c.fillStyle="#090909";
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]])for(const t of [.18,.28,.39,.51,.65,.80,.92]){
+        c.beginPath();c.arc(centerX+dx*radius*t,centerY+dy*radius*t,Math.max(1,1.7*pixel),0,Math.PI*2);c.fill();
+      }
+      c.fillStyle="#db2424";c.beginPath();c.arc(cx,cy,Math.max(1,1.4*pixel),0,Math.PI*2);c.fill();c.restore();
+      canvas.dataset.scopeSprite="vector";
+    }
     canvas.dataset.aim = "scope";
     return;
   }
