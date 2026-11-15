@@ -12,22 +12,28 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   Textured BSP, sky, additional WAD import, player models, recorded world entities, follow/chase
   cameras, lighting controls, and brush transforms when the recorded geometry CRC matches the BSP.
 - Recorded sky color/direction, light-style patterns, far plane and wave height feed the renderer's
-  native lighting calculations. The default uses the engine reference gamma table without an
+  native lighting calculations. Replay defaults are gamma 2.2 and brightness 1.0, with no
   artificial minimum model-light boost. Controls allow adjustment and reset.
 - Movement and angle interpolation only between safe matching samples; no interpolation across
   teleports, changed model/solid/hull, or gaps. Gait phase is reconstructed using native player-blend
   calculations and the model's recorded sequence. Viewmodel animations use recorded client events
   and the shared native event choice table, with right/left-hand controls and sniper zoom hiding.
+  The reconstructed first-person weapon uses the camera basis, with projection-invariance
+  regression tests for pitch, yaw, roll, translation and desktop/mobile aspect ratios.
 - Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
   round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
   The classic crosshair and geometric scope follow the native HUD rules for known fields.
+  A cached BSP-derived radar shows recorded players, headings and actual bomb-site
+  locations; size, visibility, roster density, bar scale and presentation FPS are configurable.
 - Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
   resolved through the recorded precache and the existing approved catalog. The browser uses
   a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
   speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
   radio speech or arbitrary demo paths are fetched. No game assets are bundled.
-- Older or unavailable WebGPU implementations fall back to 2D. Sound effects can play in
-  2D as well. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
+- Older or unavailable WebGPU implementations fall back to the lazy WebGL 2 renderer, then 2D
+  if neither GPU backend is usable. Sound effects can play in
+  2D as well. Local POV reference, recorded viewmodel sequence and FOV fields are
+  decoded when present; exact local-camera rendering is not yet exposed. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
   The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
   ambient/static sign-on effects and local client information may be absent from HLTV.
   Client-event sound/animation variants use the original choice table with a deterministic
@@ -53,6 +59,10 @@ cargo build --locked -p cstrike-web -p cstrike-web-render --release --target was
 wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
 wasm-bindgen --target web --out-dir web/render-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
 gzip -n -9 -c web/render-pkg/cstrike_web_render_bg.wasm > web/render-pkg/cstrike_web_render_bg.wasm.gz
+cargo build --locked -p cstrike-web-render --features webgl-fallback --release --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir web/render-gl-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
+gzip -n -9 -c web/render-gl-pkg/cstrike_web_render_bg.wasm > web/render-gl-pkg/cstrike_web_render_bg.wasm.gz
+node web/split-renderer.mjs
 node web/test-parity.mjs
 python3 -m http.server 8080 --directory web
 ```
@@ -75,7 +85,15 @@ timing test sampled 601 points with no future-snapshot state and 2,884 interpola
 player pairs. Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels,
 verified textured rendering, actual event-driven viewmodel sequence, camera hand,
 recorded zoom scope, health, score/round navigation, seek, playback, mute, audio
-output and 2D return. Desktop reopened the demo. Older Chromium 131 retains the
-2D fallback when the WebGPU feature preflight rejects its implementation.
+output and 2D return. Desktop reopened the demo. Chromium 131 successfully renders textured 3D through
+WebGL 2 when the modern WebGPU feature preflight rejects its implementation.
+The raster cache remains stable while seeking. The visual regression
+`web/test-viewmodel.mjs` isolates actual weapon pixels by subtracting an
+identical frame without a weapon, then checks the screen-space bounds and
+visible area at five pitch/yaw combinations. With an authorized local BSP,
+WAD, model catalog and Playwright installed, run it independently for
+`BACKEND=webgpu` and `BACKEND=webgl2`. Set `REPLAY_BSP`, `REPLAY_WAD`,
+`REPLAY_ASSETS`, `REPLAY_CATALOG` and optionally `REPLAY_URL`, `CHROMIUM`
+and `CHROMIUM_FLAGS`.
 Physical Safari, Android GPUs and original Valve client screenshot parity are not
 yet verified.
