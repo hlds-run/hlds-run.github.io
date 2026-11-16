@@ -542,7 +542,7 @@ function receive(m) {
   }
   if (m.kind === "map") {
     polys = m.map.polygons;
-    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[]);
+    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
     mapSky = m.map.sky;
     matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
     $("view3").disabled = !mapBytes;
@@ -980,6 +980,7 @@ $("prev").onclick = () => jump(-1);
 $("next").onclick = () => jump(1);
 $("prevRound").onclick = () => jump(-1, true);
 $("nextRound").onclick = () => jump(1, true);
+$("radarGeometry").onchange=(e)=>{radar.setGeometryMode(e.target.value);draw();};
 $("radarSize").onchange = (e) => {
   radarSize = e.target.value;
   applyHudMode();
