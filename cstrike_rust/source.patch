@@ -529,10 +529,10 @@ index 0000000..c03bc86
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..a2d3ba8
+index 0000000..8935881
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,968 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1014,6 +1014,11 @@ index 0000000..a2d3ba8
 +        }
 +        let mut view = View::new(origin, view_angles);
 +        view.time = frame["time"].as_f64().unwrap_or_default();
++        let bob=if !recorded_pov&&!third_person&&alive&&frame["replayBob"]!=false {
++            let velocity=vec3(&target["gait"]["viewVelocity"]).or_else(||vec3(&target["velocity"])).unwrap_or([0.;3]);
++            gs_render::camera::replay_weapon_bob(view.time,velocity)
++        }else{0.};
++        view.origin.z+=bob;
 +        let lighting = &frame["lighting"];
 +        if let Some(patterns) = lighting["patterns"].as_array() {
 +            let styles = patterns
@@ -1041,7 +1046,7 @@ index 0000000..a2d3ba8
 +        }
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null});
++            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob});
 +        self.scene.studios.clear();
 +        self.scene.replay_xray.clear();
 +        self.scene.sprites.clear();
@@ -1268,6 +1273,7 @@ index 0000000..a2d3ba8
 +                )
 +                .unwrap_or(StudioLight::FULLBRIGHT);
 +            light.ambient = light.ambient.max(self.model_visibility);
++            let xray_first=self.scene.studios.len();
 +            if let Some((weapon, weapon_handle)) =
 +                p["weapon"].as_str().and_then(|n| self.models.get(n))
 +            {
@@ -1300,9 +1306,11 @@ index 0000000..a2d3ba8
 +                    });
 +                }
 +            }
-+            if frame["replayXray"]==true && p["health"].as_i64()!=Some(0) && p["solid"].as_i64()!=Some(0) {
-+                let color=match p["team"].as_str(){Some("CT")=>Some([0.24,0.68,1.,1.]),Some("TERRORIST")=>Some([1.,0.63,0.12,1.]),_=>None};
-+                if let Some(color)=color {self.scene.replay_xray.push((self.scene.studios.len(),color));if let Some(slot)=p["slot"].as_u64(){xray_slots.push(slot);}}
++            let active=p["health"].as_i64().map(|h|h>0).or_else(||p["flags"].as_i64().map(|f|f&1==0)).unwrap_or_else(||p["solid"].as_i64()!=Some(0));
++            if frame["replayXray"]==true && active {
++                let color=match p["team"].as_str(){Some("CT")=>[0.39,0.67,0.91,1.],Some("TERRORIST")=>[0.88,0.66,0.27,1.],_=>[0.72,0.78,0.84,1.]};
++                for i in xray_first..=self.scene.studios.len(){self.scene.replay_xray.push((i,color));}
++                if let Some(slot)=p["slot"].as_u64(){xray_slots.push(slot);}
 +            }
 +            self.scene.studios.push(StudioDraw {
 +                model: *handle,
@@ -1371,8 +1379,9 @@ index 0000000..a2d3ba8
 +                    let frame=if desc.flags&1!=0 {phase.rem_euclid(1.)*256.} else {(phase*256.).clamp(0.,255.)};
 +                    Some((seq,frame,body))
 +                }).flatten();
++                let idle_frame=model.sequences.get(idle as usize).filter(|s|s.flags&1!=0&&s.numframes>1&&s.fps>0.).map_or(0.,|s|((view.time as f32*s.fps/(s.numframes-1)as f32).rem_euclid(1.))*256.);
 +                let (sequence, anim_frame, body, firing) = recorded_pose.or_else(||(!recorded_pov).then_some(event_pose).flatten())
-+                    .map(|(s,f,b)|(s,f,b,true)).unwrap_or((idle,0.,0,false));
++                    .map(|(s,f,b)|(s,f,b,true)).unwrap_or((idle,idle_frame,0,false));
 +                self.view_animation = Some((sequence, anim_frame, firing));
 +                let state = AnimState {
 +                    sequence,
@@ -1387,6 +1396,13 @@ index 0000000..a2d3ba8
 +                };
 +                let mut gun_view=view.clone();
 +                if recorded_pov { if let Some(gun)=vec3(&local["gunOrigin"]) {gun_view.origin=Vec3::from(gun);} }
++                else if frame["replayBob"]!=false {
++                    let (forward,_,_)=gs_render::camera::angle_vectors(view.angles);
++                    gun_view.origin+=forward*(bob*0.4)-Vec3::Z;
++                    // Native V_CalcNormalRefdef uses studio-space inverted pitch;
++                    // this renderer takes the camera's actual angle convention.
++                    gun_view.angles+=Vec3::new(bob*0.3,-bob*0.5,-bob);
++                }
 +                let rotation=gs_render::camera::camera_viewmodel_rotation(&gun_view);
 +                let pose = setup_bones(
 +                    model,
@@ -1399,7 +1415,7 @@ index 0000000..a2d3ba8
 +                    },
 +                );
 +                if !pose.bones.is_empty() {
-+                    self.camera_pose["gunOrigin"]=serde_json::json!(gun_view.origin.to_array());
++                    self.camera_pose["gunOrigin"]=serde_json::json!(gun_view.origin.to_array());self.camera_pose["gunAngles"]=serde_json::json!(gun_view.angles.to_array());
 +                    if firing {replay_effects::muzzle(&self.sprites,&mut self.scene,model,&pose.bones,sequence,anim_frame); }
 +                    let mut light = self
 +                        .renderer
@@ -1458,6 +1474,7 @@ index 0000000..a2d3ba8
 +        self.camera_pose["effectStreakVertices"] = serde_json::json!(replay_effects::streaks(self.tracer_dot, &mut self.scene, &frame, &view, w, h));
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
++        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
 +        self.camera_pose["actors"] = replay_effects::actors(&self.models,&self.spatial,players,&view,w,h,if third_person{None}else{target_slot});
 +        if w != self.config.width || h != self.config.height {
 +            self.config.width = w;
@@ -1486,10 +1503,10 @@ index 0000000..a2d3ba8
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..671788a
+index 0000000..066f53b
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,255 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1724,6 +1741,27 @@ index 0000000..671788a
 +        let t=b.transform().inverse();world.hull(b.model,0).is_some_and(|h|blocked(h,t.transform_point3(Vec3::from(eye)).to_array(),t.transform_point3(Vec3::from(pos)).to_array()))
 +    })
 +}
++/// Project recorded grenade track segments with homogeneous frustum clipping.
++/// No trajectory is extrapolated; teleports/entity reuse were split in decoder.
++pub fn grenade_trails(frame:&Value,view:&View,w:u32,h:u32)->Value {
++    let vp=gs_render::camera::view_projection(view,w,h);let mut output=Vec::new();
++    let Some(trails)=frame["trails"].as_array()else{return json!([]);};
++    for track in trails.iter().take(32){
++        let Some(points)=track["points"].as_array()else{continue;};let mut segments=Vec::new();
++        for pair in points.windows(2).take(512) {
++            let (Some(a),Some(b))=(vec3(&pair[0][1]),vec3(&pair[1][1]))else{continue;};
++            let qa=vp*Vec3::from(a).extend(1.);let qb=vp*Vec3::from(b).extend(1.);
++            let planes=|p:glam::Vec4|[p.w+p.x,p.w-p.x,p.w+p.y,p.w-p.y,p.z,p.w-p.z,p.w-0.01];
++            let (av,bv)=(planes(qa),planes(qb));let mut t0=0f32;let mut t1=1f32;let mut valid=true;
++            for i in 0..av.len(){if av[i]<0.&&bv[i]<0.{valid=false;break;}if av[i]<0.{t0=t0.max(av[i]/(av[i]-bv[i]));}else if bv[i]<0.{t1=t1.min(av[i]/(av[i]-bv[i]));}}
++            if !valid||t0>t1{continue;}let (a,b)=(qa.lerp(qb,t0),qa.lerp(qb,t1));
++            let point=|p:glam::Vec4|[(p.x/p.w+1.)*0.5,(1.-p.y/p.w)*0.5];
++            let age=(view.time-pair[1][0].as_f64().unwrap_or(view.time))as f32;
++            if age<0.||age>5.{continue;}segments.push(json!([point(a),point(b),(1.-age/5.).clamp(0.1,1.)]));
++        }
++        if !segments.is_empty(){output.push(json!({"slot":track["slot"],"owner":track["owner"],"model":track["model"],"segments":segments}));}
++    }json!(output)
++}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
 index 0000000..f0f002f
@@ -1754,10 +1792,10 @@ index 0000000..f0f002f
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..5796fe6
+index 0000000..2212a9a
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1271 @@
+@@ -0,0 +1,1295 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2165,6 +2203,12 @@ index 0000000..5796fe6
 +        });
 +        json!(sounds).to_string()
 +    }
++    /// Navigate exact stored sample times, not an estimated video frame rate.
++    pub fn adjacent_frame_time(&self,time:f64,direction:i32)->f64 {
++        if self.frame_index.is_empty(){return time;}
++        let idx=if direction>0 {self.frame_index.partition_point(|(t,_)|*t<=time+0.00001).min(self.frame_index.len()-1)}else{self.frame_index.partition_point(|(t,_)|*t<time-0.00001).saturating_sub(1)};
++        self.frame_index.get(idx).map_or(time,|(t,_)|*t)
++    }
 +    /// Bounded recorded player positions used solely to seed overview reachability.
 +    pub fn overview_seeds(&mut self)->String {
 +        let ids=self.player.world.frame_ids();let stride=(ids.len()/800).max(1);let mut seen=std::collections::HashSet::new();let mut result=Vec::new();let max=self.player.world.max_clients;
@@ -2345,6 +2389,7 @@ index 0000000..5796fe6
 +                    g.distance += (n.distance - g.distance) * alpha;
 +                    g.elapsed += (n.elapsed - g.elapsed) * alpha;
 +                    g.yaw = lerp_angle(g.yaw, n.yaw, alpha);
++                    g.view_velocity=std::array::from_fn(|i|g.view_velocity[i]+(n.view_velocity[i]-g.view_velocity[i])*alpha);
 +                    g.blending = std::array::from_fn(|i| {
 +                        (f32::from(g.blending[i])
 +                            + (f32::from(n.blending[i]) - f32::from(g.blending[i])) * alpha)
@@ -2352,7 +2397,7 @@ index 0000000..5796fe6
 +                            .clamp(0., 255.) as u8
 +                    });
 +                }
-+                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending})
++                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending,"viewVelocity":g.view_velocity})
 +            });
 +            players.push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles,
 +                "weapon":weapon,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),"gait":gait,
@@ -2370,10 +2415,11 @@ index 0000000..5796fe6
 +            let (origin,angles)=transform(&entity[..])?;
 +            let angles=angles?;
 +            Some(json!({"slot":slot,"model":model,"origin":origin,"angles":angles,
-+                "mode":i32_at(entity,e::RENDERMODE),"renderfx":i32_at(entity,e::RENDERFX),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
++                "owner":i32_at(entity,e::OWNER),"mode":i32_at(entity,e::RENDERMODE),"renderfx":i32_at(entity,e::RENDERFX),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
 +                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),
 +                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]]),"velocity":xyz(entity,e::VELOCITY),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]])}))
 +        }).collect();
++        let trails=replay_grenade_trails(&world.replay_grenade_tracks,time,&entities);
 +        let camera = world
 +            .frame(id)
 +            .and_then(|f| f.demo_info.as_ref())
@@ -2420,7 +2466,7 @@ index 0000000..5796fe6
 +                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
 +                "gravity":f32_at(&l.movevars,mv::FLOATS),"zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
 +        });
-+        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"effects":effects,"decals":decals,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
 +}
 +
@@ -2718,6 +2764,22 @@ index 0000000..5796fe6
 +    if duration<=0.||remaining<=0.{return None;}
 +    let alpha=(f64::from(bytes[9])*(remaining/duration).clamp(0.,1.)) as u8;
 +    (alpha>0).then(||json!({"slot":slot,"alpha":alpha,"remaining":remaining,"total":duration+hold,"time":start,"rgba":[255,255,255,alpha]}))
++}
++fn replay_grenade_trails(tracks:&[gs_hltv::world::ReplayGrenadeTrack],now:f64,entities:&[Value])->Vec<Value>{
++    let mut result=Vec::new();
++    for track in tracks.iter().rev(){
++        let Some((start,_))=track.points.first()else{continue;};if f64::from(*start)>now{continue;}
++        let Some((end,_))=track.points.last()else{continue;};if f64::from(*end)<now-1.0{continue;}
++        let stop=track.points.partition_point(|(t,_)|f64::from(*t)<=now);
++        let from=track.points.partition_point(|(t,_)|f64::from(*t)<now-5.0);
++        let mut points=track.points[from.min(stop)..stop].to_vec();
++        if points.len()<2||!points.windows(2).any(|p|p[0].1.iter().zip(p[1].1).map(|(a,b)|(a-b).powi(2)).sum::<f32>()>1.){continue;}
++        if let Some(p)=entities.iter().find(|e|e["slot"].as_i64()==Some(i64::from(track.slot))&&e["model"].as_str()==Some(track.model.as_str())).and_then(|e|e["origin"].as_array()).filter(|p|p.len()==3){
++            let pos=std::array::from_fn(|i|p[i].as_f64().unwrap_or_default()as f32);
++            if points.last().is_some_and(|(_,a)|safe_displacement(*a,pos)){points.push((now as f32,pos));}
++        }
++        result.push(json!({"slot":track.slot,"owner":track.owner,"model":track.model,"points":points}));if result.len()>=32{break;}
++    }result
 +}
 +fn replay_decals(events:&[Value],now:f64)->Vec<Value>{
 +    let stop=events.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=now);
@@ -3220,10 +3282,10 @@ index 2cef6ec..a3c7020 100644
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..80122ac 100644
+index bd20619..f79bfec 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,38 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,46 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -3243,6 +3305,7 @@ index bd20619..80122ac 100644
 +    pub elapsed: f32,
 +    pub yaw: f32,
 +    pub blending: [u8;2],
++    pub view_velocity:[f32;3],
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -3253,6 +3316,13 @@ index bd20619..80122ac 100644
 +    gait: gs_studio::pose::PlayerGait,
 +    distance: f32,
 +    elapsed: f32,
++    last_origin:[f32;3],
++    view_velocity:[f32;3],
++}
++#[cfg(feature = "browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayGrenadeTrack {
++    pub slot:i32,pub model:String,pub owner:i32,pub points:Vec<(f32,[f32;3])>,
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -3262,19 +3332,19 @@ index bd20619..80122ac 100644
 +    pub movevars: [u8; MOVEVARS_SIZE],
 +}
 +
-@@ -58,0 +97,6 @@ pub struct Frame {
+@@ -58,0 +105,6 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_client_events: Vec<ReplayClientEvent>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_gait: Vec<ReplayGaitSample>,
-@@ -76,0 +121,4 @@ pub struct InFrame {
+@@ -76,0 +129,4 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_client_events: Vec<ReplayClientEvent>,
-@@ -144,0 +193,19 @@ pub struct World {
+@@ -144,0 +201,25 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -3282,6 +3352,12 @@ index bd20619..80122ac 100644
 +    /// Typed temp entity packets, including packets without an entity snapshot.
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_temps: Vec<(f32, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_grenade_tracks:Vec<ReplayGrenadeTrack>,
++    #[cfg(feature = "browser-replay")]
++    replay_grenade_active:std::collections::HashMap<i32,usize>,
++    #[cfg(feature = "browser-replay")]
++    replay_grenade_models:std::collections::HashMap<i32,String>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_pings: Vec<(f32,u8,u16,u8)>,
 +    #[cfg(feature = "browser-replay")]
@@ -3294,13 +3370,19 @@ index bd20619..80122ac 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +269,18 @@ impl World {
+@@ -201,0 +283,24 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_unframed_sounds: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_temps: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_grenade_tracks:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_grenade_active:std::collections::HashMap::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_grenade_models:std::collections::HashMap::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_pings: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -3313,12 +3395,13 @@ index bd20619..80122ac 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +363,12 @@ impl World {
+@@ -277,0 +383,13 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
++            self.replay_grenade_tracks.clear();self.replay_grenade_active.clear();self.replay_grenade_models.clear();
 +            self.replay_pings.clear();
 +            self.replay_decal_names.clear();
 +            self.replay_custom_sprays.clear();
@@ -3326,7 +3409,13 @@ index bd20619..80122ac 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -436,0 +534,24 @@ impl World {
+@@ -434,0 +553,5 @@ impl World {
++        #[cfg(feature = "browser-replay")]
++        if r.kind==2 {
++            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
++            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
++        }
+@@ -436,0 +560,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -3351,7 +3440,7 @@ index bd20619..80122ac 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +569,9 @@ impl World {
+@@ -447,0 +595,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -3361,7 +3450,7 @@ index bd20619..80122ac 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +632,8 @@ impl World {
+@@ -502 +658,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -3371,7 +3460,7 @@ index bd20619..80122ac 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +745,24 @@ impl World {
+@@ -607,0 +771,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_sounds = nf.replay_sounds.clone();
@@ -3396,7 +3485,7 @@ index bd20619..80122ac 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +770,14 @@ impl World {
+@@ -608,0 +796,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -3404,6 +3493,7 @@ index bd20619..80122ac 100644
 +                self.replay_lighting_history.push(ReplayLighting {seq,patterns:self.replay_light_patterns.clone(),movevars:self.movevars});
 +            }
 +            f.replay_gait = self.replay_gait_frame(&nf.entities, f.time);
++            self.replay_grenade_frame(&nf.entities,f.time);
 +            let identities: Vec<_> = self.players.iter().map(|p|
 +                if p.active && p.hltv == 0 { (p.name.clone(),p.model.clone(),p.userid) }
 +                else { (Vec::new(),Vec::new(),0) }).collect();
@@ -3411,7 +3501,29 @@ index bd20619..80122ac 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +792,44 @@ impl World {
+@@ -616,0 +819,73 @@ impl World {
++    /// Store positions of actual recorded grenade model entities. A reused entity
++    /// index/gap/teleport starts a new track and never creates a connecting line.
++    #[cfg(feature = "browser-replay")]
++    fn replay_grenade_frame(&mut self,entities:&[Ent],time:f32){
++        if !time.is_finite()||self.replay_grenade_models.is_empty(){return;}
++        let mut next=std::collections::HashMap::new();
++        for e in entities {
++            let slot=i32_at(e,es::NUMBER);if slot<=self.max_clients{continue;}
++            let Some(model)=self.replay_grenade_models.get(&i32_at(e,es::MODELINDEX)).cloned()else{continue;};
++            let origin:[f32;3]=std::array::from_fn(|i|f32_at(e,es::ORIGIN+i*4));if !origin.iter().all(|v|v.is_finite()&&v.abs()<1e6){continue;}
++            let owner=i32_at(e,es::OWNER);let owner=if (1..=self.max_clients).contains(&owner){owner}else{0};
++            let previous=self.replay_grenade_active.get(&slot).copied().filter(|&i|{
++                let a=&self.replay_grenade_tracks[i];a.model==model&&a.points.last().is_some_and(|(t,p)|time>=*t&&time-*t<=0.35&&p.iter().zip(origin).map(|(a,b)|(a-b).powi(2)).sum::<f32>()<=512.*512.)&&a.points.len()<512
++            });
++            let index=match previous {Some(i)=>i,None=>{if self.replay_grenade_tracks.len()>=20000{continue;}self.replay_grenade_tracks.push(ReplayGrenadeTrack{slot,model,owner,points:Vec::new()});self.replay_grenade_tracks.len()-1}};
++            let track=&mut self.replay_grenade_tracks[index];if track.owner==0&&owner!=0{track.owner=owner;}
++            if track.points.last().is_none_or(|(t,_)|time>*t){track.points.push((time,origin));}
++            next.insert(slot,index);
++        }
++        self.replay_grenade_active=next;
++    }
++
 +    /// Accumulate the native gait movement estimate directly at recorded samples.
 +    /// The renderer converts distance/time into model-specific gait phase after assets load.
 +    #[cfg(feature = "browser-replay")]
@@ -3439,10 +3551,17 @@ index bd20619..80122ac 100644
 +                dt<=0.||dt>0.25||step>128.*128.||solid!=prev.solid||model!=prev.model
 +            });
 +            if fresh {*state=Some(ReplayGaitState{
-+                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.
++                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.,last_origin:origin,view_velocity:[0.;3]
 +            });}
 +            let prev=state.as_mut().expect("gait state");
 +            let dt=f64::from((time-prev.time).clamp(0.,0.25));
++            if dt>0. {
++                // Native in-eye spectator smoothing, resampled against a 60 Hz
++                // presentation clock. Use actual successive entity positions.
++                let a=1.-0.9f32.powf(dt as f32*60.);
++                for k in 0..3{let vel=(origin[k]-prev.last_origin[k])/dt as f32;prev.view_velocity[k]+=(vel-prev.view_velocity[k])*a;}
++            }
++            prev.last_origin=origin;
 +            if prev.gait.gaitsequence!=gaitseq {prev.distance=0.;prev.elapsed=0.;}
 +            let blend=player_blend(&mut prev.gait,origin,angles,sequence,dt,true);
 +            if gaitseq!=0 {
@@ -3450,13 +3569,13 @@ index bd20619..80122ac 100644
 +                prev.elapsed+=dt as f32*f32_at(e,es::FRAMERATE).clamp(0.,4.);
 +            }
 +            prev.gait.gaitsequence=gaitseq;prev.time=time;
-+            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending});
++            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending,view_velocity:prev.view_velocity});
 +        }
 +        for (i,present) in seen.into_iter().enumerate(){if !present{self.replay_gait_states[i]=None;}}
 +        out
 +    }
 +
-@@ -754,7 +973,8 @@ impl World {
+@@ -754,7 +1029,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -3507,10 +3626,10 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..1076937 100644
+index 4f38bcf..67ef03b 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
-@@ -120,0 +121,45 @@ mod tests {
+@@ -120,0 +121,55 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -3556,37 +3675,49 @@ index 4f38bcf..1076937 100644
 +        }
 +    }
 +}
++
++/// V_CalcBob using the original default cl_bob=0.01, cycle=0.8, up=0.5.
++/// Replay time gives a deterministic phase; original private client phase is
++/// not transmitted in HLTV. Recorded POV uses its actual refdef instead.
++pub fn replay_weapon_bob(time:f64,velocity:[f32;3])->f32{
++    if !time.is_finite()||!velocity.iter().all(|v|v.is_finite()){return 0.;}
++    let c=(time.rem_euclid(0.8)/0.8)as f32;let angle=if c<0.5{std::f32::consts::PI*c/0.5}else{std::f32::consts::PI+std::f32::consts::PI*(c-0.5)/0.5};
++    let b=velocity[0].hypot(velocity[1])*0.01;(b*0.3+b*0.7*angle.sin()).clamp(-7.,4.)
++}
++#[cfg(test)] mod replay_bob_tests {use super::*;#[test] fn bob_is_native_periodic_stationary_zero_and_bounded(){assert_eq!(replay_weapon_bob(0.2,[0.;3]),0.);assert!((replay_weapon_bob(0.2,[250.,0.,0.])-2.5).abs()<0.01);assert!((replay_weapon_bob(1.0,[250.,0.,0.])-2.5).abs()<0.01);assert_eq!(replay_weapon_bob(0.2,[1000.,0.,0.]),4.);}}
+diff --git a/crates/gs-render/src/lib.rs b/crates/gs-render/src/lib.rs
+index 882d68a..78862ca 100644
+--- a/crates/gs-render/src/lib.rs
++++ b/crates/gs-render/src/lib.rs
+@@ -16,0 +17 @@ mod renderer;
++mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..f47da6c 100644
+index de4c4b4..f17bac0 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
 @@ -32,0 +33,2 @@ pub struct Scene {
 +    /// Offline replay only: indices of posed player studio draws and team colors.
 +    pub replay_xray: Vec<(usize,[f32;4])>,
-@@ -201,0 +204,2 @@ const PARTICLE_KEY: PipelineKey = PipelineKey {
-+const REPLAY_XRAY_KEY:PipelineKey=PipelineKey{blend:Blend::Opaque,depth_write:false,depth_test:true,alpha_test:AlphaTest::None,texenv:TexEnv::ReplayXray,cull:false};
-+
-@@ -445 +449 @@ fn studio_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
--            depth_compare: Some(if key.depth_test { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
-+            depth_compare: Some(if key.texenv==TexEnv::ReplayXray {wgpu::CompareFunction::Greater} else if key.depth_test { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
-@@ -453,0 +458 @@ fn studio_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
-+                (TexEnv::ReplayXray, _) => "fs_replay_xray",
-@@ -1131 +1136 @@ impl Renderer {
+@@ -682,0 +685 @@ pub struct Renderer {
++    replay_outline: Option<crate::replay_outline::ReplayOutline>,
+@@ -862,0 +866 @@ impl Renderer {
++            replay_outline:None,
+@@ -1131 +1135 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1154 +1159 @@ impl Renderer {
+@@ -1154 +1158 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1326,0 +1332,5 @@ impl Renderer {
+@@ -1326,0 +1331,5 @@ impl Renderer {
 +    /// Rebuild the recorded decal state after a replay seek; unlike the client
 +    /// round reset, this clears permanent geometry too before restoring it.
 +    pub fn clear_replay_decals(&mut self) {self.decals.clear();}
 +    pub fn decal_polygon_count(&self)->usize {self.decals.polygons().count()}
 +
-@@ -1642 +1652 @@ impl Renderer {
+@@ -1642 +1651 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1703,0 +1714,19 @@ impl Renderer {
+@@ -1703,0 +1713,19 @@ impl Renderer {
 +        // Reuse the already skinned triangles, with a flat team tint rather
 +        // than guessed 2D bounds. Far-to-near keeps overlapping silhouettes stable.
 +        let mut xray=scene.replay_xray.clone();
@@ -3605,38 +3736,33 @@ index de4c4b4..f47da6c 100644
 +            }}
 +        }
 +        let xray_range=append_range(&mut geo.vertices,&xray_vertices);
-+        if !xray_range.is_empty(){self.studio_pipeline(REPLAY_XRAY_KEY);}
-@@ -1728 +1757 @@ impl Renderer {
++        let draw_outline=rect.is_none()&&!xray_range.is_empty();
+@@ -1728 +1756 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1762 +1791 @@ impl Renderer {
+@@ -1762 +1790 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1774,0 +1804 @@ impl Renderer {
-+            replay_xray: xray_range,
-@@ -1897 +1927 @@ impl Renderer {
+@@ -1810 +1838 @@ impl Renderer {
+-                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
++                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
+@@ -1882,0 +1911,6 @@ impl Renderer {
++        if draw_outline&&!backdrop&&!layered {
++            if self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
++                self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
++            }
++            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){outline.draw(&mut encoder,target,&depth,vertices,xray_range);}
++        }
+@@ -1897 +1931 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -1987,0 +2018,10 @@ impl Renderer {
-+            // After opaque map/brush depth, but before regular players: the
-+            // greater-depth pass shows hidden fragments and normal visible
-+            // models cover the silhouette wherever line of sight is clear.
-+            if !cx.replay_xray.is_empty(){
-+                set_fog(pass,FogSlot::Off);
-+                if let (Some(buffer),Some(material),Some(pipeline))=(&self.studio.vertices,&self.particle_material,pipes.studio.get(&REPLAY_XRAY_KEY)){
-+                    pass.set_vertex_buffer(0,buffer.slice(..));pass.set_pipeline(pipeline);self.bind(pass,material);pass.draw(cx.replay_xray.clone(),0..1);
-+                }
-+                set_fog(pass,FogSlot::Opaque);
-+            }
-@@ -2200,0 +2241 @@ struct ViewDraw<'a> {
-+    replay_xray: std::ops::Range<u32>,
-@@ -2260,0 +2302,3 @@ pub(crate) struct Upload<'a> {
+@@ -2260,0 +2295,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2306 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2299 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2313,8 @@ impl Upload<'_> {
+@@ -2267,0 +2306,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -3645,31 +3771,76 @@ index de4c4b4..f47da6c 100644
 +            self.queue.write_buffer(buffer, offset, bytes);
 +        }
 +        #[cfg(not(target_arch = "wasm32"))]
-diff --git a/crates/gs-render/src/shaders/studio.wgsl b/crates/gs-render/src/shaders/studio.wgsl
-index c4c6a7e..07a8ae1 100644
---- a/crates/gs-render/src/shaders/studio.wgsl
-+++ b/crates/gs-render/src/shaders/studio.wgsl
-@@ -112,0 +113,7 @@ fn fs_replace_nonzero(v: VertexOut) -> @location(0) vec4<f32> {
-+
-+// Offline replay spectator silhouette: flat team color, independent of the
-+// original material/lighting. Depth comparison selects only hidden fragments.
-+@fragment
-+fn fs_replay_xray(v: VertexOut) -> @location(0) vec4<f32> {
-+    return vec4<f32>(shown(v.color.rgb), 1.0);
+diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
+new file mode 100644
+index 0000000..7726824
+--- /dev/null
++++ b/crates/gs-render/src/replay_outline.rs
+@@ -0,0 +1,58 @@
++//! Offline replay-only outline compositing. The posed mesh mask is depth-tested
++//! against the rendered frame using Greater and its outer contour is composited
++//! without changing the interior or the visible original player model.
++use crate::studio::StudioVertex;
++use std::{mem::size_of,num::NonZeroU64,ops::Range};
++const MASK:wgpu::TextureFormat=wgpu::TextureFormat::Rgba8Unorm;
++const DEPTH:wgpu::TextureFormat=wgpu::TextureFormat::Depth32Float;
++const SHADER:&str=r#"
++@group(0) @binding(0) var<uniform> transform:mat4x4<f32>;
++struct Input{@location(0) pos:vec3<f32>,@location(1) uv:vec2<f32>,@location(2) color:vec4<f32>};
++struct Output{@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>};
++@vertex fn mask_vs(v:Input)->Output {var o:Output;o.pos=transform*vec4<f32>(v.pos,1.);o.color=v.color;return o;}
++@fragment fn mask_fs(v:Output)->@location(0) vec4<f32>{return vec4<f32>(v.color.rgb,1.);}
++"#;
++const OUTLINE:&str=r#"
++@group(0) @binding(0) var mask:texture_2d<f32>;
++@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
++ let p=array<vec2<f32>,3>(vec2<f32>(-1.,-1.),vec2<f32>(3.,-1.),vec2<f32>(-1.,3.));return vec4<f32>(p[i],0.,1.);
 +}
-diff --git a/crates/gs-render/src/studio.rs b/crates/gs-render/src/studio.rs
-index a77d029..a645db6 100644
---- a/crates/gs-render/src/studio.rs
-+++ b/crates/gs-render/src/studio.rs
-@@ -278,0 +279,2 @@ pub enum TexEnv {
-+    /// Flat spectator replay silhouette, visible only behind opaque map geometry.
-+    ReplayXray,
++@fragment fn fs(@builtin(position) frag:vec4<f32>)->@location(0) vec4<f32>{
++ let dims=vec2<i32>(textureDimensions(mask));let px=vec2<i32>(frag.xy);
++ let center=textureLoad(mask,clamp(px,vec2<i32>(0),dims-1),0);
++ var best=center;let r=select(1,2,dims.y>=900);
++ for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
++   if x*x+y*y>r*r+1 {continue;}
++   let v=textureLoad(mask,clamp(px+vec2<i32>(x,y),vec2<i32>(0),dims-1),0);
++   if v.a>best.a {best=v;}
++ }}
++ let a=clamp(best.a-center.a,0.,1.);
++ if a<=0.001||best.a<=0.001 {return vec4<f32>(0.);}
++ return vec4<f32>(clamp(best.rgb/best.a,vec3<f32>(0.),vec3<f32>(1.)),a*0.92);
++}
++"#;
++pub(crate) struct ReplayOutline {
++    size:(u32,u32),samples:u32,mask:wgpu::TextureView,msaa:Option<wgpu::TextureView>,
++    mask_pipeline:wgpu::RenderPipeline,mask_group:wgpu::BindGroup,
++    composite:wgpu::RenderPipeline,composite_group:wgpu::BindGroup,
++}
++impl ReplayOutline {
++    pub(crate) fn new(device:&wgpu::Device,size:(u32,u32),samples:u32,format:wgpu::TextureFormat,frame:&wgpu::Buffer)->Self{
++        let texture=|samples,usage|device.create_texture(&wgpu::TextureDescriptor{label:Some("replay occluded model mask"),size:wgpu::Extent3d{width:size.0,height:size.1,depth_or_array_layers:1},mip_level_count:1,sample_count:samples,dimension:wgpu::TextureDimension::D2,format:MASK,usage,view_formats:&[]}).create_view(&Default::default());
++        let mask=texture(1,wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING);
++        let msaa=(samples>1).then(||texture(samples,wgpu::TextureUsages::RENDER_ATTACHMENT));
++        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline mask"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
++        let attributes=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4];
++        let mask_pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("replay occlusion mask"),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("mask_vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:size_of::<StudioVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&attributes})]},primitive:wgpu::PrimitiveState{front_face:wgpu::FrontFace::Cw,cull_mode:Some(wgpu::Face::Back),..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::Greater),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("mask_fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:MASK,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
++        let mask_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&mask_pipeline.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:frame,offset:0,size:NonZeroU64::new(64)})}]});
++        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline edge"),source:wgpu::ShaderSource::Wgsl(OUTLINE.into())});
++        let composite=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("replay contour composition"),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},primitive:Default::default(),depth_stencil:None,multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:Some(wgpu::BlendState::ALPHA_BLENDING),write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
++        let composite_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay outline mask texture"),layout:&composite.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&mask)}]});
++        Self{size,samples,mask,msaa,mask_pipeline,mask_group,composite,composite_group}
++    }
++    pub(crate) fn matches(&self,size:(u32,u32),samples:u32)->bool {self.size==size&&self.samples==samples}
++    pub(crate) fn draw(&self,encoder:&mut wgpu::CommandEncoder,target:&wgpu::TextureView,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
++        {let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("hidden player mask"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:self.msaa.as_ref().unwrap_or(&self.mask),depth_slice:None,resolve_target:self.msaa.as_ref().map(|_|&self.mask),ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Discard}),stencil_ops:None}),timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});pass.set_pipeline(&self.mask_pipeline);pass.set_bind_group(0,&self.mask_group,&[]);pass.set_vertex_buffer(0,vertices.slice(..));pass.draw(range,0..1);}
++        {let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("composite hidden player outlines"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});pass.set_pipeline(&self.composite);pass.set_bind_group(0,&self.composite_group,&[]);pass.draw(0..3,0..1);}
++    }
++}
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..6377c5e
+index 0000000..9ab9a18
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,120 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -3697,8 +3868,8 @@ index 0000000..6377c5e
 +  The classic crosshair follows native HUD rules for known fields; the default sniper optic is a crisp resolution-independent vector reticle, with an optional original stock sprite.
 +  A cached relief-shaded BSP-derived radar defaults to static standing/crouch hull reachable floors, seeded by actual spawn entities and sampled recorded player positions on a CRC-matched map. A bounded walkability sketch masks technical roofs and detached geometry; doors/ladders/game logic may still limit accuracy, and All surfaces remains available. It shows recorded players, headings, bomb sites,
 +  recorded bomb markers and supported effects. The icon-based observer HUD has team-number
-+  hotkeys, tabbed match/combat/economy scoreboard, K/D ratio and recorded ping,
-+  real team-color X-Ray player silhouettes (replay only), and responsive fullscreen
++  hotkeys, tabbed score/details/duels/weapons/economy scoreboard and actual round-outcome strip, K/D ratio and recorded ping,
++  real team-color X-Ray hidden-player contours using posed body/weapon triangles, depth-tested mask and resolution-aware edge composition (replay only), and responsive fullscreen
 +  layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
 +  not imply a complete loadout. Action progress and flash blindness appear only for
 +  an identified recorded recipient.
@@ -3713,6 +3884,8 @@ index 0000000..6377c5e
 +  viewmodel resource, gun origin and animation sequence when present; gun orientation
 +  is reconstructed from the recorded camera. Follow view remains an approximation
 +  of server-recorded viewpoint, not exact client POV.
++- Native-default estimated HLTV in-eye bob and viewmodel angle motion using recorded origin-sample velocity; exact recorded local POV is authoritative, without extra bob. Optional stable motion.
++- Grenade trails follow actual successive recorded projectile model origins, with owner-team colors where available and independent G toggle. Entity-slot reuse, gaps and teleports split tracks. The Help overlay lists supported keys including exact sample-step, round seeking and player navigation.
 +- Four-sample MSAA where supported; world and opaque brush point traces prevent depth-independent glow sprites from shining through walls. Recorded temporary-entity sprites and light events,
 +  studio muzzle events, and shell models from recorded fire events. Recorded sparks and streaks reuse native tracer geometry; missing RNG and dot texture are approximated. World decal names are resolved from server messages/resource lists, placed using the native renderer on CRC-matched maps, and reset/rewound by recorded decal-reset events. Player decal events use the native stock fallback where the original custom image is not recorded. Custom logos without their image bytes are not reproduced. Client-only trajectories and random variants are estimates; unsupported events remain unsupported.
 +  The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
@@ -3790,14 +3963,14 @@ index 0000000..6377c5e
 +parity are not yet verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..611ee3e
+index 0000000..402cdbe
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1141 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
-+import {drawActionProgress,drawFlash,drawXray} from "./replay-overlays.js";
++import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
 +import {
 +  HudTimeline,
 +  eventIndex,
@@ -3832,7 +4005,7 @@ index 0000000..611ee3e
 +});
 +const assetRoot =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
-+let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", xrayEnabled=false;
++let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 +let worker,
 +  generation = 0,
 +  meta,
@@ -3844,6 +4017,7 @@ index 0000000..611ee3e
 +  playerSignature = "",
 +  hudMode = "broadcast",
 +  scopeStyle = "vector",
++  replayBob = true,
 +  radarSize = "small",
 +  rosterMode = "full",
 +  fpsLimit = 60,
@@ -4111,7 +4285,7 @@ index 0000000..611ee3e
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean" },
++      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob },
 +      slot,
 +      third,
 +      size,
@@ -4132,9 +4306,10 @@ index 0000000..611ee3e
 +      },markers,snapshot.entities||[]);
 +    const hud=$("hudAim");
 +    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
-+    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;
++    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
 +    drawFlash(hud,snapshot.flash,chosen,third);
 +    if(hudMode!=="clean"){
++      drawGrenadeTrails(hud,camera,hudState.teams,grenadeTrailsEnabled);
 +      drawXray(hud,camera,snapshot.players||[],xrayEnabled);
 +      if(!third)drawActionProgress(hud,progressAt(hudState,chosen.slot,snapshot.time));
 +    }
@@ -4350,6 +4525,7 @@ index 0000000..611ee3e
 +    );
 +    return;
 +  }
++  if(m.kind==="step"){if(meta){stop();seek(m.time);}return;}
 +  if (m.kind === "frame") {
 +    pending = false;
 +    if (m.request >= drawnReq) {
@@ -4436,6 +4612,7 @@ index 0000000..611ee3e
 +  const now = frame.time ?? time,
 +    players = frame.players || [];
 +  const state=timeline.at(now);
++  scoreboardState=state;
 +  const {
 +    teams,
 +    scores,
@@ -4497,6 +4674,7 @@ index 0000000..611ee3e
 +        deaths: stats[p.slot]?.deaths ?? null,
 +        combat:state.combat[p.slot]??null,
 +        network:state.network[p.slot]??null,
++        identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
 +      };
 +    })
 +    .sort((a, b) => a.slot - b.slot);
@@ -4680,7 +4858,7 @@ index 0000000..611ee3e
 +}
 +function jump(direction, round = false) {
 +  if (!meta) return;
-+  const kills = round ? timeline.rounds : timeline.deaths;
++  const kills = round ? (timeline.roundStarts.length?timeline.roundStarts:timeline.rounds) : timeline.deaths;
 +  const e =
 +    direction > 0
 +      ? kills.find((e) => e.time > time + 0.25)
@@ -4803,6 +4981,7 @@ index 0000000..611ee3e
 +  view3d?.hand(e.target.value === "right");
 +  draw();
 +};
++$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 +$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 +$("hudMode").onchange = (e) => {
 +  hudMode = e.target.value;
@@ -4828,21 +5007,33 @@ index 0000000..611ee3e
 +    : $("viewer").requestFullscreen?.();
 +function updateScoreboard(){
 +  const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
-+  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||a.slot-b.slot);
-+  const signature=JSON.stringify([scoreboardTab,rows]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-+  const columns={match:["Player","HP","K / Frags","D","K/D Ratio","ADR","Ping"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","ADR"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
++  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||(b.kills??-1)-(a.kills??-1)||a.slot-b.slot);
++  const s=scoreboardState||{},opponents=rows.filter(p=>p.team==="TERRORIST"),weapons=[...new Set(rows.flatMap(p=>Object.keys(s.weaponKills?.[p.identity]||{})))].sort((a,b)=>rows.reduce((n,p)=>n+(s.weaponKills?.[p.identity]?.[b]||0)-(s.weaponKills?.[p.identity]?.[a]||0),0)).slice(0,12);
++  const lastRestart=timeline.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=time)?.time??-Infinity;
++  const roundHistory=timeline.rounds.filter(r=>r.time<=time&&r.time>lastRestart);
++  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory.length,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
++  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
 +  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
-+  $("scoreboardHint").textContent=scoreboardTab==="combat"?"Death events since the recorded start or restart. ADR requires attacker-attributed damage data.":scoreboardTab==="economy"?"Only recorded equipment and account data; held weapon is not a full inventory.":"K/D uses recorded ScoreInfo frags and deaths. ADR is unavailable without attacker-attributed damage.";
-+  target.replaceChildren(...rows.map(p=>{
-+    const row=document.createElement("tr");row.className=p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"";
++  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events since start/restart. ADR needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
++  const rounds=$("scoreboardRounds");rounds.replaceChildren(...roundHistory.map((r,i)=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(i+1);b.title=`Recorded round ${i+1} · ${r.result}`;b.onclick=()=>seek(r.time);return b;}));
++  const playerRow=p=>{
++    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
 +    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
-+    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat;
-+    const data=scoreboardTab==="match"?[label,p.health??"—",p.kills??"—",p.deaths??"—",ratio,"—",p.network?.ping??"—"]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—",c?.teamkills??"—",c?.suicides??"—","—"]:[label,p.account==null?"—":"$"+p.account.toLocaleString("en-US"),p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0)td.className="scoreboard-player";if(scoreboardTab==="economy"&&i===1)td.className="scoreboard-money";if(scoreboardTab==="economy"&&i===3&&p.weapon)td.replaceChildren(weaponGlyph(p.weapon,true));if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
++    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
++    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
++    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
 +    return row;
-+  }));
++  };
++  const grouped=[];
++  for(const [team,name] of [["CT","Counter-Terrorists"],["TERRORIST","Terrorists"],["UNKNOWN","Unassigned"]]){
++    if(scoreboardTab==="duels"&&team!=="CT")continue;
++    const members=rows.filter(p=>team==="UNKNOWN"?!["CT","TERRORIST"].includes(p.team):p.team===team);if(!members.length)continue;
++    const row=document.createElement("tr"),th=document.createElement("th");row.className="scoreboard-team "+(team==="CT"?"ct":team==="TERRORIST"?"t":"");th.colSpan=columns.length;const score=document.createElement("strong");score.textContent=s.scores?.[team]??"—";th.append(score,document.createTextNode("  "+name));row.append(th);grouped.push(row,...members.map(playerRow));
++  }
++  target.replaceChildren(...grouped);
 +}
 +for(const tab of document.querySelectorAll("[data-score-tab]"))tab.addEventListener("click",()=>{scoreboardPinned=true;scoreboardTab=tab.dataset.scoreTab;for(const b of document.querySelectorAll("[data-score-tab]"))b.setAttribute("aria-selected",String(b===tab));scoreboardSignature="";showScoreboard();});
++$("scoreboardClose").onclick=()=>{scoreboardPinned=scoreboardHeld=false;showScoreboard();};
 +function showScoreboard(){
 +  const el=$("scoreboard");if(!el)return;
 +  el.hidden=!(scoreboardHeld||scoreboardPinned);
@@ -4851,13 +5042,22 @@ index 0000000..611ee3e
 +}
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
++const shortcuts=[
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / auto follow"]
++];
++$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
++function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
++$("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
++$("trailsToggle").onclick=()=>{grenadeTrailsEnabled=!grenadeTrailsEnabled;$("trailsToggle").setAttribute("aria-pressed",String(grenadeTrailsEnabled));draw();};
 +function isTextControl(e){return e.target?.matches?.("input,textarea,select,[contenteditable=true]");}
++function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
++function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
 +  if(e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
 +  const key=e.key.toLowerCase();
-+  if(key==="tab"&&meta&&!e.shiftKey){
-+    e.preventDefault();scoreboardHeld=true;showScoreboard();return;
-+  }
++  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);return;}
++  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);}return;}
++  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();return;}
 +  if(key==="escape"){
 +    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();return;}
 +    if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();}
@@ -4866,14 +5066,23 @@ index 0000000..611ee3e
 +  if(!meta)return;
 +  if(e.code==="Space"){e.preventDefault();if(!e.repeat)toggle();return;}
 +  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();seek(time+(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1));return;}
-+  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();jump(key==="arrowup"?-1:1,true);return;}
-+  if(key==="r"){e.preventDefault();jump(e.shiftKey?-1:1,true);return;}
-+  if(key==="j"||key==="k"){e.preventDefault();jump(key==="j"?-1:1);return;}
++  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));return;}
++  if(key===","||key==="."){e.preventDefault();stop();worker.postMessage({kind:"step",time,direction:key===","?-1:1});return;}
++  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);return;}
++  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);return;}
++  if(key==="[") {e.preventDefault();jump(-1,true);return;}
++  if(key==="]") {e.preventDefault();jump(1,true);return;}
++  if(key==="r"){e.preventDefault();const start=timeline.roundStarts.findLast(r=>r.time<=time);seek(start?.time??meta.start);return;}
++  if(key==="n"){e.preventDefault();jump(e.shiftKey?-1:1);return;}
++  if(key==="end"){e.preventDefault();seek(meta.end);return;}
 +  if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
 +  if(key==="v"){e.preventDefault();(mode3d?$("view2"):$("view3")).click();return;}
 +  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();return;}
 +  if(key==="m"){e.preventDefault();$("soundToggle").click();return;}
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();return;}
++  if(key==="g"){e.preventDefault();$("trailsToggle").click();return;}
++  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"small":"off";$("radarSize").dispatchEvent(new Event("change"));return;}
++  if(key==="p"){e.preventDefault();$("viewer").classList.toggle("hide-player-keys");return;}
 +  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));return;}
 +  if(/^[0-9]$/.test(key)&&keySlots.has(key)){
 +    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible))choosePlayer(slot);
@@ -4954,10 +5163,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f640248
+index 0000000..11f9c5b
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,296 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -5022,14 +5231,16 @@ index 0000000..f640248
 +          <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
 +            <div class="scoreboard-panel">
 +              <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
-+              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Match</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Combat</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button></div>
++              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Score</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Details</button><button type="button" data-score-tab="duels" role="tab" aria-selected="false">Duels</button><button type="button" data-score-tab="weapons" role="tab" aria-selected="false">Weapons</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button><button type="button" id="scoreboardClose" aria-label="Close scoreboard">×</button></div>
 +              <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
++              <div id="scoreboardRounds" class="scoreboard-rounds" aria-label="Recorded round outcomes"></div>
 +              <div class="scoreboard-scroll"><table>
 +                <thead><tr id="scoreboardColumns"></tr></thead>
 +                <tbody id="scoreboardRows"></tbody>
 +              </table></div>
 +            </div>
 +          </div>
++          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
 +          <div id="empty">Open a demo to watch recorded players.</div>
 +        </div>
 +        <div class="controls">
@@ -5064,7 +5275,9 @@ index 0000000..f640248
 +              <select id="speed" aria-label="Playback speed">
 +                <option>.25</option>
 +                <option>.5</option>
++                <option>.75</option>
 +                <option selected>1</option>
++                <option>1.5</option>
 +                <option>2</option>
 +                <option>4</option></select
 +              >×</label
@@ -5102,6 +5315,7 @@ index 0000000..f640248
 +                <option value="clean">Clean</option>
 +              </select>
 +            </label>
++                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
 +                <label id="classicPlayerLabel" hidden
 +              >Player
@@ -5223,7 +5437,7 @@ index 0000000..f640248
 +                          </div>
 +            </details>
 +            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
-+            <button id="reset">All players</button
++            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button>
 +          </div>
 +        </div>
@@ -6537,16 +6751,18 @@ index 0000000..81dbe61
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..39e6095
+index 0000000..bc0e757
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,401 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
 +  scores: {},
 +  stats: {},
 +  combat: {},
++  duels: {},
++  weaponKills: {},
 +  network: {},
 +  health: {},
 +  accounts: {},
@@ -6566,6 +6782,8 @@ index 0000000..39e6095
 +  scores: { ...s.scores },
 +  stats: { ...s.stats },
 +  combat: { ...s.combat },
++  duels: { ...s.duels },
++  weaponKills: { ...s.weaponKills },
 +  network: { ...s.network },
 +  health: { ...s.health },
 +  accounts: { ...s.accounts },
@@ -6622,12 +6840,15 @@ index 0000000..39e6095
 +  }
 +  else if(e.kind==="bombDrop") s.bomb=e;
 +  else if(e.kind==="bombPickup") s.bomb=null;
-+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART")s.combat={};}
++  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};}}
 +  else if(e.kind==="death"){
 +    delete s.progress[e.victim];
 +    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
 +    if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
-+    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};}
++    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
++      const identity=slot=>s.identities[slot]?`u${s.identities[slot]}`:`s${slot}`,a=identity(e.killer),b=identity(e.victim);s.duels[a+":"+b]=(s.duels[a+":"+b]||0)+1;
++      const weapon=e.weapon||"Unknown",counts=s.weaponKills[a]||{};s.weaponKills[a]={...counts,[weapon]:(counts[weapon]||0)+1};
++    }
 +  }
 +
 +  else if (e.kind === "roundTime" && e.seconds >= 0)
@@ -6685,6 +6906,13 @@ index 0000000..39e6095
 +          .slice(Math.max(0, i - 3), i)
 +          .some((p) => p.result === r.result && r.time - p.time < 2),
 +    );
++    this.roundStarts=[];
++    const boundaries=[this.events[0]?.time??0,...this.rounds.map(r=>r.time),...this.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time)].sort((a,b)=>a-b);
++    for(let i=0;i<boundaries.length;i++){
++      const a=boundaries[i],b=boundaries[i+1]??Infinity;
++      const start=this.events.find(e=>e.kind==="roundTime"&&e.seconds>0&&e.time>=a&&e.time<b);
++      if(start&&!this.roundStarts.some(t=>Math.abs(t.time-start.time)<2))this.roundStarts.push({time:start.time});
++    }
 +  }
 +  at(now) {
 +    const target = upper(this.events, now);
@@ -6930,10 +7158,10 @@ index 0000000..39e6095
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
-index 0000000..9b9e512
+index 0000000..8d0d9f3
 --- /dev/null
 +++ b/web/replay-overlays.js
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,47 @@
 +// HUD overlays are driven by decoded replay state, never by a live server.
 +export function drawActionProgress(canvas,bar){
 +  if(!bar)return;
@@ -6960,15 +7188,26 @@ index 0000000..9b9e512
 +  const rendered=new Set(camera?.xrayModels||[]);
 +  c.save();let drawn=0;
 +  for(const a of camera?.actors||[]){
-+    if(!a.occluded||!rendered.has(a.slot))continue;
++    if(!rendered.has(a.slot))continue;
 +    const p=players.find(p=>p.slot===a.slot);if(!p)continue;
 +    const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
 +    if(![x,y].every(Number.isFinite))continue;
 +    c.font=`600 ${Math.max(10,12*scale)}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
-+    c.fillStyle=p.team==="CT"?"#4bb9ff":"#efb43f"; c.shadowColor="#111";c.shadowBlur=3;
++    c.fillStyle=p.team==="CT"?"#bbd9f2":p.team==="TERRORIST"?"#f0d291":"#d5e0e9"; c.shadowColor="#111";c.shadowBlur=3;
 +    c.fillText((p.hotkey??"")+" "+p.name,x,y-3,Math.max((a.max[0]-a.min[0])*w*2,110*scale));drawn++;
 +  }
 +  c.restore();canvas.dataset.xrayActors=String(drawn);
++}
++
++// Actual DEM track segments, clipped in homogeneous camera space by Rust.
++export function drawGrenadeTrails(canvas,camera,teams,enabled){
++  if(!enabled)return;
++  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height,scale=Math.max(1,w/Math.max(1,canvas.clientWidth||w));
++  let count=0;c.save();c.lineWidth=1.6*scale;c.lineJoin="round";c.lineCap="round";
++  for(const trail of camera?.grenadeTrails||[]){
++    const team=teams?.[trail.owner];c.strokeStyle=team==="CT"?"#78b7e5":team==="TERRORIST"?"#e3b24d":"#c4cbd6";
++    for(const [a,b,alpha] of trail.segments){if(![...a,...b,alpha].every(Number.isFinite))continue;c.globalAlpha=Math.max(0,Math.min(1,alpha))*.9;c.beginPath();c.moveTo(a[0]*w,a[1]*h);c.lineTo(b[0]*w,b[1]*h);c.stroke();count++;}
++  }c.restore();canvas.dataset.grenadeTrailSegments=String(count);
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
@@ -7305,10 +7544,10 @@ index 0000000..5cfb4a2
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..dd99188
+index 0000000..bbc4727
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,258 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -7378,16 +7617,18 @@ index 0000000..dd99188
 +  const $ = (id) => document.getElementById(id);
 +  const controls = {
 +    play: ["play", "Play", "Space"],
-+    prev: ["previousKill", "Previous kill", "J"],
-+    next: ["nextKill", "Next kill", "K"],
-+    prevRound: ["previousRound", "Previous round outcome", "Shift+R"],
-+    nextRound: ["nextRound", "Next round outcome", "R"],
++    prev: ["previousKill", "Previous kill", "Shift+N"],
++    next: ["nextKill", "Next kill", "N"],
++    prevRound: ["previousRound", "Previous round", "["],
++    nextRound: ["nextRound", "Next round", "]"],
 +    chase: ["camera", "Chase camera", "C"],
 +    xrayToggle: ["xray", "X-Ray", "X"],
 +    localResourcesToggle: ["map", "Local map resources"],
 +    reset: ["users", "All players", "Escape"],
 +    fullscreen: ["fullscreen", "Fullscreen", "F"],
 +    scoreboardToggle: ["scoreboard", "Scoreboard", "Tab"],
++    trailsToggle: ["target", "Grenade trails", "G"],
++    helpToggle: ["help", "Keyboard shortcuts", "?"],
 +    soundToggle: ["sound", "Sound on", "M"],
 +    lightingReset: ["reset", "Reset lighting"],
 +    cancel: ["close", "Cancel decoding"],
@@ -7513,6 +7754,14 @@ index 0000000..dd99188
 +    }
 +  return list;
 +}
++function weaponsAndGear(p) {
++  const held=weaponKey(p.weapon),items=Array.isArray(p.inventory)?p.inventory.map(weaponKey):[];
++  const result=[];if(held)result.push(held);
++  const utility=new Set(["hegrenade","flashbang","smokegrenade","c4","knife"]);
++  for(const item of items)if(!utility.has(item)&&!result.includes(item))result.push(item);
++  for(const item of gear(p))if(!result.includes(item))result.push(item);
++  return result;
++}
 +export function renderPlayerDetails(container, p) {
 +  const equip = textNode("", "equipment");
 +  const dead = (Number.isInteger(p.flags) && (p.flags & 1) !== 0) || p.health === 0;
@@ -7520,8 +7769,9 @@ index 0000000..dd99188
 +    equip.append(symbol("skull", "ui-icon dead-icon"), textNode("Dead", "sr-only"));
 +    equip.title = "Dead";
 +  } else {
-+    equip.append(weaponGlyph(p.weapon, true));
-+    for (const item of gear(p)) equip.append(weaponGlyph(item, true));
++    const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null,true));
++    for (const item of items)equip.append(weaponGlyph(item,true));
++    equip.title=p.inventory?"Recorded inventory":"Held weapon and recorded gear only";
 +  }
 +  if(Number(p.flashAlpha)>10){const blind=textNode("✦","flash-indicator");blind.title="Recorded flash blindness";blind.setAttribute("aria-label","Blinded");equip.append(blind);}
 +  const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
@@ -7539,11 +7789,12 @@ index 0000000..dd99188
 +  const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
 +  const kd = metric("Kills / deaths", scalar(stats?.kills) + " / " + scalar(stats?.deaths), "kd");
 +  const equip = textNode("", "follow-equipment");
-+  equip.append(weaponGlyph(p.weapon));
-+  for (const item of gear(p)) equip.append(weaponGlyph(item, true));
++  const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null));
++  for (const [i,item] of items.entries())equip.append(weaponGlyph(item,i!==0));
 +  const measured = [hp, cash, kd, equip];
-+  if (Number.isFinite(p.armor)) measured.push(metric("Armor", String(p.armor), "armor"));
-+  if (Number.isFinite(p.clip) || Number.isFinite(p.ammo)) measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
++  measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
++  measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
++  measured.push(metric("ADR", "ADR —", "armor"));
 +  container.replaceChildren(...measured);
 +}
 +export function appendKillWeapon(container, weapon, headshot) {
@@ -7662,10 +7913,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..ff1b1d2
+index 0000000..0b44406
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1420 @@
+@@ -0,0 +1,1452 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -9086,6 +9337,38 @@ index 0000000..ff1b1d2
 +@media (max-width:700px) { .scoreline,.viewer:fullscreen .scoreline{min-height:44px;} .scoreline .team,.viewer:fullscreen .scoreline .team{width:30%;height:34px;} .scoreline .team-label{font-size:9px;padding:0 2px;} .scoreline .stage{min-width:62px;height:34px;padding:0 2px;} .scoreline .team strong{min-width:27px;font-size:19px;padding:0 3px;} #roundClock{font-size:16px;} #roundNumber{font-size:8px;} .alive-panel{display:none;} #view2,#view3{min-height:32px;min-width:32px;padding:0 3px;font-size:11px;} .scoreboard-tabs button{font-size:10px;padding:6px 8px;} .scoreboard-hint{font-size:9px;} }
 +@media (max-width:700px){.scoreline,.viewer:fullscreen .scoreline{min-height:56px;align-items:flex-start;padding-top:2px;}.alive-panel{display:block;top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);padding:0 4px;}.alive-panel .alive-caption{display:none;}.alive-panel .alive-count{font-size:11px;min-width:16px;padding:0 4px;}.alive-panel>div{font-size:9px;gap:4px;}}
 +.scoreboard-panel, .scoreboard-tabs { pointer-events:auto; }
++.shortcut-help { position:absolute; inset:0; z-index:20; display:grid;place-items:center; background:#0a0e16ed; pointer-events:auto; padding:16px; }
++.shortcut-panel { width:min(100%,1040px); max-height:100%; overflow:auto; text-align:center; }
++.shortcut-panel h2 { font-size:clamp(16px,2vw,24px); margin:0 0 18px; color:#f1f5fa; }
++.shortcut-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 18px; text-align:left; }
++.shortcut-grid > div { display:flex;gap:8px;align-items:center;font-size:13px;color:#c9d2dc; }
++.shortcut-grid kbd,#helpClose kbd { border:1px solid #49515d; background:#232b38; color:#e7edf5;border-radius:4px;padding:4px 7px;font:inherit;font-weight:600;white-space:nowrap; }
++#helpClose { margin-top:20px; padding:8px 14px; cursor:pointer; }
++.hide-player-keys .roster .slot { visibility:hidden; }
++@media (max-width:760px){.shortcut-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}.shortcut-grid>div{font-size:10px;gap:4px}.shortcut-grid kbd{padding:3px 4px;}.shortcut-panel h2{margin-bottom:8px;}#helpClose{margin-top:8px;}}
++.scoreboard-panel{width:min(1240px,96%);}
++.scoreboard-tabs{align-items:center;justify-content:flex-end;}
++#scoreboardClose{margin-left:auto;font-size:20px;line-height:1;}
++.scoreboard-team th{height:36px;font-size:13px;font-weight:800;text-align:left!important;letter-spacing:.025em;}
++.scoreboard-team.ct th{background:#163b57;color:#98d5ff;}.scoreboard-team.t th{background:#49381d;color:#ffdd97;}
++.scoreboard-team strong{font-size:23px;margin-right:8px;color:white;font-variant-numeric:tabular-nums;}
++.scoreboard-rounds{display:flex;gap:3px;overflow:auto;padding:5px 8px;min-height:20px;background:#0d1621;}
++.scoreboard-rounds button{font-size:10px;font-weight:800;padding:3px 6px;border:0;border-bottom:3px solid #72839a;color:#ecf0f7;background:#1a2532;}
++.scoreboard-rounds button.ct{border-color:#6ab2e7;}.scoreboard-rounds button.t{border-color:#d5a649;}
++.scoreboard-player-row td{font-weight:650;}.scoreboard-player-row td:nth-last-child(2){font-variant-numeric:tabular-nums;}
++#observedStats{grid-template-columns:repeat(4,minmax(0,1fr));}#observedStats .follow-equipment{grid-column:span 2;}
++@media (max-width:700px){.scoreboard-tabs{justify-content:flex-start;overflow:auto;}.scoreboard-tabs button{padding:5px 6px;white-space:nowrap;}.scoreboard-team th{height:26px;font-size:10px;}.scoreboard-team strong{font-size:17px;}.scoreboard-rounds{max-height:34px;}.scoreboard-hint{max-width:100%;}}
++/* Keep both five-player teams on one ordinary desktop viewport. */
++.scoreboard-heading{padding:5px 10px;min-height:28px;}
++.scoreboard-tabs{padding:2px 6px 0;gap:2px;}
++.scoreboard-tabs button{min-height:0;height:27px;padding:3px 10px;}
++.scoreboard-hint{padding:3px 8px;line-height:1.2;}
++.scoreboard-rounds{padding:3px 8px;gap:3px;min-height:18px;}
++.scoreboard-rounds button{min-height:18px;height:20px;min-width:20px;padding:1px 5px;font-size:10px;}
++.scoreboard-rounds button.ct{background:#294f72;color:#d7efff;}.scoreboard-rounds button.t{background:#775820;color:#fff4d7;}
++.scoreboard th,.scoreboard td{padding:3px 8px;font-size:12px;line-height:1.25;}
++.scoreboard th{font-size:10px;}.scoreboard-team th{height:25px;padding:2px 8px;}.scoreboard-team strong{font-size:19px;}
++@media (max-width:700px){.scoreboard-tabs button{padding:3px 5px;font-size:10px;height:24px;}.scoreboard th,.scoreboard td{padding:3px 4px;font-size:10px;}.scoreboard th{font-size:8px;}.scoreboard-team th{height:22px;}.scoreboard-team strong{font-size:15px;}}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -9650,6 +9933,80 @@ index 0000000..c26f419
 + await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
 + console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
+diff --git a/web/test-observer-pro.mjs b/web/test-observer-pro.mjs
+new file mode 100644
+index 0000000..3dccfbb
+--- /dev/null
++++ b/web/test-observer-pro.mjs
+@@ -0,0 +1,68 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++ await page.locator('#seek').fill('1500');
++ await page.waitForFunction(()=>document.querySelectorAll('.player').length===10);
++ const keylabels=await page.locator('#rosterCT .slot').allTextContents();
++ const tlabels=await page.locator('#rosterT .slot').allTextContents();
++ assert.deepEqual(keylabels,['1','2','3','4','5']);assert.deepEqual(tlabels,['6','7','8','9','0']);
++ await page.screenshot({path:out+'/replay-new-overview-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#view3').click();
++ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>8,{},{timeout:60000});
++ assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
++ assert.equal(await page.locator('#view3d').getAttribute('data-backend'),gl?'webgl2':'webgpu');
++ await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable'&&+document.querySelector('#radarCanvas').dataset.reliefFaces>1000);
++ const playableCount=await page.locator('#radarCanvas').getAttribute('data-relief-faces');await page.locator('#radarCanvas').screenshot({path:out+'/radar-playable-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('all');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='all');await page.locator('#observerSettings summary').click();await page.locator('#radarCanvas').screenshot({path:out+'/radar-all-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('playable');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable');await page.locator('#observerSettings summary').click();console.log('Reachable radar cells',playableCount);
++ assert.equal(await page.locator('#bsp').isVisible(),false);assert.equal(await page.locator('#wad').isVisible(),false);
++ await page.keyboard.press('1');await page.waitForFunction(()=>document.querySelector('#rosterCT .player.selected .slot')?.textContent==='1');
++ await page.keyboard.press('?');await page.waitForFunction(()=>!document.querySelector('#shortcutHelp').hidden);assert.ok((await page.locator('#shortcutGrid').innerText()).includes('Grenade trails'));await page.keyboard.press('Escape');assert.equal(await page.locator('#shortcutHelp').isVisible(),false);const prior=Number(await page.locator('#view3d').getAttribute('data-replay-frame-time'));await page.keyboard.press('.');await page.waitForFunction(t=>+document.querySelector('#view3d').dataset.replayFrameTime>t,prior);const exactStep=Number(await page.locator('#view3d').getAttribute('data-replay-frame-time'));assert.ok(exactStep-prior<.25);await page.locator('#seek').fill('1500');await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-1500)<.05);console.log('stored-frame shortcut',prior,exactStep);
++ await page.locator('#observerSettings summary').click();await page.locator('#weaponBob').selectOption('off');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').bob===0);await page.locator('#weaponBob').selectOption('on');await page.waitForFunction(()=>Math.abs(JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').bob)>0.01);await page.locator('#observerSettings summary').click();console.log('actual moving bob',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).bob);
++ await page.keyboard.down('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),true);assert.equal(await page.locator('#scoreboardRows .scoreboard-player-row').count(),10);assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('k/d ratio'));assert.equal(await page.locator('#scoreboardRounds button').count(),12);assert.ok(await page.locator('.scoreboard-scroll').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'Ten-player score must fit the desktop scoreboard');await page.screenshot({path:out+'/replay-pro-scoreboard-'+(gl?'gl':'gpu')+'.png'});await page.keyboard.up('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),false);await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="combat"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('headshots'));await page.locator('[data-score-tab="duels"]').click();assert.equal(await page.locator('#scoreboardRows .scoreboard-player-row').count(),5);await page.locator('[data-score-tab="weapons"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('recorded kills'));await page.locator('[data-score-tab="economy"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('reserve'));await page.locator('[data-score-tab="match"]').click();await page.locator('#scoreboardToggle').click();assert.equal(await page.locator('#scoreboard').isVisible(),false);assert.equal(await page.locator('#view2').innerText(),'2D');assert.equal(await page.locator('#view3').innerText(),'3D');
++ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ const base=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-off-'+(gl?'gl':'gpu')+'.png'});
++ await page.keyboard.press('x');assert.equal(await page.locator('#xrayToggle').getAttribute('aria-pressed'),'true');
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
++ const xr=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-on-'+(gl?'gl':'gpu')+'.png'});
++ const mask=await page.evaluate(async ([a,b])=>{async function read(img){const i=new Image();i.src='data:image/png;base64,'+img;await i.decode();const canvas=new OffscreenCanvas(i.width,i.height),c=canvas.getContext('2d');c.drawImage(i,0,0);return {w:i.width,h:i.height,data:c.getImageData(0,0,i.width,i.height).data};}const [off,on]=await Promise.all([read(a),read(b)]);let matching=0,minX=on.w,maxX=0,minY=on.h,maxY=0;for(let i=0;i<on.data.length;i+=4){const [r,g,bl]=on.data.slice(i,i+3);const changed=Math.abs(r-off.data[i])+Math.abs(g-off.data[i+1])+Math.abs(bl-off.data[i+2])>30;const team=(bl>r+30&&g>r+15)||(r>bl+40&&g>bl+20);if(changed&&team){matching++;const x=(i/4)%on.w,y=Math.floor(i/4/on.w);minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);}}return {matching,bounds:[minX,minY,maxX,maxY]};},[base.toString('base64'),xr.toString('base64')]);
++ console.log('actual outline pixels',mask);
++ assert.ok(mask.matching>15,'No actual team-color outline pixels in the 3D framebuffer');
++ const area=(mask.bounds[2]-mask.bounds[0]+1)*(mask.bounds[3]-mask.bounds[1]+1);assert.ok(mask.matching/area<.60,'Outline should preserve transparent interiors');
++ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudAim').evaluate(e=>e.style.visibility='');
++ await page.locator('#seek').fill('179.1');await page.locator('.player[data-slot="5"]').click();await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='scope'&&document.querySelector('#hudAim').dataset.scopeSprite==='vector',null,{timeout:60000});
++ const optic=await page.locator('#hudAim').evaluate(c=>{const x=Math.floor(c.width/2),y=Math.floor(c.height/2),ctx=c.getContext('2d');return {center:[...ctx.getImageData(x,y,1,1).data],gap:[...ctx.getImageData(x+3,y,1,1).data]}});assert.ok(optic.center[0]>100&&optic.center[0]>optic.center[1]*3);assert.equal(optic.gap[3],0);console.log('HD precision reticle',optic);
++ await page.locator('#view3d').screenshot({path:out+'/replay-new-scope-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectMarkers?.some(e=>e.kind==='smoke'),null,{timeout:60000});
++ console.log('actual smoke render',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectMarkers);await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').decalPolygons>0);console.log('actual decal polygons',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).decalPolygons);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=114.79&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices>0,null,{timeout:60000});
++ const count=JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectStreakVertices;
++ console.log('Recorded sparks submitted vertices',count);await page.waitForFunction(()=>Number(document.querySelector('#hudAim').dataset.grenadeTrailSegments)>0);const trailCount=await page.locator('#hudAim').getAttribute('data-grenade-trail-segments');await page.keyboard.press('g');await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.grenadeTrailSegments===undefined);await page.keyboard.press('g');await page.waitForFunction(()=>Number(document.querySelector('#hudAim').dataset.grenadeTrailSegments)>0);console.log('actual grenade trail segments',trailCount);
++ await page.locator('#canvas3d').screenshot({path:out+'/replay-streaks-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.locator('.player[data-slot="5"]').click();await page.waitForTimeout(500);console.log('rewind',await page.locator('#view3d').getAttribute('data-replay-frame-time'),await page.locator('#seek').inputValue());await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-113)<0.2);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();await page.waitForFunction(count=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-114.8)<.2&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices===count,count);
++ await page.locator('#seek').fill('1500');await page.locator('#rosterCT .player:not([disabled])').first().click();await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=1499.9);
++ await page.setViewportSize({width:1920,height:1080});await page.locator('#fullscreen').click();await page.waitForFunction(()=>document.fullscreenElement&&document.querySelector('#view3d').dataset.renderWidth==='1920'&&document.querySelector('#view3d').dataset.renderHeight==='1080',null,{timeout:20000});
++ await page.screenshot({path:out+'/replay-new-fullscreen-'+(gl?'gl':'gpu')+'.png'});
++ await page.evaluate(()=>document.exitFullscreen());
++ await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
++ console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
++}finally{await browser.close()}
 diff --git a/web/test-observer-state.mjs b/web/test-observer-state.mjs
 new file mode 100644
 index 0000000..0744670
@@ -9694,6 +10051,78 @@ index 0000000..0744670
 + assert.throws(()=>decodeScopeSprite(new ArrayBuffer(16)));
 +}
 +console.log("PASS observer numeric slots, identity/reconnect, local equipment/progress, deterministic seek, scope asset");
+diff --git a/web/test-outline-browser.mjs b/web/test-outline-browser.mjs
+new file mode 100644
+index 0000000..db1bbcb
+--- /dev/null
++++ b/web/test-outline-browser.mjs
+@@ -0,0 +1,66 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++ await page.locator('#seek').fill('1500');
++ await page.waitForFunction(()=>document.querySelectorAll('.player').length===10);
++ const keylabels=await page.locator('#rosterCT .slot').allTextContents();
++ const tlabels=await page.locator('#rosterT .slot').allTextContents();
++ assert.deepEqual(keylabels,['1','2','3','4','5']);assert.deepEqual(tlabels,['6','7','8','9','0']);
++ await page.screenshot({path:out+'/replay-new-overview-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#view3').click();
++ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>8,{},{timeout:60000});
++ assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
++ assert.equal(await page.locator('#view3d').getAttribute('data-backend'),gl?'webgl2':'webgpu');
++ await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable'&&+document.querySelector('#radarCanvas').dataset.reliefFaces>1000);
++ const playableCount=await page.locator('#radarCanvas').getAttribute('data-relief-faces');await page.locator('#radarCanvas').screenshot({path:out+'/radar-playable-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('all');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='all');await page.locator('#observerSettings summary').click();await page.locator('#radarCanvas').screenshot({path:out+'/radar-all-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('playable');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable');await page.locator('#observerSettings summary').click();console.log('Reachable radar cells',playableCount);
++ assert.equal(await page.locator('#bsp').isVisible(),false);assert.equal(await page.locator('#wad').isVisible(),false);
++ await page.keyboard.press('1');await page.waitForFunction(()=>document.querySelector('#rosterCT .player.selected .slot')?.textContent==='1');
++ await page.keyboard.down('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),true);assert.equal(await page.locator('#scoreboardRows tr').count(),10);assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('k/d ratio'));await page.keyboard.up('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),false);await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="combat"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('headshots'));await page.locator('[data-score-tab="economy"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('reserve'));await page.locator('[data-score-tab="match"]').click();await page.locator('#scoreboardToggle').click();assert.equal(await page.locator('#scoreboard').isVisible(),false);assert.equal(await page.locator('#view2').innerText(),'2D');assert.equal(await page.locator('#view3').innerText(),'3D');
++ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ const base=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-off-'+(gl?'gl':'gpu')+'.png'});
++ await page.keyboard.press('x');assert.equal(await page.locator('#xrayToggle').getAttribute('aria-pressed'),'true');
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
++ const xr=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-on-'+(gl?'gl':'gpu')+'.png'});
++ const mask=await page.evaluate(async ([a,b])=>{async function read(img){const i=new Image();i.src='data:image/png;base64,'+img;await i.decode();const canvas=new OffscreenCanvas(i.width,i.height),c=canvas.getContext('2d');c.drawImage(i,0,0);return {w:i.width,h:i.height,data:c.getImageData(0,0,i.width,i.height).data};}const [off,on]=await Promise.all([read(a),read(b)]);let matching=0,minX=on.w,maxX=0,minY=on.h,maxY=0;for(let i=0;i<on.data.length;i+=4){const [r,g,bl]=on.data.slice(i,i+3);const changed=Math.abs(r-off.data[i])+Math.abs(g-off.data[i+1])+Math.abs(bl-off.data[i+2])>30;const team=(bl>r+30&&g>r+15)||(r>bl+40&&g>bl+20);if(changed&&team){matching++;const x=(i/4)%on.w,y=Math.floor(i/4/on.w);minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);}}return {matching,bounds:[minX,minY,maxX,maxY]};},[base.toString('base64'),xr.toString('base64')]);
++ console.log('actual outline pixels',mask);
++ assert.ok(mask.matching>15,'No actual team-color outline pixels in the 3D framebuffer');
++ const area=(mask.bounds[2]-mask.bounds[0]+1)*(mask.bounds[3]-mask.bounds[1]+1);assert.ok(mask.matching/area<.60,'Outline should preserve transparent interiors');
++ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudAim').evaluate(e=>e.style.visibility='');
++ await page.locator('#seek').fill('179.1');await page.locator('.player[data-slot="5"]').click();await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='scope'&&document.querySelector('#hudAim').dataset.scopeSprite==='vector',null,{timeout:60000});
++ const optic=await page.locator('#hudAim').evaluate(c=>{const x=Math.floor(c.width/2),y=Math.floor(c.height/2),ctx=c.getContext('2d');return {center:[...ctx.getImageData(x,y,1,1).data],gap:[...ctx.getImageData(x+3,y,1,1).data]}});assert.ok(optic.center[0]>100&&optic.center[0]>optic.center[1]*3);assert.equal(optic.gap[3],0);console.log('HD precision reticle',optic);
++ await page.locator('#view3d').screenshot({path:out+'/replay-new-scope-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectMarkers?.some(e=>e.kind==='smoke'),null,{timeout:60000});
++ console.log('actual smoke render',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectMarkers);await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').decalPolygons>0);console.log('actual decal polygons',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).decalPolygons);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=114.79&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices>0,null,{timeout:60000});
++ const count=JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectStreakVertices;
++ console.log('Recorded sparks submitted vertices',count);
++ await page.locator('#canvas3d').screenshot({path:out+'/replay-streaks-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.locator('.player[data-slot="5"]').click();await page.waitForTimeout(500);console.log('rewind',await page.locator('#view3d').getAttribute('data-replay-frame-time'),await page.locator('#seek').inputValue());await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-113)<0.2);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();await page.waitForFunction(count=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-114.8)<.2&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices===count,count);
++ await page.locator('#seek').fill('1500');await page.locator('#rosterCT .player:not([disabled])').first().click();await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=1499.9);
++ await page.setViewportSize({width:1920,height:1080});await page.locator('#fullscreen').click();await page.waitForFunction(()=>document.fullscreenElement&&document.querySelector('#view3d').dataset.renderWidth==='1920'&&document.querySelector('#view3d').dataset.renderHeight==='1080',null,{timeout:20000});
++ await page.screenshot({path:out+'/replay-new-fullscreen-'+(gl?'gl':'gpu')+'.png'});
++ await page.evaluate(()=>document.exitFullscreen());
++ await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
++ console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
++}finally{await browser.close()}
 diff --git a/web/test-parity.mjs b/web/test-parity.mjs
 new file mode 100644
 index 0000000..1b8be21
@@ -10771,10 +11200,10 @@ index 0000000..638aa47
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..66d167e
+index 0000000..e09ba1d
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
@@ -10811,6 +11240,7 @@ index 0000000..66d167e
 +        frame: JSON.parse(decoder.frame(m.time)),
 +        request: m.request,
 +      });
++    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
 +    if (m.kind === "map")
 +      self.postMessage({
 +        kind: "map",

@@ -62,14 +62,16 @@
           <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
             <div class="scoreboard-panel">
               <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
-              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Match</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Combat</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button></div>
+              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Score</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Details</button><button type="button" data-score-tab="duels" role="tab" aria-selected="false">Duels</button><button type="button" data-score-tab="weapons" role="tab" aria-selected="false">Weapons</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button><button type="button" id="scoreboardClose" aria-label="Close scoreboard">×</button></div>
               <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
+              <div id="scoreboardRounds" class="scoreboard-rounds" aria-label="Recorded round outcomes"></div>
               <div class="scoreboard-scroll"><table>
                 <thead><tr id="scoreboardColumns"></tr></thead>
                 <tbody id="scoreboardRows"></tbody>
               </table></div>
             </div>
           </div>
+          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
@@ -104,7 +106,9 @@
               <select id="speed" aria-label="Playback speed">
                 <option>.25</option>
                 <option>.5</option>
+                <option>.75</option>
                 <option selected>1</option>
+                <option>1.5</option>
                 <option>2</option>
                 <option>4</option></select
               >×</label
@@ -142,6 +146,7 @@
                 <option value="clean">Clean</option>
               </select>
             </label>
+                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
                 <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
                 <label id="classicPlayerLabel" hidden
               >Player
@@ -263,7 +268,7 @@
                           </div>
             </details>
             <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
-            <button id="reset">All players</button
+            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button>
           </div>
         </div>

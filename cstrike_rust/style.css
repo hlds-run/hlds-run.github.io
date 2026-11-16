@@ -1418,3 +1418,35 @@ summary.icon-control::-webkit-details-marker { display:none; }
 @media (max-width:700px) { .scoreline,.viewer:fullscreen .scoreline{min-height:44px;} .scoreline .team,.viewer:fullscreen .scoreline .team{width:30%;height:34px;} .scoreline .team-label{font-size:9px;padding:0 2px;} .scoreline .stage{min-width:62px;height:34px;padding:0 2px;} .scoreline .team strong{min-width:27px;font-size:19px;padding:0 3px;} #roundClock{font-size:16px;} #roundNumber{font-size:8px;} .alive-panel{display:none;} #view2,#view3{min-height:32px;min-width:32px;padding:0 3px;font-size:11px;} .scoreboard-tabs button{font-size:10px;padding:6px 8px;} .scoreboard-hint{font-size:9px;} }
 @media (max-width:700px){.scoreline,.viewer:fullscreen .scoreline{min-height:56px;align-items:flex-start;padding-top:2px;}.alive-panel{display:block;top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);padding:0 4px;}.alive-panel .alive-caption{display:none;}.alive-panel .alive-count{font-size:11px;min-width:16px;padding:0 4px;}.alive-panel>div{font-size:9px;gap:4px;}}
 .scoreboard-panel, .scoreboard-tabs { pointer-events:auto; }
+.shortcut-help { position:absolute; inset:0; z-index:20; display:grid;place-items:center; background:#0a0e16ed; pointer-events:auto; padding:16px; }
+.shortcut-panel { width:min(100%,1040px); max-height:100%; overflow:auto; text-align:center; }
+.shortcut-panel h2 { font-size:clamp(16px,2vw,24px); margin:0 0 18px; color:#f1f5fa; }
+.shortcut-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 18px; text-align:left; }
+.shortcut-grid > div { display:flex;gap:8px;align-items:center;font-size:13px;color:#c9d2dc; }
+.shortcut-grid kbd,#helpClose kbd { border:1px solid #49515d; background:#232b38; color:#e7edf5;border-radius:4px;padding:4px 7px;font:inherit;font-weight:600;white-space:nowrap; }
+#helpClose { margin-top:20px; padding:8px 14px; cursor:pointer; }
+.hide-player-keys .roster .slot { visibility:hidden; }
+@media (max-width:760px){.shortcut-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}.shortcut-grid>div{font-size:10px;gap:4px}.shortcut-grid kbd{padding:3px 4px;}.shortcut-panel h2{margin-bottom:8px;}#helpClose{margin-top:8px;}}
+.scoreboard-panel{width:min(1240px,96%);}
+.scoreboard-tabs{align-items:center;justify-content:flex-end;}
+#scoreboardClose{margin-left:auto;font-size:20px;line-height:1;}
+.scoreboard-team th{height:36px;font-size:13px;font-weight:800;text-align:left!important;letter-spacing:.025em;}
+.scoreboard-team.ct th{background:#163b57;color:#98d5ff;}.scoreboard-team.t th{background:#49381d;color:#ffdd97;}
+.scoreboard-team strong{font-size:23px;margin-right:8px;color:white;font-variant-numeric:tabular-nums;}
+.scoreboard-rounds{display:flex;gap:3px;overflow:auto;padding:5px 8px;min-height:20px;background:#0d1621;}
+.scoreboard-rounds button{font-size:10px;font-weight:800;padding:3px 6px;border:0;border-bottom:3px solid #72839a;color:#ecf0f7;background:#1a2532;}
+.scoreboard-rounds button.ct{border-color:#6ab2e7;}.scoreboard-rounds button.t{border-color:#d5a649;}
+.scoreboard-player-row td{font-weight:650;}.scoreboard-player-row td:nth-last-child(2){font-variant-numeric:tabular-nums;}
+#observedStats{grid-template-columns:repeat(4,minmax(0,1fr));}#observedStats .follow-equipment{grid-column:span 2;}
+@media (max-width:700px){.scoreboard-tabs{justify-content:flex-start;overflow:auto;}.scoreboard-tabs button{padding:5px 6px;white-space:nowrap;}.scoreboard-team th{height:26px;font-size:10px;}.scoreboard-team strong{font-size:17px;}.scoreboard-rounds{max-height:34px;}.scoreboard-hint{max-width:100%;}}
+/* Keep both five-player teams on one ordinary desktop viewport. */
+.scoreboard-heading{padding:5px 10px;min-height:28px;}
+.scoreboard-tabs{padding:2px 6px 0;gap:2px;}
+.scoreboard-tabs button{min-height:0;height:27px;padding:3px 10px;}
+.scoreboard-hint{padding:3px 8px;line-height:1.2;}
+.scoreboard-rounds{padding:3px 8px;gap:3px;min-height:18px;}
+.scoreboard-rounds button{min-height:18px;height:20px;min-width:20px;padding:1px 5px;font-size:10px;}
+.scoreboard-rounds button.ct{background:#294f72;color:#d7efff;}.scoreboard-rounds button.t{background:#775820;color:#fff4d7;}
+.scoreboard th,.scoreboard td{padding:3px 8px;font-size:12px;line-height:1.25;}
+.scoreboard th{font-size:10px;}.scoreboard-team th{height:25px;padding:2px 8px;}.scoreboard-team strong{font-size:19px;}
+@media (max-width:700px){.scoreboard-tabs button{padding:3px 5px;font-size:10px;height:24px;}.scoreboard th,.scoreboard td{padding:3px 4px;font-size:10px;}.scoreboard th{font-size:8px;}.scoreboard-team th{height:22px;}.scoreboard-team strong{font-size:15px;}}
