@@ -118,3 +118,7 @@ timings and no consistent frame-throughput or UI-frame-interval improvement.
 Worker rendering isolates the UI from CPU-side work; physical
 Safari, Android GPUs, real GPU throughput and original Valve client screenshot
 parity are not yet verified.
+
+### Event inspector
+
+Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records use a separate clock and are counted without seek timestamps. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.

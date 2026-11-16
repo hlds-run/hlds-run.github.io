@@ -1792,10 +1792,10 @@ index 0000000..f0f002f
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..2212a9a
+index 0000000..1cd7bdc
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1295 @@
+@@ -0,0 +1,1303 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -1815,6 +1815,7 @@ index 0000000..2212a9a
 +use gs_protocol::structs::EventArgs;
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
++mod replay_inventory;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -1950,6 +1951,13 @@ index 0000000..2212a9a
 +        let start = self.player.start_time();
 +        let end = self.player.end_time();
 +        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32}).to_string()
++    }
++    /// Protocol inventory includes valid framed records independent of entity snapshots.
++    pub fn protocol_inventory(&self) -> String {
++        replay_inventory::inventory(&self.player.world).to_string()
++    }
++    pub fn protocol_occurrences(&self,group:&str,id:&str,offset:usize)->String {
++        replay_inventory::occurrences(&self.player.world,group,id,offset).to_string()
 +    }
 +    /// Decode only recognized, recorded user messages. No server text or commands are executed.
 +    pub fn events(&self) -> String {
@@ -3091,6 +3099,131 @@ index 0000000..2212a9a
 +        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
 +    }
 +}
+diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
+new file mode 100644
+index 0000000..a2c7d42
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_inventory.rs
+@@ -0,0 +1,119 @@
++//! Metadata-only inspection of actual framed GoldSrc protocol messages.
++//! The inventory never returns message payloads, executable text or audio data.
++use gs_hltv::world::{ReplayMessageCount, World};
++use gs_protocol::state::SVC_NAMES;
++use serde_json::{json, Value};
++
++fn identifier(bytes: &[u8]) -> Option<String> {
++    let n=bytes.split(|&b| b==0).next()?;
++    if n.is_empty() || n.len()>96 || !n.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'.'|b'/'|b'-')) { return None; }
++    String::from_utf8(n.to_vec()).ok()
++}
++fn row(group:&str,id:&str,name:&str,coverage:&str,c:&ReplayMessageCount)->Value {
++    json!({"group":group,"id":id,"name":name,"coverage":coverage,"count":c.count,
++       "first":c.first,"last":c.last,"indexed":c.times.len()})
++}
++fn user_key(id:u8,name:&[u8;16])->String {
++    format!("{id}:{}",name.iter().map(|b|format!("{b:02x}")).collect::<String>())
++}
++fn user_coverage(name:&str)->&'static str {
++    match name {
++        "TeamInfo"|"TeamScore"|"DeathMsg"|"ScoreInfo"|"SpecHealth2"|"HLTV"|
++        "ScoreAttrib"|"Account"|"Money"|"Battery"|"CurWeapon"|"AmmoX"|"WeaponList"|
++        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade" => "Partial",
++        "SayText"|"SendAudio"|"HudText"|"HudTextPro" => "Excluded",
++        _ => "Counted",
++    }
++}
++fn service_coverage(id:u8)->&'static str {
++    match id {
++        3|5|6|7|10|11|12|13|14|15|16|17|21|22|23|24|29|35|36|39|40|41|43|44|46|50 => "Partial",
++        8|9|26|31|32|34|52|53|56|57|58 => "Excluded",
++        _ => "Counted",
++    }
++}
++fn temp_coverage(id:u8)->&'static str {
++    match id {
++        0|2|3|5|9|13|15|17|22|23|25|27|104|109|110|111|112|116|117|118|119|120 => "Partial",
++        29 => "Excluded",
++        _ => "Counted",
++    }
++}
++fn temp_name(id:u8)->&'static str {
++    match id {
++      0=>"TE_BEAMPOINTS",1=>"TE_BEAMENTPOINT",2=>"TE_GUNSHOT",3=>"TE_EXPLOSION",
++      4=>"TE_TAREXPLOSION",5=>"TE_SMOKE",6=>"TE_TRACER",7=>"TE_LIGHTNING",
++      8=>"TE_BEAMENTS",9=>"TE_SPARKS",10=>"TE_LAVASPLASH",11=>"TE_TELEPORT",
++      12=>"TE_EXPLOSION2",13=>"TE_BSPDECAL",14=>"TE_IMPLOSION",15=>"TE_SPRITETRAIL",
++      17=>"TE_SPRITE",18=>"TE_BEAMSPRITE",19=>"TE_BEAMTORUS",20=>"TE_BEAMDISK",
++      21=>"TE_BEAMCYLINDER",22=>"TE_BEAMFOLLOW",23=>"TE_GLOWSPRITE",24=>"TE_BEAMRING",
++      25=>"TE_STREAK_SPLASH",27=>"TE_DLIGHT",28=>"TE_ELIGHT",29=>"TE_TEXTMESSAGE",
++      30=>"TE_LINE",31=>"TE_BOX",99=>"TE_KILLBEAM",100=>"TE_LARGEFUNNEL",
++      101=>"TE_BLOODSTREAM",102=>"TE_SHOWLINE",103=>"TE_BLOOD",104=>"TE_DECAL",
++      105=>"TE_FIZZ",106=>"TE_MODEL",107=>"TE_EXPLODEMODEL",108=>"TE_BREAKMODEL",
++      109=>"TE_GUNSHOTDECAL",110=>"TE_SPRITE_SPRAY",111=>"TE_ARMOR_RICOCHET",
++      112=>"TE_PLAYERDECAL",113=>"TE_BUBBLES",114=>"TE_BUBBLETRAIL",115=>"TE_BLOODSPRITE",
++      116=>"TE_WORLDDECAL",117=>"TE_WORLDDECALHIGH",118=>"TE_DECALHIGH",119=>"TE_PROJECTILE",
++      120=>"TE_SPRAY",121=>"TE_PLAYERSPRITES",122=>"TE_PARTICLEBURST",123=>"TE_FIREFIELD",
++      124=>"TE_PLAYERATTACHMENT",125=>"TE_KILLPLAYERATTACHMENTS",126=>"TE_MULTIGUNSHOT",
++      127=>"TE_USERTRACER",_=>"Unknown temp entity",
++    }
++}
++fn script_coverage(name:&str)->&'static str {
++    let short=name.strip_prefix("events/").and_then(|n|n.strip_suffix(".sc")).unwrap_or("");
++    if matches!(short,"knife"|"elite_left"|"elite_right"|"decal_reset"|"createsmoke"|"createexplo")
++        || super::fire_choices::fire_choices(short).is_some() {"Partial"} else {"Counted"}
++}
++pub fn inventory(world:&World)->Value {
++    let mut rows=Vec::new();
++    for (&id,c) in &world.replay_service_counts {
++        rows.push(row("Service",&id.to_string(),SVC_NAMES.get(usize::from(id)).unwrap_or(&"Unknown service"),service_coverage(id),c));
++    }
++    for ((id,name),c) in &world.replay_user_counts {
++        let name_display=identifier(name).unwrap_or_else(||format!("User message {id}"));
++        rows.push(row("User",&user_key(*id,name),&name_display,user_coverage(&name_display),c));
++    }
++    for (&id,c) in &world.replay_event_counts {
++        let name_display=world.replay_event_name(i32::from(id)).and_then(identifier).unwrap_or_else(||format!("Event script {id}"));
++        rows.push(row("Client event",&id.to_string(),&name_display,script_coverage(&name_display.to_ascii_lowercase()),c));
++    }
++    for (&id,c) in &world.replay_temp_counts {
++        rows.push(row("Temp entity",&id.to_string(),temp_name(id),temp_coverage(id),c));
++    }
++    for (&id,c) in &world.replay_demo_counts {
++        let (name,coverage)=match id {
++            0=>("Sign-on packet","Partial"),1=>("Network packet","Partial"),
++            2=>("Start time","Counted"),3=>("Console command","Excluded"),
++            4=>("Client data","Partial"),5=>("End of section","Counted"),
++            6=>("Local event","Counted"),7=>("Weapon animation","Partial"),
++            8=>("Local sound","Partial"),9=>("Client-DLL data","Excluded"),
++            _=>("Other demo record","Counted"),
++        };
++        rows.push(row("Demo record",&id.to_string(),name,coverage,c));
++    }
++    json!(rows)
++}
++pub fn occurrences(world:&World,group:&str,id:&str,offset:usize)->Value {
++    let count=match group {
++        "Demo record"=>id.parse::<u8>().ok().and_then(|n|world.replay_demo_counts.get(&n)),
++        "Service"=>id.parse::<u8>().ok().and_then(|n|world.replay_service_counts.get(&n)),
++        "User"=>world.replay_user_counts.iter().find(|((n,name),_)|user_key(*n,name)==id).map(|(_,c)|c),
++        "Client event"=>id.parse::<u16>().ok().and_then(|n|world.replay_event_counts.get(&n)),
++        "Temp entity"=>id.parse::<u8>().ok().and_then(|n|world.replay_temp_counts.get(&n)),
++        _=>None,
++    };
++    let Some(c)=count else {return json!({"count":0,"indexed":0,"times":[]});};
++    let start=offset.min(c.times.len());
++    json!({"count":c.count,"indexed":c.times.len(),"offset":start,"times":&c.times[start..c.times.len().min(start+100)]})
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn identifiers_do_not_export_arbitrary_payload() {
++        assert_eq!(identifier(b"RoundTime\0PRIVATE").as_deref(),Some("RoundTime"));
++        assert!(identifier(b"private message").is_none());
++        assert_eq!(user_coverage("Damage"),"Counted");
++        assert_eq!(temp_name(115),"TE_BLOODSPRITE");
++    }
++}
 diff --git a/crates/cstrike-web/src/replay_overview.rs b/crates/cstrike-web/src/replay_overview.rs
 new file mode 100644
 index 0000000..36ac7d2
@@ -3178,10 +3311,39 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..a3c7020 100644
+index 2cef6ec..d8b948f 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
-@@ -494,0 +495,7 @@ impl Server {
+@@ -314,0 +315,2 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -318,0 +321,2 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -336,0 +341,2 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -345,0 +352,2 @@ impl Server {
++                        #[cfg(feature = "browser-replay")]
++                        world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -351,0 +360,2 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -360,0 +371,2 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -384,0 +397,2 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -390,0 +405,2 @@ impl Server {
++            #[cfg(feature = "browser-replay")]
++            world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
+@@ -465,0 +482,4 @@ impl Server {
++            #[cfg(feature = "browser-replay")]
++            if !s.overflowed {
++                world.replay_service_counts.entry(cmd as u8).or_default().record(self.time, &mut world.replay_count_budget);
++            }
+@@ -494,0 +515,7 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if keep && self.time.is_finite() {
 +                let space = 32_768usize.saturating_sub(world.replay_unframed_sounds.len());
@@ -3189,7 +3351,7 @@ index 2cef6ec..a3c7020 100644
 +                    self.frame.replay_sounds.drain(..).take(space)
 +                        .map(|(kind,bytes)| (self.time,kind,bytes)));
 +            }
-@@ -520,0 +528,8 @@ impl Server {
+@@ -520,0 +548,8 @@ impl Server {
 +    /// Keep a bounded, typed packet sidecar, rather than rescanning mixed opcode streams.
 +    #[cfg(feature = "browser-replay")]
 +    fn capture_sound(&mut self, kind: u8, payload: &[u8]) {
@@ -3198,10 +3360,10 @@ index 2cef6ec..a3c7020 100644
 +        }
 +    }
 +
-@@ -542,0 +558,2 @@ impl Server {
+@@ -542,0 +578,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                let (mut last_args,mut last_delay)=([0u8;72],0f32);
-@@ -544,9 +561,13 @@ impl Server {
+@@ -544,9 +581,16 @@ impl Server {
 -                    s.skip_bits(10);
 -                    if s.read_bit() {
 -                        s.skip_bits(11);
@@ -3217,6 +3379,9 @@ index 2cef6ec..a3c7020 100644
 +                    let delay = s.read_bit().then(||s.read_bits(16) as f32/100.0);
 +                    #[cfg(feature = "browser-replay")]
 +                    {
++                        if !s.overflowed {
++                            world.replay_event_counts.entry(index).or_default().record(self.time + delay.unwrap_or(0.0), &mut world.replay_count_budget);
++                        }
 +                        if let Some(a)=args {last_args=a;}
 +                        if let Some(d)=delay {last_delay=d;}
 +                        if packet.is_some() && !s.overflowed && self.frame.replay_client_events.len()<256 {
@@ -3224,26 +3389,26 @@ index 2cef6ec..a3c7020 100644
 +                                index,packet_index:packet,args:last_args,delay:last_delay
 +                            });
 +                        }
-@@ -553,0 +575,2 @@ impl Server {
+@@ -553,0 +598,2 @@ impl Server {
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(index,packet,args,delay);
-@@ -598,0 +622,2 @@ impl Server {
+@@ -598,0 +645,2 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed { self.capture_sound(6, &payload); }
-@@ -625,0 +651,2 @@ impl Server {
+@@ -625,0 +674,2 @@ impl Server {
 +                        #[cfg(feature = "browser-replay")]
 +                        world.replay_light_style(i,&style);
-@@ -668,0 +696,2 @@ impl Server {
+@@ -668,0 +719,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(16, &(v as u16).to_le_bytes()); }
-@@ -674 +703,5 @@ impl Server {
+@@ -674 +726,5 @@ impl Server {
 -                    s.read_bits(24);
 +                    let slot=s.read_bits(5) as u8;let ping=s.read_bits(12) as u16;let loss=s.read_bits(7) as u8;
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +722,7 @@ impl Server {
+@@ -689,4 +745,6 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -3252,27 +3417,35 @@ index 2cef6ec..a3c7020 100644
 +                let args=world.parse_event(s);
 +                let delay=if s.read_bit(){s.read_bits(16) as f32/100.0}else{0.0};
 +                #[cfg(feature = "browser-replay")]
++                if !s.overflowed {
++                    world.replay_event_counts.entry(index).or_default().record(self.time + delay, &mut world.replay_count_budget);
+@@ -693,0 +752,7 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
 +                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
-@@ -693,0 +730,2 @@ impl Server {
++                }
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
-@@ -738,0 +777,2 @@ impl Server {
+@@ -738,0 +804,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if matches!(self.state,7|8) && !s.overflowed { self.capture_sound(29, &p); }
-@@ -766,0 +807,2 @@ impl Server {
+@@ -766,0 +834,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if (0..256).contains(&i) && !t.is_empty() && t.len()<=16 {world.replay_decal_names.insert(i,t.clone());}
-@@ -841 +883 @@ impl Server {
+@@ -841 +910 @@ impl Server {
 -                s.read_byte();
 +                let kind = s.read_byte();
-@@ -845,0 +888,4 @@ impl Server {
+@@ -845,0 +915,4 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if kind==3 && flags&4!=0 {world.replay_custom_sprays.insert(idx+1);}
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=kind;
-@@ -1084,0 +1131,8 @@ impl Server {
+@@ -1084,0 +1158,12 @@ impl Server {
++        #[cfg(feature = "browser-replay")]
++        if !s.overflowed {
++            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
++        }
 +        // Retain the exact already-framed protocol message, with its own message
 +        // timestamp even when no packet-entities frame is present. Never scan
 +        // mixed opcode streams or execute arbitrary client commands.
@@ -3281,8 +3454,19 @@ index 2cef6ec..a3c7020 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
+@@ -1149,0 +1235,10 @@ impl Server {
++        #[cfg(feature = "browser-replay")]
++        if !s.overflowed {
++            let key = (cmd as u8, um.name);
++            // Bound distinct identities in malformed recordings; recognized
++            // message names are protocol registrations, never payload text.
++            if world.replay_user_counts.len() < 4096 || world.replay_user_counts.contains_key(&key) {
++                world.replay_user_counts.entry(key).or_default().record(self.time, &mut world.replay_count_budget);
++            }
++        }
++
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..f79bfec 100644
+index bd20619..94900a4 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,46 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -3344,7 +3528,32 @@ index bd20619..f79bfec 100644
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_client_events: Vec<ReplayClientEvent>,
-@@ -144,0 +201,25 @@ pub struct World {
+@@ -122,0 +179,24 @@ pub struct Resource {
++/// Bounded packet inventory, no payloads or private text retained.
++#[cfg(feature = "browser-replay")]
++#[derive(Debug, Clone, Default)]
++pub struct ReplayMessageCount {
++    pub count: u64,
++    pub first: Option<f32>,
++    pub last: Option<f32>,
++    pub times: Vec<f32>,
++}
++#[cfg(feature = "browser-replay")]
++impl ReplayMessageCount {
++    pub fn record(&mut self, time: f32, budget: &mut usize) {
++        self.count = self.count.saturating_add(1);
++        if time.is_finite() {
++            self.first = Some(self.first.map_or(time, |old| old.min(time)));
++            self.last = Some(self.last.map_or(time, |old| old.max(time)));
++            if *budget > 0 && self.times.len() < 200_000 {
++                self.times.push(time);
++                *budget -= 1;
++            }
++        }
++    }
++}
++
+@@ -144,0 +225,38 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -3352,6 +3561,19 @@ index bd20619..f79bfec 100644
 +    /// Typed temp entity packets, including packets without an entity snapshot.
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_temps: Vec<(f32, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_service_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_user_counts: std::collections::BTreeMap<(u8, [u8; 16]), ReplayMessageCount>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_event_counts: std::collections::BTreeMap<u16, ReplayMessageCount>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_temp_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_count_budget: usize,
++    #[cfg(feature = "browser-replay")]
++    pub replay_demo_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
++
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_grenade_tracks:Vec<ReplayGrenadeTrack>,
 +    #[cfg(feature = "browser-replay")]
@@ -3370,13 +3592,26 @@ index bd20619..f79bfec 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +283,24 @@ impl World {
+@@ -201,0 +320,37 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_unframed_sounds: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_temps: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_service_counts: Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_user_counts: Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_event_counts: Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_temp_counts: Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_count_budget: 1_000_000,
++            #[cfg(feature = "browser-replay")]
++            replay_demo_counts: Default::default(),
++
 +            #[cfg(feature = "browser-replay")]
 +            replay_grenade_tracks:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -3395,12 +3630,18 @@ index bd20619..f79bfec 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +383,13 @@ impl World {
+@@ -277,0 +433,19 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
++            self.replay_service_counts.clear();
++            self.replay_user_counts.clear();
++            self.replay_event_counts.clear();
++            self.replay_temp_counts.clear();
++            self.replay_count_budget = 1_000_000;
++            self.replay_demo_counts.clear();
 +            self.replay_grenade_tracks.clear();self.replay_grenade_active.clear();self.replay_grenade_models.clear();
 +            self.replay_pings.clear();
 +            self.replay_decal_names.clear();
@@ -3409,13 +3650,13 @@ index bd20619..f79bfec 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +553,5 @@ impl World {
+@@ -434,0 +609,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +560,24 @@ impl World {
+@@ -436,0 +616,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -3440,7 +3681,7 @@ index bd20619..f79bfec 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +595,9 @@ impl World {
+@@ -447,0 +651,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -3450,7 +3691,7 @@ index bd20619..f79bfec 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +658,8 @@ impl World {
+@@ -502 +714,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -3460,7 +3701,7 @@ index bd20619..f79bfec 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +771,24 @@ impl World {
+@@ -607,0 +827,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_sounds = nf.replay_sounds.clone();
@@ -3485,7 +3726,7 @@ index bd20619..f79bfec 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +796,15 @@ impl World {
+@@ -608,0 +852,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -3501,7 +3742,7 @@ index bd20619..f79bfec 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +819,73 @@ impl World {
+@@ -616,0 +875,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -3575,7 +3816,7 @@ index bd20619..f79bfec 100644
 +        out
 +    }
 +
-@@ -754,7 +1029,8 @@ impl World {
+@@ -754,7 +1085,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -3837,10 +4078,10 @@ index 0000000..7726824
 +}
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..9ab9a18
+index 0000000..c3a96a6
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,124 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -3961,13 +4202,18 @@ index 0000000..9ab9a18
 +Worker rendering isolates the UI from CPU-side work; physical
 +Safari, Android GPUs, real GPU throughput and original Valve client screenshot
 +parity are not yet verified.
++
++### Event inspector
++
++Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records use a separate clock and are counted without seek timestamps. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..402cdbe
+index 0000000..802a192
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1141 @@
+@@ -0,0 +1,1146 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
++import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
 +import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
@@ -3986,6 +4232,7 @@ index 0000000..402cdbe
 +  canvas = $("canvas");
 +installReplayControls();
 +const radar = new ReplayRadar();
++const inspector = new ProtocolInspector((message)=>worker?.postMessage(message),(at)=>{stop();seek(at);});
 +const audio = new ReplayAudio((s) => {
 +  const toggle = $("soundToggle"),
 +    label = $("soundStatus");
@@ -4387,6 +4634,7 @@ index 0000000..402cdbe
 +  meta = null;
 +  frame = null;
 +  events = [];
++  inspector.reset();
 +  timeline = new HudTimeline();
 +  clientIndex = new Map();
 +  rosterSignature = feedSignature = playerSignature = "";
@@ -4466,10 +4714,12 @@ index 0000000..402cdbe
 +    status(m.message);
 +    return;
 +  }
++  if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
 +  if (m.kind === "loaded") {
 +    clearTimeout(timer);
 +    $("progress").hidden = $("cancel").hidden = true;
 +    meta = m.meta;
++    inspector.load(m.inventory||[],meta);
 +    events = m.events.sort((a, b) => a.time - b.time);
 +    timeline = new HudTimeline(events);
 +    clientIndex = eventIndex(m.clientEvents || []);
@@ -5053,7 +5303,7 @@ index 0000000..402cdbe
 +function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 +function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
-+  if(e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
++  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
 +  const key=e.key.toLowerCase();
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);return;}
 +  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);}return;}
@@ -5163,10 +5413,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..11f9c5b
+index 0000000..51dff3e
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,306 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -5241,6 +5491,15 @@ index 0000000..11f9c5b
 +            </div>
 +          </div>
 +          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
++          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
++            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
++            <p class="protocol-note">Counts reflect framed records in this DEM. Partial = at least one path used by playback, not exact reproduction. Counted = not yet presented. Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock; their timestamps are not seekable.</p>
++            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
++            <div class="protocol-body">
++              <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
++              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button></div></section>
++            </div>
++          </dialog>
 +          <div id="empty">Open a demo to watch recorded players.</div>
 +        </div>
 +        <div class="controls">
@@ -5436,6 +5695,7 @@ index 0000000..11f9c5b
 +              <small id="soundStatus" role="status">Open a demo</small>
 +                          </div>
 +            </details>
++            <button id="protocolToggle" disabled>Events</button>
 +            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
 +            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button>
@@ -5453,7 +5713,7 @@ index 0000000..11f9c5b
 +        differ. Add matching BSP and WAD locally.
 +      </div>
 +      <p class="keys">
-+        Space play/pause · ←/→ seek 5s · J/K previous/next kill · R/Shift+R next/previous round · 1–0 select player · F fullscreen · V view · C chase · M mute · Esc clear selection
++        Space play/pause · ←/→ seek 5s · N/Shift+N next/previous kill · [ / ] rounds · 1–0 select player · ? shortcuts
 +      </p>
 +      <footer>
 +        MIT-licensed upstream by moondev10. No game sound files or executable
@@ -7156,6 +7416,92 @@ index 0000000..bc0e757
 +  c.fillRect(cx, cy + dist, 1, len);
 +  canvas.dataset.aim = "crosshair";
 +}
+diff --git a/web/replay-inspector.js b/web/replay-inspector.js
+new file mode 100644
+index 0000000..435c7c1
+--- /dev/null
++++ b/web/replay-inspector.js
+@@ -0,0 +1,80 @@
++const $=id=>document.getElementById(id);
++const fmt=n=>Number(n||0).toLocaleString();
++const clock=t=>{
++  const ms=Math.max(0,Math.round(t*1000));
++  return Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
++};
++export class ProtocolInspector {
++  constructor(send,seek){
++    this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;
++    $("protocolToggle").onclick=()=>{if(this.rows.length){this.dialog.showModal();this.render();}};
++    $("protocolClose").onclick=()=>this.dialog.close();
++    $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
++    $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
++    $("protocolNext").onclick=()=>this.page(this.offset+100);
++    this.reset();
++  }
++  get open(){return this.dialog.open;}
++  reset(){
++    this.request++;
++    this.rows=[];this.meta=null;this.selected=null;this.offset=0;
++    if(this.open)this.dialog.close();
++    $("protocolToggle").disabled=true;
++    $("protocolRows").replaceChildren();$("protocolOccurrences").replaceChildren();
++    $("protocolSelected").textContent="Select a message";
++    $("protocolOccurrenceSummary").textContent="";
++    $("protocolPrev").disabled=$("protocolNext").disabled=true;
++  }
++  load(rows,meta){
++    this.reset();this.rows=rows;this.meta=meta;
++    $("protocolToggle").disabled=!rows.length;
++    $("protocolGroup").value="";$("protocolFilter").value="";
++    const indexed=rows.reduce((n,r)=>n+r.indexed,0),total=rows.reduce((n,r)=>n+r.count,0);
++    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times";
++  }
++  render(){
++    const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
++    const rows=this.rows.filter(r=>(!group||r.group===group)&&(!filter||[r.group,r.name,r.id,r.coverage].some(v=>v.toLowerCase().includes(filter))));
++    const frag=document.createDocumentFragment();
++    for(const r of rows){
++      const tr=document.createElement("tr"), name=document.createElement("td"), count=document.createElement("td"),coverage=document.createElement("td"),button=document.createElement("button"),small=document.createElement("small");
++      button.type="button";button.textContent=r.name;
++      small.textContent=r.group+" · "+r.id.split(":")[0];
++      button.append(small);button.setAttribute("aria-pressed",String(this.selected===r));
++      button.onclick=()=>{this.selected=r;this.render();this.page(0);};
++      name.append(button);count.textContent=fmt(r.count);coverage.textContent=r.coverage;coverage.dataset.coverage=r.coverage;
++      tr.append(name,count,coverage);frag.append(tr);
++    }
++    $("protocolRows").replaceChildren(frag);
++    if(this.selected&&!rows.includes(this.selected)){
++      this.selected=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
++      $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=true;
++    }
++  }
++  page(offset){
++    if(!this.selected)return;
++    const r=this.selected;this.offset=offset;
++    $("protocolSelected").textContent=r.name;
++    $("protocolOccurrenceSummary").textContent="Reading recorded occurrences…";
++    $("protocolOccurrences").replaceChildren();
++    $("protocolPrev").disabled=$("protocolNext").disabled=true;
++    this.send({kind:"protocolOccurrences",request:++this.request,group:r.group,id:r.id,offset});
++  }
++  receive(m){
++    if(m.request!==this.request||!this.selected)return;
++    this.offset=m.offset||0;
++    const n=m.times?.length||0;
++    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":""):"No indexed timestamps.";
++    const frag=document.createDocumentFragment();
++    for(const [i,t] of (m.times||[]).entries()){
++      const button=document.createElement("button");button.type="button";
++      const inRange=Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
++      button.textContent="#"+fmt(this.offset+i+1)+" · "+(inRange?clock(t-this.meta.start):"Sign-on / outside playback");
++      button.disabled=!inRange;
++      button.onclick=()=>{this.dialog.close();this.seek(t);};frag.append(button);
++    }
++    $("protocolOccurrences").replaceChildren(frag);
++    $("protocolPrev").disabled=this.offset===0;
++    $("protocolNext").disabled=this.offset+n>=m.indexed;
++  }
++}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
 index 0000000..8d0d9f3
@@ -7913,10 +8259,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..0b44406
+index 0000000..791b6a7
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1452 @@
+@@ -0,0 +1,1474 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -9369,6 +9715,28 @@ index 0000000..0b44406
 +.scoreboard th,.scoreboard td{padding:3px 8px;font-size:12px;line-height:1.25;}
 +.scoreboard th{font-size:10px;}.scoreboard-team th{height:25px;padding:2px 8px;}.scoreboard-team strong{font-size:19px;}
 +@media (max-width:700px){.scoreboard-tabs button{padding:3px 5px;font-size:10px;height:24px;}.scoreboard th,.scoreboard td{padding:3px 4px;font-size:10px;}.scoreboard th{font-size:8px;}.scoreboard-team th{height:22px;}.scoreboard-team strong{font-size:15px;}}
++
++#protocolDialog{box-sizing:border-box;width:min(1050px,96vw);max-width:96vw;height:min(75vh,720px);max-height:92vh;padding:18px;border:1px solid #49566b;border-radius:12px;background:#111923;color:#edf2fa;overflow:auto;z-index:100}
++#protocolDialog::backdrop{background:#080b12cd;backdrop-filter:blur(4px)}
++.protocol-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
++.protocol-heading h2{margin:0;font-size:20px}.protocol-heading p,.protocol-detail p,.protocol-note{margin:6px 0 12px;color:#aab8ca;font-size:12px}
++.protocol-heading button{font-size:20px}
++.protocol-filters{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px}.protocol-filters label{display:flex;align-items:center;gap:8px;font-size:12px}
++.protocol-filters input{padding:7px;min-width:0;background:#0a111b;border:1px solid #354050;color:#edf2fa;border-radius:6px}
++.protocol-body{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:14px;height:calc(100% - 155px);min-height:180px}
++.protocol-list,.protocol-detail{overflow:auto;border:1px solid #354050;border-radius:6px;background:#0b121d;padding:8px}
++.protocol-list table{width:100%;border-collapse:collapse;font-size:12px}.protocol-list th{text-align:left;position:sticky;top:0;background:#172333;padding:7px}.protocol-list td{padding:4px 6px;border-bottom:1px solid #283447;vertical-align:middle}
++.protocol-list td:first-child button{display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere}
++.protocol-list td small{display:block;font-size:10px;color:#93a5ba}.protocol-list td[data-coverage=Partial]{color:#a5d6a7}.protocol-list td[data-coverage=Excluded]{color:#d8b47d}
++.protocol-detail h3{margin:4px 0;font-size:15px;overflow-wrap:anywhere}.protocol-detail #protocolOccurrences{display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:5px}.protocol-detail #protocolOccurrences button{font-size:11px;text-align:left;white-space:normal}
++.protocol-pagination{display:flex;justify-content:space-between;gap:6px;margin-top:8px}
++@media(max-width:640px){#protocolDialog{padding:12px;height:90vh}.protocol-body{grid-template-columns:1fr;grid-template-rows:minmax(148px,1fr) minmax(148px,1fr);height:calc(100% - 200px)}.protocol-heading h2{font-size:17px}.protocol-filters{gap:6px}.protocol-filters input{width:145px}}
++#protocolDialog[open]{display:flex;flex-direction:column;overflow:hidden}
++.protocol-body{height:auto;flex:1;min-height:0}
++.protocol-detail{display:flex;flex-direction:column;min-height:0;overflow:hidden}
++.protocol-detail #protocolOccurrences{flex:1;min-height:0;overflow:auto;align-content:start}
++.protocol-pagination{flex-shrink:0}
++@media(max-width:640px){.protocol-body{grid-template-rows:minmax(0,1fr) minmax(0,1.35fr)}}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -9879,6 +10247,94 @@ index 0000000..3534948
 +let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
 +assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
 +}finally{await browser.close()}
+diff --git a/web/test-inspector-browser.mjs b/web/test-inspector-browser.mjs
+new file mode 100644
+index 0000000..08a2895
+--- /dev/null
++++ b/web/test-inspector-browser.mjs
+@@ -0,0 +1,49 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const {REPLAY_DEM,REPLAY_POV,REPLAY_URL}=process.env;
++assert(REPLAY_DEM);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:["--no-sandbox"]});
++try{
++  const page=await browser.newPage({viewport:{width:1440,height:900}});
++  const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  // Inspector is independent of assets and 3D rendering.
++  await page.route("**/stock-assets/v1/**",r=>r.fulfill({status:404}));
++  await page.goto(REPLAY_URL||"http://127.0.0.1:8080/");
++  await page.locator("#demo").setInputFiles(REPLAY_DEM);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:90000});
++  await page.locator("#protocolToggle").click();
++  assert(await page.locator("#protocolDialog").isVisible());
++  await page.locator("#protocolGroup").selectOption("Temp entity");
++  await page.locator("#protocolFilter").fill("TE_SPARKS");
++  assert.equal(await page.locator("#protocolRows tr").count(),1);
++  assert.match(await page.locator("#protocolRows tr").innerText(),/4,699/);
++  await page.getByRole("button",{name:/TE_SPARKS/}).click();
++  await page.waitForFunction(()=>document.querySelectorAll("#protocolOccurrences button").length===100);
++  await page.locator("#protocolNext").click();
++  await page.waitForFunction(()=>document.querySelector("#protocolOccurrenceSummary").textContent.startsWith("101"));
++  await page.locator("#protocolPrev").click();
++  await page.waitForFunction(()=>document.querySelector("#protocolOccurrenceSummary").textContent.startsWith("1–100"));
++  await page.screenshot({path:"/tmp/replay-inspector-desktop.png"});
++  const before=await page.locator("#seek").inputValue();
++  await page.locator("#protocolOccurrences button:not([disabled])").first().click();
++  assert(!(await page.locator("#protocolDialog").isVisible()));
++  assert.notEqual(await page.locator("#seek").inputValue(),before);
++  await page.setViewportSize({width:390,height:844});
++  await page.locator("#protocolToggle").click();
++  await page.screenshot({path:"/tmp/replay-inspector-mobile.png"});
++  assert(await page.locator("#protocolDialog").evaluate(e=>e.getBoundingClientRect().width<=innerWidth));
++  await page.keyboard.press("Escape");assert(!(await page.locator("#protocolDialog").isVisible()));
++  if(REPLAY_POV){
++    await page.locator("#demo").setInputFiles(REPLAY_POV);
++    await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:90000});
++    await page.locator("#protocolToggle").click();
++    await page.locator("#protocolGroup").selectOption("Demo record");
++    assert(await page.locator("#protocolRows tr").count()>0);
++    assert.equal(await page.locator("#protocolFilter").inputValue(),"");
++    await page.getByRole("button",{name:/Weapon animation/}).click();
++    await page.waitForFunction(()=>document.querySelector("#protocolOccurrenceSummary").textContent==="No indexed timestamps.");
++    assert.equal(await page.locator("#protocolNext").isDisabled(),true);
++  }
++  assert.deepEqual(errors,[]);
++  console.log("PASS: actual HLTV inventory, paging, seek, mobile, new POV reset, no browser errors");
++}finally{await browser.close();}
+diff --git a/web/test-inventory.mjs b/web/test-inventory.mjs
+new file mode 100644
+index 0000000..66ff67a
+--- /dev/null
++++ b/web/test-inventory.mjs
+@@ -0,0 +1,27 @@
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import fs from "node:fs";
++import assert from "node:assert/strict";
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const replay=new Replay(fs.readFileSync(process.argv[2]||""));
++while(!replay.step(256)){}
++const meta=JSON.parse(replay.metadata()),rows=JSON.parse(replay.protocol_inventory());
++assert(rows.length>10);
++assert(rows.some(r=>r.group==="Service"&&r.name==="svc_packetentities"));
++assert(rows.some(r=>r.group==="User"&&r.name==="RoundTime")||!meta.hltv);
++assert(rows.every(r=>r.count>=r.indexed&&r.count>0&&(r.first===null&&r.last===null||r.first<=r.last)));
++assert(rows.every(r=>["Partial","Counted","Excluded"].includes(r.coverage)));
++for(const r of rows){
++  const first=JSON.parse(replay.protocol_occurrences(r.group,r.id,0));
++  const last=JSON.parse(replay.protocol_occurrences(r.group,r.id,Math.max(0,r.indexed-100)));
++  assert.equal(first.indexed,r.indexed);assert.equal(first.count,r.count);assert.equal(first.times.length,Math.min(100,r.indexed));
++  assert.equal(last.offset,Math.max(0,r.indexed-100));assert(first.times.every(t=>t>=r.first&&t<=r.last));
++}
++const groups=Object.fromEntries([...new Set(rows.map(r=>r.group))].map(group=>[group,{types:rows.filter(r=>r.group===group).length,count:rows.filter(r=>r.group===group).reduce((a,r)=>a+r.count,0)}]));
++console.log(meta,groups);
++console.log(rows.filter(r=>["DeathMsg","RoundTime","TE_SPARKS","TE_PLAYERDECAL","TE_WORLDDECAL","TE_BLOODSPRITE","Damage","SayText"].includes(r.name)));
++if(meta.hltv){
++  const events=JSON.parse(replay.events()),death=rows.find(r=>r.name==="DeathMsg");
++  assert(death.count>=events.filter(e=>e.kind==="death").length);
++  assert(rows.filter(r=>r.group==="Temp entity").reduce((n,r)=>n+r.count,0)<=rows.find(r=>r.name==="svc_temp_entity").count);
++}
++replay.free();
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -11200,10 +11656,10 @@ index 0000000..638aa47
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..e09ba1d
+index 0000000..1752683
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,56 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
@@ -11232,6 +11688,7 @@ index 0000000..e09ba1d
 +        events: JSON.parse(decoder.events()),
 +        sounds: JSON.parse(decoder.sound_events()),
 +        clientEvents: JSON.parse(decoder.client_events()),
++        inventory: JSON.parse(decoder.protocol_inventory()),
 +      });
 +    }
 +    if (m.kind === "frame" && decoder)
@@ -11240,6 +11697,10 @@ index 0000000..e09ba1d
 +        frame: JSON.parse(decoder.frame(m.time)),
 +        request: m.request,
 +      });
++    if(m.kind==="protocolOccurrences"&&decoder) self.postMessage({
++      kind:"protocolOccurrences",request:m.request,
++      ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
++    });
 +    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
 +    if (m.kind === "map")
 +      self.postMessage({
