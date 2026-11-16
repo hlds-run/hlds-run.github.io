@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 02e75d5..210c4e8 100644
+index 02e75d5..23d0a95 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -511,0 +512,10 @@ dependencies = [
@@ -13,7 +13,7 @@ index 02e75d5..210c4e8 100644
 + "wasm-bindgen",
 +]
 +
-@@ -815,0 +826,33 @@ dependencies = [
+@@ -815,0 +826,34 @@ dependencies = [
 +[[package]]
 +name = "cstrike-web"
 +version = "0.1.0"
@@ -22,6 +22,7 @@ index 02e75d5..210c4e8 100644
 + "gs-formats",
 + "gs-hltv",
 + "gs-protocol",
++ "gs-world",
 + "serde_json",
 + "wasm-bindgen",
 +]
@@ -47,13 +48,13 @@ index 02e75d5..210c4e8 100644
 + "wgpu",
 +]
 +
-@@ -1408,0 +1452 @@ dependencies = [
+@@ -1408,0 +1453 @@ dependencies = [
 + "gs-studio",
-@@ -1456,0 +1501 @@ dependencies = [
+@@ -1456,0 +1502 @@ dependencies = [
 + "web-time",
-@@ -4111,0 +4157 @@ dependencies = [
+@@ -4111,0 +4158 @@ dependencies = [
 + "wgpu-core-deps-wasm",
-@@ -4135,0 +4182,9 @@ dependencies = [
+@@ -4135,0 +4183,9 @@ dependencies = [
 +[[package]]
 +name = "wgpu-core-deps-wasm"
 +version = "30.0.2"
@@ -528,10 +529,10 @@ index 0000000..c03bc86
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..54fa5a4
+index 0000000..a2d3ba8
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,943 @@
+@@ -0,0 +1,951 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1099,7 +1100,15 @@ index 0000000..54fa5a4
 +                    }
 +                } else if let Some((_, handle)) = self.sprites.get(name) {
 +                    let color = replay_effects::color(&p["color"]);
-+                    self.scene.sprites.push(gs_render::SpriteDraw {sprite:*handle,frame:float("frame"),origin:pos,angles,scale:float("scale"),rendermode:RenderMode::from_i32(mode),blend,color});
++                    let mut scale=float("scale");let mut amount=blend;
++                    if RenderMode::from_i32(mode)==RenderMode::Glow {
++                        // The native GL glow pass has no depth test, so apply
++                        // R_TraceGlow visibility before submitting its sprite.
++                        let dist=(Vec3::from(pos)-view.origin).length();
++                        if replay_effects::glow_occluded(&self.spatial,&self.scene.brushes,view.origin.to_array(),pos) {continue;}
++                        if int("renderfx")!=14 {scale=dist*0.005;amount*= (19000./(dist*dist).max(1.)).clamp(0.05,1.);}
++                    }
++                    self.scene.sprites.push(gs_render::SpriteDraw {sprite:*handle,frame:float("frame"),origin:pos,angles,scale,rendermode:RenderMode::from_i32(mode),blend:amount,color});
 +                } else if let Some((model, handle)) = self.models.get(name) {
 +                    let rotation = entity_rotation(pos, angles);
 +                    let state = AnimState {
@@ -1477,10 +1486,10 @@ index 0000000..54fa5a4
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..1669bc6
+index 0000000..671788a
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,234 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1704,12 +1713,23 @@ index 0000000..1669bc6
 +    if count>0 {scene.effects.push(gs_render::EffectBatch {sprite:dot,frame:0,blend:gs_render::EffectBlend::Additive,vertices});}
 +    count
 +}
++
++/// R_TraceGlow visibility: emissive sprites use an additive depth-independent
++/// draw, but must first pass a point trace through real opaque map geometry.
++pub fn glow_occluded(world:&gs_world::World,brushes:&[gs_render::BrushInstance],eye:[f32;3],pos:[f32;3])->bool {
++    let distance=(Vec3::from(eye)-Vec3::from(pos)).length();
++    let blocked=|h:gs_world::Hull<'_>,a:[f32;3],b:[f32;3]|{let tr=h.trace(a,b,b,gs_world::Variant::Sv);tr.startsolid||(1.-tr.fraction)*distance>8.};
++    if world.hull(0,0).is_some_and(|h|blocked(h,eye,pos)){return true;}
++    brushes.iter().filter(|b|b.rendermode==RenderMode::Normal).any(|b|{
++        let t=b.transform().inverse();world.hull(b.model,0).is_some_and(|h|blocked(h,t.transform_point3(Vec3::from(eye)).to_array(),t.transform_point3(Vec3::from(pos)).to_array()))
++    })
++}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
-index 0000000..e0c91f0
+index 0000000..f0f002f
 --- /dev/null
 +++ b/crates/cstrike-web/Cargo.toml
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +[package]
 +name = "cstrike-web"
 +description = "Browser-local GoldSrc demo replay adapter"
@@ -1725,6 +1745,7 @@ index 0000000..e0c91f0
 +gs-common.workspace = true
 +gs-hltv = { workspace = true, features = ["browser-replay"] }
 +gs-formats.workspace = true
++gs-world.workspace = true
 +gs-protocol.workspace = true
 +serde_json = "1.0"
 +wasm-bindgen = "=0.2.130"
@@ -1733,10 +1754,10 @@ index 0000000..e0c91f0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..f6d2cb7
+index 0000000..5796fe6
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1247 @@
+@@ -0,0 +1,1271 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -1755,6 +1776,7 @@ index 0000000..f6d2cb7
 +mod fire_choices;
 +use gs_protocol::structs::EventArgs;
 +use wasm_bindgen::prelude::*;
++mod replay_overview;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -2143,6 +2165,21 @@ index 0000000..f6d2cb7
 +        });
 +        json!(sounds).to_string()
 +    }
++    /// Bounded recorded player positions used solely to seed overview reachability.
++    pub fn overview_seeds(&mut self)->String {
++        let ids=self.player.world.frame_ids();let stride=(ids.len()/800).max(1);let mut seen=std::collections::HashSet::new();let mut result=Vec::new();let max=self.player.world.max_clients;
++        for id in ids.into_iter().step_by(stride){
++            let Some(frame)=self.player.world.uncompressed(id)else{continue;};
++            for ent in &frame.ents {
++                let slot=i32_at(ent,e::NUMBER);
++                if !(1..=max).contains(&slot)||i32_at(ent,e::MODELINDEX)<=0||i16::from_le_bytes([ent[e::SOLID],ent[e::SOLID+1]])==0{continue;}
++                if let Some(pos)=xyz(ent,e::ORIGIN){let key=pos.map(|p|(p/64.).round() as i32);if seen.insert(key){result.push(pos);}}
++                if result.len()>=5000{break;}
++            }
++            if result.len()>=5000{break;}
++        }
++        json!(result).to_string()
++    }
 +    /// Exact recorded temporary-entity payloads decoded by the common protocol parser.
 +    /// The public result is bounded, data-only and has no script evaluation.
 +    pub fn effect_events(&self) -> String {
@@ -2333,7 +2370,7 @@ index 0000000..f6d2cb7
 +            let (origin,angles)=transform(&entity[..])?;
 +            let angles=angles?;
 +            Some(json!({"slot":slot,"model":model,"origin":origin,"angles":angles,
-+                "mode":i32_at(entity,e::RENDERMODE),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
++                "mode":i32_at(entity,e::RENDERMODE),"renderfx":i32_at(entity,e::RENDERFX),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
 +                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),
 +                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]]),"velocity":xyz(entity,e::VELOCITY),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]])}))
 +        }).collect();
@@ -2800,7 +2837,9 @@ index 0000000..f6d2cb7
 +
 +/// Parse original map geometry using the upstream BSP format crate.
 +#[wasm_bindgen]
-+pub fn map_geometry(bytes: &[u8]) -> Result<String, JsValue> {
++pub fn map_geometry(bytes: &[u8]) -> Result<String, JsValue> {map_geometry_with_samples(bytes,"[]",0)}
++#[wasm_bindgen]
++pub fn map_geometry_with_samples(bytes:&[u8],samples:&str,recorded_crc:u32)->Result<String,JsValue>{
 +    if bytes.len() > 64 * 1024 * 1024 {
 +        return Err(JsValue::from_str("BSP exceeds 64 MiB"));
 +    }
@@ -2901,7 +2940,13 @@ index 0000000..f6d2cb7
 +            if origin.iter().all(|v|v.is_finite()&&v.abs()<1e6){landmarks.push(json!({"label":"Rescue","kind":"rescue","origin":origin}));}
 +        }
 +    }
-+    Ok(json!({"polygons":polys,"sites":sites,"landmarks":landmarks,"sky":sky,"mapCrc":gs_formats::bsp::map_crc(bytes).ok()}).to_string())
++    let actual_crc=gs_formats::bsp::map_crc(bytes).ok();
++    let mut seeds:Vec<[f32;3]>=entities.iter().filter(|e|matches!(e.classname(),"info_player_start"|"info_player_deathmatch"|"info_player_coop"|"info_vip_start"|"info_player_teamspawn")).filter_map(|e|e.vec3("origin")).filter(|p|p.iter().all(|v|v.is_finite()&&v.abs()<1e6)).collect();
++    if recorded_crc!=0&&actual_crc==Some(recorded_crc)&&samples.len()<1_000_000 {
++        if let Ok(points)=serde_json::from_str::<Vec<[f32;3]>>(samples){seeds.extend(points.into_iter().take(5000).filter(|p|p.iter().all(|v|v.is_finite()&&v.abs()<1e6)));}
++    }
++    let playable=replay_overview::playable(&bsp,&seeds);
++    Ok(json!({"polygons":polys,"sites":sites,"landmarks":landmarks,"sky":sky,"mapCrc":actual_crc,"playable":playable}).to_string())
 +}
 +
 +#[cfg(test)]
@@ -2983,6 +3028,82 @@ index 0000000..f6d2cb7
 +        assert!(safe_displacement([0.; 3], [16., 12., 32.]));
 +        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
 +    }
++}
+diff --git a/crates/cstrike-web/src/replay_overview.rs b/crates/cstrike-web/src/replay_overview.rs
+new file mode 100644
+index 0000000..36ac7d2
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_overview.rs
+@@ -0,0 +1,70 @@
++//! Reachable-floor sketch for a replay radar. This is a conservative static
++//! BSP collision walk, not a server navmesh or a prediction of game movement.
++use gs_formats::bsp::Bsp;
++use gs_world::{Hull,Variant,World,contents};
++use serde_json::{Value,json};
++use std::collections::{HashMap,HashSet,VecDeque};
++const STEP:f32=16.;
++const LIMIT:usize=60_000;
++#[derive(Clone,Copy)]
++struct Cell { x:i32,y:i32,z:f32 }
++fn trace(h:&Hull<'_>,a:[f32;3],b:[f32;3])->gs_world::Trace {h.trace(a,b,b,Variant::Pm)}
++fn open(h:&Hull<'_>,p:[f32;3])->bool {h.point_contents(h.first,p,false)!=contents::SOLID}
++fn ground(h:&Hull<'_>,x:f32,y:f32,start:f32,min:f32)->Option<f32>{
++    let a=[x,y,start];let b=[x,y,min];if !open(h,a){return None;}
++    let t=trace(h,a,b);(!t.startsolid&&t.fraction<0.999&&t.plane_normal[2]>=0.6).then_some(t.endpos[2]-h.clip_maxs[2])
++}
++fn key(c:Cell)->(i32,i32,i32){(c.x,c.y,(c.z/8.).round() as i32)}
++fn seed(h:&Hull<'_>,x:i32,y:i32,z:f32)->Option<Cell>{
++    for rise in [2.,18.,36.,54.,-12.] {
++        if let Some(floor)=ground(h,x as f32*STEP,y as f32*STEP,z+rise,z-110.){
++            return Some(Cell{x,y,z:floor});
++        }
++    }
++    None
++}
++fn walk(h:&Hull<'_>,c:Cell,nx:i32,ny:i32)->Option<Cell>{
++    let (x,y)=(c.x as f32*STEP,c.y as f32*STEP);
++    let (nxw,nyw)=(nx as f32*STEP,ny as f32*STEP);
++    let height=h.clip_maxs[2];
++    for rise in [1.,18.,34.] {
++        let z=c.z+height+rise;
++        let a=[x,y,z];let b=[nxw,nyw,z];
++        if !open(h,a)||!open(h,b){continue;}
++        let t=trace(h,a,b);if t.startsolid||t.fraction<0.999{continue;}
++        if let Some(floor)=ground(h,nxw,nyw,z,c.z+height-96.){
++            if floor>=c.z-96. && floor<=c.z+35. {return Some(Cell{x:nx,y:ny,z:floor});}
++        }
++    }
++    None
++}
++pub fn playable(bsp:&Bsp,seeds:&[[f32;3]])->Option<Value>{
++    let model=bsp.models.first()?;
++    if seeds.is_empty(){return None;}
++    let world=World::from_bsp(bsp);
++    let hulls=[world.hull(0,1)?,world.hull(0,3)?];
++    let mut visited=HashSet::new();let mut queue=VecDeque::new();let mut cells=HashMap::<(i32,i32),f32>::new();
++    let in_bounds=|x:i32,y:i32|{let v=[x as f32*STEP,y as f32*STEP];(0..2).all(|i|v[i]>=model.mins[i]-24.&&v[i]<=model.maxs[i]+24.)};
++    for p in seeds.iter().take(5000){
++        let ix=(p[0]/STEP).round()as i32;let iy=(p[1]/STEP).round()as i32;
++        for (dx,dy) in [(0,0),(-1,0),(1,0),(0,-1),(0,1)]{
++            let x=ix+dx;let y=iy+dy;if !in_bounds(x,y){continue;}
++            for h in &hulls{if let Some(c)=seed(h,x,y,p[2]){if visited.insert(key(c)){queue.push_back(c);}}}
++        }
++    }
++    let seed_count=queue.len();
++    while let Some(c)=queue.pop_front(){
++        cells.entry((c.x,c.y)).and_modify(|z|*z=z.max(c.z)).or_insert(c.z);
++        if visited.len()>=LIMIT{break;}
++        for (dx,dy) in [(0,1),(1,0),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]{
++            let x=c.x+dx;let y=c.y+dy;if !in_bounds(x,y){continue;}
++            for h in &hulls {
++                if let Some(n)=walk(h,c,x,y){if visited.insert(key(n)){queue.push_back(n);}}
++            }
++        }
++    }
++    if cells.len()<30||visited.len()>=LIMIT{return None;}
++    let mut rows:Vec<_>=cells.into_iter().map(|((x,y),z)|[x as f32*STEP,y as f32*STEP,z]).collect();
++    rows.sort_by(|a,b|a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
++    Some(json!({"step":STEP,"cells":rows,"seedCount":seed_count,"method":"static-hull-reachability"}))
 +}
 diff --git a/crates/gs-hltv/Cargo.toml b/crates/gs-hltv/Cargo.toml
 index 5787796..4f71031 100644
@@ -3545,7 +3666,7 @@ index a77d029..a645db6 100644
 +    ReplayXray,
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1012f14
+index 0000000..6377c5e
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,118 @@
@@ -3574,7 +3695,7 @@ index 0000000..1012f14
 +- Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
 +  round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
 +  The classic crosshair follows native HUD rules for known fields; the default sniper optic is a crisp resolution-independent vector reticle, with an optional original stock sprite.
-+  A cached relief-shaded BSP-derived radar shows recorded players, headings, bomb sites,
++  A cached relief-shaded BSP-derived radar defaults to static standing/crouch hull reachable floors, seeded by actual spawn entities and sampled recorded player positions on a CRC-matched map. A bounded walkability sketch masks technical roofs and detached geometry; doors/ladders/game logic may still limit accuracy, and All surfaces remains available. It shows recorded players, headings, bomb sites,
 +  recorded bomb markers and supported effects. The icon-based observer HUD has team-number
 +  hotkeys, tabbed match/combat/economy scoreboard, K/D ratio and recorded ping,
 +  real team-color X-Ray player silhouettes (replay only), and responsive fullscreen
@@ -3592,7 +3713,7 @@ index 0000000..1012f14
 +  viewmodel resource, gun origin and animation sequence when present; gun orientation
 +  is reconstructed from the recorded camera. Follow view remains an approximation
 +  of server-recorded viewpoint, not exact client POV.
-+- Four-sample MSAA where supported; recorded temporary-entity sprites and light events,
++- Four-sample MSAA where supported; world and opaque brush point traces prevent depth-independent glow sprites from shining through walls. Recorded temporary-entity sprites and light events,
 +  studio muzzle events, and shell models from recorded fire events. Recorded sparks and streaks reuse native tracer geometry; missing RNG and dot texture are approximated. World decal names are resolved from server messages/resource lists, placed using the native renderer on CRC-matched maps, and reset/rewound by recorded decal-reset events. Player decal events use the native stock fallback where the original custom image is not recorded. Custom logos without their image bytes are not reproduced. Client-only trajectories and random variants are estimates; unsupported events remain unsupported.
 +  The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
 +  ambient/static sign-on effects and local client information may be absent from HLTV.
@@ -3669,10 +3790,10 @@ index 0000000..1012f14
 +parity are not yet verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..4231e5a
+index 0000000..611ee3e
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1105 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
@@ -4217,7 +4338,7 @@ index 0000000..4231e5a
 +  }
 +  if (m.kind === "map") {
 +    polys = m.map.polygons;
-+    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[]);
++    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
 +    $("view3").disabled = !mapBytes;
@@ -4655,6 +4776,7 @@ index 0000000..4231e5a
 +$("next").onclick = () => jump(1);
 +$("prevRound").onclick = () => jump(-1, true);
 +$("nextRound").onclick = () => jump(1, true);
++$("radarGeometry").onchange=(e)=>{radar.setGeometryMode(e.target.value);draw();};
 +$("radarSize").onchange = (e) => {
 +  radarSize = e.target.value;
 +  applyHudMode();
@@ -4832,10 +4954,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..b110b8a
+index 0000000..f640248
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,291 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -5009,6 +5131,7 @@ index 0000000..b110b8a
 +                  <option value="off">Off</option>
 +                </select></label
 +              >
++                <label>Overview geometry <select id="radarGeometry" aria-label="Overview geometry"><option value="playable">Playable floors</option><option value="all">All surfaces</option></select></label>
 +              <label
 +                >Roster
 +                <select id="rosterMode" aria-label="Roster display">
@@ -6849,10 +6972,10 @@ index 0000000..9b9e512
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..8a9056c
+index 0000000..5cfb4a2
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,327 @@
 +// One immutable static raster per map/viewport size. Playback updates only an
 +// image blit and the recorded actors, not thousands of BSP face paths each frame.
 +export class ReplayRadar {
@@ -6865,18 +6988,30 @@ index 0000000..8a9056c
 +    this.heightRange = [0,1];
 +    this.cache = new WeakMap();
 +    this.rasters = 0;
++    this.playable = null;
++    this.geometryMode = "playable";
 +  }
-+  setMap(polygons = [], sites = [], landmarks = []) {
++  setMap(polygons = [], sites = [], landmarks = [], playable = null) {
 +    this.polygons = polygons;
 +    this.sites = sites;
 +    this.landmarks=landmarks;
++    this.playable=playable;
++    this.rebuildGeometry();
++  }
++  setGeometryMode(mode){this.geometryMode=mode;this.rebuildGeometry();}
++  rebuildGeometry(){
++    const polygons=this.polygons;
++    const playable=this.geometryMode==="playable"&&this.playable?.cells?.length>=30;
++    this.filtered=!!playable;
++    const radius=playable?this.playable.step*.5+12:0;
++    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
 +    this.cache = new WeakMap();
 +    this.bounds = null;
 +    let minX = Infinity,
 +      minY = Infinity,
 +      maxX = -Infinity,
 +      maxY = -Infinity;
-+    for (const poly of polygons)
++    for (const poly of shapes)
 +      for (const p of poly) {
 +        if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
 +        minX = Math.min(minX, p[0]);
@@ -6888,7 +7023,7 @@ index 0000000..8a9056c
 +      this.bounds = { minX, minY, maxX, maxY };
 +    // Draw the higher face last. The height field is derived from the exact
 +    // recorded map surfaces, not from invented routes or an external image.
-+    this.relief = polygons.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
++    this.relief = shapes.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
 +      .map(poly=>({poly,z:poly.reduce((sum,p)=>sum+p[2],0)/poly.length}))
 +      .sort((a,b)=>a.z-b.z);
 +    const elevations=this.relief.map(f=>f.z);
@@ -6949,10 +7084,16 @@ index 0000000..8a9056c
 +    for(const {poly,z} of this.relief){
 +      const elevation=Math.round(12+220*Math.max(0,Math.min(1,(z-low)/span)));
 +      depth.fillStyle=`rgb(${elevation},${elevation},${elevation})`;
-+      depth.beginPath();
-+      poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});
-+      depth.closePath();depth.fill();
-+      depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();
++      if(this.filtered){const a=project(poly[0]),b=project(poly[2]);depth.fillRect(Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.abs(a[0]-b[0]),Math.abs(a[1]-b[1]));}
++      else {depth.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});depth.closePath();depth.fill();depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();}
++    }
++    if(this.filtered){
++      // Preserve actual BSP surface boundaries while removing disconnected
++      // rooftops and technical islands outside the reachable collision sketch.
++      const mask=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):Object.assign(document.createElement("canvas"),{width,height});
++      const mc=mask.getContext("2d");mc.setTransform(ratio,0,0,ratio,0,0);mc.fillStyle="#fff";mc.strokeStyle="#fff";mc.lineWidth=.75;
++      for(const poly of this.polygons){mc.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?mc.lineTo(x,y):mc.moveTo(x,y)});mc.closePath();mc.fill();mc.stroke();}
++      depth.globalCompositeOperation="destination-in";depth.drawImage(mask,0,0,w,h);depth.globalCompositeOperation="source-over";
 +    }
 +    const heights=depth.getImageData(0,0,width,height).data;
 +    const output=c.getImageData(0,0,width,height);
@@ -7157,6 +7298,7 @@ index 0000000..8a9056c
 +    canvas.dataset.players = String(players.length);
 +    canvas.dataset.sites = String(this.sites.length);
 +    canvas.dataset.reliefFaces=String(this.relief.length);
++    canvas.dataset.geometry=this.filtered?"playable":"all";
 +    canvas.dataset.landmarks=String(this.landmarks.length);
 +    canvas.dataset.utility=String(effects.length);
 +  }
@@ -9438,6 +9580,22 @@ index 0000000..ac38723
 +}
 +console.log("Recorded replay effects",events.reduce((a,e)=>(a[e.kind]=(a[e.kind]||0)+1,a),{}));
 +replay.free();
+diff --git a/web/test-glow-occlusion.mjs b/web/test-glow-occlusion.mjs
+new file mode 100644
+index 0000000..3534948
+--- /dev/null
++++ b/web/test-glow-occlusion.mjs
+@@ -0,0 +1,10 @@
++// Actual stock Train BSP and sprite; synthetic replay frame for a deterministic
++// comparison (not a claim of reproducing the user's recording or viewpoint).
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_ASSETS,REPLAY_CATALOG}=process.env;assert.ok(REPLAY_ASSETS&&REPLAY_CATALOG);const gl=process.env.BACKEND==='webgl2';const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++try{const page=await browser.newPage({viewport:{width:830,height:530}});const errors=[];page.on('pageerror',e=>errors.push(e.message));const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:['maps/de_train.bsp','maps/de_train.wad','sprites/glow01.spr'].includes(name)?REPLAY_ASSETS+'/'+name:null;return r.fulfill(file?{body:await fs.readFile(file),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8767/');await page.evaluate(async({root,backend})=>{document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';const api=await import('./view3d.js');const manifest=await fetch(root+'manifest.json').then(r=>r.json());const bsp=await fetch(root+'maps/de_train.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_train.wad').then(r=>r.arrayBuffer());const view=await api.createView(document.querySelector('#testCanvas'),'de_train',bsp,wad,null,manifest,backend);await view.loadModels([],[{model:'sprites/glow01.spr'}],()=>true);window.drawGlow=(yaw,d)=>{const a=yaw*Math.PI/180, origin=[-1676,1464,-184],target={slot:1,origin,angles:[0,yaw,0],solid:2,health:100,fov:90};const entities=d?[{model:'sprites/glow01.spr',origin:[origin[0]+Math.cos(a)*d,origin[1]+Math.sin(a)*d,origin[2]+17],angles:[0,0,0],mode:3,renderfx:14,amount:255,scale:1,frame:0,color:[255,200,100]}]:[];return view.render({time:10,players:[target],entities,matchMapCrc:true},1,false);};}, {root,backend:gl?'webgl2':'webgpu'});
++let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
++assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
++}finally{await browser.close()}
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -9602,6 +9760,84 @@ index 0000000..1b8be21
 +console.log(
 +  "PASS timeline checkpoints, no early event, rewind, actual round outcome, camera cue lookup, effect allowlist, native stereo curve",
 +);
+diff --git a/web/test-playable-radar-browser.mjs b/web/test-playable-radar-browser.mjs
+new file mode 100644
+index 0000000..67437ec
+--- /dev/null
++++ b/web/test-playable-radar-browser.mjs
+@@ -0,0 +1,64 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++ await page.locator('#seek').fill('1500');
++ await page.waitForFunction(()=>document.querySelectorAll('.player').length===10);
++ const keylabels=await page.locator('#rosterCT .slot').allTextContents();
++ const tlabels=await page.locator('#rosterT .slot').allTextContents();
++ assert.deepEqual(keylabels,['1','2','3','4','5']);assert.deepEqual(tlabels,['6','7','8','9','0']);
++ await page.screenshot({path:out+'/replay-new-overview-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#view3').click();
++ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>8,{},{timeout:60000});
++ assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
++ assert.equal(await page.locator('#view3d').getAttribute('data-backend'),gl?'webgl2':'webgpu');
++ await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable'&&+document.querySelector('#radarCanvas').dataset.reliefFaces>1000);
++ const playableCount=await page.locator('#radarCanvas').getAttribute('data-relief-faces');await page.locator('#radarCanvas').screenshot({path:out+'/radar-playable-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('all');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='all');await page.locator('#observerSettings summary').click();await page.locator('#radarCanvas').screenshot({path:out+'/radar-all-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#observerSettings summary').click();await page.locator('#radarGeometry').selectOption('playable');await page.waitForFunction(()=>document.querySelector('#radarCanvas').dataset.geometry==='playable');await page.locator('#observerSettings summary').click();console.log('Reachable radar cells',playableCount);
++ assert.equal(await page.locator('#bsp').isVisible(),false);assert.equal(await page.locator('#wad').isVisible(),false);
++ await page.keyboard.press('1');await page.waitForFunction(()=>document.querySelector('#rosterCT .player.selected .slot')?.textContent==='1');
++ await page.keyboard.down('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),true);assert.equal(await page.locator('#scoreboardRows tr').count(),10);assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('k/d ratio'));await page.keyboard.up('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),false);await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="combat"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('headshots'));await page.locator('[data-score-tab="economy"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('reserve'));await page.locator('[data-score-tab="match"]').click();await page.locator('#scoreboardToggle').click();assert.equal(await page.locator('#scoreboard').isVisible(),false);assert.equal(await page.locator('#view2').innerText(),'2D');assert.equal(await page.locator('#view3').innerText(),'3D');
++ const base=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-off-'+(gl?'gl':'gpu')+'.png'});
++ await page.keyboard.press('x');assert.equal(await page.locator('#xrayToggle').getAttribute('aria-pressed'),'true');
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
++ const xr=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-on-'+(gl?'gl':'gpu')+'.png'});
++ const mask=await page.evaluate(async ([a,b])=>{async function read(img){const i=new Image();i.src='data:image/png;base64,'+img;await i.decode();const canvas=new OffscreenCanvas(i.width,i.height),c=canvas.getContext('2d');c.drawImage(i,0,0);return {w:i.width,h:i.height,data:c.getImageData(0,0,i.width,i.height).data};}const [off,on]=await Promise.all([read(a),read(b)]);let matching=0,minX=on.w,maxX=0,minY=on.h,maxY=0;for(let i=0;i<on.data.length;i+=4){const [r,g,bl]=on.data.slice(i,i+3);const changed=Math.abs(r-off.data[i])+Math.abs(g-off.data[i+1])+Math.abs(bl-off.data[i+2])>30;const team=(Math.abs(r-61)<4&&Math.abs(g-173)<4&&Math.abs(bl-255)<4)||(Math.abs(r-255)<4&&Math.abs(g-161)<4&&Math.abs(bl-31)<4);if(changed&&team){matching++;const x=(i/4)%on.w,y=Math.floor(i/4/on.w);minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);}}return {matching,bounds:[minX,minY,maxX,maxY]};},[base.toString('base64'),xr.toString('base64')]);
++ console.log('actual flat silhouette pixels',mask);
++ assert.ok(mask.matching>40,'No actual team-color pixels in the 3D framebuffer');
++ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);
++ await page.locator('#seek').fill('179.1');await page.locator('.player[data-slot="5"]').click();await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='scope'&&document.querySelector('#hudAim').dataset.scopeSprite==='vector',null,{timeout:60000});
++ const optic=await page.locator('#hudAim').evaluate(c=>{const x=Math.floor(c.width/2),y=Math.floor(c.height/2),ctx=c.getContext('2d');return {center:[...ctx.getImageData(x,y,1,1).data],gap:[...ctx.getImageData(x+3,y,1,1).data]}});assert.ok(optic.center[0]>100&&optic.center[0]>optic.center[1]*3);assert.equal(optic.gap[3],0);console.log('HD precision reticle',optic);
++ await page.locator('#view3d').screenshot({path:out+'/replay-new-scope-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectMarkers?.some(e=>e.kind==='smoke'),null,{timeout:60000});
++ console.log('actual smoke render',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectMarkers);await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').decalPolygons>0);console.log('actual decal polygons',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).decalPolygons);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=114.79&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices>0,null,{timeout:60000});
++ const count=JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).effectStreakVertices;
++ console.log('Recorded sparks submitted vertices',count);
++ await page.locator('#canvas3d').screenshot({path:out+'/replay-streaks-'+(gl?'gl':'gpu')+'.png'});
++ await page.locator('#seek').fill('113');await page.locator('.player[data-slot="5"]').click();await page.waitForTimeout(500);console.log('rewind',await page.locator('#view3d').getAttribute('data-replay-frame-time'),await page.locator('#seek').inputValue());await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-113)<0.2);
++ await page.locator('#seek').fill('114.8');await page.locator('.player[data-slot="6"]').click();await page.waitForFunction(count=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-114.8)<.2&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').effectStreakVertices===count,count);
++ await page.locator('#seek').fill('1500');await page.locator('#rosterCT .player:not([disabled])').first().click();await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=1499.9);
++ await page.setViewportSize({width:1920,height:1080});await page.locator('#fullscreen').click();await page.waitForFunction(()=>document.fullscreenElement&&document.querySelector('#view3d').dataset.renderWidth==='1920'&&document.querySelector('#view3d').dataset.renderHeight==='1080',null,{timeout:20000});
++ await page.screenshot({path:out+'/replay-new-fullscreen-'+(gl?'gl':'gpu')+'.png'});
++ await page.evaluate(()=>document.exitFullscreen());
++ await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
++ console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
++}finally{await browser.close()}
+diff --git a/web/test-playable-radar.mjs b/web/test-playable-radar.mjs
+new file mode 100644
+index 0000000..892470a
+--- /dev/null
++++ b/web/test-playable-radar.mjs
+@@ -0,0 +1,2 @@
++import {initSync,Replay,map_geometry_with_samples,map_geometry} from './pkg/cstrike_web.js';import fs from 'node:fs';import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_BSP,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_BSP&&REPLAY_ASSETS);initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(REPLAY_DEM));while(!r.step(256)){};const points=r.overview_seeds(),meta=JSON.parse(r.metadata()),bsp=fs.readFileSync(REPLAY_BSP),g=JSON.parse(map_geometry_with_samples(bsp,points,meta.mapCrc));assert.ok(g.playable?.cells.length>1000&&g.playable.cells.length<60000);const grid=new Set(g.playable.cells.map(([x,y])=>`${Math.round(x/16)}:${Math.round(y/16)}`));const near=(x,y,n=4)=>{x=Math.round(x/16);y=Math.round(y/16);for(let dx=-n;dx<=n;dx++)for(let dy=-n;dy<=n;dy++)if(grid.has(`${x+dx}:${y+dy}`))return true;return false;};const samples=JSON.parse(points),fraction=samples.filter(([x,y])=>near(x,y)).length/samples.length;assert.ok(fraction>.95,`Recorded positions covered: ${fraction}`);for(const [x,y] of [[-457,3513],[-2478,2100],[-696,2873],[-2108,-1086]])assert.equal(near(x,y,3),false,'Annotated Dust II technical geometry must not be reachable');const train=JSON.parse(map_geometry(fs.readFileSync(REPLAY_ASSETS+'/maps/de_train.bsp')));assert.ok(train.playable?.cells.length>1000);console.log('PASS real replay access mask',g.playable.cells.length,'recorded position coverage',fraction,'Train static mask',train.playable.cells.length);r.free();
 diff --git a/web/test-pov-recording.mjs b/web/test-pov-recording.mjs
 new file mode 100644
 index 0000000..3d1efc7
@@ -10535,11 +10771,11 @@ index 0000000..638aa47
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..5108b76
+index 0000000..66d167e
 --- /dev/null
 +++ b/web/worker.js
 @@ -0,0 +1,50 @@
-+import init, { Replay, map_geometry } from "./pkg/cstrike_web.js";
++import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
 +self.onmessage = async ({ data: m }) => {
@@ -10578,7 +10814,7 @@ index 0000000..5108b76
 +    if (m.kind === "map")
 +      self.postMessage({
 +        kind: "map",
-+        map: JSON.parse(map_geometry(new Uint8Array(m.bytes))),
++        map: JSON.parse(map_geometry_with_samples(new Uint8Array(m.bytes),decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0)),
 +        source: m.source,
 +      });
 +  } catch (e) {
