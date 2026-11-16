@@ -72,6 +72,15 @@
             </div>
           </div>
           <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
+          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
+            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
+            <p class="protocol-note">Counts reflect framed records in this DEM. Partial = at least one path used by playback, not exact reproduction. Counted = not yet presented. Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock; their timestamps are not seekable.</p>
+            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
+            <div class="protocol-body">
+              <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
+              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button></div></section>
+            </div>
+          </dialog>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
@@ -267,6 +276,7 @@
               <small id="soundStatus" role="status">Open a demo</small>
                           </div>
             </details>
+            <button id="protocolToggle" disabled>Events</button>
             <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
             <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button>
@@ -284,7 +294,7 @@
         differ. Add matching BSP and WAD locally.
       </div>
       <p class="keys">
-        Space play/pause · ←/→ seek 5s · J/K previous/next kill · R/Shift+R next/previous round · 1–0 select player · F fullscreen · V view · C chase · M mute · Esc clear selection
+        Space play/pause · ←/→ seek 5s · N/Shift+N next/previous kill · [ / ] rounds · 1–0 select player · ? shortcuts
       </p>
       <footer>
         MIT-licensed upstream by moondev10. No game sound files or executable

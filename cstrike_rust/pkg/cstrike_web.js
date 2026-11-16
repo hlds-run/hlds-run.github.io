@@ -133,6 +133,52 @@ export class Replay {
         }
     }
     /**
+     * Protocol inventory includes valid framed records independent of entity snapshots.
+     * @returns {string}
+     */
+    protocol_inventory() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_inventory(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @param {string} group
+     * @param {string} id
+     * @param {number} offset
+     * @returns {string}
+     */
+    protocol_occurrences(group, id, offset) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val3 = +offset;
+            let ptr0, len0, ptr1, len1;
+            try {
+                ptr0 = passStringToWasm0(group, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.replay_protocol_occurrences(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     sound_events() {

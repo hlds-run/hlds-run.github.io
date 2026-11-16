@@ -1,4 +1,5 @@
 import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
+import { ProtocolInspector } from "./replay-inspector.js";
 import { ReplayAudio } from "./replay-audio.js";
 import { ReplayRadar } from "./replay-radar.js";
 import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
@@ -17,6 +18,7 @@ const $ = (id) => document.getElementById(id),
   canvas = $("canvas");
 installReplayControls();
 const radar = new ReplayRadar();
+const inspector = new ProtocolInspector((message)=>worker?.postMessage(message),(at)=>{stop();seek(at);});
 const audio = new ReplayAudio((s) => {
   const toggle = $("soundToggle"),
     label = $("soundStatus");
@@ -418,6 +420,7 @@ function clear() {
   meta = null;
   frame = null;
   events = [];
+  inspector.reset();
   timeline = new HudTimeline();
   clientIndex = new Map();
   rosterSignature = feedSignature = playerSignature = "";
@@ -497,10 +500,12 @@ function receive(m) {
     status(m.message);
     return;
   }
+  if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
   if (m.kind === "loaded") {
     clearTimeout(timer);
     $("progress").hidden = $("cancel").hidden = true;
     meta = m.meta;
+    inspector.load(m.inventory||[],meta);
     events = m.events.sort((a, b) => a.time - b.time);
     timeline = new HudTimeline(events);
     clientIndex = eventIndex(m.clientEvents || []);
@@ -1084,7 +1089,7 @@ function isTextControl(e){return e.target?.matches?.("input,textarea,select,[con
 function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 document.addEventListener("keydown", (e) => {
-  if(e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
+  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
   const key=e.key.toLowerCase();
   if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);return;}
   if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);}return;}
