@@ -1474,3 +1474,20 @@ summary.icon-control::-webkit-details-marker { display:none; }
 @media(max-width:640px){.protocol-body{grid-template-rows:minmax(0,1fr) minmax(0,1.35fr)}}
 
 .spray-import{display:grid;gap:6px;border-top:1px solid #354050;padding-top:8px;margin-top:3px}.spray-import small{font-size:11px;color:#aab8ca;line-height:1.35}.spray-import label{min-width:0}.spray-import select{min-width:0;max-width:180px}.spray-import .file:has(input:disabled){opacity:.5;pointer-events:none}
+
+/* Transient player feedback, pinned inside both normal and fullscreen view. */
+.shortcut-toast {
+  position:absolute; z-index:25; left:50%; top:17%; transform:translateX(-50%);
+  max-width:min(86%,380px); box-sizing:border-box; padding:9px 16px;
+  background:rgba(12,17,25,.88); color:#f4f7fb; border:1px solid #ffffff25;
+  border-radius:8px; box-shadow:0 6px 24px #0005; font-size:clamp(13px,1.3vw,16px);
+  font-weight:600; text-align:center; pointer-events:none; white-space:normal;
+}
+.shortcut-toast[hidden] {display:none;}
+@media (prefers-reduced-motion:no-preference) {
+  .shortcut-toast:not([hidden]) {animation:shortcut-pop 120ms ease-out;}
+  @keyframes shortcut-pop {from{opacity:0;transform:translate(-50%,-4px)}to{opacity:1;transform:translate(-50%,0)}}
+}
+
+.flash-estimate {position:absolute;left:50%;top:30%;transform:translateX(-50%);z-index:5;background:#131822cf;border:1px solid #ffffff38;border-radius:4px;padding:4px 8px;color:#fff;font-size:12px;pointer-events:none;}
+.flash-estimate[hidden] {display:none;}
