@@ -386,9 +386,11 @@ export async function createView(
       for (const effect of effects) {
         addSprite(effect.sprite);
         addSprite(effect.dropSprite);
+        if(effect.kind==="corpse" && PLAYER_MODELS.has(effect.model))
+          paths.set(effect.model,"models/player/"+effect.model+"/"+effect.model+".mdl");
         if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
           paths.set(effect.model,effect.model);
-        if (/^models\/(r|p|shotgun)shell\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
+        if (/^models\/(rshell|rshell_big|pshell|shotgunshell|shell|bm_shell)\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
           paths.set(effect.model,effect.model);
       }
       if (players.some(p => p.weapon || p.viewModel))
