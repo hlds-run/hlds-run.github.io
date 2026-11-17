@@ -57,6 +57,7 @@ let worker,
   hudMode = "broadcast",
   scopeStyle = "vector",
   replayBob = true,
+  replayFlash = true,
   replayEstimatedDecals = true,
   radarSize = "small",
   rosterMode = "full",
@@ -370,7 +371,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayEstimatedDecals },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayEstimatedDecals },
       slot,
       third,
       size,
@@ -391,8 +392,10 @@ async function render3d() {
       },markers,snapshot.entities||[]);
     const hud=$("hudAim");
     drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
-    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
-    drawFlash(hud,snapshot.flash,chosen,third);
+    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
+    const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
+    drawFlash(hud,displayedFlash,chosen,third);
+    $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
     if(hudMode!=="clean"){
       drawGrenadeTrails(hud,camera,hudState.teams,grenadeTrailsEnabled);
       drawXray(hud,camera,snapshot.players||[],xrayEnabled);
@@ -1127,6 +1130,7 @@ $("rightHand").onchange = (e) => {
   view3d?.hand(e.target.value === "right");
   draw();
 };
+$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
 $("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 $("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 $("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
@@ -1199,48 +1203,56 @@ $("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=doc
 function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
 $("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
 $("trailsToggle").onclick=()=>{grenadeTrailsEnabled=!grenadeTrailsEnabled;$("trailsToggle").setAttribute("aria-pressed",String(grenadeTrailsEnabled));draw();};
+let shortcutToastTimer;
+function shortcutNotice(label){
+  const el=$("shortcutToast");clearTimeout(shortcutToastTimer);
+  el.textContent=label;el.hidden=false;
+  shortcutToastTimer=setTimeout(()=>{el.hidden=true;},1300);
+}
+function shortcutToggle(label,value){shortcutNotice(label+(value?" on":" off"));}
+function playerNotice(){const player=currentRows.find(p=>p.slot===selected);shortcutNotice(player?player.name:"Auto follow");}
 function isTextControl(e){return e.target?.matches?.("input,textarea,select,[contenteditable=true]");}
 function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 document.addEventListener("keydown", (e) => {
   if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
   const key=e.key.toLowerCase();
-  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);return;}
-  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);}return;}
-  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();return;}
+  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
+  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);shortcutNotice("Help closed");}return;}
+  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
   if(key==="escape"){
-    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();return;}
-    if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();}
+    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
+    if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
     return;
   }
   if(!meta)return;
-  if(e.code==="Space"){e.preventDefault();if(!e.repeat)toggle();return;}
-  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();seek(time+(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1));return;}
-  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));return;}
-  if(key===","||key==="."){e.preventDefault();stop();worker.postMessage({kind:"step",time,direction:key===","?-1:1});return;}
-  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);return;}
-  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);return;}
-  if(key==="[") {e.preventDefault();jump(-1,true);return;}
-  if(key==="]") {e.preventDefault();jump(1,true);return;}
-  if(key==="r"){e.preventDefault();const start=timeline.roundStarts.findLast(r=>r.time<=time);seek(start?.time??meta.start);return;}
-  if(key==="n"){e.preventDefault();jump(e.shiftKey?-1:1);return;}
-  if(key==="end"){e.preventDefault();seek(meta.end);return;}
+  if(e.code==="Space"){e.preventDefault();if(!e.repeat){toggle();shortcutNotice(playing?"Play":"Paused");}return;}
+  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();const delta=(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1);seek(time+delta);shortcutNotice((delta>0?"+":"−")+Math.abs(delta)+" s");return;}
+  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));shortcutNotice(key==="j"?"−15 s":"+15 s");return;}
+  if(key===","||key==="."){e.preventDefault();stop();worker.postMessage({kind:"step",time,direction:key===","?-1:1});shortcutNotice(key===","?"Previous frame":"Next frame");return;}
+  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);shortcutNotice("Speed "+speed+"×");return;}
+  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);playerNotice();return;}
+  if(key==="[") {e.preventDefault();jump(-1,true);shortcutNotice("Previous round");return;}
+  if(key==="]") {e.preventDefault();jump(1,true);shortcutNotice("Next round");return;}
+  if(key==="r"){e.preventDefault();const start=timeline.roundStarts.findLast(r=>r.time<=time);seek(start?.time??meta.start);shortcutNotice("Restart round");return;}
+  if(key==="n"){e.preventDefault();jump(e.shiftKey?-1:1);shortcutNotice(e.shiftKey?"Previous kill":"Next kill");return;}
+  if(key==="end"){e.preventDefault();seek(meta.end);shortcutNotice("End of recording");return;}
   if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
-  if(key==="v"){e.preventDefault();(mode3d?$("view2"):$("view3")).click();return;}
-  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();return;}
-  if(key==="m"){e.preventDefault();$("soundToggle").click();return;}
-  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();return;}
-  if(key==="g"){e.preventDefault();$("trailsToggle").click();return;}
-  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"small":"off";$("radarSize").dispatchEvent(new Event("change"));return;}
-  if(key==="p"){e.preventDefault();$("viewer").classList.toggle("hide-player-keys");return;}
-  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));return;}
+  if(key==="v"){e.preventDefault();if(mode3d){$("view2").click();shortcutNotice("2D overview");}else if(!$("view3").disabled){shortcutNotice("Loading 3D…");void Promise.resolve(open3d()).then(()=>shortcutNotice(mode3d?"3D view":"3D unavailable"));}else shortcutNotice("3D unavailable");return;}
+  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();shortcutNotice(chase?"Chase camera":"First-person camera");return;}
+  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
+  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
+  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
+  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"small":"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",radarSize!=="off");return;}
+  if(key==="p"){e.preventDefault();const hidden=$("viewer").classList.toggle("hide-player-keys");shortcutToggle("Player keys",!hidden);return;}
+  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));shortcutToggle("HUD",hudMode!=="clean");return;}
   if(/^[0-9]$/.test(key)&&keySlots.has(key)){
-    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible))choosePlayer(slot);
+    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible)){choosePlayer(slot);playerNotice();}else shortcutNotice("Player unavailable");
   }
 });
 document.addEventListener("keyup",e=>{if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
 window.addEventListener("blur",()=>{scoreboardHeld=false;showScoreboard();});
-document.addEventListener("fullscreenchange",draw);
+document.addEventListener("fullscreenchange",()=>{draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 new ResizeObserver(draw).observe(canvas);
 new ResizeObserver(() => {
   if (mode3d) schedule3d();
