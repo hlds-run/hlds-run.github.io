@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 02e75d5..23d0a95 100644
+index 02e75d5..cb3dfa4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -511,0 +512,10 @@ dependencies = [
@@ -13,7 +13,7 @@ index 02e75d5..23d0a95 100644
 + "wasm-bindgen",
 +]
 +
-@@ -815,0 +826,34 @@ dependencies = [
+@@ -815,0 +826,36 @@ dependencies = [
 +[[package]]
 +name = "cstrike-web"
 +version = "0.1.0"
@@ -21,6 +21,7 @@ index 02e75d5..23d0a95 100644
 + "gs-common",
 + "gs-formats",
 + "gs-hltv",
++ "gs-pmove",
 + "gs-protocol",
 + "gs-world",
 + "serde_json",
@@ -41,6 +42,7 @@ index 02e75d5..23d0a95 100644
 + "gs-world",
 + "image",
 + "js-sys",
++ "md-5",
 + "serde_json",
 + "wasm-bindgen",
 + "wasm-bindgen-futures",
@@ -48,13 +50,13 @@ index 02e75d5..23d0a95 100644
 + "wgpu",
 +]
 +
-@@ -1408,0 +1453 @@ dependencies = [
+@@ -1408,0 +1455 @@ dependencies = [
 + "gs-studio",
-@@ -1456,0 +1502 @@ dependencies = [
+@@ -1456,0 +1504 @@ dependencies = [
 + "web-time",
-@@ -4111,0 +4158 @@ dependencies = [
+@@ -4111,0 +4160 @@ dependencies = [
 + "wgpu-core-deps-wasm",
-@@ -4135,0 +4183,9 @@ dependencies = [
+@@ -4135,0 +4185,9 @@ dependencies = [
 +[[package]]
 +name = "wgpu-core-deps-wasm"
 +version = "30.0.2"
@@ -490,10 +492,10 @@ index bc75c5b..91dcc20 100644
 +            scene: Scene { brushes, studios, replay_xray:Vec::new(), sprites, shadows, transparent, particles, effects: effect_batches, normal, only_client_draw, dlights, overlay, layers: claims.layers, skip_world: claims.world, hdr: claims.hdr },
 diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
 new file mode 100644
-index 0000000..c03bc86
+index 0000000..a86662e
 --- /dev/null
 +++ b/crates/cstrike-web-render/Cargo.toml
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +[package]
 +name = "cstrike-web-render"
 +description = "Browser canvas adapter for the upstream wgpu GoldSrc renderer"
@@ -516,6 +518,7 @@ index 0000000..c03bc86
 +gs-studio.workspace = true
 +gs-world.workspace = true
 +glam.workspace = true
++md-5.workspace = true
 +wgpu.workspace = true
 +image = { workspace = true, features = ["tga", "bmp"] }
 +serde_json = "1.0"
@@ -529,10 +532,10 @@ index 0000000..c03bc86
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..8935881
+index 0000000..b67ceec
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,1046 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -751,6 +754,13 @@ index 0000000..8935881
 +        }
 +    }
 +}
++fn spray_digest(s:&str)->Option<[u8;16]>{
++    if s.len()!=32||!s.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
++    let mut hash=[0u8;16];
++    for (i,b) in hash.iter_mut().enumerate(){*b=u8::from_str_radix(s.get(i*2..i*2+2)?,16).ok()?;}
++    Some(hash)
++}
++
 +#[wasm_bindgen]
 +pub struct BrowserRenderer {
 +    canvas: BrowserCanvas,
@@ -771,6 +781,10 @@ index 0000000..8935881
 +    tracer_dot: gs_render::SpriteHandle,
 +    decal_names: std::collections::HashSet<String>,
 +    decal_state: Value,
++    estimated_decal_polygons: usize,
++    verified_sprays: HashMap<[u8;16],gs_formats::miptex::MipTex>,
++    manual_sprays: HashMap<usize,([u8;16],gs_formats::miptex::MipTex)>,
++    spray_stats: Value,
 +}
 +#[wasm_bindgen]
 +impl BrowserRenderer {
@@ -889,6 +903,10 @@ index 0000000..8935881
 +            tracer_dot,
 +            decal_names: std::collections::HashSet::new(),
 +            decal_state: Value::Null,
++            estimated_decal_polygons: 0,
++            verified_sprays: HashMap::new(),
++            manual_sprays: HashMap::new(),
++            spray_stats: Value::Null,
 +        })
 +    }
 +    pub fn resize(&self, width: u32, height: u32) {
@@ -924,13 +942,51 @@ index 0000000..8935881
 +        };
 +        self.renderer.set_gamma(settings);
 +    }
++    /// Match only hashes actually recorded by the DEM. The user's local HPAK
++    /// stays in the browser, and unrelated cached logo images are never decoded.
++    pub fn add_spray_archive(&mut self,bytes:Vec<u8>,hashes:&str)->Result<String,JsValue>{
++        use md5::{Digest,Md5};
++        if hashes.len()>131072{return Err(err("Too many requested spray hashes"));}
++        let hashes:Vec<String>=serde_json::from_str(hashes).map_err(err)?;
++        let required:std::collections::HashSet<[u8;16]>=hashes.iter().take(1024).filter_map(|s|spray_digest(s)).collect();
++        let logos=gs_formats::custom_logo::hpak_logos(&bytes,&required).map_err(err)?;
++        for (hash,data) in logos{
++            let actual:[u8;16]=Md5::digest(data).into();
++            if actual==hash&&self.verified_sprays.len()<256{
++                if let Some(texture)=gs_formats::custom_logo::decal_texture(data){
++                    self.verified_sprays.insert(hash,texture);
++                }
++            }
++        }
++        let matched=required.iter().filter(|h|self.verified_sprays.contains_key(*h)).count();
++        self.decal_state=Value::Null;
++        Ok(serde_json::json!({"requested":required.len(),"matched":matched}).to_string())
++    }
++    /// Explicit, unverified per-slot replacement for a replay with no logo bytes.
++    pub fn add_spray_wad(&mut self,slot:u32,bytes:Vec<u8>)->Result<String,JsValue>{
++        use md5::{Digest,Md5};
++        if !(1..=32).contains(&slot){return Err(err("Choose player slot 1–32"));}
++        let texture=gs_formats::custom_logo::decal_texture(&bytes).ok_or_else(||err("Invalid GoldSrc tempdecal.wad"))?;
++        let hash:[u8;16]=Md5::digest(&bytes).into();
++        let info=serde_json::json!({"width":texture.width,"height":texture.height,"hash":hash.iter().map(|b|format!("{b:02x}")).collect::<String>()});
++        self.manual_sprays.insert(slot as usize-1,(hash,texture));
++        self.decal_state=Value::Null;
++        Ok(info.to_string())
++    }
++    pub fn remove_spray_wad(&mut self,slot:u32){
++        if (1..=32).contains(&slot){
++            self.manual_sprays.remove(&(slot as usize-1));
++            self.renderer.remove_custom_decals(slot as usize-1);
++            self.decal_state=Value::Null;
++        }
++    }
 +    pub fn add_model(&mut self, name: String, bytes: Vec<u8>) -> Result<(), JsValue> {
 +        if name=="wads/decals.wad" {
 +            if bytes.len()>4*1024*1024 {return Err(err("Decal WAD exceeds 4 MiB"));}
 +            let wad=gs_formats::wad::Wad::parse(bytes).map_err(err)?;
 +            let mut merged=gs_render::decal::DecalWad::default();merged.merge(&wad);
 +            self.decal_names=merged.entries.iter().filter(|e|e.texture.is_some()).map(|e|e.name.clone()).collect();
-+            self.renderer.set_decal_wad(merged); self.decal_state=Value::Null;return Ok(());
++            self.renderer.set_decal_wad(merged); self.decal_state=Value::Null;self.estimated_decal_polygons=0;self.spray_stats=Value::Null;return Ok(());
 +        }
 +        if name.ends_with(".spr") {
 +            return replay_effects::upload(&mut self.renderer, &mut self.sprites, name, bytes);
@@ -1452,26 +1508,51 @@ index 0000000..8935881
 +            }
 +        }
 +        // A historical geometry mismatch is not a valid placement reference.
-+        let decal_state=if frame["matchMapCrc"]==true&&!self.decal_names.is_empty(){frame["decals"].clone()}else{Value::Null};
++        // Estimated marks are separate, bounded and rendered before actual decals.
++        let decal_state=if frame["matchMapCrc"]==true&&(!self.decal_names.is_empty()||!self.manual_sprays.is_empty()||!self.verified_sprays.is_empty()){
++            serde_json::json!({"recorded":frame["decals"],"estimated":if frame["replayEstimatedDecals"]==false{Value::Null}else{frame["estimatedDecals"].clone()}})
++        }else{Value::Null};
 +        if self.decal_state!=decal_state {
 +            self.renderer.clear_replay_decals();
-+            if let Some(rows)=decal_state.as_array(){for e in rows.iter().take(512) {
-+                let Some(name)=e["name"].as_str().filter(|n|self.decal_names.contains(*n))else{continue;};
-+                let Some(pos)=vec3(&e["origin"])else{continue;};
-+                let index=self.renderer.decal_index(name);
-+                let flags=if e["kind"]=="spray"{gs_render::decal::flags::CUSTOM}else if e["permanent"]==true{gs_render::decal::flags::PERMANENT}else{0};
-+                let seed=pos.iter().fold(e["time"].as_f64().unwrap_or_default().to_bits() as u32,|seed,v|seed.rotate_left(5)^v.to_bits()).max(1) as i32;
-+                let rng=gs_effects::EngineRng::new(seed);
-+                self.renderer.decal_shoot(index,0,0,[0.;3],[0.;3],pos,flags,&mut |lo,hi|rng.float(lo,hi));
-+            }}
++            self.estimated_decal_polygons=0;
++            let (mut verified,mut manual,mut fallback,mut missing)=(0,0,0,0);
++            for (key,limit) in [("estimated",256),("recorded",512)] {
++                if let Some(rows)=decal_state[key].as_array(){for e in rows.iter().take(limit) {
++                    let Some(pos)=vec3(&e["origin"])else{continue;};
++                    let (index,flags)=if e["kind"]=="spray"{
++                        let Some(slot)=e["player"].as_u64().filter(|&n|(1..=32).contains(&n)).map(|n|n as usize-1)else{continue;};
++                        let hash=e["customHash"].as_str().and_then(spray_digest);
++                        let exact=hash.and_then(|h|self.verified_sprays.get(&h).map(|tex|(h,tex)));
++                        let replacement=self.manual_sprays.get(&slot).map(|(h,tex)|(*h,tex));
++                        let index=if let Some((h,tex))=exact.or(replacement){
++                            if hash==Some(h){verified+=1;}else{manual+=1;}
++                            self.renderer.custom_decal(slot,h,tex)
++                        }else if let Some(name)=e["name"].as_str().filter(|n|self.decal_names.contains(*n)){
++                            fallback+=1;self.renderer.decal_index(name)
++                        }else{missing+=1;continue;};
++                        (index,gs_render::decal::flags::CUSTOM)
++                    }else{
++                        let Some(name)=e["name"].as_str().filter(|n|self.decal_names.contains(*n))else{continue;};
++                        (self.renderer.decal_index(name),if e["permanent"]==true{gs_render::decal::flags::PERMANENT}else{0})
++                    };
++                    let seed=pos.iter().fold(e["time"].as_f64().unwrap_or_default().to_bits() as u32,|seed,v|seed.rotate_left(5)^v.to_bits()).max(1) as i32;
++                    let rng=gs_effects::EngineRng::new(seed);
++                    self.renderer.decal_shoot(index,0,0,[0.;3],[0.;3],pos,flags,&mut |lo,hi|rng.float(lo,hi));
++                }}
++                if key=="estimated" {self.estimated_decal_polygons=self.renderer.decal_polygon_count();}
++            }
++            self.spray_stats=serde_json::json!({"verified":verified,"manual":manual,"stockFallback":fallback,"missing":missing});
 +            self.decal_state=decal_state;
 +        }
++        self.camera_pose["sprays"]=self.spray_stats.clone();
 +        self.camera_pose["decalPolygons"]=serde_json::json!(self.renderer.decal_polygon_count());
++        self.camera_pose["estimatedDecalPolygons"]=serde_json::json!(self.estimated_decal_polygons);
 +        let w = self.canvas.width().max(1);
 +        let h = self.canvas.height().max(1);
 +        replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time);
 +        self.camera_pose["effectMarkers"] = replay_effects::effects(&self.sprites,&mut self.scene,&self.spatial,&frame,view.time);
 +        self.camera_pose["effectStreakVertices"] = serde_json::json!(replay_effects::streaks(self.tracer_dot, &mut self.scene, &frame, &view, w, h));
++        self.camera_pose["recordedTentEffects"] = replay_effects::recorded_tents(&self.sprites,&self.models,&self.renderer,&mut self.scene,&self.spatial,&frame,&view,w,h,sky_color,sky_vec);
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
 +        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
@@ -1503,10 +1584,10 @@ index 0000000..8935881
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..066f53b
+index 0000000..b786c44
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,405 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1762,12 +1843,162 @@ index 0000000..066f53b
 +        if !segments.is_empty(){output.push(json!({"slot":track["slot"],"owner":track["owner"],"model":track["model"],"segments":segments}));}
 +    }json!(output)
 +}
++
++/// Client-only transient poses are reconstructed from recorded effect messages using
++/// the pinned native effect implementation. Original RNG/time integration and base
++/// palette are not in the demo; an explicitly approximate color ramp is used for
++/// these known CS blood effect indices. Geometry uses the real map point hull.
++struct RecordedTentEnv<'a> {
++    world: &'a gs_world::World,
++    models: [Option<gs_effects::ModelInfo>; 3],
++}
++impl gs_effects::Env for RecordedTentEnv<'_> {
++    fn model(&self,index:i32)->Option<gs_effects::ModelInfo>{
++        usize::try_from(index).ok().and_then(|i|self.models.get(i)).copied().flatten()
++    }
++    fn model_by_name(&self,_:&str)->Option<gs_effects::ModelInfo>{None}
++    fn entity(&self,_:i32)->Option<gs_effects::EntityInfo>{None}
++    fn trace(&self,start:[f32;3],end:[f32;3],_:i32)->gs_effects::Trace{
++        let t=self.world.hull(0,0).map(|h|h.trace(start,end,end,gs_world::Variant::Sv));
++        match t {
++            Some(t)=>gs_effects::Trace{fraction:if t.startsolid{0.}else{t.fraction},
++                endpos:if t.startsolid{start}else{t.endpos},normal:t.plane_normal,ent:0,ent_info:0},
++            None=>gs_effects::Trace{fraction:1.,endpos:end,normal:[0.;3],ent:0,ent_info:0},
++        }
++    }
++    fn box_in_pvs(&self,_:[f32;3],_:[f32;3])->bool{true}
++    fn max_clients(&self)->i32{32}
++}
++fn sprite_info(s:&Sprite,id:u32)->gs_effects::ModelInfo{
++    let radius=s.max_width.max(s.max_height).max(1)as f32/2.;
++    gs_effects::ModelInfo{id:gs_effects::ModelId(id),kind:gs_effects::ModelKind::Sprite,
++        frames:s.frames.len().max(1)as i32,mins:[-radius;3],maxs:[radius;3]}
++}
++fn studio_info(s:&StudioModel,id:u32)->gs_effects::ModelInfo{
++    let frames=s.bodyparts.iter().fold(1usize,|n,p|n.saturating_mul(p.models.len().max(1))).clamp(1,65536)as i32;
++    gs_effects::ModelInfo{id:gs_effects::ModelId(id),kind:gs_effects::ModelKind::Studio,
++        frames,mins:s.bbmin,maxs:s.bbmax}
++}
++/// The approved stock resource catalog does not contain gfx/palette.lmp.
++/// These two observed CS effect indices are rendered with a restrained red ramp;
++/// other palette indices are not guessed.
++fn replay_blood_palette(index:i32)->Option<[u8;768]>{
++    if !matches!(index,223|247){return None;}
++    let mut pal=[0u8;768];
++    for i in 0..10{
++        let c=(index+i)&255;
++        let v=(120+i*7) as u8;
++        pal[c as usize*3..c as usize*3+3].copy_from_slice(&[v,22,18]);
++    }
++    Some(pal)
++}
++fn replay_effect_seed(time:f64,org:[f32;3],salt:u32)->i32{
++    org.iter().fold(time.to_bits() as u32^salt,|seed,v|seed.rotate_left(5)^v.to_bits()).max(1)as i32
++}
++/// Return submitted geometry counts for reproducible replay diagnostics. A missing
++/// asset or unknown palette entry is skipped rather than inventing an exact effect.
++pub fn recorded_tents(
++    sprites:&Sprites,models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,
++    renderer:&Renderer,scene:&mut Scene,world:&gs_world::World,frame:&Value,
++    view:&View,w:u32,h:u32,sky_color:[f32;3],sky_vec:[f32;3],
++)->Value{
++    let mut spray_count=0usize;
++    let mut fragment_count=0usize;
++    let mut particle_vertices=0usize;
++    let mut markers=Vec::new();
++    let Some(events)=frame["effects"].as_array()else{return json!({"bloodSprites":0,"breakFragments":0,"bloodParticleVertices":0,"events":[]});};
++    let (forward,right,up)=gs_render::camera::angle_vectors(view.angles);
++    let params=gs_effects::ViewParams{origin:view.origin.to_array(),forward:forward.to_array(),right:right.to_array(),up:up.to_array(),world_to_screen:gs_render::camera::view_projection(view,w,h).to_cols_array(),gravity:frame["lighting"]["gravity"].as_f64().filter(|v|*v>=0.&&*v<=2000.).unwrap_or(800.) as f32};
++    for e in events.iter().filter(|e|matches!(e["kind"].as_str(),Some("bloodSprite"|"bloodStream"|"breakModel"))).take(16) {
++        let Some(t)=e["time"].as_f64()else{continue;};
++        let age=view.time-t;
++        // Bound worst-case replay reconstruction work for malformed recordings.
++        if !(0.0..8.0).contains(&age){continue;}
++        let Some(org)=vec3(&e["origin"]).filter(|v|v.iter().all(|n|n.is_finite()&&n.abs()<1e6))else{continue;};
++        let kind=e["kind"].as_str().unwrap_or("");
++        let mut env=RecordedTentEnv{world,models:[None;3]};
++        let spray=e["sprite"].as_str().and_then(|n|sprites.get(n));
++        let drop=e["dropSprite"].as_str().and_then(|n|sprites.get(n));
++        let fragment=e["model"].as_str().and_then(|n|models.get(n));
++        env.models[1]=spray.map(|(s,_)|sprite_info(s,1)).or_else(||fragment.map(|(s,_)|studio_info(s,1)));
++        env.models[2]=drop.map(|(s,_)|sprite_info(s,2));
++        let pal=if kind=="breakModel"{[0u8;768]}else{
++            let Some(pal)=replay_blood_palette(number(e,"colorIndex")as i32)else{continue;};pal
++        };
++        let mut fx=gs_effects::Effects::new(&pal,gs_effects::EngineRng::new(replay_effect_seed(t,org,0x542a8e77)));
++        fx.set_time(0.,0.);
++        match kind {
++            "bloodSprite"=>{
++                let size=number(e,"scale").clamp(0.,64.);
++                if size<=0.||spray.is_none()&&drop.is_none(){continue;}
++                fx.blood_sprite(&env,org,number(e,"colorIndex")as i32,1,2,size);
++            },
++            "bloodStream"=>{
++                let Some(dir)=vec3(&e["direction"]).filter(|v|v.iter().all(|n|n.is_finite()&&n.abs()<10.))else{continue;};
++                fx.blood_stream(org,dir,number(e,"colorIndex")as i32,number(e,"speed").clamp(0.,255.)as i32);
++            },
++            "breakModel"=>{
++                if fragment.is_none(){continue;}
++                let Some(size)=vec3(&e["size"]).filter(|s|s.iter().all(|v|v.is_finite()&&*v>=0.&&*v<=4096.))else{continue;};
++                let Some(vel)=vec3(&e["velocity"]).filter(|v|v.iter().all(|n|n.is_finite()&&n.abs()<1e5))else{continue;};
++                fx.break_model(&env,org,size,vel,number(e,"randomVelocity").clamp(0.,2550.),number(e,"life").clamp(0.,25.5),
++                    number(e,"count").clamp(0.,100.)as i32,1,number(e,"flags")as i32);
++            },
++            _=>continue,
++        }
++        let mut now=0.;
++        while now<age{
++            let next=(now+1./60.).min(age);
++            fx.set_time(next,now);
++            if kind=="bloodStream"{let _=fx.draw(&env,&params,&[]);}else{fx.update_tents(&env,params.gravity);}
++            now=next;
++        }
++        fx.set_time(age,age);
++        let before=[spray_count,fragment_count,particle_vertices];
++        if kind=="bloodStream"{
++            let geometry=fx.draw(&env,&params,&[]);
++            let vertices=geometry.particles.into_iter().map(|v|gs_render::studio::StudioVertex{pos:v.pos,uv:v.uv,color:v.color});
++            let n=scene.particles.len();
++            scene.particles.extend(vertices.take(12000usize.saturating_sub(n)));
++            particle_vertices+=scene.particles.len()-n;
++        }else{
++            fx.update_tents(&env,params.gravity);
++            for tent in fx.visible_tents(){
++                let Some(model)=tent.model else{continue;};
++                if !tent.origin.iter().chain(tent.angles.iter()).all(|v|v.is_finite()){continue;}
++                let mode=RenderMode::from_i32(tent.rendermode);
++                let blend=if mode==RenderMode::Normal{1.}else{(tent.renderamt as f32/255.).clamp(0.,1.)};
++                if model.kind==gs_effects::ModelKind::Sprite{
++                    let Some((_,handle))=(if model.id.0==1{spray}else{drop})else{continue;};
++                    if scene.sprites.len()>=256||tent.scale<=0.||blend<=0.{continue;}
++                    scene.sprites.push(SpriteDraw{sprite:*handle,frame:tent.frame,origin:tent.origin,
++                        angles:tent.angles,scale:tent.scale,rendermode:mode,blend,color:tent.rendercolor});
++                    spray_count+=1;
++                }else if model.kind==gs_effects::ModelKind::Studio{
++                    let Some((model,handle))=fragment else{continue;};
++                    if fragment_count>=256{continue;}
++                    let rotation=gs_studio::pose::entity_rotation(tent.origin,tent.angles);
++                    let pose=gs_studio::pose::setup_bones(model,&gs_studio::pose::AnimState::default(),&rotation,&gs_studio::pose::PoseParams{time:view.time,interpolate:false,mirror:false});
++                    if pose.bones.is_empty(){continue;}
++                    let light=renderer.studio_light(&gs_render::studio::LightTarget{origin:tent.origin,effects:0,model_flags:model.flags,renderfx:0,iuser4:0},&view.light_styles,sky_color,sky_vec,&[]).unwrap_or(gs_render::StudioLight::FULLBRIGHT);
++                    scene.studios.push(gs_render::StudioDraw{model:*handle,bones:pose.bones,origin:tent.origin,light,local_lights:Vec::new(),body:tent.body,skin:tent.skin,rendermode:mode,blend,view_model:false,mirrored:false,shell:None});
++                    fragment_count+=1;
++                }
++            }
++        }
++        let counts=[spray_count-before[0],fragment_count-before[1],particle_vertices-before[2]];
++        if counts.iter().any(|&n|n>0){
++            markers.push(json!({"kind":kind,"time":t,"origin":org,"counts":counts,"estimatedClientSimulation":true,"paletteExact":kind=="breakModel"}));
++        }
++    }
++    json!({"bloodSprites":spray_count,"breakFragments":fragment_count,"bloodParticleVertices":particle_vertices,"events":markers})
++}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
-index 0000000..f0f002f
+index 0000000..98a64c0
 --- /dev/null
 +++ b/crates/cstrike-web/Cargo.toml
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +[package]
 +name = "cstrike-web"
 +description = "Browser-local GoldSrc demo replay adapter"
@@ -1785,6 +2016,7 @@ index 0000000..f0f002f
 +gs-formats.workspace = true
 +gs-world.workspace = true
 +gs-protocol.workspace = true
++gs-pmove.workspace = true
 +serde_json = "1.0"
 +wasm-bindgen = "=0.2.130"
 +
@@ -1792,10 +2024,10 @@ index 0000000..f0f002f
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..1cd7bdc
+index 0000000..399c4df
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1303 @@
+@@ -0,0 +1,1389 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -1816,6 +2048,7 @@ index 0000000..1cd7bdc
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
 +mod replay_inventory;
++mod replay_surface_marks;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -1899,6 +2132,7 @@ index 0000000..1cd7bdc
 +    pov_fovs: Vec<(f64, f32)>,
 +    replay_effect_index: Option<Vec<Value>>,
 +    replay_decal_index: Vec<Value>,
++    estimated_decal_index: Vec<Value>,
 +    pov_screen_fades: Vec<(f64, [u8;10])>,
 +}
 +#[wasm_bindgen]
@@ -1921,6 +2155,7 @@ index 0000000..1cd7bdc
 +            pov_fovs: Vec::new(),
 +            replay_effect_index: None,
 +            replay_decal_index: Vec::new(),
++            estimated_decal_index: Vec::new(),
 +            pov_screen_fades: Vec::new(),
 +        })
 +    }
@@ -2237,15 +2472,73 @@ index 0000000..1cd7bdc
 +    pub fn effect_events(&self) -> String {
 +        json!(replay_effects(&self.player.world)).to_string()
 +    }
-+    pub fn frame(&mut self, time: f64) -> String {
++    fn ensure_effect_index(&mut self) {
 +        if self.replay_effect_index.is_none() {
 +            let decoded=replay_effects(&self.player.world);
-+            self.replay_decal_index=decoded.iter().filter(|e|matches!(e["kind"].as_str(),Some("decal"|"decalReset"|"spray"))).cloned().collect();
++            self.replay_decal_index=decoded.iter().filter(|e|matches!(e["kind"].as_str(),Some("decal"|"decalReset"|"spray"|"sprayReset"))).cloned().collect();
 +            self.replay_effect_index = Some(decoded);
 +            self.pov_screen_fades = recorded_screen_fades(&self.player.world);
 +        }
++    }
++    /// Asset names only, bounded and deduplicated. The browser independently
++    /// allowlists against the approved catalog before fetching any file.
++    pub fn effect_assets(&mut self) -> String {
++        self.ensure_effect_index();
++        let mut sprites=std::collections::BTreeSet::new();
++        let mut models=std::collections::BTreeSet::new();
++        for e in self.replay_effect_index.as_deref().unwrap_or(&[]) {
++            for field in ["sprite","dropSprite"] {
++                if let Some(name)=e[field].as_str().filter(|n|sprite_path(n).is_some()){
++                    sprites.insert(name.to_owned());
++                }
++            }
++            if matches!(e["kind"].as_str(),Some("breakModel"|"shell")){
++                if let (Some(kind),Some(name))=(e["kind"].as_str(),e["model"].as_str()){
++                    models.insert((kind.to_owned(),name.to_owned()));
++                }
++            }
++        }
++        let rows=sprites.into_iter().take(128).map(|name|json!({"sprite":name}))
++            .chain(models.into_iter().take(64).map(|(kind,name)|json!({"kind":kind,"model":name}))).collect::<Vec<_>>();
++        json!(rows).to_string()
++    }
++    pub fn spray_inventory(&mut self)->String{
++        self.ensure_effect_index();
++        let mut hashes=std::collections::BTreeSet::new();
++        let mut count=0usize;
++        for e in &self.replay_decal_index{
++            if e["kind"]=="spray"{
++                count+=1;
++                if let Some(hash)=e["customHash"].as_str(){hashes.insert(hash.to_owned());}
++            }
++        }
++        json!({"count":count,"hashes":hashes.into_iter().collect::<Vec<_>>()}).to_string()
++    }
++    /// Compute bounded, optional visual-only first-world-surface projections.
++    /// Exact recorded decal events remain separate and always take priority.
++    pub fn prepare_surface_marks(&mut self,bytes:&[u8])->Result<String,JsValue>{
++        self.estimated_decal_index.clear();
++        let crc=self.player.world.server_crc as u32;
++        if bytes.len()>64*1024*1024||crc==0||gs_formats::bsp::map_crc(bytes).ok()!=Some(crc)||!self.player.world.is_hltv{
++            return Ok(json!({"available":false,"count":0}).to_string());
++        }
++        self.ensure_effect_index();
++        let bsp=gs_formats::bsp::Bsp::parse(bytes).map_err(|e|JsValue::from_str(&e.to_string()))?;
++        self.estimated_decal_index=replay_surface_marks::estimate(&mut self.player.world,&bsp);
++        Ok(json!({"available":true,"count":self.estimated_decal_index.len()}).to_string())
++    }
++    pub fn frame(&mut self, time: f64) -> String {
++        self.ensure_effect_index();
 +        let effects = recent_effects(self.replay_effect_index.as_deref().unwrap_or(&[]), time);
 +        let decals = replay_decals(&self.replay_decal_index,time);
++        let reset=self.replay_decal_index.iter().rev().find(|e|e["kind"]=="decalReset"&&e["time"].as_f64().is_some_and(|t|t<=time)).and_then(|e|e["time"].as_f64()).unwrap_or(f64::NEG_INFINITY);
++        let stop=self.estimated_decal_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=time);
++        let mut estimated_decals=self.estimated_decal_index[..stop].iter().rev().take_while(|e|e["time"].as_f64().unwrap_or_default()>reset)
++            .filter(|e|!decals.iter().any(|d|d["name"].as_str().is_some_and(|n|n.starts_with("{shot"))&&
++                  (d["time"].as_f64().unwrap_or_default()-e["time"].as_f64().unwrap_or_default()).abs()<0.25&&
++                  (0..3).all(|i|(d["origin"][i].as_f64().unwrap_or_default()-e["origin"][i].as_f64().unwrap_or_default()).abs()<8.)))
++            .take(256).cloned().collect::<Vec<_>>();
++        estimated_decals.reverse();
 +        let flash = local_flash(&self.pov_screen_fades, time, self.player.world.player_num+1);
 +        // The native GetFrameByTime selects the next frame when time falls between
 +        // samples. Use the preceding sample for discrete state so a kill or spawn
@@ -2474,7 +2767,7 @@ index 0000000..1cd7bdc
 +                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
 +                "gravity":f32_at(&l.movevars,mv::FLOATS),"zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
 +        });
-+        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
 +}
 +
@@ -2690,13 +2983,27 @@ index 0000000..1cd7bdc
 +            T::WorldDecal{origin,texture}=>json!({"time":time,"kind":"decal","origin":origin,"entity":0,"decal":texture,"name":decal(i32::from(texture)),"permanent":false,"window":0}),
 +            T::Decal{origin,texture,entity}=>json!({"time":time,"kind":"decal","origin":origin,"entity":entity,"decal":texture,"name":decal(i32::from(texture)),"permanent":false,"window":0}),
 +            T::BspDecal{origin,decal:index,entity,model}=>json!({"time":time,"kind":"decal","origin":origin,"entity":entity,"decal":index,"name":decal(i32::from(index)),"model":model,"permanent":true,"window":0}),
-+            T::PlayerDecal{player,origin,entity,decal:index}=>json!({"time":time,"kind":"spray","player":player,"origin":origin,"entity":entity,"decal":index,"name":if world.replay_custom_sprays.contains(&i32::from(player)){None}else{decal(i32::from(index))},"customImageUnavailable":world.replay_custom_sprays.contains(&i32::from(player)),"permanent":true,"window":0}),
++            T::PlayerDecal{player,origin,entity,decal:index}=>{
++                let hash=world.replay_custom_spray_history.iter().rev().find(|(t,slot,_)|*t<=*time&&*slot==i32::from(player)).and_then(|(_,_,h)|*h);
++                let custom_hash=hash.map(|h|h.iter().map(|b|format!("{b:02x}")).collect::<String>());
++                json!({"time":time,"kind":"spray","player":player,"origin":origin,"entity":entity,"decal":index,
++                    "name":if custom_hash.is_some(){None}else{decal(i32::from(index))},
++                    "customHash":custom_hash,"customImageUnavailable":custom_hash.is_some(),"permanent":true,"window":0})
++            },
++            T::BloodSprite{origin,sprite:idx,drop_sprite,color,scale}=>json!({"time":time,"kind":"bloodSprite","origin":origin,"sprite":sprite(idx),"dropSprite":sprite(drop_sprite),"colorIndex":color,"scale":scale,"window":2.0,"estimatedParticles":true}),
++            T::BloodStream{origin,dir,color,speed}=>json!({"time":time,"kind":"bloodStream","origin":origin,"direction":dir,"colorIndex":color,"speed":speed,"window":3.0,"estimatedParticles":true}),
++            T::BreakModel{origin,size,velocity,random_velocity,model:idx,count,life,flags}=>json!({"time":time,"kind":"breakModel","origin":origin,"size":size,"velocity":velocity,"randomVelocity":random_velocity,"model":world.replay_model_name(i32::from(idx)).map(cstr).filter(|n|n.starts_with("models/")&&n.ends_with(".mdl")&&!n.contains("..")),"count":count,"life":life,"flags":flags,"window":(life+3.0).min(32.0),"estimatedParticles":true}),
++            T::KillPlayerAttachments{entity}=>json!({"time":time,"kind":"killPlayerAttachments","entity":entity,"window":0}),
 +            T::ArmorRicochet{origin,scale}=>json!({"time":time,"kind":"ricochet","origin":origin,"sprite":"sprites/richo1.spr","scale":scale,"life":0.125,"window":0.125}),
 +            // Record the real type for coverage, but do not claim a visual
 +            // reconstruction of a client-dependent particle/beam simulation.
 +            _=>json!({"time":time,"kind":"unimplemented","type":bytes.first().copied().unwrap_or_default(),"window":0}),
 +        };
 +        effects.push(row);
++    }
++    // A replacement or departed slot clears the old custom decal in the native client.
++    for (time,slot,_) in &world.replay_custom_spray_history{
++        if time.is_finite(){effects.push(json!({"time":time,"kind":"sprayReset","player":slot,"window":0}));}
 +    }
 +    // EV_CreateSmoke is separate from TE_SMOKE; an iparam2=1 event
 +    // starts the original particle-manager grenade cloud at its recorded origin.
@@ -2726,7 +3033,8 @@ index 0000000..1cd7bdc
 +            }
 +        }
 +    }
-+    effects.sort_by(|a,b| a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
++    effects.sort_by(|a,b| a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default())
++        .then_with(||(a["kind"]!="sprayReset").cmp(&(b["kind"]!="sprayReset"))));
 +    effects
 +}
 +/// The ScreenFade wire layout is local only. HLTV does not identify a target
@@ -2792,7 +3100,17 @@ index 0000000..1cd7bdc
 +fn replay_decals(events:&[Value],now:f64)->Vec<Value>{
 +    let stop=events.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=now);
 +    let last_reset=events[..stop].iter().rposition(|e|e["kind"]=="decalReset");
-+    let mut selected=events[..stop].iter().enumerate().rev().filter(|(i,e)|matches!(e["kind"].as_str(),Some("decal"|"spray"))&&e["entity"].as_i64()==Some(0)&&e["name"].as_str().is_some()&&(e["permanent"]==true||last_reset.is_none_or(|r|*i>r))).take(512).map(|(_,e)|e.clone()).collect::<Vec<_>>();
++    let mut spray_reset=std::collections::HashSet::new();
++    let mut selected=Vec::new();
++    for (i,e) in events[..stop].iter().enumerate().rev(){
++        if e["kind"]=="sprayReset"{if let Some(slot)=e["player"].as_i64(){spray_reset.insert(slot);}continue;}
++        if !matches!(e["kind"].as_str(),Some("decal"|"spray"))||e["entity"].as_i64()!=Some(0){continue;}
++        if e["kind"]=="spray"{
++            if e["player"].as_i64().is_some_and(|slot|spray_reset.contains(&slot)){continue;}
++        }else if e["name"].as_str().is_none()||e["permanent"]!=true&&last_reset.is_some_and(|r|i<=r){continue;}
++        selected.push(e.clone());
++        if selected.len()>=512{break;}
++    }
 +    selected.reverse(); selected
 +}
 +fn recent_effects(events:&[Value],now:f64)->Vec<Value>{
@@ -3101,7 +3419,7 @@ index 0000000..1cd7bdc
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..a2c7d42
+index 0000000..105e356
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
 @@ -0,0 +1,119 @@
@@ -3141,7 +3459,7 @@ index 0000000..a2c7d42
 +}
 +fn temp_coverage(id:u8)->&'static str {
 +    match id {
-+        0|2|3|5|9|13|15|17|22|23|25|27|104|109|110|111|112|116|117|118|119|120 => "Partial",
++        0|2|3|5|9|13|15|17|22|23|25|27|101|104|108|109|110|111|112|115|116|117|118|119|120 => "Partial",
 +        29 => "Excluded",
 +        _ => "Counted",
 +    }
@@ -3300,6 +3618,364 @@ index 0000000..36ac7d2
 +    rows.sort_by(|a,b|a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
 +    Some(json!({"step":STEP,"cells":rows,"seedCount":seed_count,"method":"static-hull-reachability"}))
 +}
+diff --git a/crates/cstrike-web/src/replay_surface_marks.rs b/crates/cstrike-web/src/replay_surface_marks.rs
+new file mode 100644
+index 0000000..8f06b62
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_surface_marks.rs
+@@ -0,0 +1,189 @@
++//! Optional estimated surface marks for a recorded *virtual* CS event.
++//!
++//! The DEM does not contain the original client trace result. Project only the
++//! recorded visual event onto the first solid static BSP surface, and omit it
++//! when a recorded entity or brush could have occluded that surface. This is
++//! not a replay of damage, penetration, hit attribution or a missing trajectory.
++//! The projection is disabled unless the historical BSP checksum matches.
++use gs_common::layout::entity_state as es;
++use gs_formats::bsp::Bsp;
++use gs_hltv::world::World as ReplayWorld;
++use gs_pmove::math::angle_vectors;
++use gs_protocol::structs::EventArgs;
++use gs_world::{World,Variant};
++use serde_json::{Value,json};
++use std::collections::BTreeMap;
++
++const MAX_MARKS:usize=80_000;
++type V=[f32;3];
++#[derive(Clone,Copy)]
++struct Bounds{min:V,max:V}
++fn finite(p:V)->bool{p.iter().all(|v|v.is_finite()&&v.abs()<1e6)}
++fn add(a:V,b:V)->V{std::array::from_fn(|i|a[i]+b[i])}
++fn sub(a:V,b:V)->V{std::array::from_fn(|i|a[i]-b[i])}
++fn scale(a:V,s:f32)->V{a.map(|v|v*s)}
++fn len(a:V)->f32{a.iter().map(|v|v*v).sum::<f32>().sqrt()}
++fn read_vec(b:&[u8],off:usize)->Option<V>{
++    let p=std::array::from_fn(|i|super::f32_at(b,off+4*i));
++    finite(p).then_some(p)
++}
++fn i16_at(b:&[u8],off:usize)->i16{
++    b.get(off..off+2).and_then(|v|v.try_into().ok()).map(i16::from_le_bytes).unwrap_or_default()
++}
++fn bounds(min:V,max:V,origin:V,rotated:bool)->Option<Bounds>{
++    if !finite(min)||!finite(max)||!finite(origin)||!(0..3).all(|i|min[i]<=max[i]){return None;}
++    if rotated{
++        // Conservative bounds, not a reconstruction of moving brush collision.
++        let radius=len(std::array::from_fn(|i|min[i].abs().max(max[i].abs())));
++        Some(Bounds{min:add(origin,[-radius-2.;3]),max:add(origin,[radius+2.;3])})
++    }else{
++        Some(Bounds{min:add(add(min,origin),[-2.;3]),max:add(add(max,origin),[2.;3])})
++    }
++}
++/// Segment/box intersection used only to reject uncertain visual placements.
++fn blocked(a:V,b:V,o:Bounds)->bool{
++    let d=sub(b,a);let (mut lo,mut hi)=(0f32,1f32);
++    for i in 0..3{
++        if d[i].abs()<1e-6 {
++            if a[i]<o.min[i]||a[i]>o.max[i]{return false;}
++        }else{
++            let t1=(o.min[i]-a[i])/d[i];let t2=(o.max[i]-a[i])/d[i];
++            lo=lo.max(t1.min(t2));hi=hi.min(t1.max(t2));
++            if lo>hi{return false;}
++        }
++    }
++    true
++}
++fn static_brushes(bsp:&Bsp)->BTreeMap<usize,Bounds>{
++    let entities=gs_formats::entities::parse(&bsp.entities).unwrap_or_default();
++    entities.iter().filter_map(|e|{
++        if !matches!(e.classname(),"func_wall"|"func_wall_toggle"|"func_breakable"|"func_pushable"|"func_door"|"func_door_rotating"|"func_train"|"func_plat"|"func_platrot"|"func_rotating"|"func_button"|"func_rot_button"|"func_vehicle"){return None;}
++        let model=e.brush_model()?;
++        let m=bsp.models.get(model)?;
++        let origin=e.vec3("origin").unwrap_or([0.;3]);
++        let angles=e.vec3("angles").unwrap_or([0.;3]);
++        bounds(m.mins,m.maxs,origin,angles.iter().any(|a|a.abs()>0.01)).map(|b|(model,b))
++    }).collect()
++}
++/// Use the same event-view angle convention as the pinned virtual client. Only
++/// single-projection scripts with recorded directional parameters participate;
++/// random multi-pellet events and unrecorded local prediction are omitted.
++fn surface_segment(name:&str,args:&EventArgs)->Option<(V,V)>{
++    let short=name.strip_prefix("events/")?.strip_suffix(".sc")?;
++    if !matches!(short,"ak47"|"aug"|"awp"|"deagle"|"famas"|"fiveseven"|"g3sg1"|"galil"|"glock18"|"m249"|"m4a1"|"mac10"|"mp5n"|"p228"|"p90"|"scout"|"sg550"|"sg552"|"tmp"|"ump45"|"usp"){return None;}
++    let org=args.origin();let mut angles=args.angles();
++    if !finite(org)||!finite(angles){return None;}
++    angles=angles.map(|a|(a+180.).rem_euclid(360.)-180.);
++    // The networked player model pitch convention is used by CL_ParseEvent.
++    angles[0]*=-3.;
++    match short {
++        "fiveseven"|"sg550"=>{}, // vectors formed before the event-angle adjustment in native client
++        "famas"|"galil"=>{angles[0]+=(args.iparam1()/10_000_000)as f32;angles[1]+=(args.iparam2()/10_000_000)as f32;}
++        _=>{angles[0]+=args.iparam1()as f32/100.;if short!="usp"{angles[1]+=args.iparam2()as f32/100.;}}
++    }
++    if angles[0].abs()>100.||!finite(angles){return None;}
++    let (forward,right,up)=angle_vectors(angles);
++    let factor=if short=="scout"{0.001}else{1.};
++    let (x,y)=(args.fparam1()*factor,args.fparam2()*factor);
++    if !x.is_finite()||!y.is_finite()||x.abs()>1.||y.abs()>1.{return None;}
++    let dir=add(add(forward,scale(right,x)),scale(up,y));
++    let magnitude=len(dir);if magnitude<0.1||!magnitude.is_finite(){return None;}
++    let start=add(org,[0.,0.,if args.ducking()==1{12.}else{17.}]);
++    // Virtual map units, bounded to the client's visual event extent. No
++    // penetration, damage, target intersection or projectile simulation.
++    let extent=if matches!(short,"glock18"|"usp"){4096.}else{8192.};
++    let end=add(start,scale(dir,extent/magnitude));
++    (finite(start)&&finite(end)).then_some((start,end))
++}
++
++pub fn estimate(recording:&mut ReplayWorld,bsp:&Bsp)->Vec<Value>{
++    // The local POV's prediction inputs and complete client-side event list
++    // are not recoverable from the HLTV packet event sidecar.
++    if !recording.is_hltv{return Vec::new();}
++    let world=World::from_bsp(bsp);
++    let Some(hull)=world.hull(0,0)else{return Vec::new();};
++    let Some(model)=world.models.first()else{return Vec::new();};
++    let initial=static_brushes(bsp);
++    let max_clients=recording.max_clients;
++    let mut result=Vec::new();
++    for id in recording.frame_ids(){
++        if result.len()>=MAX_MARKS{break;}
++        let Some(f)=recording.frame(id)else{continue;};
++        let time=f.time;
++        if !time.is_finite()||f.replay_client_events.is_empty(){continue;}
++        let events=f.replay_client_events.clone();
++        let candidates:Vec<_>=events.iter().enumerate().filter_map(|(n,event)|{
++            // A delayed event may no longer correspond to this snapshot.
++            if !event.delay.is_finite()||event.delay.abs()>0.1{return None;}
++            let name=recording.replay_event_name(i32::from(event.index)).map(super::cstr)?.to_ascii_lowercase();
++            let args=EventArgs(Box::new(event.args));
++            let slot=args.entindex();
++            if !(1..=max_clients).contains(&slot){return None;}
++            let (start,end)=surface_segment(&name,&args)?;
++            Some((n,time+event.delay,slot,name,event.index,start,end))
++        }).collect();
++        if candidates.is_empty(){continue;}
++        let Some(sample)=recording.uncompressed(id)else{continue;};
++        // Every other known solid or player is a possible occluder. Reject the
++        // estimate instead of projecting a mark through it or claiming a hit.
++        let mut brushes=initial.clone();
++        let mut boxes=Vec::<(i32,Bounds)>::new();
++        let mut origins=BTreeMap::new();
++        for ent in &sample.ents {
++            let slot=super::i32_at(ent,es::NUMBER);
++            let model_index=super::i32_at(ent,es::MODELINDEX);
++            if slot<=0||model_index<=0{continue;}
++            let Some(origin)=read_vec(ent,es::ORIGIN)else{continue;};
++            let solid=i16_at(ent,es::SOLID);
++            if slot<=max_clients{
++                origins.insert(slot,origin);
++                let ducked=super::i32_at(ent,es::USEHULL)==1;
++                let half=if ducked{18.}else{36.};
++                if let Some(b)=bounds([-20.,-20.,-half-5.],[20.,20.,half+5.],origin,false){boxes.push((slot,b));}
++            }else if let Some(n)=recording.replay_model_name(model_index).map(super::cstr).and_then(|name|name.strip_prefix('*').and_then(|s|s.parse::<usize>().ok())){
++                if let Some(m)=bsp.models.get(n){
++                    let angles=read_vec(ent,es::ANGLES).unwrap_or([0.;3]);
++                    if let Some(b)=bounds(m.mins,m.maxs,origin,angles.iter().any(|a|a.abs()>0.01)){
++                        if solid>1||brushes.contains_key(&n){brushes.insert(n,b);}
++                    }
++                }
++            }else if solid>1{
++                if let (Some(min),Some(max))=(read_vec(ent,es::MINS),read_vec(ent,es::MAXS)){
++                    if len(sub(max,min))>1.{
++                        if let Some(b)=bounds(min,max,origin,false){boxes.push((slot,b));}
++                    }else if let Some(b)=bounds([-32.;3],[32.;3],origin,false){boxes.push((slot,b));}
++                }
++            }
++        }
++        for (n,t,slot,script,event_index,start,end) in candidates{
++            if result.len()>=MAX_MARKS{break;}
++            if !t.is_finite()||origins.get(&slot).is_none_or(|org|len(sub(start,*org))>80.){continue;}
++            let trace=hull.trace(start,end,end,Variant::Sv);
++            if trace.startsolid||trace.allsolid||trace.fraction<=0.||trace.fraction>=1.||!finite(trace.endpos){continue;}
++            let pos=trace.endpos;
++            if boxes.iter().any(|(s,b)|*s!=slot&&blocked(start,pos,*b))||brushes.values().any(|b|blocked(start,pos,*b)){continue;}
++            // Confirm an actual textured world face near the collision point.
++            let dir=sub(end,start);let magnitude=len(dir);if magnitude<1.{continue;}
++            let dir=scale(dir,1./magnitude);
++            let Some(face)=world.surface_at(model.head_node,add(pos,scale(dir,-3.)),add(pos,scale(dir,3.)))else{continue;};
++            let Some(info)=bsp.faces.get(face).and_then(|f|bsp.texinfo.get(f.texinfo as usize))else{continue;};
++            let texture=world.face_texture(face).to_ascii_lowercase();
++            if info.flags&gs_formats::bsp::TEX_SPECIAL!=0||texture.is_empty()||texture.starts_with("sky")||texture.starts_with('!')||texture.starts_with("water")||texture.starts_with("scroll"){continue;}
++            let variant=(f64::from(t).to_bits() as u32^slot as u32^(n as u32).wrapping_mul(123_457))%5+1;
++            result.push(json!({"time":t,"kind":"estimatedDecal","origin":pos,"name":format!("{{shot{variant}"),"entity":0,
++                "permanent":false,"estimated":true,"source":"recordedClientEventProjection","script":script,"eventIndex":event_index,"slot":slot}));
++        }
++    }
++    result.sort_by(|a,b|a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
++    result
++}
++#[cfg(test)]
++mod tests{
++    use super::*;
++    #[test]fn conservative_box_rejects_occlusion(){
++        let b=Bounds{min:[3.,-1.,-1.],max:[5.,1.,1.]};
++        assert!(blocked([0.;3],[10.,0.,0.],b));
++        assert!(!blocked([0.,2.,0.],[10.,2.,0.],b));
++        assert!(!blocked([0.;3],[2.,0.,0.],b));
++    }
++}
+diff --git a/crates/gs-client/src/custom.rs b/crates/gs-client/src/custom.rs
+index 63911d4..6b40d25 100644
+--- a/crates/gs-client/src/custom.rs
++++ b/crates/gs-client/src/custom.rs
+@@ -6,2 +6 @@
+-use gs_formats::miptex::{self, MipTex};
+-use gs_formats::wad;
++use gs_formats::miptex::MipTex;
+@@ -37,3 +36 @@ impl Customization {
+-/// `CustomDecal_Validate` + `Draw_CustomCacheWadInit` + `Draw_ValidateCustomLogo`: a 1024..20480
+-/// byte WAD3 with exactly one lump ending at the directory, holding a miptex of 1..256 per side
+-/// with consistent mip offsets and at most 256 palette entries.
++/// Shared pure logo validation, also used by the local replay viewer.
+@@ -41,37 +38 @@ pub fn decal_texture(data: &[u8]) -> Option<MipTex> {
+-    if !(1024..=20480).contains(&data.len()) || data.get(..4)? != b"WAD3" {
+-        return None;
+-    }
+-    let i32_at = |o: usize| data.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+-    if i32_at(wad::header::NUM_LUMPS)? != 1 {
+-        return None;
+-    }
+-    let info = usize::try_from(i32_at(wad::header::INFO_TABLE_OFS)?).ok()?;
+-    if info + wad::lump::RECORD != data.len() {
+-        return None;
+-    }
+-    let (filepos, disksize, size) = (i32_at(info + wad::lump::FILE_POS)?, i32_at(info + wad::lump::DISK_SIZE)?, i32_at(info + wad::lump::SIZE)?);
+-    if disksize != size || size <= 0 || filepos < wad::header::SIZE as i32 || filepos.checked_add(size)? as usize > info {
+-        return None;
+-    }
+-    let lump = data.get(filepos as usize..(filepos + size) as usize)?;
+-    let u32_at = |o: usize| lump.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+-    let (w, h) = (u32_at(miptex::WIDTH)?, u32_at(miptex::HEIGHT)?);
+-    if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
+-        return None;
+-    }
+-    // The mip offsets follow each other exactly.
+-    let mut expected = miptex::HEADER_SIZE as u32;
+-    for level in 0..miptex::MIP_LEVELS {
+-        if u32_at(miptex::OFFSETS + level * 4)? != expected {
+-            return None;
+-        }
+-        expected += (w >> level).max(1) * (h >> level).max(1);
+-    }
+-    let palette = u16::from_le_bytes(lump.get(expected as usize..expected as usize + 2)?.try_into().ok()?);
+-    if palette > 256 {
+-        return None;
+-    }
+-    let mut tex = MipTex::parse(lump).ok()?;
+-    // Draw_CustomCacheWadInit names the cached texture "%03i%02i" (-2, n).
+-    tex.name = "-0200".to_owned();
+-    tex.data.is_some().then_some(tex)
++    gs_formats::custom_logo::decal_texture(data)
+diff --git a/crates/gs-formats/src/custom_logo.rs b/crates/gs-formats/src/custom_logo.rs
+new file mode 100644
+index 0000000..a98ba1b
+--- /dev/null
++++ b/crates/gs-formats/src/custom_logo.rs
+@@ -0,0 +1,99 @@
++//! Local, pure custom spray-logo archive parsing. Never requests a resource
++//! from a server and never exposes unrelated cache entries.
++use crate::{miptex::{self,MipTex},wad,FormatError};
++
++/// `CustomDecal_Validate` + `Draw_CustomCacheWadInit` + `Draw_ValidateCustomLogo`: a 1024..20480
++/// byte WAD3 with exactly one lump ending at the directory, holding a miptex of 1..256 per side
++/// with consistent mip offsets and at most 256 palette entries.
++pub fn decal_texture(data: &[u8]) -> Option<MipTex> {
++    if !(1024..=20480).contains(&data.len()) || data.get(..4)? != b"WAD3" {
++        return None;
++    }
++    let i32_at = |o: usize| data.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
++    if i32_at(wad::header::NUM_LUMPS)? != 1 {
++        return None;
++    }
++    let info = usize::try_from(i32_at(wad::header::INFO_TABLE_OFS)?).ok()?;
++    if info + wad::lump::RECORD != data.len() {
++        return None;
++    }
++    let (filepos, disksize, size) = (i32_at(info + wad::lump::FILE_POS)?, i32_at(info + wad::lump::DISK_SIZE)?, i32_at(info + wad::lump::SIZE)?);
++    if disksize != size || size <= 0 || filepos < wad::header::SIZE as i32 || filepos.checked_add(size)? as usize > info {
++        return None;
++    }
++    let lump = data.get(filepos as usize..(filepos + size) as usize)?;
++    let u32_at = |o: usize| lump.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
++    let (w, h) = (u32_at(miptex::WIDTH)?, u32_at(miptex::HEIGHT)?);
++    if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
++        return None;
++    }
++    // The mip offsets follow each other exactly.
++    let mut expected = miptex::HEADER_SIZE as u32;
++    for level in 0..miptex::MIP_LEVELS {
++        if u32_at(miptex::OFFSETS + level * 4)? != expected {
++            return None;
++        }
++        expected += (w >> level).max(1) * (h >> level).max(1);
++    }
++    let palette = u16::from_le_bytes(lump.get(expected as usize..expected as usize + 2)?.try_into().ok()?);
++    if palette > 256 {
++        return None;
++    }
++    let mut tex = MipTex::parse(lump).ok()?;
++    // Draw_CustomCacheWadInit names the cached texture "%03i%02i" (-2, n).
++    tex.name = "-0200".to_owned();
++    tex.data.is_some().then_some(tex)
++}
++
++/// Extract only requested logo lumps from an HPAK v1 cache. The caller must
++/// verify each returned byte image against its digest before using it.
++pub fn hpak_logos<'a>(
++    data:&'a [u8],required:&std::collections::HashSet<[u8;16]>,
++)->Result<Vec<([u8;16],&'a [u8])>,FormatError>{
++    use gs_common::layout::resource as res;
++    let bad=|detail:&str|FormatError::Invalid{what:"HPAK",detail:detail.to_owned()};
++    let read=|o:usize|data.get(o..o.checked_add(4)?).map(|v|u32::from_le_bytes(v.try_into().ok().unwrap()));
++    if data.len()>128*1024*1024||data.get(..4)!=Some(b"HPAK")||read(4)!=Some(1){return Err(bad("invalid header or archive exceeds 128 MiB"));}
++    let dir=read(8).ok_or_else(||bad("missing directory"))?as usize;
++    let count=read(dir).ok_or_else(||bad("invalid directory"))?as usize;
++    if !(1..=32768).contains(&count)||dir<12||dir.checked_add(4+count*(res::SIZE+8)).is_none_or(|end|end>data.len()){return Err(bad("invalid entry count or directory range"));}
++    let mut results=Vec::new();
++    for i in 0..count {
++        let at=dir+4+i*(res::SIZE+8);
++        let Some(md5)=data.get(at+res::MD5..at+res::MD5+16).and_then(|v|<[u8;16]>::try_from(v).ok())else{continue;};
++        if !required.contains(&md5)||read(at+res::TYPE)!=Some(3)||data[at+res::FLAGS]&4==0{continue;}
++        let (Some(offset),Some(size),Some(declared))=(read(at+res::SIZE),read(at+res::SIZE+4),read(at+res::DOWNLOAD_SIZE))else{continue;};
++        if size!=declared||!(1024..=20480).contains(&size)||offset<12{continue;}
++        let Some(end)=(offset as usize).checked_add(size as usize).filter(|end|*end<=dir)else{continue;};
++        if let Some(bytes)=data.get(offset as usize..end){results.push((md5,bytes));}
++        if results.len()>=1024{break;}
++    }
++    Ok(results)
++}
++
++#[cfg(test)]
++mod tests{
++    use super::*;
++    #[test]
++    fn only_requested_custom_cache_entries_are_returned(){
++        let size=1024usize;let dir=12+size;
++        let mut data=vec![0u8;dir+4+144];
++        data[..4].copy_from_slice(b"HPAK");
++        data[4..8].copy_from_slice(&1u32.to_le_bytes());
++        data[8..12].copy_from_slice(&(dir as u32).to_le_bytes());
++        data[dir..dir+4].copy_from_slice(&1u32.to_le_bytes());
++        let at=dir+4;let digest=[0x17;16];
++        data[at+64..at+68].copy_from_slice(&3u32.to_le_bytes());
++        data[at+72..at+76].copy_from_slice(&(size as u32).to_le_bytes());
++        data[at+76]=4;data[at+77..at+93].copy_from_slice(&digest);
++        data[at+136..at+140].copy_from_slice(&12u32.to_le_bytes());
++        data[at+140..at+144].copy_from_slice(&(size as u32).to_le_bytes());
++        assert!(hpak_logos(&data,&Default::default()).unwrap().is_empty());
++        let required=std::collections::HashSet::from([digest]);
++        let result=hpak_logos(&data,&required).unwrap();
++        assert_eq!(result.len(),1);assert_eq!(result[0].0,digest);assert_eq!(result[0].1.len(),size);
++        assert!(decal_texture(result[0].1).is_none());
++        data[at+136..at+140].copy_from_slice(&(dir as u32).to_le_bytes());
++        assert!(hpak_logos(&data,&required).unwrap().is_empty());
++    }
++}
+diff --git a/crates/gs-formats/src/lib.rs b/crates/gs-formats/src/lib.rs
+index e80c9b9..635b4f2 100644
+--- a/crates/gs-formats/src/lib.rs
++++ b/crates/gs-formats/src/lib.rs
+@@ -4,0 +5 @@ pub mod bsp;
++pub mod custom_logo;
 diff --git a/crates/gs-hltv/Cargo.toml b/crates/gs-hltv/Cargo.toml
 index 5787796..4f71031 100644
 --- a/crates/gs-hltv/Cargo.toml
@@ -3311,7 +3987,7 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..d8b948f 100644
+index 2cef6ec..fce784c 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -314,0 +315,2 @@ impl Server {
@@ -3398,17 +4074,24 @@ index 2cef6ec..d8b948f 100644
 @@ -625,0 +674,2 @@ impl Server {
 +                        #[cfg(feature = "browser-replay")]
 +                        world.replay_light_style(i,&style);
-@@ -668,0 +719,2 @@ impl Server {
+@@ -642,0 +693,6 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                if !s.overflowed&&(0..32).contains(&slot)&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192
++                    && world.players.get(slot.max(0)as usize).is_some_and(|p|p.active&&(p.userid!=userid||info.is_empty()||info[0]==0))
++                    && world.replay_custom_spray_history.iter().rev().find(|(_,id,_)|*id==slot+1).is_some_and(|(_,_,h)|h.is_some()){
++                    world.replay_custom_spray_history.push((self.time,slot+1,None));
++                }
+@@ -668,0 +725,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(16, &(v as u16).to_le_bytes()); }
-@@ -674 +726,5 @@ impl Server {
+@@ -674 +732,5 @@ impl Server {
 -                    s.read_bits(24);
 +                    let slot=s.read_bits(5) as u8;let ping=s.read_bits(12) as u16;let loss=s.read_bits(7) as u8;
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +745,6 @@ impl Server {
+@@ -689,4 +751,6 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -3419,7 +4102,7 @@ index 2cef6ec..d8b948f 100644
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed {
 +                    world.replay_event_counts.entry(index).or_default().record(self.time + delay, &mut world.replay_count_budget);
-@@ -693,0 +752,7 @@ impl Server {
+@@ -693,0 +758,7 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
@@ -3427,21 +4110,26 @@ index 2cef6ec..d8b948f 100644
 +                }
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
-@@ -738,0 +804,2 @@ impl Server {
+@@ -738,0 +810,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if matches!(self.state,7|8) && !s.overflowed { self.capture_sound(29, &p); }
-@@ -766,0 +834,2 @@ impl Server {
+@@ -766,0 +840,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if (0..256).contains(&i) && !t.is_empty() && t.len()<=16 {world.replay_decal_names.insert(i,t.clone());}
-@@ -841 +910 @@ impl Server {
+@@ -841 +916 @@ impl Server {
 -                s.read_byte();
 +                let kind = s.read_byte();
-@@ -845,0 +915,4 @@ impl Server {
+@@ -846,2 +921,4 @@ impl Server {
+-                if flags & 4 != 0 {
+-                    s.skip_bytes(16);
++                let digest=if flags&4!=0 {s.read_buf(16).and_then(|b|<[u8;16]>::try_from(b.as_slice()).ok())}else{None};
 +                #[cfg(feature = "browser-replay")]
-+                if kind==3 && flags&4!=0 {world.replay_custom_sprays.insert(idx+1);}
++                if !s.overflowed&&kind==3&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192{
++                    world.replay_custom_spray_history.push((self.time,idx+1,digest));
+@@ -848,0 +926,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
-+                let _=kind;
-@@ -1084,0 +1158,12 @@ impl Server {
++                let _=(kind,digest);
+@@ -1084,0 +1164,12 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -3454,7 +4142,7 @@ index 2cef6ec..d8b948f 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1235,10 @@ impl Server {
+@@ -1149,0 +1241,10 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -3466,7 +4154,7 @@ index 2cef6ec..d8b948f 100644
 +        }
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..94900a4 100644
+index bd20619..bbf8170 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,46 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -3585,7 +4273,7 @@ index bd20619..94900a4 100644
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_decal_names: std::collections::HashMap<i32,Vec<u8>>,
 +    #[cfg(feature = "browser-replay")]
-+    pub replay_custom_sprays: std::collections::HashSet<i32>,
++    pub replay_custom_spray_history: Vec<(f32,i32,Option<[u8;16]>)>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_gait_states: Vec<Option<ReplayGaitState>>,
 +    #[cfg(feature = "browser-replay")]
@@ -3623,7 +4311,7 @@ index bd20619..94900a4 100644
 +            #[cfg(feature = "browser-replay")]
 +            replay_decal_names: std::collections::HashMap::new(),
 +            #[cfg(feature = "browser-replay")]
-+            replay_custom_sprays: std::collections::HashSet::new(),
++            replay_custom_spray_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_gait_states: vec![None;32],
 +            #[cfg(feature = "browser-replay")]
@@ -3645,7 +4333,7 @@ index bd20619..94900a4 100644
 +            self.replay_grenade_tracks.clear();self.replay_grenade_active.clear();self.replay_grenade_models.clear();
 +            self.replay_pings.clear();
 +            self.replay_decal_names.clear();
-+            self.replay_custom_sprays.clear();
++            self.replay_custom_spray_history.clear();
 +            self.replay_gait_states.fill(None);
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
@@ -4078,10 +4766,10 @@ index 0000000..7726824
 +}
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..c3a96a6
+index 0000000..d925e65
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,132 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -4206,12 +4894,20 @@ index 0000000..c3a96a6
 +### Event inspector
 +
 +Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records use a separate clock and are counted without seek timestamps. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
++
++### Recorded temporary effects
++
++Blood sprites, short particle streams, and destructible-prop fragments use the recorded temporary-entity messages and approved visual assets. The pinned native effect routines are sampled from a deterministic event seed and the map's static collision hull; exact client RNG, frame timing, unrecorded entity collisions and base palette are not recoverable from the DEM. For the observed blood color indices, the viewer uses an explicitly approximate muted red color ramp; other indices are omitted rather than claiming exact color. Rendering is bounded for dense or malformed recordings. The recorded asset names are preloaded when opening 3D.
++
++**Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching HLTV BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events, local prediction or exact hit positions. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
++
++**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..802a192
+index 0000000..e7093dd
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1146 @@
+@@ -0,0 +1,1254 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
@@ -4257,6 +4953,12 @@ index 0000000..802a192
 +  generation = 0,
 +  meta,
 +  events = [],
++  effectAssets = [],
++  sprayInventory = {count:0,hashes:[]},
++  sprayArchiveBytes = null,
++  manualSprays = new Map(),
++  sprayRosterSignature = "",
++
 +  timeline = new HudTimeline(),
 +  clientIndex = new Map(),
 +  rosterSignature = "",
@@ -4265,6 +4967,7 @@ index 0000000..802a192
 +  hudMode = "broadcast",
 +  scopeStyle = "vector",
 +  replayBob = true,
++  replayEstimatedDecals = true,
 +  radarSize = "small",
 +  rosterMode = "full",
 +  fpsLimit = 60,
@@ -4297,6 +5000,39 @@ index 0000000..802a192
 +  drawing3d = null,
 +  renderDirty = false,
 +  drawScheduled = false;
++function updateSprayControls(){
++  const slot=Number($("sprayPlayer").value);
++  const ready=!!view3d&&matchMapCrc;
++  $("sprayArchive").disabled=!ready||!sprayInventory.hashes.length;
++  $("sprayWad").disabled=!ready||!(slot>=1&&slot<=32);
++  $("sprayClear").disabled=!ready||!manualSprays.has(slot);
++}
++function updateSprayRoster(rows){
++  const signature=JSON.stringify(rows.map(p=>[p.slot,p.name]));
++  if(signature!==sprayRosterSignature){
++    sprayRosterSignature=signature;
++    const select=$("sprayPlayer"),old=select.value;
++    select.replaceChildren(new Option("Select slot",""));
++    for(const p of rows)if(p.slot>=1&&p.slot<=32)select.add(new Option(p.slot+" · "+(p.name||"Player"),String(p.slot)));
++    if(rows.some(p=>String(p.slot)===old))select.value=old;
++  }
++  updateSprayControls();
++}
++function spraySummary(){
++  const {count,hashes}=sprayInventory;
++  return count.toLocaleString()+" recorded spray placements · "+hashes.length+" original logo digests";
++}
++async function reapplyLocalSprays(instance){
++  if(view3d!==instance)return;
++  if(sprayArchiveBytes&&sprayInventory.hashes.length){
++    const res=await instance.importSprayArchive(sprayArchiveBytes,sprayInventory.hashes);
++    if(view3d===instance)$("sprayStatus").textContent=spraySummary()+" · recovered "+res.matched+"/"+res.requested;
++  }
++  for(const [slot,bytes] of manualSprays){
++    if(view3d!==instance)return;
++    await instance.importSprayWad(slot,bytes);
++  }
++}
 +function dispose3d() {
 +  try {
 +    view3d?.free();
@@ -4316,6 +5052,7 @@ index 0000000..802a192
 +  delete $("view3d").dataset.renderMs;
 +  $("cameraInfo").textContent = "";
 +  modelLoading = false;
++  updateSprayControls();
 +  const old = $("canvas3d");
 +  old.replaceWith(old.cloneNode(false));
 +}
@@ -4453,7 +5190,17 @@ index 0000000..802a192
 +    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d.visibility(Number($("visibility3d").value));
 +    view3d.hand($("rightHand").value === "right");
++    // Preload recorded transient sprite/fragment assets as soon as 3D opens.
++    // Short-lived effects may otherwise expire before the next network download.
++    modelLoading = true;
++    const instance = view3d;
++    void instance.loadModels(frame?.players || [], frame?.entities || [],
++      () => view3d === instance, effectAssets.slice(0, 192))
++      .then(async changed => { if (view3d === instance) {await reapplyLocalSprays(instance);if(changed||manualSprays.size||sprayArchiveBytes)schedule3d();} })
++      .catch(e => console.warn("Effect asset loading failed:", e.message))
++      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
 +    setMode3d(true);
++    updateSprayControls();
 +    status(
 +      "3D ready · " +
 +        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
@@ -4532,7 +5279,7 @@ index 0000000..802a192
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob },
++      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayEstimatedDecals },
 +      slot,
 +      third,
 +      size,
@@ -4634,7 +5381,13 @@ index 0000000..802a192
 +  meta = null;
 +  frame = null;
 +  events = [];
++  effectAssets = [];
++  sprayInventory={count:0,hashes:[]};sprayArchiveBytes=null;manualSprays.clear();sprayRosterSignature="";
++  $("sprayPlayer").replaceChildren(new Option("Select slot",""));$("sprayStatus").textContent="No DEM loaded.";
++  $("sprayArchive").value=$("sprayWad").value="";
++  updateSprayControls();
 +  inspector.reset();
++  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires matching HLTV BSP";
 +  timeline = new HudTimeline();
 +  clientIndex = new Map();
 +  rosterSignature = feedSignature = playerSignature = "";
@@ -4720,6 +5473,10 @@ index 0000000..802a192
 +    $("progress").hidden = $("cancel").hidden = true;
 +    meta = m.meta;
 +    inspector.load(m.inventory||[],meta);
++    effectAssets = m.effectAssets || [];
++    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
++    $("sprayStatus").textContent=spraySummary();
++    updateSprayControls();
 +    events = m.events.sort((a, b) => a.time - b.time);
 +    timeline = new HudTimeline(events);
 +    clientIndex = eventIndex(m.clientEvents || []);
@@ -4766,6 +5523,12 @@ index 0000000..802a192
 +    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
++    updateSprayControls();
++    const marks=m.surfaceMarks||{available:false,count:0};
++    $("bulletMarks").disabled=!marks.available;
++    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements in demo":"Requires matching HLTV BSP";
++    // The map-dependent visual state changed even when paused at the same time.
++    frame=null;request();
 +    $("view3").disabled = !mapBytes;
 +    draw();
 +    status(
@@ -4932,6 +5695,7 @@ index 0000000..802a192
 +  scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
 +  keySlots=assignObserverKeys(rows);
 +  currentRows=rows;
++  updateSprayRoster(scoreboardAllRows);
 +  for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
 +  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
 +  const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
@@ -5138,6 +5902,45 @@ index 0000000..802a192
 +  mapBytes = bytes.slice(0);
 +  worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
 +};
++$("sprayPlayer").onchange=updateSprayControls;
++$("sprayArchive").onchange=async e=>{
++  const file=e.target.files[0],instance=view3d,gen=generation;
++  e.target.value="";
++  if(!file||!instance||!sprayInventory.hashes.length)return;
++  if(file.size>128*1024*1024){$("sprayStatus").textContent="HPAK exceeds 128 MiB.";return;}
++  try{
++    const bytes=await file.arrayBuffer();
++    if(instance!==view3d||gen!==generation)return;
++    const result=await instance.importSprayArchive(bytes,sprayInventory.hashes);
++    if(instance!==view3d||gen!==generation)return;
++    sprayArchiveBytes=bytes;
++    $("sprayStatus").textContent=spraySummary()+" · recovered "+result.matched+"/"+result.requested+" digest-matched logos";
++    draw();
++  }catch(err){$("sprayStatus").textContent="HPAK not loaded: "+String(err.message||err);}
++};
++$("sprayWad").onchange=async e=>{
++  const file=e.target.files[0],instance=view3d,gen=generation,slot=Number($("sprayPlayer").value);
++  e.target.value="";
++  if(!file||!instance||!(slot>=1&&slot<=32))return;
++  if(file.size<1024||file.size>20480){$("sprayStatus").textContent="Expected a 1–20 KiB GoldSrc tempdecal.wad.";return;}
++  try{
++    const bytes=await file.arrayBuffer();
++    if(instance!==view3d||gen!==generation)return;
++    const result=await instance.importSprayWad(slot,bytes);
++    if(instance!==view3d||gen!==generation)return;
++    manualSprays.set(slot,bytes);
++    $("sprayStatus").textContent="Manual slot "+slot+" logo: "+result.width+"×"+result.height+" (not verified)";
++    updateSprayControls();draw();
++  }catch(err){$("sprayStatus").textContent="Spray not loaded: "+String(err.message||err);}
++};
++$("sprayClear").onclick=async()=>{
++  const slot=Number($("sprayPlayer").value),instance=view3d;
++  if(!manualSprays.has(slot)||!instance)return;
++  await instance.removeSprayWad(slot);
++  if(instance!==view3d)return;
++  manualSprays.delete(slot);
++  $("sprayStatus").textContent=spraySummary();updateSprayControls();draw();
++};
 +$("wad").onchange = async (e) => {
 +  const file = e.target.files[0];
 +  if (!file || !mapBytes) return;
@@ -5232,6 +6035,7 @@ index 0000000..802a192
 +  draw();
 +};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
++$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 +$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 +$("hudMode").onchange = (e) => {
 +  hudMode = e.target.value;
@@ -5413,10 +6217,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..51dff3e
+index 0000000..f8240ea
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,316 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -5574,6 +6378,8 @@ index 0000000..51dff3e
 +                <option value="clean">Clean</option>
 +              </select>
 +            </label>
++                <label title="Estimated marks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
++                <small id="bulletMarksHint" class="muted">Requires matching HLTV BSP</small>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
 +                <label id="classicPlayerLabel" hidden
@@ -5585,6 +6391,14 @@ index 0000000..51dff3e
 +                  <div class="local-resource-buttons" id="localMapResources" hidden>
 +                    <label class="file secondary"><span>Add BSP map</span><input id="bsp" type="file" accept=".bsp" /></label>
 +                    <label class="file secondary"><span>Add WAD</span><input id="wad" type="file" accept=".wad" /></label>
++                    <div class="spray-import">
++                      <small id="sprayStatus">No DEM loaded.</small>
++                      <label class="file secondary" title="Local custom.hpk: match only digests recorded in this DEM."><span>Recover recorded sprays (.hpk)</span><input id="sprayArchive" type="file" accept=".hpk" disabled></label>
++                      <label>Manual spray slot <select id="sprayPlayer" aria-label="Manual spray player slot"><option value="">Select slot</option></select></label>
++                      <label class="file secondary" title="Unverified visual replacement for all recorded sprays in this player slot."><span>Add tempdecal.wad</span><input id="sprayWad" type="file" accept=".wad" disabled></label>
++                      <button id="sprayClear" disabled>Remove manual spray</button>
++                      <small>Local files only. Original logos require matching recorded digests; manual replacements are not verified.</small>
++                    </div>
 +                  </div>
 +                </div>
 +              </div>
@@ -5734,10 +6548,10 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/render-worker.js b/web/render-worker.js
 new file mode 100644
-index 0000000..46d0d47
+index 0000000..d99fd14
 --- /dev/null
 +++ b/web/render-worker.js
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,52 @@
 +import { createRawRenderer } from "./view3d.js";
 +let renderer;
 +self.onmessage = async ({ data: m }) => {
@@ -5771,6 +6585,12 @@ index 0000000..46d0d47
 +    } else if (m.kind === "model") {
 +      renderer.add_model(m.name, m.bytes);
 +      reply(true);
++    } else if (m.kind === "sprayArchive") {
++      reply(JSON.parse(renderer.add_spray_archive(m.bytes,JSON.stringify(m.hashes))));
++    } else if (m.kind === "sprayWad") {
++      reply(JSON.parse(renderer.add_spray_wad(m.slot,m.bytes)));
++    } else if (m.kind === "removeSprayWad") {
++      renderer.remove_spray_wad(m.slot);reply(true);
 +    } else if (m.kind === "settings") {
 +      const s = m.settings;
 +      if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
@@ -8259,10 +9079,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..791b6a7
+index 0000000..d09559a
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1474 @@
+@@ -0,0 +1,1476 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -9737,6 +10557,8 @@ index 0000000..791b6a7
 +.protocol-detail #protocolOccurrences{flex:1;min-height:0;overflow:auto;align-content:start}
 +.protocol-pagination{flex-shrink:0}
 +@media(max-width:640px){.protocol-body{grid-template-rows:minmax(0,1fr) minmax(0,1.35fr)}}
++
++.spray-import{display:grid;gap:6px;border-top:1px solid #354050;padding-top:8px;margin-top:3px}.spray-import small{font-size:11px;color:#aab8ca;line-height:1.35}.spray-import label{min-width:0}.spray-import select{min-width:0;max-width:180px}.spray-import .file:has(input:disabled){opacity:.5;pointer-events:none}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -10763,6 +11585,98 @@ index 0000000..3d1efc7
 + console.log('POV exact camera and gun origin',time,actual,await page.locator('#view3d').getAttribute('data-view-animation'),'samples',await page.locator('#view3d').getAttribute('data-samples'));assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
 + await page.locator('#canvas3d').screenshot({path:(process.env.REPLAY_SCREENSHOTS||'/tmp')+'/pov-crossfire-'+(gl?'gl':'gpu')+'.png'});
 +}finally{await browser.close()}
+diff --git a/web/test-recorded-tents-browser.mjs b/web/test-recorded-tents-browser.mjs
+new file mode 100644
+index 0000000..090b475
+--- /dev/null
++++ b/web/test-recorded-tents-browser.mjs
+@@ -0,0 +1,86 @@
++// Actual recorded temporary effects and approved local assets. A controlled
++// replay camera is used solely to verify framebuffer output; it is not a
++// reconstructed viewer perspective from the source recording.
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;
++assert(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(REPLAY_DEM));
++while(!decoder.step(256)){}
++const records=JSON.parse(decoder.effect_events());
++const assets=JSON.parse(decoder.effect_assets());
++assert(assets.some(e=>e.sprite==="sprites/blood.spr"));
++assert(assets.some(e=>e.sprite==="sprites/bloodspray.spr"));
++assert(assets.some(e=>e.model==="models/mil_crategibs.mdl"));
++const groups=["bloodSprite","bloodStream","breakModel"].map(kind=>{
++  const events=records.filter(e=>e.kind===kind);
++  assert(events.length>0,kind);
++  const event=events[0],time=event.time+0.15,frame=JSON.parse(decoder.frame(time));
++  assert(frame.effects.some(e=>e.time===event.time&&e.kind===event.kind));
++  decoder.frame(time-1);
++  assert.deepEqual(JSON.parse(decoder.frame(time)).effects,frame.effects);
++  return {kind,event,frame};
++});
++const backend=process.env.BACKEND||"webgpu";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++try{
++  const page=await browser.newPage({viewport:{width:830,height:530}});
++  const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  const required=new Set(assets.flatMap(e=>[e.sprite,e.model]).filter(Boolean));
++  await page.route(root+"**",async route=>{
++    const name=route.request().url().slice(root.length);
++    let file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:
++      required.has(name)||/^gfx\/env\/des[a-z]{2}\.tga$/.test(name)||name==="wads/decals.wad"?REPLAY_ASSETS+"/"+name:null;
++    const body=file?await fs.readFile(file).catch(()=>null):null;
++    return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
++  await page.evaluate(async({root,backend,assets})=>{
++    document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++    const api=await import("./view3d.js");
++    const manifest=await fetch(root+"manifest.json").then(r=>r.json());
++    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++    const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++    await view.loadModels([],[],()=>true,assets);
++    window.testTent=async({event,frame,yaw,enabled,age=.15,distance=80,lift=12})=>{
++      const a=yaw*Math.PI/180,org=event.origin,cam=[org[0]-Math.cos(a)*distance,org[1]-Math.sin(a)*distance,org[2]+lift];
++      const pitch=Math.atan2(lift,distance)*180/Math.PI;
++      const p={slot:1,origin:cam,angles:[pitch,yaw,0],health:100,solid:2,fov:90};
++      const snapshot={time:event.time+age,players:[p],pov:p,lighting:frame.lighting,entities:[],effects:enabled?[event]:[],decals:[],matchMapCrc:true,replayBob:false};
++      return view.render(snapshot,1,false);
++    };
++  },{root,backend,assets});
++  const keys={bloodSprite:"bloodSprites",bloodStream:"bloodParticleVertices",breakModel:"breakFragments"};
++  for(const item of groups){
++    let matched=false;
++    for(const yaw of [0,45,90,135,180,225,270,315]){
++      const args={...item,yaw};
++      const offResult=await page.evaluate(a=>window.testTent({...a,enabled:false}),args);
++      assert.equal(offResult.camera.recordedTentEffects[keys[item.kind]],0);
++      const before=await page.locator("#testCanvas").screenshot();
++      const onResult=await page.evaluate(a=>window.testTent({...a,enabled:true}),args);
++      const n=onResult.camera.recordedTentEffects[keys[item.kind]];
++      assert(n>0,item.kind+" did not submit geometry");
++      const after=await page.locator("#testCanvas").screenshot();
++      if(before.equals(after))continue;
++      await page.evaluate(a=>window.testTent({...a,enabled:true,age:-.01}),args);
++      const again=await page.evaluate(a=>window.testTent({...a,enabled:true}),args);
++      assert.deepEqual(again.camera.recordedTentEffects,onResult.camera.recordedTentEffects);
++      const replayed=await page.locator("#testCanvas").screenshot();
++      assert.deepEqual(replayed,after,"same event time must reproduce the framebuffer");
++      await fs.writeFile(out+"/replay-"+item.kind+"-"+backend+".png",after);
++      console.log("Recorded effect",item.kind,"submitted",n,"yaw",yaw,"deterministic framebuffer");
++      matched=true;break;
++    }
++    assert(matched,item.kind+" did not alter a visible framebuffer from any test angle");
++  }
++  assert.deepEqual(errors,[]);
++  console.log("PASS actual recorded sprite, stream, destructible fragment effects",backend);
++}finally{
++  await browser.close();decoder.free();
++}
 diff --git a/web/test-recording.mjs b/web/test-recording.mjs
 new file mode 100644
 index 0000000..4b2a6ab
@@ -11056,6 +11970,141 @@ index 0000000..c073e18
 +} finally {
 +  await browser.close();
 +}
+diff --git a/web/test-spray-browser.mjs b/web/test-spray-browser.mjs
+new file mode 100644
+index 0000000..795d8f3
+--- /dev/null
++++ b/web/test-spray-browser.mjs
+@@ -0,0 +1,129 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {createHash} from "node:crypto";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);
++function logoWad(){
++  const side=32,n=side*side,levels=[n,n/4,n/16,n/64],start=40;
++  const lump=Buffer.alloc(start+levels.reduce((a,b)=>a+b,0)+2+768);
++  lump.write("TEST_LOGO",0,"ascii");lump.writeUInt32LE(side,16);lump.writeUInt32LE(side,20);
++  let offset=start;
++  for(let i=0;i<4;i++){lump.writeUInt32LE(offset,24+i*4);for(let p=0;p<levels[i];p++)lump[offset+p]=p%7<3?220:70;offset+=levels[i];}
++  lump.writeUInt16LE(256,offset);lump[offset+2+765]=17;lump[offset+2+766]=240;lump[offset+2+767]=75;
++  const padded=Buffer.concat([lump,Buffer.alloc((4-lump.length%4)%4)]);
++  const wad=Buffer.alloc(12+padded.length+32);wad.write("WAD3");wad.writeUInt32LE(1,4);wad.writeUInt32LE(12+padded.length,8);padded.copy(wad,12);
++  const info=12+padded.length;wad.writeUInt32LE(12,info);wad.writeUInt32LE(padded.length,info+4);wad.writeUInt32LE(padded.length,info+8);wad[info+12]=0x40;wad.write("TEST_LOGO",info+16);
++  return wad;
++}
++function hpak(wad,hash){
++  const dir=12+wad.length,buf=Buffer.alloc(dir+4+144);
++  buf.write("HPAK");buf.writeUInt32LE(1,4);buf.writeUInt32LE(dir,8);wad.copy(buf,12);buf.writeUInt32LE(1,dir);
++  const at=dir+4;buf.write("tempdecal.wad",at);buf.writeUInt32LE(3,at+64);buf.writeUInt32LE(wad.length,at+72);buf[at+76]=4;hash.copy(buf,at+77);buf.writeUInt32LE(12,at+136);buf.writeUInt32LE(wad.length,at+140);
++  return buf;
++}
++const logo=logoWad(),digest=createHash("md5").update(logo).digest(),hex=digest.toString("hex"),archive=hpak(logo,digest);
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(REPLAY_DEM));while(!decoder.step(256)){}
++const inventory=JSON.parse(decoder.spray_inventory());assert(inventory.count>0);
++const event=JSON.parse(decoder.effect_events()).find(e=>e.kind==="spray"&&e.entity===0);
++assert(event&&event.origin&&event.player);
++const frame=JSON.parse(decoder.frame(event.time+.1));
++const backend=process.env.BACKEND||"webgpu";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++try{
++  const page=await browser.newPage({viewport:{width:830,height:530}});
++  const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async route=>{
++    const name=route.request().url().slice(root.length);
++    const file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:name==="wads/decals.wad"?REPLAY_ASSETS+"/"+name:null;
++    return route.fulfill(file?{body:await fs.readFile(file),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
++  await page.evaluate(async({root,backend})=>{
++    document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++    const api=await import("./view3d.js"),manifest=await fetch(root+"manifest.json").then(r=>r.json());
++    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++    const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++    await view.loadModels([],[],()=>true);
++    window.testSpray=async({event,frame,yaw,match=true})=>{
++      const a=yaw*Math.PI/180,org=event.origin,d=60,cam=[org[0]-Math.cos(a)*d,org[1]-Math.sin(a)*d,org[2]+32],pitch=Math.atan2(32,d)*180/Math.PI;
++      const p={slot:1,origin:cam,angles:[pitch,yaw,0],solid:2,health:100,fov:90};
++      const snapshot={time:frame.time,players:[p],pov:p,lighting:frame.lighting,entities:[],effects:[],decals:[event],estimatedDecals:[],matchMapCrc:match,replayBob:false};
++      return view.render(snapshot,1,false);
++    };
++    window.addLogo=(slot,bytes)=>view.importSprayWad(slot,new Uint8Array(bytes).buffer);
++    window.removeLogo=slot=>view.removeSprayWad(slot);
++    window.addArchive=(bytes,hashes)=>view.importSprayArchive(new Uint8Array(bytes).buffer,hashes);
++  },{root,backend});
++  // Real recorded spray placement; manually supplied *synthetic test logo*
++  // is deliberately marked unverified, never mistaken for original logo.
++  const info=await page.evaluate(({slot,logo})=>window.addLogo(slot,logo),{slot:event.player,logo:[...logo]});
++  assert.equal(info.hash,hex);assert.equal(info.width,32);
++  let found=false;
++  for(const yaw of [0,45,90,135,180,225,270,315]){
++    const args={event,frame,yaw};
++    const manual=await page.evaluate(a=>window.testSpray(a),args);
++    assert.equal(manual.camera.sprays.manual,1);
++    const after=await page.locator("#testCanvas").screenshot();
++    await page.evaluate(slot=>window.removeLogo(slot),event.player);
++    const stock=await page.evaluate(a=>window.testSpray(a),args);
++    assert.equal(stock.camera.sprays.manual,0);
++    const before=await page.locator("#testCanvas").screenshot();
++    await page.evaluate(({slot,logo})=>window.addLogo(slot,logo),{slot:event.player,logo:[...logo]});
++    if(before.equals(after))continue;
++    await fs.writeFile("/tmp/replay-manual-spray-"+backend+".png",after);
++    found=true;break;
++  }
++  assert(found,"manual logo must alter visible framebuffer");
++  await page.evaluate(slot=>window.removeLogo(slot),event.player);
++  // Synthetic digest metadata verifies exact match behavior separately: the
++  // real HLTV fixture has no recorded custom digest.
++  const wrongHash=Buffer.alloc(16,123),wrongArchive=hpak(logo,wrongHash);
++  const bad=await page.evaluate(({bytes,hashes})=>window.addArchive(bytes,hashes),{bytes:[...wrongArchive],hashes:[wrongHash.toString("hex")]});
++  assert.equal(bad.matched,0);
++  const unrelated=await page.evaluate(({bytes,hashes})=>window.addArchive(bytes,hashes),{bytes:[...archive],hashes:[wrongHash.toString("hex")]});
++  assert.equal(unrelated.matched,0);
++  const valid=await page.evaluate(({bytes,hashes})=>window.addArchive(bytes,hashes),{bytes:[...archive],hashes:[hex]});
++  assert.equal(valid.matched,1);
++  const verified=await page.evaluate(a=>window.testSpray(a),{frame,event:{...event,name:null,customHash:hex},yaw:0});
++  assert.equal(verified.camera.sprays.verified,1);assert.equal(verified.camera.sprays.manual,0);
++  const missing=await page.evaluate(a=>window.testSpray(a),{frame,event:{...event,name:null,customHash:wrongHash.toString("hex")},yaw:0});
++  assert.equal(missing.camera.sprays.missing,1);
++  assert.deepEqual(errors,[]);
++  // Exercise the real app and worker transport, not just the raw renderer.
++  const ui=await browser.newPage({viewport:{width:1440,height:900}});
++  const uiErrors=[];ui.on("pageerror",e=>uiErrors.push(e.message));
++  await ui.route(root+"**",async route=>{
++    const name=route.request().url().slice(root.length);
++    let file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:
++      /^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[a-z0-9_]+\.mdl|sprites\/[a-z0-9_]+\.spr|wads\/decals\.wad|sound\/[a-z0-9_/.-]+\.wav)$/.test(name)?REPLAY_ASSETS+"/"+name:null;
++    const body=file?await fs.readFile(file).catch(()=>null):null;
++    return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await ui.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
++  await ui.locator("#demo").setInputFiles(REPLAY_DEM);
++  await ui.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:90000});
++  await ui.locator("#seek").fill("120");
++  await ui.locator("#view3").click();
++  await ui.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").estimatedDecalPolygons>0,null,{timeout:60000});
++  await ui.locator("#observerSettings summary").click();
++  await ui.locator("#bulletMarks").selectOption("recorded");
++  await ui.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").estimatedDecalPolygons===0);
++  await ui.locator("#bulletMarks").selectOption("estimated");
++  await ui.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").estimatedDecalPolygons>0);
++  await ui.locator("#localResourcesToggle").click();
++  await ui.locator("#sprayPlayer").selectOption(String(event.player));
++  await ui.locator("#sprayWad").setInputFiles({name:"tempdecal.wad",mimeType:"application/octet-stream",buffer:logo});
++  await ui.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").sprays?.manual>0,null,{timeout:60000});
++  assert.match(await ui.locator("#sprayStatus").innerText(),/not verified/);
++  await ui.setViewportSize({width:390,height:844});
++  await ui.locator("#sprayClear").scrollIntoViewIfNeeded();
++  await ui.screenshot({path:"/tmp/replay-spray-controls-"+backend+".png"});
++  await ui.locator("#sprayClear").click();
++  await ui.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").sprays?.manual===0);
++  assert.deepEqual(uiErrors,[]);
++  console.log("PASS actual viewer worker: estimated marks switch, local WAD assignment, mobile controls, removal",backend);
++  console.log("PASS real spray position + synthetic unverified WAD; digest-checked synthetic HPAK ignores unrelated/corrupt resource",backend,inventory);
++}finally{await browser.close();decoder.free();}
 diff --git a/web/test-streaks-browser.mjs b/web/test-streaks-browser.mjs
 new file mode 100644
 index 0000000..4e852a3
@@ -11123,6 +12172,110 @@ index 0000000..4e852a3
 + await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
 + console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
+diff --git a/web/test-surface-marks-browser.mjs b/web/test-surface-marks-browser.mjs
+new file mode 100644
+index 0000000..a088eb9
+--- /dev/null
++++ b/web/test-surface-marks-browser.mjs
+@@ -0,0 +1,61 @@
++// Recorded game event projections on the matching approved map, with a
++// controlled camera used solely for framebuffer comparison.
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(REPLAY_DEM));while(!decoder.step(256)){}
++const summary=JSON.parse(decoder.prepare_surface_marks(await fs.readFile(REPLAY_BSP)));assert(summary.available&&summary.count>0);
++const frame=JSON.parse(decoder.frame(120));assert(frame.estimatedDecals.length>0);
++const backend=process.env.BACKEND||"webgpu";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++try{
++  const page=await browser.newPage({viewport:{width:830,height:530}});
++  const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async route=>{
++    const name=route.request().url().slice(root.length);
++    const file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:name==="wads/decals.wad"?REPLAY_ASSETS+"/"+name:null;
++    return route.fulfill(file?{body:await fs.readFile(file),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
++  await page.evaluate(async({root,backend})=>{
++    document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++    const api=await import("./view3d.js"),manifest=await fetch(root+"manifest.json").then(r=>r.json());
++    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++    const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++    await view.loadModels([],[],()=>true);
++    window.testMark=async({mark,frame,yaw,enabled,match=true})=>{
++      const a=yaw*Math.PI/180,org=mark.origin,d=48,cam=[org[0]-Math.cos(a)*d,org[1]-Math.sin(a)*d,org[2]+4],pitch=Math.atan2(4,d)*180/Math.PI;
++      const p={slot:1,origin:cam,angles:[pitch,yaw,0],solid:2,health:100,fov:90};
++      const snapshot={time:frame.time,players:[p],pov:p,lighting:frame.lighting,entities:[],effects:[],decals:[],estimatedDecals:[mark],replayEstimatedDecals:enabled,matchMapCrc:match,replayBob:false};
++      return view.render(snapshot,1,false);
++    };
++  },{root,backend});
++  let found=false;
++  for(const mark of frame.estimatedDecals.slice(0,6)){
++    for(const yaw of [0,45,90,135,180,225,270,315]){
++      const args={mark,frame,yaw};
++      const off=await page.evaluate(a=>window.testMark({...a,enabled:false}),args);
++      assert.equal(off.camera.estimatedDecalPolygons,0);
++      const before=await page.locator("#testCanvas").screenshot();
++      const on=await page.evaluate(a=>window.testMark({...a,enabled:true}),args);
++      if(!on.camera.estimatedDecalPolygons)continue;
++      const after=await page.locator("#testCanvas").screenshot();
++      if(before.equals(after))continue;
++      const bad=await page.evaluate(a=>window.testMark({...a,enabled:true,match:false}),args);
++      assert.equal(bad.camera.estimatedDecalPolygons,0);
++      assert.deepEqual(await page.locator("#testCanvas").screenshot(),before);
++      await page.evaluate(a=>window.testMark({...a,enabled:true}),args);
++      assert.deepEqual(await page.locator("#testCanvas").screenshot(),after);
++      await fs.writeFile("/tmp/replay-estimated-mark-"+backend+".png",after);
++      console.log("PASS visible estimated mark",backend,mark.name,"polygons",on.camera.estimatedDecalPolygons,"yaw",yaw);
++      found=true;break;
++    }
++    if(found)break;
++  }
++  assert(found,"No visible estimated mark");
++  assert.deepEqual(errors,[]);
++}finally{await browser.close();decoder.free();}
+diff --git a/web/test-surface-marks.mjs b/web/test-surface-marks.mjs
+new file mode 100644
+index 0000000..543c9e4
+--- /dev/null
++++ b/web/test-surface-marks.mjs
+@@ -0,0 +1,31 @@
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import fs from "node:fs";
++import assert from "node:assert/strict";
++const {REPLAY_DEM,REPLAY_BSP,REPLAY_ASSETS}=process.env;
++assert(REPLAY_DEM&&REPLAY_BSP);
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const replay=new Replay(fs.readFileSync(REPLAY_DEM));while(!replay.step(256)){}
++const summary=JSON.parse(replay.prepare_surface_marks(fs.readFileSync(REPLAY_BSP)));
++assert(summary.available&&summary.count>0);
++const samples=[120,160,180,200,600,1158,1500,2500];
++let n=0;
++const recorded=JSON.parse(replay.effect_events());
++const resets=recorded.filter(e=>e.kind==="decalReset").map(e=>e.time);
++for(const t of samples){
++  const f=JSON.parse(replay.frame(t));
++  assert(f.estimatedDecals.length<=256);
++  const reset=resets.filter(v=>v<=t).at(-1)??-Infinity;
++  assert(f.estimatedDecals.every(e=>e.time<=t&&e.time>reset&&e.estimated&&e.source==="recordedClientEventProjection"));
++  assert(f.decals.every(e=>!e.estimated));
++  replay.frame(t-1);
++  assert.deepEqual(JSON.parse(replay.frame(t)).estimatedDecals,f.estimatedDecals);
++  n+=f.estimatedDecals.length;
++}
++assert(n>0);
++if(REPLAY_ASSETS){
++  const mismatch=JSON.parse(replay.prepare_surface_marks(fs.readFileSync(REPLAY_ASSETS+"/maps/de_train.bsp")));
++  assert(!mismatch.available&&mismatch.count===0);
++  assert.deepEqual(JSON.parse(replay.frame(1500)).estimatedDecals,[]);
++}
++console.log("PASS checksum-gated estimated static surface marks",summary,"active samples",n);
++replay.free();
 diff --git a/web/test-viewmodel.mjs b/web/test-viewmodel.mjs
 new file mode 100644
 index 0000000..4736f04
@@ -11222,10 +12375,10 @@ index 0000000..4736f04
 +}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..638aa47
+index 0000000..5257d3c
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,444 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -11476,6 +12629,13 @@ index 0000000..638aa47
 +      model(name, bytes) {
 +        return call("model", { name, bytes }, [bytes.buffer]);
 +      },
++      sprayArchive(bytes,hashes) {
++        return call("sprayArchive", {bytes,hashes}, [bytes.buffer], 30000);
++      },
++      sprayWad(slot,bytes) {
++        return call("sprayWad",{slot,bytes},[bytes.buffer]);
++      },
++      removeSprayWad(slot) { return call("removeSprayWad",{slot}); },
 +      free() {
 +        fail(Error("Render worker disposed"));
 +      },
@@ -11568,6 +12728,9 @@ index 0000000..638aa47
 +      model(name, bytes) {
 +        renderer.add_model(name, bytes);
 +      },
++      sprayArchive(bytes,hashes) {return JSON.parse(renderer.add_spray_archive(bytes,JSON.stringify(hashes)));},
++      sprayWad(slot,bytes) {return JSON.parse(renderer.add_spray_wad(slot,bytes));},
++      removeSprayWad(slot) {renderer.remove_spray_wad(slot);},
 +      free() {
 +        renderer.free();
 +      },
@@ -11590,6 +12753,9 @@ index 0000000..638aa47
 +    visibility(value) {
 +      transport.settings({ visibility: value });
 +    },
++    importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
++    importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},
++    removeSprayWad(slot) {return Promise.resolve(transport.removeSprayWad(slot));},
 +    async loadModels(players, entities, active, effects = []) {
 +      if (!manifest) return false;
 +      const paths = new Map();
@@ -11600,6 +12766,9 @@ index 0000000..638aa47
 +      };
 +      for (const effect of effects) {
 +        addSprite(effect.sprite);
++        addSprite(effect.dropSprite);
++        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
++          paths.set(effect.model,effect.model);
 +        if (/^models\/(r|p|shotgun)shell\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
 +          paths.set(effect.model,effect.model);
 +      }
@@ -11656,10 +12825,10 @@ index 0000000..638aa47
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..1752683
+index 0000000..41b6e43
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,59 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
@@ -11689,6 +12858,8 @@ index 0000000..1752683
 +        sounds: JSON.parse(decoder.sound_events()),
 +        clientEvents: JSON.parse(decoder.client_events()),
 +        inventory: JSON.parse(decoder.protocol_inventory()),
++        effectAssets: JSON.parse(decoder.effect_assets()),
++        sprayInventory: JSON.parse(decoder.spray_inventory()),
 +      });
 +    }
 +    if (m.kind === "frame" && decoder)
@@ -11702,12 +12873,13 @@ index 0000000..1752683
 +      ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
 +    });
 +    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
-+    if (m.kind === "map")
-+      self.postMessage({
-+        kind: "map",
-+        map: JSON.parse(map_geometry_with_samples(new Uint8Array(m.bytes),decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0)),
-+        source: m.source,
-+      });
++    if (m.kind === "map") {
++      const bytes = new Uint8Array(m.bytes);
++      const map = JSON.parse(map_geometry_with_samples(bytes,decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0));
++      let surfaceMarks={available:false,count:0};
++      if(decoder)try{surfaceMarks=JSON.parse(decoder.prepare_surface_marks(bytes));}catch(e){console.warn("Estimated marks omitted:",String(e?.message||e));}
++      self.postMessage({kind:"map",map,surfaceMarks,source:m.source});
++    }
 +  } catch (e) {
 +    self.postMessage({
 +      kind: "error",

@@ -31,6 +31,12 @@ self.onmessage = async ({ data: m }) => {
     } else if (m.kind === "model") {
       renderer.add_model(m.name, m.bytes);
       reply(true);
+    } else if (m.kind === "sprayArchive") {
+      reply(JSON.parse(renderer.add_spray_archive(m.bytes,JSON.stringify(m.hashes))));
+    } else if (m.kind === "sprayWad") {
+      reply(JSON.parse(renderer.add_spray_wad(m.slot,m.bytes)));
+    } else if (m.kind === "removeSprayWad") {
+      renderer.remove_spray_wad(m.slot);reply(true);
     } else if (m.kind === "settings") {
       const s = m.settings;
       if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
