@@ -1472,3 +1472,5 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .protocol-detail #protocolOccurrences{flex:1;min-height:0;overflow:auto;align-content:start}
 .protocol-pagination{flex-shrink:0}
 @media(max-width:640px){.protocol-body{grid-template-rows:minmax(0,1fr) minmax(0,1.35fr)}}
+
+.spray-import{display:grid;gap:6px;border-top:1px solid #354050;padding-top:8px;margin-top:3px}.spray-import small{font-size:11px;color:#aab8ca;line-height:1.35}.spray-import label{min-width:0}.spray-import select{min-width:0;max-width:180px}.spray-import .file:has(input:disabled){opacity:.5;pointer-events:none}
