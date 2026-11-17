@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..c83de33
+index 0000000..761c5c6
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1051 @@
+@@ -0,0 +1,1068 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -772,6 +772,7 @@ index 0000000..c83de33
 +    initial_brushes: Vec<BrushInstance>,
 +    spatial: gs_world::World,
 +    model_visibility: i32,
++    shadow_lift: f32,
 +    view_animation: Option<(i32, f32, bool)>,
 +    camera_pose: Value,
 +    samples: u32,
@@ -877,6 +878,13 @@ index 0000000..c83de33
 +            ..Default::default()
 +        });
 +        renderer.load_map(&map).map_err(err)?;
++        // Keep the native texture-upload gamma and set brighter replay
++        // lightmaps after loading, just as the interactive gamma control does.
++        renderer.set_gamma(gs_render::gamma::GammaSettings {
++            gamma: 2.7,
++            brightness: 1.5,
++            ..Default::default()
++        });
 +        let tracer_dot = renderer.upload_tiles("replay_tracer_dot_approximation", &[(1, 1, vec![255; 4])]);
 +        let initial_brushes = brush_instances(&map.entities);
 +        let scene = Scene {
@@ -893,7 +901,8 @@ index 0000000..c83de33
 +            scene,
 +            initial_brushes,
 +            spatial,
-+            model_visibility: 0,
++            model_visibility: 48,
++            shadow_lift: 0.75,
 +            view_animation: None,
 +            camera_pose: Value::Null,
 +            samples,
@@ -933,6 +942,9 @@ index 0000000..c83de33
 +    }
 +    pub fn set_model_visibility(&mut self, value: i32) {
 +        self.model_visibility = value.clamp(0, 128);
++    }
++    pub fn set_shadow_lift(&mut self, value: f32) {
++        self.shadow_lift = if value.is_finite() { value.clamp(0., 1.) } else { 0.75 };
 +    }
 +    pub fn set_gamma(&mut self, gamma: f32, brightness: f32) {
 +        let settings = gs_render::gamma::GammaSettings {
@@ -1069,6 +1081,7 @@ index 0000000..c83de33
 +            }
 +        }
 +        let mut view = View::new(origin, view_angles);
++        view.shadow_lift = self.shadow_lift;
 +        view.time = frame["time"].as_f64().unwrap_or_default();
 +        let bob=if !recorded_pov&&!third_person&&alive&&frame["replayBob"]!=false {
 +            let velocity=vec3(&target["gait"]["viewVelocity"]).or_else(||vec3(&target["velocity"])).unwrap_or([0.;3]);
@@ -1561,11 +1574,15 @@ index 0000000..c83de33
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
 +        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
-+        self.camera_pose["actors"] = replay_effects::actors(&self.models,&self.spatial,players,&view,w,h,if third_person{None}else{target_slot});
++        self.camera_pose["actors"] = replay_effects::actors(&self.models,&self.spatial,&self.scene.brushes,players,&view,w,h,if third_person{None}else{target_slot});
 +        if w != self.config.width || h != self.config.height {
 +            self.config.width = w;
 +            self.config.height = h;
 +            self.surface.configure(&self.gpu.device, &self.config);
++        }
++        // Model light applies to all actual studio draws, including props and corpses.
++        for draw in &mut self.scene.studios {
++            draw.light.ambient = draw.light.ambient.max(self.model_visibility);
 +        }
 +        let tex = match self.surface.get_current_texture() {
 +            wgpu::CurrentSurfaceTexture::Success(f)
@@ -1589,10 +1606,10 @@ index 0000000..c83de33
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..2cde6d5
+index 0000000..f55a6e0
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,447 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1740,7 +1757,7 @@ index 0000000..2cde6d5
 +        sprite(scene,*h,(e.frame.max(0)as usize%s.frames.len().max(1))as f32,pos,scale,RenderMode::TransAdd,1.,[255;3]);
 +    }
 +}
-+pub fn actors(models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,world:&gs_world::World,players:&[Value],view:&View,w:u32,h:u32,exclude:Option<u64>)->Value{
++pub fn actors(models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,world:&gs_world::World,brushes:&[gs_render::BrushInstance],players:&[Value],view:&View,w:u32,h:u32,exclude:Option<u64>)->Value{
 +    let vp=gs_render::camera::view_projection(view,w,h);
 +    let mut rows=Vec::new();
 +    for p in players{
@@ -1755,21 +1772,25 @@ index 0000000..2cde6d5
 +            Some((s.bbmin,s.bbmax))
 +        });
 +        let Some((mi,ma))=bounds else{continue;};
++        let at=|v:[f32;3]|if let Some(r)=&rotation{Vec3::from(gs_studio::anim::transform(r,v))}else{origin+Vec3::from(v)};
 +        let mut min=[f32::INFINITY;2];let mut max=[f32::NEG_INFINITY;2];
 +        for i in 0..8{
 +            let v=std::array::from_fn(|j|if i&(1<<j)==0{mi[j]}else{ma[j]});
-+            let point=if let Some(r)=&rotation{Vec3::from(gs_studio::anim::transform(r,v))}else{origin+Vec3::from(v)};
++            let point=at(v);
 +            let clip=vp*point.extend(1.);
 +            if clip.w<=0.01{continue;}
 +            let xy=[(clip.x/clip.w+1.)*0.5,(1.-clip.y/clip.w)*0.5];
 +            for j in 0..2{min[j]=min[j].min(xy[j]);max[j]=max[j].max(xy[j]);}
 +        }
 +        if !min[0].is_finite()||max[0]<0.||max[1]<0.||min[0]>1.||min[1]>1.{continue;}
-+        let center=origin+(Vec3::from(mi)+Vec3::from(ma))*0.5;
-+        let occluded=world.hull(0,0).is_some_and(|h|{
-+            let t=h.trace(view.origin.to_array(),center.to_array(),center.to_array(),gs_world::Variant::Sv);
-+            !t.startsolid&&t.fraction<0.999
-+        });
++        // Label only a fully occluded actor. Sample the center and bounds
++        // inside the hull; if any sampled portion is visible, omit its label.
++        // Actual triangle coverage of outlines is established on the GPU.
++        let center=std::array::from_fn::<_,3,_>(|i|(mi[i]+ma[i])*0.5);
++        let point_blocked=|v:[f32;3]|glow_occluded(world,brushes,view.origin.to_array(),at(v).to_array());
++        let occluded=point_blocked(center)&&(0..3).all(|axis|[0.15,0.85].into_iter().all(|f|{
++            let mut p=center;p[axis]=mi[axis]+(ma[axis]-mi[axis])*f;point_blocked(p)
++        }));
 +        rows.push(json!({"slot":slot,"min":min.map(|v|v.clamp(0.,1.)),"max":max.map(|v|v.clamp(0.,1.)),"occluded":occluded}));
 +    }
 +    json!(rows)
@@ -4662,10 +4683,15 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..67ef03b 100644
+index 4f38bcf..5f3682c 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
-@@ -120,0 +121,55 @@ mod tests {
+@@ -28,0 +29,2 @@ pub struct View {
++    /// Optional replay display lift for baked shadows (0 = native lighting).
++    pub shadow_lift: f32,
+@@ -51,0 +54 @@ impl View {
++            shadow_lift: 0.0,
+@@ -120,0 +124,55 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -4728,7 +4754,7 @@ index 882d68a..78862ca 100644
 @@ -16,0 +17 @@ mod renderer;
 +mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..f17bac0 100644
+index de4c4b4..716e1c0 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
 @@ -32,0 +33,2 @@ pub struct Scene {
@@ -4750,6 +4776,9 @@ index de4c4b4..f17bac0 100644
 +    pub fn clear_replay_decals(&mut self) {self.decals.clear();}
 +    pub fn decal_polygon_count(&self)->usize {self.decals.polygons().count()}
 +
+@@ -1635 +1644 @@ impl Renderer {
+-                params: [view.time as f32, 0.0, view.zfar, 0.0],
++                params: [view.time as f32, view.shadow_lift.clamp(0.0, 1.0), view.zfar, 0.0],
 @@ -1642 +1651 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
@@ -4779,26 +4808,79 @@ index de4c4b4..f17bac0 100644
 @@ -1762 +1790 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1810 +1838 @@ impl Renderer {
+@@ -1764,0 +1793,4 @@ impl Renderer {
++        let replay_mask_active=draw_outline&&!backdrop&&!layered;
++        if replay_mask_active&&self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
++            self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
++        }
+@@ -1790 +1822 @@ impl Renderer {
+-            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
++            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into), None);
+@@ -1810 +1842 @@ impl Renderer {
 -                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
 +                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
-@@ -1882,0 +1911,6 @@ impl Renderer {
-+        if draw_outline&&!backdrop&&!layered {
-+            if self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
-+                self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
+@@ -1820 +1852,7 @@ impl Renderer {
+-                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None);
++                let replay_mask=if replay_mask_active {
++                    self.replay_outline.as_ref().zip(self.studio.vertices.as_ref()).map(|(outline,vertices)| ReplayMaskPass {
++                        outline,vertices,range:xray_range.clone(),depth:&depth,color:msaa.as_ref().unwrap_or(world_target),
++                        resolve:msaa.as_ref().map(|_|world_target),
++                    })
++                }else{None};
++                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None, replay_mask.as_ref());
+@@ -1882,0 +1921,6 @@ impl Renderer {
++        if replay_mask_active {
++            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){
++                outline.draw_visible(&mut encoder,&depth,vertices,xray_range);
++                outline.composite(&mut encoder,target);
 +            }
-+            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){outline.draw(&mut encoder,target,&depth,vertices,xray_range);}
 +        }
-@@ -1897 +1931 @@ impl Renderer {
+@@ -1897 +1941 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -2260,0 +2295,3 @@ pub(crate) struct Upload<'a> {
+@@ -1924 +1968 @@ impl Renderer {
+-    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
++    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>, replay_mask: Option<&ReplayMaskPass>) {
+@@ -1987,0 +2032,22 @@ impl Renderer {
++        }
++        // Capture the occluded mesh only against map geometry. If we wait
++        // until after the studio passes, back-facing/overlapping parts of a
++        // visible player's own mesh incorrectly pass the Greater depth test.
++        if let Some(mask)=replay_mask {
++            drop(pass.take());
++            mask.outline.draw_hidden(encoder,mask.depth,mask.vertices,mask.range.clone());
++            let mut resumed=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
++                label:Some("replay opaque players after world-hidden mask"),
++                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:mask.color,depth_slice:None,resolve_target:mask.resolve,
++                    ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
++                depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:mask.depth,
++                    depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),
++                timestamp_writes:None,occlusion_query_set:None,multiview_mask:None,
++            }).forget_lifetime();
++            resumed.set_viewport(vp[0],vp[1],vp[2],vp[3],0.0,1.0);
++            set_fog(&mut resumed,FogSlot::Opaque);
++            resumed.set_bind_group(2,&self.model_group,&[0]);
++            *pass=Some(resumed);
++        }
++        {
++            let pass=pass!();
+@@ -2188,0 +2255,9 @@ struct LightPass<'a> {
++struct ReplayMaskPass<'a> {
++    outline: &'a crate::replay_outline::ReplayOutline,
++    vertices: &'a wgpu::Buffer,
++    range: std::ops::Range<u32>,
++    depth: &'a wgpu::TextureView,
++    color: &'a wgpu::TextureView,
++    resolve: Option<&'a wgpu::TextureView>,
++}
++
+@@ -2260,0 +2336,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2299 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2340 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2306,8 @@ impl Upload<'_> {
+@@ -2267,0 +2347,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -4809,13 +4891,13 @@ index de4c4b4..f17bac0 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
 new file mode 100644
-index 0000000..7726824
+index 0000000..6d4fb69
 --- /dev/null
 +++ b/crates/gs-render/src/replay_outline.rs
-@@ -0,0 +1,58 @@
-+//! Offline replay-only outline compositing. The posed mesh mask is depth-tested
-+//! against the rendered frame using Greater and its outer contour is composited
-+//! without changing the interior or the visible original player model.
+@@ -0,0 +1,97 @@
++//! Offline replay-only outline compositing. Capture *world/brush* occlusion
++//! before submitting any players, so a model cannot occlude its own triangles.
++//! Then suppress all visible player pixels before compositing the thin contour.
 +use crate::studio::StudioVertex;
 +use std::{mem::size_of,num::NonZeroU64,ops::Range};
 +const MASK:wgpu::TextureFormat=wgpu::TextureFormat::Rgba8Unorm;
@@ -4829,16 +4911,23 @@ index 0000000..7726824
 +"#;
 +const OUTLINE:&str=r#"
 +@group(0) @binding(0) var mask:texture_2d<f32>;
++@group(0) @binding(1) var visible:texture_2d<f32>;
 +@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
 + let p=array<vec2<f32>,3>(vec2<f32>(-1.,-1.),vec2<f32>(3.,-1.),vec2<f32>(-1.,3.));return vec4<f32>(p[i],0.,1.);
 +}
++fn hidden_at(px:vec2<i32>)->vec4<f32>{
++ let v=textureLoad(visible,px,0).a;
++ return textureLoad(mask,px,0)*(1.-v);
++}
 +@fragment fn fs(@builtin(position) frag:vec4<f32>)->@location(0) vec4<f32>{
-+ let dims=vec2<i32>(textureDimensions(mask));let px=vec2<i32>(frag.xy);
-+ let center=textureLoad(mask,clamp(px,vec2<i32>(0),dims-1),0);
++ let dims=vec2<i32>(textureDimensions(mask));let px=clamp(vec2<i32>(frag.xy),vec2<i32>(0),dims-1);
++ // Do not paint even the outer contour on visible portions of a model.
++ if textureLoad(visible,px,0).a>0.001{return vec4<f32>(0.);}
++ let center=hidden_at(px);
 + var best=center;let r=select(1,2,dims.y>=900);
 + for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
 +   if x*x+y*y>r*r+1 {continue;}
-+   let v=textureLoad(mask,clamp(px+vec2<i32>(x,y),vec2<i32>(0),dims-1),0);
++   let v=hidden_at(clamp(px+vec2<i32>(x,y),vec2<i32>(0),dims-1));
 +   if v.a>best.a {best=v;}
 + }}
 + let a=clamp(best.a-center.a,0.,1.);
@@ -4848,35 +4937,91 @@ index 0000000..7726824
 +"#;
 +pub(crate) struct ReplayOutline {
 +    size:(u32,u32),samples:u32,mask:wgpu::TextureView,msaa:Option<wgpu::TextureView>,
++    visible:wgpu::TextureView,visible_msaa:Option<wgpu::TextureView>,
 +    mask_pipeline:wgpu::RenderPipeline,mask_group:wgpu::BindGroup,
++    visible_pipeline:wgpu::RenderPipeline,visible_group:wgpu::BindGroup,
 +    composite:wgpu::RenderPipeline,composite_group:wgpu::BindGroup,
 +}
 +impl ReplayOutline {
 +    pub(crate) fn new(device:&wgpu::Device,size:(u32,u32),samples:u32,format:wgpu::TextureFormat,frame:&wgpu::Buffer)->Self{
-+        let texture=|samples,usage|device.create_texture(&wgpu::TextureDescriptor{label:Some("replay occluded model mask"),size:wgpu::Extent3d{width:size.0,height:size.1,depth_or_array_layers:1},mip_level_count:1,sample_count:samples,dimension:wgpu::TextureDimension::D2,format:MASK,usage,view_formats:&[]}).create_view(&Default::default());
++        let texture=|samples,usage|device.create_texture(&wgpu::TextureDescriptor{label:Some("replay occlusion mask"),size:wgpu::Extent3d{width:size.0,height:size.1,depth_or_array_layers:1},mip_level_count:1,sample_count:samples,dimension:wgpu::TextureDimension::D2,format:MASK,usage,view_formats:&[]}).create_view(&Default::default());
 +        let mask=texture(1,wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING);
 +        let msaa=(samples>1).then(||texture(samples,wgpu::TextureUsages::RENDER_ATTACHMENT));
++        let visible=texture(1,wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING);
++        let visible_msaa=(samples>1).then(||texture(samples,wgpu::TextureUsages::RENDER_ATTACHMENT));
 +        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline mask"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
 +        let attributes=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4];
-+        let mask_pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("replay occlusion mask"),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("mask_vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:size_of::<StudioVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&attributes})]},primitive:wgpu::PrimitiveState{front_face:wgpu::FrontFace::Cw,cull_mode:Some(wgpu::Face::Back),..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::Greater),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("mask_fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:MASK,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
-+        let mask_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&mask_pipeline.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:frame,offset:0,size:NonZeroU64::new(64)})}]});
++        let pipeline=|label,compare,bias|device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
++            label:Some(label),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("mask_vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:size_of::<StudioVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&attributes})]},
++            primitive:wgpu::PrimitiveState{front_face:wgpu::FrontFace::Cw,cull_mode:Some(wgpu::Face::Back),..Default::default()},
++            depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:Some(false),depth_compare:Some(compare),stencil:Default::default(),bias}),
++            multisample:wgpu::MultisampleState{count:samples,..Default::default()},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("mask_fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:MASK,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
++        let mask_pipeline=pipeline("replay world-hidden mask",wgpu::CompareFunction::Greater,wgpu::DepthBiasState::default());
++        let visible_pipeline=pipeline("replay visible-player mask",wgpu::CompareFunction::LessEqual,wgpu::DepthBiasState{constant:-1,slope_scale:0.0,clamp:0.0});
++        let group=|p:&wgpu::RenderPipeline|device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&p.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:frame,offset:0,size:NonZeroU64::new(64)})}]});
++        let mask_group=group(&mask_pipeline);
++        let visible_group=group(&visible_pipeline);
 +        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline edge"),source:wgpu::ShaderSource::Wgsl(OUTLINE.into())});
 +        let composite=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("replay contour composition"),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},primitive:Default::default(),depth_stencil:None,multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:Some(wgpu::BlendState::ALPHA_BLENDING),write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
-+        let composite_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay outline mask texture"),layout:&composite.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&mask)}]});
-+        Self{size,samples,mask,msaa,mask_pipeline,mask_group,composite,composite_group}
++        let composite_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay outline textures"),layout:&composite.get_bind_group_layout(0),entries:&[
++            wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&mask)},
++            wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&visible)},
++        ]});
++        Self{size,samples,mask,msaa,visible,visible_msaa,mask_pipeline,mask_group,visible_pipeline,visible_group,composite,composite_group}
 +    }
 +    pub(crate) fn matches(&self,size:(u32,u32),samples:u32)->bool {self.size==size&&self.samples==samples}
-+    pub(crate) fn draw(&self,encoder:&mut wgpu::CommandEncoder,target:&wgpu::TextureView,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
-+        {let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("hidden player mask"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:self.msaa.as_ref().unwrap_or(&self.mask),depth_slice:None,resolve_target:self.msaa.as_ref().map(|_|&self.mask),ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Discard}),stencil_ops:None}),timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});pass.set_pipeline(&self.mask_pipeline);pass.set_bind_group(0,&self.mask_group,&[]);pass.set_vertex_buffer(0,vertices.slice(..));pass.draw(range,0..1);}
-+        {let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("composite hidden player outlines"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});pass.set_pipeline(&self.composite);pass.set_bind_group(0,&self.composite_group,&[]);pass.draw(0..3,0..1);}
++    /// The depth attachment contains only the world and opaque brush models.
++    pub(crate) fn draw_hidden(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
++        self.draw_mask(encoder,depth,vertices,range,false);
++    }
++    /// The depth attachment now also contains visible players. Mask their
++    /// pixels, including overlapping players, to preserve the original image.
++    pub(crate) fn draw_visible(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
++        self.draw_mask(encoder,depth,vertices,range,true);
++    }
++    fn draw_mask(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>,visible:bool){
++        let (mask,msaa,pipeline,group)=if visible{(&self.visible,&self.visible_msaa,&self.visible_pipeline,&self.visible_group)}else{(&self.mask,&self.msaa,&self.mask_pipeline,&self.mask_group)};
++        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(if visible{"visible player mask"}else{"world-hidden player mask"}),
++            color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:msaa.as_ref().unwrap_or(mask),depth_slice:None,resolve_target:msaa.as_ref().map(|_|mask),ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],
++            depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),
++            timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
++        pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[]);pass.set_vertex_buffer(0,vertices.slice(..));pass.draw(range,0..1);
++    }
++    pub(crate) fn composite(&self,encoder:&mut wgpu::CommandEncoder,target:&wgpu::TextureView){
++        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("composite world-hidden player outlines"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
++        pass.set_pipeline(&self.composite);pass.set_bind_group(0,&self.composite_group,&[]);pass.draw(0..3,0..1);
 +    }
 +}
+diff --git a/crates/gs-render/src/shaders/world.wgsl b/crates/gs-render/src/shaders/world.wgsl
+index 82d900f..4138c98 100644
+--- a/crates/gs-render/src/shaders/world.wgsl
++++ b/crates/gs-render/src/shaders/world.wgsl
+@@ -7 +7 @@ struct Frame {
+-    // x: time (s), z: zmax
++    // x: time (s), y: optional replay shadow lift, z: zmax
+@@ -132,0 +133,7 @@ fn fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
++// A replay-only shadow curve that preserves zero, full light and chromatic
++// detail. Native views keep strength zero. Apply to lightmaps (including
++// decals), not the HUD, sky, or emissive/fullbright surfaces.
++fn replay_lightmap(c: vec3<f32>) -> vec3<f32> {
++    return mix(c, sqrt(max(c, vec3<f32>(0.0))), frame.params.y);
++}
++
+@@ -138 +145 @@ fn fs_lit(in: VertexOut) -> @location(0) vec4<f32> {
+-    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
++    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
+@@ -149 +156 @@ fn fs_lit_alpha_test(in: VertexOut) -> @location(0) vec4<f32> {
+-    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
++    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
+@@ -180 +187 @@ fn fs_decal(in: VertexOut) -> @location(0) vec4<f32> {
+-    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
++    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..f36a9d7
+index 0000000..0862ceb
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,138 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -5011,12 +5156,16 @@ index 0000000..f36a9d7
 +**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 +
 +**ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events; native transient pose simulation is deterministic, and the original client RNG and collision timing are not recorded.
++
++**Lighting:** brighter replay defaults (gamma 2.7, brightness 1.5, minimum studio-model ambient 48, 75% shadow lift). The optional replay-only lightmap curve preserves black and full-light endpoints and does not change the sky, HUD, or emissive surfaces. Native lighting disables this curve and ambient minimum; the renderer preserves native texture upload gamma.
++
++**X-ray occlusion:** capture player triangles against the world/opaque-brush depth before drawing any studio models; subtract visible player coverage during composition. Visible model triangles cannot generate self-occlusion contours. Name labels are restricted to actors whose sampled bounds are entirely obstructed by map geometry. Partly hidden models can retain only the genuinely occluded contour.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..e7093dd
+index 0000000..eddaecd
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1254 @@
+@@ -0,0 +1,1260 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
@@ -5298,6 +5447,7 @@ index 0000000..e7093dd
 +    $("view3d").dataset.samples = String(view3d.samples);
 +    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d.visibility(Number($("visibility3d").value));
++    view3d.shadowLift(Number($("shadowLift3d").value));
 +    view3d.hand($("rightHand").value === "right");
 +    // Preload recorded transient sprite/fragment assets as soon as 3D opens.
 +    // Short-lived effects may otherwise expire before the next network download.
@@ -6081,13 +6231,15 @@ index 0000000..e7093dd
 +  setMode3d(false);
 +};
 +$("view3").onclick = open3d;
-+for (const id of ["gamma3d", "brightness3d", "visibility3d"])
++for (const id of ["gamma3d", "brightness3d", "visibility3d", "shadowLift3d"])
 +  $(id).oninput = () => {
 +    $("gammaValue").value = Number($("gamma3d").value).toFixed(1);
 +    $("brightnessValue").value = Number($("brightness3d").value).toFixed(1);
 +    $("visibilityValue").value = $("visibility3d").value;
++    $("shadowLiftValue").value = Math.round(Number($("shadowLift3d").value)*100)+"%";
 +    view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d?.visibility(Number($("visibility3d").value));
++    view3d?.shadowLift(Number($("shadowLift3d").value));
 +    schedule3d();
 +  };
 +$("chase").onclick = () => {
@@ -6152,12 +6304,15 @@ index 0000000..e7093dd
 +  draw();
 +};
 +$("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
-+$("lightingReset").onclick = () => {
-+  $("gamma3d").value = "2.2";
-+  $("brightness3d").value = "1.0";
-+  $("visibility3d").value = "0";
++function applyLightingPreset(gamma, brightness, visibility, lift) {
++  $("gamma3d").value = gamma;
++  $("brightness3d").value = brightness;
++  $("visibility3d").value = visibility;
++  $("shadowLift3d").value = lift;
 +  $("gamma3d").oninput();
-+};
++}
++$("lightingReset").onclick = () => applyLightingPreset("2.7","1.5","48",".75");
++$("lightingNative").onclick = () => applyLightingPreset("2.2","1.0","0","0");
 +$("reset").onclick = () => {
 +  selected = 0;
 +  updateAudioListener();
@@ -6326,7 +6481,7 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f8240ea
+index 0000000..97099d0
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,316 @@
@@ -6561,41 +6716,41 @@ index 0000000..f8240ea
 +              <div class="settings-popover">
 +              <label>Anti-aliasing <select id="antiAlias" aria-label="Anti-aliasing"><option value="auto" selected>4× MSAA (Auto)</option><option value="off">Off</option></select></label>
 +              <label
-+                >Gamma <output id="gammaValue" for="gamma3d">2.2</output>
++                >Gamma <output id="gammaValue" for="gamma3d">2.7</output>
 +                <input
 +                  id="gamma3d"
 +                  type="range"
 +                  min="1.8"
 +                  max="3"
 +                  step=".1"
-+                  value="2.2" /></label
++                  value="2.7" /></label
 +              ><label
 +                >Brightness
-+                <output id="brightnessValue" for="brightness3d">1.0</output>
++                <output id="brightnessValue" for="brightness3d">1.5</output>
 +                <input
 +                  id="brightness3d"
 +                  type="range"
 +                  min="0"
 +                  max="2"
 +                  step=".1"
-+                  value="1.0" /></label
++                  value="1.5" /></label
 +              ><label
 +                >Minimum model light
-+                <output id="visibilityValue" for="visibility3d">0</output>
++                <output id="visibilityValue" for="visibility3d">48</output>
 +                <input
 +                  id="visibility3d"
 +                  type="range"
 +                  min="0"
 +                  max="128"
 +                  step="8"
-+                  value="0"
++                  value="48"
 +              /></label>
-+              <button
-+                id="lightingReset"
-+                title="Replay defaults: gamma 2.2, brightness 1.0"
-+              >
-+                Reset lighting
-+              </button>
++              <label title="Lift baked shadows while preserving full light and texture detail. Zero uses the native lightmap curve.">
++                Shadow lift <output id="shadowLiftValue" for="shadowLift3d">75%</output>
++                <input id="shadowLift3d" type="range" min="0" max="1" step=".05" value=".75" />
++              </label>
++              <button id="lightingReset" title="Brighter replay defaults">Reset lighting</button>
++              <button id="lightingNative" title="Native replay lighting: no shadow lift or minimum model lighting">Native lighting</button>
 +                          </div>
 +            </details>
 +            <details id="audioSettings">
@@ -6657,10 +6812,10 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/render-worker.js b/web/render-worker.js
 new file mode 100644
-index 0000000..d99fd14
+index 0000000..590da97
 --- /dev/null
 +++ b/web/render-worker.js
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,53 @@
 +import { createRawRenderer } from "./view3d.js";
 +let renderer;
 +self.onmessage = async ({ data: m }) => {
@@ -6706,6 +6861,7 @@ index 0000000..d99fd14
 +      if (s.right !== undefined) renderer.set_right_hand(s.right);
 +      if (s.visibility !== undefined)
 +        renderer.set_model_visibility(s.visibility);
++      if (s.shadowLift !== undefined) renderer.set_shadow_lift(s.shadowLift);
 +    }
 +  } catch (e) {
 +    if (m.id !== undefined)
@@ -8433,7 +8589,7 @@ index 0000000..435c7c1
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
-index 0000000..8d0d9f3
+index 0000000..a9bc1f8
 --- /dev/null
 +++ b/web/replay-overlays.js
 @@ -0,0 +1,47 @@
@@ -8463,7 +8619,7 @@ index 0000000..8d0d9f3
 +  const rendered=new Set(camera?.xrayModels||[]);
 +  c.save();let drawn=0;
 +  for(const a of camera?.actors||[]){
-+    if(!rendered.has(a.slot))continue;
++    if(!rendered.has(a.slot)||!a.occluded)continue;
 +    const p=players.find(p=>p.slot===a.slot);if(!p)continue;
 +    const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
 +    if(![x,y].every(Number.isFinite))continue;
@@ -11346,6 +11502,79 @@ index 0000000..66ff67a
 +  assert(rows.filter(r=>r.group==="Temp entity").reduce((n,r)=>n+r.count,0)<=rows.find(r=>r.name==="svc_temp_entity").count);
 +}
 +replay.free();
+diff --git a/web/test-lighting-browser.mjs b/web/test-lighting-browser.mjs
+new file mode 100644
+index 0000000..fb574c0
+--- /dev/null
++++ b/web/test-lighting-browser.mjs
+@@ -0,0 +1,67 @@
++// Fixed-camera comparison on actual approved map assets and real replay poses.
++// The test checks native gamma/brightness, not a CSS overlay.
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;
++assert(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(REPLAY_DEM));while(!decoder.step(256)){}
++const poses=[{time:1500,slot:5},{time:113,slot:5},{time:114.8,slot:6},{time:127,slot:9}].map(p=>({...p,frame:JSON.parse(decoder.frame(p.time))})).filter(p=>p.frame.players?.some(v=>v.slot===p.slot));
++assert(poses.length>=3);
++const backend=process.env.BACKEND||"webgpu",root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const choices=[[2.2,1,0,0],[2.7,1.5,48,.75]];
++try{
++ const page=await browser.newPage({viewport:{width:830,height:530}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route(root+"**",async route=>{
++  const name=route.request().url().slice(root.length);
++  const file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:["maps/de_train.bsp","maps/de_train.wad"].includes(name)?REPLAY_ASSETS+"/"+name:
++   /^(gfx\/env\/[a-z0-9_]+\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[a-z0-9_]+\.mdl|sprites\/[a-z0-9_]+\.spr|wads\/decals\.wad)$/.test(name)?REPLAY_ASSETS+"/"+name:null;
++  const body=file?await fs.readFile(file).catch(()=>null):null;
++  return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++ });
++ await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8778/");
++ await page.evaluate(async({root,backend,poses,assets})=>{
++  document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++  const api=await import("./view3d.js"), manifest=await fetch(root+"manifest.json").then(r=>r.json());
++  const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++  const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++  await view.loadModels(poses.flatMap(p=>p.frame.players),poses.flatMap(p=>p.frame.entities||[]),()=>true,assets);
++  window.drawLighting=async({pose,settings})=>{view.gamma(settings[0],settings[1]);view.visibility(settings[2]);view.shadowLift(settings[3]);return view.render({...pose.frame,matchMapCrc:true,replayBob:false},pose.slot,false);};
++  window.installTrain=async()=>{
++    view.free();
++    const bsp=await fetch(root+"maps/de_train.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_train.wad").then(r=>r.arrayBuffer());
++    const train=await api.createView(document.querySelector("#testCanvas"),"de_train",bsp,wad,null,manifest,backend,"main");
++    window.drawLighting=async({pose,settings})=>{train.gamma(settings[0],settings[1]);train.visibility(settings[2]);train.shadowLift(settings[3]);return train.render(pose.frame,pose.slot,false);};
++  };
++ },{root,backend,poses,assets:JSON.parse(decoder.effect_assets())});
++ const results=[];
++ const trainPoses=[0,90,180,270].map(yaw=>({time:"train-"+yaw,slot:1,frame:{time:10,players:[{slot:1,origin:[-1676,1464,-184],angles:[0,yaw,0],solid:2,health:100,fov:90}],entities:[],matchMapCrc:true,replayBob:false}}));
++ for(const pose of [...poses,...trainPoses]){
++  if(pose.time==="train-0")await page.evaluate(()=>window.installTrain());
++  const frames=[];
++  for(const settings of choices){
++   const info=await page.evaluate(a=>window.drawLighting(a),{pose,settings});
++   if(typeof pose.time==="number")assert(info.count>0);
++   const screenshot=await page.locator("#testCanvas").screenshot();
++   const metrics=await page.evaluate(async b64=>{
++    const i=new Image();i.src="data:image/png;base64,"+b64;await i.decode();const c=new OffscreenCanvas(i.width,i.height),ctx=c.getContext("2d");ctx.drawImage(i,0,0);
++    const p=ctx.getImageData(0,0,i.width,i.height).data;
++    let sum=0,dark=0,clipped=0,tot=0;for(let j=0;j<p.length;j+=4){const y=.2126*p[j]+.7152*p[j+1]+.0722*p[j+2];sum+=y;dark+=y<35;clipped+=Math.min(p[j],p[j+1],p[j+2])>=248;tot++;}
++    return {mean:sum/tot,dark:dark/tot,clipped:clipped/tot};
++   },screenshot.toString("base64"));
++   const path="/tmp/replay-light-"+backend+"-"+pose.time+"-"+settings.join("_")+".png";
++   await fs.writeFile(path,screenshot);
++   frames.push({settings,...metrics});console.log(pose.time,settings,metrics);
++  }
++  assert(frames[1].mean>=frames[0].mean,"brighter defaults must not lower mean");
++  assert(frames[1].clipped-frames[0].clipped<0.015,"no broad highlight clipping");
++  if(typeof pose.time==="number")assert(frames[1].mean>frames[0].mean*1.1);
++  results.push({pose:pose.time,frames});
++ }
++ assert(results.filter(r=>typeof r.pose==="string").some(r=>r.frames[1].mean>r.frames[0].mean+5),"real Train must visibly brighten");
++ assert.deepEqual(errors,[]);
++ await fs.writeFile("/tmp/replay-light-metrics-"+backend+".json",JSON.stringify(results,null,2));
++}finally{await browser.close();decoder.free();}
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -12562,12 +12791,74 @@ index 0000000..4736f04
 +} finally {
 +  await browser.close();
 +}
+diff --git a/web/test-xray-visible-browser.mjs b/web/test-xray-visible-browser.mjs
+new file mode 100644
+index 0000000..86922f5
+--- /dev/null
++++ b/web/test-xray-visible-browser.mjs
+@@ -0,0 +1,56 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++
++ await page.locator('#seek').fill('100');
++ await page.locator('#view3').click();
++ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>5,{},{timeout:60000});
++ assert.equal(await page.locator('#gamma3d').inputValue(),'2.7');
++ assert.equal(await page.locator('#brightness3d').inputValue(),'1.5');
++ assert.equal(await page.locator('#shadowLift3d').inputValue(),'0.75');
++ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ let clear=0;
++ for(const slot of [5,6,1,2,3,4,7,8,9,10]){
++   const btn=page.locator('.player[data-slot="'+slot+'"]:not([disabled])');if(!await btn.count())continue;
++   await btn.click();
++   await page.waitForTimeout(300);
++   const getPose=()=>page.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++   const off=await getPose();
++   const visible=(off.actors||[]).filter(a=>!a.occluded&&a.max[0]-a.min[0]>.025&&a.max[1]-a.min[1]>.10);
++   if(!visible.length)continue;
++   const before=await page.locator('#canvas3d').screenshot();
++   await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
++   const on=await getPose(),after=await page.locator('#canvas3d').screenshot();
++   const rows=visible.filter(a=>!(off.actors||[]).some(b=>b.slot!==a.slot&&b.occluded&&a.min[0]<b.max[0]&&a.max[0]>b.min[0]&&a.min[1]<b.max[1]&&a.max[1]>b.min[1]));
++   const changed=await page.evaluate(async({before,after,rows})=>{
++     async function read(b){const i=new Image();i.src='data:image/png;base64,'+b;await i.decode();const c=new OffscreenCanvas(i.width,i.height),ctx=c.getContext('2d');ctx.drawImage(i,0,0);return {w:i.width,h:i.height,data:ctx.getImageData(0,0,i.width,i.height).data};}
++     const [a,b]=await Promise.all([read(before),read(after)]);
++     return rows.map(r=>{let changed=0,all=0;for(let y=Math.max(0,Math.floor(r.min[1]*a.h));y<Math.min(a.h,Math.ceil(r.max[1]*a.h));y++)for(let x=Math.max(0,Math.floor(r.min[0]*a.w));x<Math.min(a.w,Math.ceil(r.max[0]*a.w));x++){const i=4*(y*a.w+x);changed+=Math.abs(a.data[i]-b.data[i])+Math.abs(a.data[i+1]-b.data[i+1])+Math.abs(a.data[i+2]-b.data[i+2])>30;all++;}return {slot:r.slot,changed,all};});
++   },{before:before.toString('base64'),after:after.toString('base64'),rows});
++   console.log('spawn POV',slot,'visible',changed,'hidden',on.actors.filter(a=>a.occluded).map(a=>a.slot));
++   for(const r of changed){assert(r.changed<=4,'visible actor received unwanted outline pixels: '+JSON.stringify(r));clear++;}
++   if(clear>0){await fs.writeFile('/tmp/replay-xray-visible-spawn-'+(gl?'gl':'gpu')+'.png',after);}
++   await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);
++   if(clear>=2)break;
++ }
++ assert(clear>=1,'real spawn with unobstructed player required');
++ assert.deepEqual(errors,[]);
++ console.log('PASS visible spawn actor unchanged',gl?'gl':'gpu',clear);
++}finally{await browser.close()}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..b07f099
+index 0000000..2a5f6a3
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,450 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -12913,6 +13204,7 @@ index 0000000..b07f099
 +        if (s.right !== undefined) renderer.set_right_hand(s.right);
 +        if (s.visibility !== undefined)
 +          renderer.set_model_visibility(s.visibility);
++        if (s.shadowLift !== undefined) renderer.set_shadow_lift(s.shadowLift);
 +      },
 +      model(name, bytes) {
 +        renderer.add_model(name, bytes);
@@ -12941,6 +13233,9 @@ index 0000000..b07f099
 +    },
 +    visibility(value) {
 +      transport.settings({ visibility: value });
++    },
++    shadowLift(value) {
++      transport.settings({ shadowLift: value });
 +    },
 +    importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
 +    importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},

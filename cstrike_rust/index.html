@@ -229,41 +229,41 @@
               <div class="settings-popover">
               <label>Anti-aliasing <select id="antiAlias" aria-label="Anti-aliasing"><option value="auto" selected>4× MSAA (Auto)</option><option value="off">Off</option></select></label>
               <label
-                >Gamma <output id="gammaValue" for="gamma3d">2.2</output>
+                >Gamma <output id="gammaValue" for="gamma3d">2.7</output>
                 <input
                   id="gamma3d"
                   type="range"
                   min="1.8"
                   max="3"
                   step=".1"
-                  value="2.2" /></label
+                  value="2.7" /></label
               ><label
                 >Brightness
-                <output id="brightnessValue" for="brightness3d">1.0</output>
+                <output id="brightnessValue" for="brightness3d">1.5</output>
                 <input
                   id="brightness3d"
                   type="range"
                   min="0"
                   max="2"
                   step=".1"
-                  value="1.0" /></label
+                  value="1.5" /></label
               ><label
                 >Minimum model light
-                <output id="visibilityValue" for="visibility3d">0</output>
+                <output id="visibilityValue" for="visibility3d">48</output>
                 <input
                   id="visibility3d"
                   type="range"
                   min="0"
                   max="128"
                   step="8"
-                  value="0"
+                  value="48"
               /></label>
-              <button
-                id="lightingReset"
-                title="Replay defaults: gamma 2.2, brightness 1.0"
-              >
-                Reset lighting
-              </button>
+              <label title="Lift baked shadows while preserving full light and texture detail. Zero uses the native lightmap curve.">
+                Shadow lift <output id="shadowLiftValue" for="shadowLift3d">75%</output>
+                <input id="shadowLift3d" type="range" min="0" max="1" step=".05" value=".75" />
+              </label>
+              <button id="lightingReset" title="Brighter replay defaults">Reset lighting</button>
+              <button id="lightingNative" title="Native replay lighting: no shadow lift or minimum model lighting">Native lighting</button>
                           </div>
             </details>
             <details id="audioSettings">
