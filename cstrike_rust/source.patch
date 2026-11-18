@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..d8282b5
+index 0000000..1a02a57
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1073 @@
+@@ -0,0 +1,1092 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1059,6 +1059,25 @@ index 0000000..d8282b5
 +            origin = Vec3::from(vec3(&local["origin"]).unwrap());
 +            view_angles = Vec3::from(vec3(&local["angles"]).unwrap());
 +        }
++        // The local POV's refdef already contains its camera punch. Never add
++        // it twice. HLTV only records event offsets, not the full spectator
++        // camera's continuous punch state; a bounded visual transition is optional.
++        let mut replay_punch=Vec3::ZERO;
++        if !recorded_pov&&!third_person&&alive&&frame["replayPunch"]!=false {
++            let event=&target["viewEvent"];
++            if event["fire"]==true {
++                let t=frame["time"].as_f64().unwrap_or_default();
++                if let Some(at)=event["time"].as_f64(){
++                    let age=(t-at)as f32;
++                    if (0. ..=0.24).contains(&age) {
++                        let raw=vec3(&event["viewPunch"]).map(Vec3::from).unwrap_or(Vec3::ZERO);
++                        let kick=if raw.length_squared()<0.01{Vec3::new(-1.1,0.,0.)}else{raw.clamp(Vec3::splat(-5.),Vec3::splat(5.))};
++                        replay_punch=kick*(1.-age/0.24).powi(2);
++                        view_angles+=replay_punch;
++                    }
++                }
++            }
++        }
 +        if third_person {
 +            view_angles = Vec3::new(12., angles[1], 0.);
 +            let (forward, _, _) = gs_render::camera::angle_vectors(view_angles);
@@ -1115,7 +1134,7 @@ index 0000000..d8282b5
 +        }
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob});
++            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"}});
 +        self.scene.studios.clear();
 +        self.scene.replay_xray.clear();
 +        self.scene.sprites.clear();
@@ -2120,10 +2139,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..756c343
+index 0000000..909369d
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1528 @@
+@@ -0,0 +1,1534 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2859,7 +2878,7 @@ index 0000000..756c343
 +                "viewModel":world.replay_model_name(vm).map(cstr),"viewModelIndex":vm,"health":health,"intermission":intermission,
 +                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
-+                "weaponId":has_client.then(||i32_at(&client,cd::M_ID)),"weapons":has_client.then(||i32_at(&client,cd::WEAPONS) as u32)}))
++                "punchAngle":has_client.then(||xyz(&client,cd::PUNCHANGLE)).flatten(),"weaponId":has_client.then(||i32_at(&client,cd::M_ID)),"weapons":has_client.then(||i32_at(&client,cd::WEAPONS) as u32)}))
 +        }).flatten();
 +        let lighting=world.replay_lighting_history.iter().rev().find(|l|l.seq<=frame.seqnr).map(|l|{
 +            use gs_common::layout::movevars as mv;
@@ -2990,9 +3009,15 @@ index 0000000..756c343
 +        "time":time,"kind":"sound","source":"clientEvent","path":path,"entity":entity,"channel":1,
 +        "origin":args.origin(),"volume":1.0,"attenuation":attenuation,"pitch":pitch,"flags":0,"static":false
 +    })));
++    let view_punch=match short{
++        "knife"|"elite_left"|"elite_right"|"m3"=>None,
++        "famas"|"galil"=>Some([(args.iparam1()/10_000_000)as f32,(args.iparam2()/10_000_000)as f32,0.]),
++        "usp"=>Some([args.iparam1()as f32/100.,0.,0.]),
++        _=>Some([args.iparam1()as f32/100.,args.iparam2()as f32/100.,0.]),
++    }.filter(|p|p.iter().all(|v|v.is_finite()&&v.abs()<=30.));
 +    Some(
 +        json!({"time":time,"script":name,"slot":entity,"weapon":weapon,"sequence":sequence,
-+        "body":2,"muzzleFlash":muzzle,"sound":sound,"estimatedVariant": short!="knife"}),
++        "body":2,"muzzleFlash":muzzle,"sound":sound,"viewPunch":view_punch,"fire":short!="knife","estimatedVariant": short!="knife"}),
 +    )
 +}
 +
@@ -5125,10 +5150,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..e95c8ae
+index 0000000..d87058a
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,142 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -5269,12 +5294,14 @@ index 0000000..e95c8ae
 +**X-ray occlusion:** capture player triangles against the world/opaque-brush depth before drawing any studio models; subtract visible player coverage during composition. Visible model triangles cannot generate self-occlusion contours. Name labels are restricted to actors whose sampled bounds are entirely obstructed by map geometry. Partly hidden models can retain only the genuinely occluded contour.
 +
 +Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
++
++HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef already contains the recorded camera movement and is never modified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..51fd97e
+index 0000000..4582250
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1272 @@
+@@ -0,0 +1,1274 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
@@ -5335,6 +5362,7 @@ index 0000000..51fd97e
 +  scopeStyle = "vector",
 +  replayBob = true,
 +  replayFlash = true,
++  replayPunch = true,
 +  replayEstimatedDecals = true,
 +  radarSize = "small",
 +  rosterMode = "full",
@@ -5648,7 +5676,7 @@ index 0000000..51fd97e
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayEstimatedDecals },
++      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals },
 +      slot,
 +      third,
 +      size,
@@ -6408,6 +6436,7 @@ index 0000000..51fd97e
 +  draw();
 +};
 +$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
++$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 +$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 +$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
@@ -6602,10 +6631,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..194cb0e
+index 0000000..20bccb3
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,320 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -6768,6 +6797,7 @@ index 0000000..194cb0e
 +                <label title="Estimated marks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
 +                <small id="bulletMarksHint" class="muted">Requires matching HLTV BSP</small>
 +                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
++                <label title="Optional HLTV camera recoil from recorded virtual fire events. Recorded POV camera remains unchanged.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
 +                <label id="classicPlayerLabel" hidden
@@ -12144,6 +12174,49 @@ index 0000000..3d1efc7
 + assert.equal(actual.recorded,true);assert.deepEqual(actual.origin,expected.origin);assert.deepEqual(actual.angles,expected.angles);assert.equal(actual.fov,expected.fov);assert.deepEqual(actual.gunOrigin,expected.gunOrigin);
 + console.log('POV exact camera and gun origin',time,actual,await page.locator('#view3d').getAttribute('data-view-animation'),'samples',await page.locator('#view3d').getAttribute('data-samples'));assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
 + await page.locator('#canvas3d').screenshot({path:(process.env.REPLAY_SCREENSHOTS||'/tmp')+'/pov-crossfire-'+(gl?'gl':'gpu')+'.png'});
++}finally{await browser.close()}
+diff --git a/web/test-punch-browser.mjs b/web/test-punch-browser.mjs
+new file mode 100644
+index 0000000..690b8c4
+--- /dev/null
++++ b/web/test-punch-browser.mjs
+@@ -0,0 +1,37 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++
++ await page.locator('#seek').fill('114.82');await page.locator('#view3').click();
++ await page.locator('.player[data-slot="6"]').click();
++ const getPose=()=>page.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate',null,{timeout:60000});
++ const kicked=await getPose();assert(Math.abs(kicked.punch[0])>0.5);console.log('Real recorded fire camera transition',kicked.punch,kicked.angles);
++ await page.locator('#observerSettings summary').click();await page.locator('#cameraPunch').selectOption('off');
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='none');
++ const base=await getPose();assert.deepEqual(base.punch,[0,0,0]);assert(Math.abs(kicked.angles[0]-base.angles[0]-kicked.punch[0])<0.0001);
++ await page.locator('#cameraPunch').selectOption('on');await page.locator('#observerSettings summary').click();
++ await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate');
++ await page.locator('#seek').fill('115.5');await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-115.5)<.2&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='none');
++ await page.locator('#seek').fill('114.82');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate');
++ assert.deepEqual((await getPose()).punch,kicked.punch);
++ await page.locator('#chase').click();await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='none');
++ assert.deepEqual(errors,[]);console.log('PASS',gl?'gl':'gpu','recorded fire camera motion, disable, deterministic seek, chase unaffected');
 +}finally{await browser.close()}
 diff --git a/web/test-recorded-tents-browser.mjs b/web/test-recorded-tents-browser.mjs
 new file mode 100644
