@@ -1,4 +1,5 @@
 import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
+import {DirectorTimeline} from "./replay-director.js";
 import {examples,findExample,fetchPinned} from "./replay-examples.js";
 import { ProtocolInspector } from "./replay-inspector.js";
 import { ReplayAudio } from "./replay-audio.js";
@@ -41,6 +42,7 @@ const assetRoot =
   "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 let exampleFetch=null, examplePlan=null, exampleSky=null;
+let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false;
 let worker,
   generation = 0,
   meta,
@@ -355,6 +357,40 @@ function followTarget(snapshot, slot, third = false) {
     ? snapshot?.players?.find((p) => p.slot === slot)
     : snapshot?.players?.[0];
 }
+function observedTarget(snapshot,slot,third){
+  if(directorEnabled&&directorView&&snapshot===frame)return {...directorView,slot:0,name:"Recorded director camera",solid:0,health:null};
+  return followTarget(snapshot,slot,third);
+}
+function setDirectorEnabled(value){
+  const enabled=!!value&&!!meta?.hltv&&director.available;
+  if(enabled&&!directorEnabled)manualChase=chase;
+  if(!enabled&&directorEnabled){chase=manualChase;$("chase").setAttribute("aria-pressed",String(chase));}
+  directorEnabled=enabled;$("directorFollow").checked=directorEnabled;
+  if(!directorEnabled)directorView=null;
+}
+function updateDirector(){
+  const controls=$("directorStatus"),banner=$("directorIndicator");
+  const now=frame?.time??time,players=frame?.players||[],state=director.at(now);
+  let name="",target=null;
+  if(directorEnabled&&frame){
+    directorView=director.cameraAt(now,[...players,...(frame.entities||[])]);
+    target=director.playerAt(now,players);
+    selected=directorView?0:target??0;
+    chase=!!directorView||director.chaseAt(now);
+    $("chase").setAttribute("aria-pressed",String(chase));
+    name=directorView?(directorView.source==="recordedDirectorCut"?"Recorded camera":"Recorded waypoint path"):
+      target!==null?(players.find(p=>p.slot===target)?.name||("Player "+target)):(state.event?"Recorded target unavailable · auto follow":"Waiting for recorded target · auto follow");
+  }else directorView=null;
+  const scale=directorRate?state.scale:1;
+  controls.dataset.directorTarget=target==null?"":String(target);
+  controls.dataset.directorEvent=state.event?.kind||"";
+  controls.dataset.recordedScale=String(state.scale);
+  controls.dataset.effectiveRate=String(speed*scale);
+  controls.dataset.spectators=state.spectators==null?"":String(state.spectators);
+  controls.textContent=[state.event?state.event.kind:"No recorded target",state.spectators==null?null:state.spectators.toLocaleString()+" recorded spectators",director.scales.length?"Recorded rate "+state.scale+"×":null].filter(Boolean).join(" · ");
+  banner.hidden=!(directorEnabled||directorRate&&state.scale!==1);
+  banner.textContent=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
+}
 async function render3d() {
   if (!view3d || !mode3d || !frame) return;
   if (drawing3d) {
@@ -364,8 +400,9 @@ async function render3d() {
   const instance = view3d,
     snapshot = frame,
     slot = selected,
-    third = chase;
-  const chosen = followTarget(snapshot, slot, third);
+    recordedDirector=directorEnabled?directorView:null,
+    third = chase||!!recordedDirector;
+  const chosen = observedTarget(snapshot, slot, third);
   const size = resize3d();
   $("noFrame").hidden = !!chosen;
   if (!chosen) {
@@ -376,7 +413,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
       slot,
       third,
       size,
@@ -406,7 +443,7 @@ async function render3d() {
       drawXray(hud,camera,snapshot.players||[],xrayEnabled);
       if(!third)drawActionProgress(hud,progressAt(hudState,chosen.slot,snapshot.time));
     }
-    $("cameraInfo").textContent=(third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
+    $("cameraInfo").textContent=(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
   } catch (e) {
     if (view3d === instance) {
       setMode3d(false);
@@ -489,6 +526,8 @@ function clear() {
   inspector.reset();
   $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires matching HLTV BSP";
   timeline = new HudTimeline();
+  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
+  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
   clientIndex = new Map();
   rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
@@ -583,6 +622,8 @@ function receive(m) {
     updateSprayControls();
     events = m.events.sort((a, b) => a.time - b.time);
     timeline = new HudTimeline(events);
+    director=new DirectorTimeline(m.directorEvents||[]);
+    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
     clientIndex = eventIndex(m.clientEvents || []);
     rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
@@ -618,6 +659,13 @@ function receive(m) {
       mark.style.left =
         (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
       mark.title = e.result + " · " + clock(e.time - meta.start);
+      f.append(mark);
+    }
+    for(const e of [...director.scales.filter((e,i,a)=>i===0||e.scale!==a[i-1].scale),...director.targets.filter(e=>["CAMERA","CAMPATH","WAYPOINTS"].includes(e.kind))]){
+      if(e.time<meta.start||e.time>meta.end)continue;
+      const mark=document.createElement("span");mark.className="marker director-marker";
+      mark.style.left=(100*(e.time-meta.start)/(meta.end-meta.start))+"%";
+      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
       f.append(mark);
     }
     $("markers").replaceChildren(f);
@@ -739,6 +787,7 @@ function applyHudMode() {
   $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast";
 }
 function choosePlayer(slot) {
+  setDirectorEnabled(false);
   selected = slot;
   updateAudioListener();
   updateHUD();
@@ -746,6 +795,7 @@ function choosePlayer(slot) {
 }
 function updateHUD() {
   if (!meta || !frame) return;
+  updateDirector();
   const now = frame.time ?? time,
     players = frame.players || [];
   const state=timeline.at(now);
@@ -901,7 +951,7 @@ function updateHUD() {
     );
   }
   $("classicPlayer").value = String(selected);
-  const followed = followTarget(frame, selected, chase);
+  const followed = observedTarget(frame, selected, chase);
   const localOnly =
     frame.pov &&
     (!selected || selected === frame.pov.slot) &&
@@ -961,7 +1011,7 @@ function draw() {
   radar.draw(canvas, frame?.players || [], selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])],frame?.entities||[]);
 }
 function updateAudioListener() {
-  const p = followTarget(frame, selected, chase) || frame?.players?.[0];
+  const p = observedTarget(frame, selected, chase) || frame?.players?.[0];
   const positions = new Map(
     [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
       e.slot,
@@ -986,8 +1036,11 @@ function toggle() {
 function tick(t) {
   if (playing && meta) {
     const dt = Math.min(0.25, (t - last) / 1000);
-    const target = Math.min(meta.end, time + dt * speed);
-    audio.schedule(Math.min(meta.end, target + 0.1 * speed), speed, time);
+    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
+    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
+    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
+    const boundary=directorRate?director.nextScale(time):Infinity;
+    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001),rate,time);
     seek(target, true);
     if (time >= meta.end) stop();
   }
@@ -1152,7 +1205,9 @@ for (const id of ["gamma3d", "brightness3d", "visibility3d", "shadowLift3d"])
     schedule3d();
   };
 $("chase").onclick = () => {
+  setDirectorEnabled(false);
   chase = !chase;
+  updateDirector();
   $("chase").setAttribute("aria-pressed", String(chase));
   schedule3d();
 };
@@ -1170,7 +1225,7 @@ $("play").onclick = toggle;
 $("seek").oninput = (e) => seek(Number(e.target.value));
 $("speed").onchange = (e) => {
   audio.stop(time);
-  speed = Number(e.target.value);
+  speed = Number(e.target.value);updateDirector();
 };
 $("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
 $("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
@@ -1205,6 +1260,8 @@ $("rightHand").onchange = (e) => {
   view3d?.hand(e.target.value === "right");
   draw();
 };
+$("directorFollow").onchange=e=>{setDirectorEnabled(e.target.checked);if(meta&&frame){updateHUD();updateAudioListener();draw();}shortcutToggle("Director",directorEnabled);};
+$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
 $("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
 $("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
 $("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
@@ -1226,6 +1283,7 @@ function applyLightingPreset(gamma, brightness, visibility, lift) {
 $("lightingReset").onclick = () => applyLightingPreset("2.7","1.5","48",".75");
 $("lightingNative").onclick = () => applyLightingPreset("2.2","1.0","0","0");
 $("reset").onclick = () => {
+  setDirectorEnabled(false);
   selected = 0;
   updateAudioListener();
   updateHUD();
@@ -1298,7 +1356,7 @@ document.addEventListener("keydown", (e) => {
   if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
   if(key==="escape"){
     if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
-    if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
+    if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
     return;
   }
   if(!meta)return;
