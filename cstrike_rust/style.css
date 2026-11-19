@@ -1516,3 +1516,5 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .director-indicator[hidden]{display:none;}
 
 .marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
+
+.follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}

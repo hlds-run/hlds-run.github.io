@@ -819,15 +819,16 @@ function updateHUD() {
   setText("scoreCT", scores.CT ?? "—");
   setText(
     "roundClock",
-    roundEnd !== null ? clock(roundEnd - now) : "—:—",
+    state.timerShown===false?(state.bomb?.planted?"C4":"—:—"):roundEnd !== null ? clock(roundEnd - now) : "—:—",
   );
   const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
-  setText("roundNumber",completed===null?"Round —":"Round "+(completed+(roundEnd!==null&&roundEnd>now?1:0)));
+  setText("roundNumber",completed===null?"Round —":"Round "+(completed+((roundEnd!==null&&roundEnd>now)||state.bomb?.planted?1:0)));
   const visible = new Map();
   for (const p of players) {
     p.team = teams[p.slot] || "UNKNOWN";
     const local = frame.pov?.slot === p.slot ? frame.pov : null;
-    p.health = local?.health ?? health[p.slot] ?? null;
+    p.health = health[p.slot] ?? local?.health ?? null;
+    p.location=state.locations[p.slot]??null;p.spectating=state.spectating[p.slot]??null;p.statusIcons=state.statusIcons[p.slot]??null;
     p.fov = local?.fov ?? fov[p.slot] ?? 90;
     p.account = accounts[p.slot] ?? null;
     p.flags = attrs[p.slot] ?? null;
@@ -848,8 +849,8 @@ function updateHUD() {
         team: teams[p.slot] || "UNKNOWN",
         visible: !!v || frame.pov?.slot===p.slot,
         health:
-          (frame.pov?.slot === p.slot ? frame.pov.health : null) ??
           health[p.slot] ??
+          (frame.pov?.slot === p.slot ? frame.pov.health : null) ??
           null,
         account: accounts[p.slot] ?? null,
         flags: attrs[p.slot] ?? null,
@@ -861,6 +862,7 @@ function updateHUD() {
         deaths: stats[p.slot]?.deaths ?? null,
         combat:state.combat[p.slot]??null,
         network:state.network[p.slot]??null,
+        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,
         identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
       };
     })
@@ -916,7 +918,7 @@ function updateHUD() {
         b.children[2].textContent=p.health===null?"—":String(p.health);
         b.children[2].setAttribute("aria-label",p.health===null?"Health not recorded":"HP "+p.health);
         renderPlayerDetails(b.children[3],p);
-        b.title=p.name+(p.visible?"":" · Not recorded in this frame");
+        b.title=p.name+(p.location?" · "+p.location:"")+(p.spectating?" · Spectating":"")+(p.visible?"":" · Not recorded in this frame");
         b.style.setProperty(
           "--hp",
           p.health === null ? "0%" : Math.max(0, Math.min(100, p.health)) + "%",
@@ -962,7 +964,7 @@ function updateHUD() {
     $("chase").setAttribute("aria-pressed", "false");
   }
   const followedStats = followed ? stats[followed.slot] : null;
-  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
+  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
   setText("observedName", followed?.name || "No player recorded");
   renderFollowDetails($("observedStats"),followed,followedStats);
   setText(
@@ -1300,15 +1302,15 @@ function updateScoreboard(){
   const lastRestart=timeline.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=time)?.time??-Infinity;
   const roundHistory=timeline.rounds.filter(r=>r.time<=time&&r.time>lastRestart);
   const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory.length,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
+  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
   $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
-  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events since start/restart. ADR needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
+  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events, recipient-local damage received and last reported location. ADR still needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
   const rounds=$("scoreboardRounds");rounds.replaceChildren(...roundHistory.map((r,i)=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(i+1);b.title=`Recorded round ${i+1} · ${r.result}`;b.onclick=()=>seek(r.time);return b;}));
   const playerRow=p=>{
     const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
     const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
     const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
-    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
+    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
     for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
     return row;
   };

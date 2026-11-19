@@ -513,6 +513,7 @@ export function stereoGain(event, listener, position = event.origin) {
   if (!listener || !Array.isArray(position) || !Array.isArray(listener.origin))
     return [0, 0];
   if (listener.slot === event.entity) return [volume, volume];
+  if(event.source==="recordedReload")return [0,0]; // explicitly local client cue
   const delta = position.map((x, i) => x - listener.origin[i]);
   const distance = Math.hypot(...delta);
   const clip = Math.max(
