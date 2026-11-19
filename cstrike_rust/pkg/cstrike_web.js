@@ -323,6 +323,51 @@ export class Replay {
         }
     }
     /**
+     * @param {number} time
+     * @param {number} offset
+     * @param {string} filter
+     * @returns {string}
+     */
+    snapshot_at(time, offset, filter) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +time;
+            const val3 = +offset;
+            const ptr0 = passStringToWasm0(filter, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.replay_snapshot_at(this.__wbg_ptr, val2, val3, ptr0, len0);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Direct entity state from a retained decoded frame; no render interpolation.
+     * @param {number} seq
+     * @param {number} offset
+     * @param {string} filter
+     * @returns {string}
+     */
+    snapshot_entities(seq, offset, filter) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +seq;
+            const val3 = +offset;
+            const ptr0 = passStringToWasm0(filter, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.replay_snapshot_entities(this.__wbg_ptr, val2, val3, ptr0, len0);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     sound_events() {
