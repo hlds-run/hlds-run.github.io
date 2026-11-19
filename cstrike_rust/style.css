@@ -1518,3 +1518,15 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
 
 .follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+
+/* Typed occurrence fields stay collapsed until requested, then use a readable JSON view. */
+.protocol-detail #protocolOccurrences{grid-template-columns:minmax(0,1fr);}
+.protocol-occurrence{display:grid;grid-template-columns:minmax(118px,1fr) minmax(0,1.25fr);align-items:start;gap:6px;border-bottom:1px solid #25313d;padding:4px 0;}
+.protocol-occurrence>button{width:100%;min-height:30px;}
+.protocol-fields{min-width:0;border:1px solid #2e4051;border-radius:4px;padding:4px 7px;background:#101b28;font-size:11px;}
+.protocol-fields[open]{grid-column:1/-1;}
+.protocol-fields summary{cursor:pointer;color:#a6d9fc;line-height:20px;overflow-wrap:anywhere;}
+.protocol-field-record pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#dfeafa;background:#0a111a;border-radius:4px;padding:7px;max-height:240px;overflow:auto;line-height:1.42;font-size:11px;margin:6px 0;}
+.protocol-field-note{color:#93a9be!important;font-size:11px!important;line-height:1.4;margin:4px 0!important;}
+.protocol-field-unavailable{font-size:11px;color:#8596a7;padding:7px 3px;}
+@media(max-width:600px){.protocol-occurrence{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}.protocol-fields{padding:3px 5px;}}

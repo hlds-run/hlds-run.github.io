@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..d0f5bb6
+index 0000000..93d1056
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1646 @@
+@@ -0,0 +1,1867 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2176,6 +2176,7 @@ index 0000000..d0f5bb6
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
 +mod replay_inventory;
++mod replay_protocol_service;
 +mod replay_surface_marks;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
@@ -2420,6 +2421,7 @@ index 0000000..d0f5bb6
 +                data = &rest[len..];
 +                let time = frame.time;
 +                let name = cstr(&msg.name);
++                let before=events.len();
 +                match name.as_str() {
 +                    "TeamInfo" if len>=2 => events.push(json!({"time":time,"kind":"team","slot":payload[0],"team":cstr(&payload[1..])})),
 +                    "TeamScore" if len>=3 => {
@@ -2473,13 +2475,17 @@ index 0000000..d0f5bb6
 +                    }
 +                    _=>if let Some(row)=replay_hud_message(f64::from(time),&name,payload,local_slot,world.max_clients){events.push(row);},
 +                }
++                if events.len()>before {
++                    let key=replay_inventory::user_key(cmd,&msg.name);
++                    for row in &mut events[before..]{row["messageKey"]=json!(key);row["message"]=json!(name);row["payloadBytes"]=json!(len);}
++                }
 +            }
 +        }
 +        // Ping packets carry a zero-based player slot on the wire and are
 +        // retained even when a packet lacks an entity snapshot.
 +        for (time,slot,ping,loss) in &world.replay_pings {
 +            if !time.is_finite() {continue;}
-+            events.push(json!({"time":time,"kind":"ping","slot":slot,"ping":ping,"loss":loss}));
++            events.push(json!({"time":time,"kind":"ping","slot":slot,"ping":ping,"loss":loss,"serviceId":17}));
 +        }
 +        events.sort_by(|a,b|a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
 +        json!(events).to_string()
@@ -2488,6 +2494,60 @@ index 0000000..d0f5bb6
 +    /// are exported, not sentences, voice, soundtrack, radio or arbitrary URLs.
 +    pub fn client_events(&self) -> String {
 +        json!(self.client_event_list()).to_string()
++    }
++    /// Data-only game-script event fields. The event index identifies a
++    /// registered resource; no scripts are executed, and arbitrary names
++    /// outside the simple event resource convention are not exported.
++    pub fn protocol_client_metadata(&self)->String{
++        let world=&self.player.world;let mut rows=Vec::new();
++        for event in &world.replay_protocol_events{
++            let script=world.replay_event_name(i32::from(event.index)).map(cstr).filter(|n|{
++                n.starts_with("events/")&&n.ends_with(".sc")&&n.len()<96&&!n.contains("..")
++                &&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'.'|b'-'))
++            });
++            let mut row=json!({"time":event.time,"eventIndex":event.index,"script":script,"packetTime":event.packet_time,
++                "delay":event.delay,"packetEntityIndex":event.packet_index,"serviceId":event.service,"argumentsPresent":event.args.is_some()});
++            if let Some(args)=event.args {
++                let a=EventArgs(Box::new(args));
++                let vec=|v:[f32;3]|v.iter().all(|n|n.is_finite()&&n.abs()<1e6).then_some(v);
++                let finite=|v:f32|v.is_finite().then_some(v);
++                row["arguments"]=json!({"entity":a.entindex(),"flags":a.flags(),"origin":vec(a.origin()),"angles":vec(a.angles()),"velocity":vec(a.velocity()),
++                    "ducking":a.ducking(),"floatParameters":[finite(a.fparam1()),finite(a.fparam2())],
++                    "integerParameters":[a.iparam1(),a.iparam2()],"booleanParameters":[a.bparam1(),a.bparam2()]});
++            }
++            rows.push(row);
++        }
++        json!(rows).to_string()
++    }
++    /// Exact safe typed user payload fields from the original packet time,
++    /// including sign-on messages. Never expose raw payload bytes.
++    pub fn protocol_user_metadata(&self)->String{
++        let world=&self.player.world;let local=(!world.is_hltv).then_some(world.player_num+1);
++        let mut rows=Vec::new();
++        for record in &world.replay_protocol_users{
++            let name=cstr(&record.name);
++            if let Some(mut row)=protocol_user_fields(f64::from(record.time),&name,&record.payload,local,world.max_clients){
++                row["messageKey"]=json!(replay_inventory::user_key(record.id,&record.name));
++                row["message"]=json!(name);row["payloadBytes"]=json!(record.payload_bytes);
++                rows.push(row);
++            }
++        }
++        json!(rows).to_string()
++    }
++    /// Typed network sound attributes; unapproved resources and sentence
++    /// content are deliberately omitted, not loaded or played.
++    /// Full typed temporary-entity parameters, independent of which
++    /// visual effects the current renderer implements.
++    pub fn protocol_service_metadata(&self,id:u8)->String{
++        replay_protocol_service::records(&self.player.world,id).to_string()
++    }
++    pub fn protocol_temp_metadata(&self)->String{
++        let world=&self.player.world;
++        json!(world.replay_temps.iter().filter_map(|(time,data)|protocol_temp_fields(world,*time,data)).collect::<Vec<_>>()).to_string()
++    }
++    pub fn protocol_sound_metadata(&self)->String{
++        let world=&self.player.world;
++        json!(world.replay_protocol_sounds.iter().filter_map(|(time,kind,data)|sound_packet_metadata(world,*time,*kind,data,true)).collect::<Vec<_>>()).to_string()
 +    }
 +    fn client_event_list(&self) -> Vec<Value> {
 +        let world = &self.player.world;
@@ -2972,6 +3032,148 @@ index 0000000..d0f5bb6
 +    }
 +}
 +
++/// Decode all known temporary-entity wire layouts. No text payload is
++/// exported; resource names are metadata only and are never fetched here.
++fn protocol_temp_fields(world:&World,time:f32,bytes:&[u8])->Option<Value>{
++    use gs_protocol::{messages::{TempEntity as T,BeamParams},tempent};
++    if !time.is_finite(){return None;}
++    let ty=*bytes.first()?;
++    let resource=|index:i16|{
++        let name=world.replay_model_name(i32::from(index)).map(cstr).filter(|n|{
++            n.len()<96&&!n.contains("..")&&(n.starts_with("sprites/")||n.starts_with("models/"))
++            &&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'.'|b'-'))
++        });
++        json!({"index":index,"name":name})
++    };
++    let decal=|index:i32|{
++        let name=world.replay_decal_name(index).map(cstr).filter(|n|!n.is_empty()&&n.len()<=16&&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'{'|b'}'|b'_'|b'-'|b'!')));
++        json!({"index":index,"name":name})
++    };
++    let beam=|b:BeamParams|json!({"model":resource(b.model),"startFrame":b.start_frame,"frameRate":b.frame_rate,"life":b.life,
++        "width":b.width,"noise":b.noise,"color":b.color,"brightness":b.brightness,"scrollSpeed":b.scroll_speed});
++    let mut r=MsgReader::new(bytes);
++    let parsed=tempent::parse(&mut r);
++    let mut row=match parsed{
++        Ok(T::BeamPoints{start,end,beam:b})=>json!({"start":start,"end":end,"beam":beam(b)}),
++        Ok(T::BeamEntPoint{start_ent,end,beam:b})=>json!({"startEntity":start_ent,"end":end,"beam":beam(b)}),
++        Ok(T::BeamEnts{start_ent,end_ent,beam:b}|T::BeamRing{start_ent,end_ent,beam:b})=>json!({"startEntity":start_ent,"endEntity":end_ent,"beam":beam(b)}),
++        Ok(T::BeamTorus{center,axis,beam:b}|T::BeamDisk{center,axis,beam:b}|T::BeamCylinder{center,axis,beam:b})=>json!({"center":center,"axis":axis,"beam":beam(b)}),
++        Ok(T::Gunshot{origin}|T::TarExplosion{origin}|T::Sparks{origin}|T::LavaSplash{origin}|T::Teleport{origin})=>json!({"origin":origin}),
++        Ok(T::Explosion{origin,sprite,scale,frame_rate,flags})=>json!({"origin":origin,"sprite":resource(sprite),"scale":scale,"frameRate":frame_rate,"flags":flags}),
++        Ok(T::Smoke{origin,sprite,scale,frame_rate})=>json!({"origin":origin,"sprite":resource(sprite),"scale":scale,"frameRate":frame_rate}),
++        Ok(T::Tracer{start,end}|T::ShowLine{start,end})=>json!({"start":start,"end":end}),
++        Ok(T::Lightning{start,end,life,width,amplitude,model})=>json!({"start":start,"end":end,"life":life,"width":width,"amplitude":amplitude,"model":resource(model)}),
++        Ok(T::Explosion2{origin,color_start,color_count})=>json!({"origin":origin,"colorStart":color_start,"colorCount":color_count}),
++        Ok(T::BspDecal{origin,decal:index,entity,model})=>json!({"origin":origin,"decal":decal(i32::from(index)),"entity":entity,"modelIndex":model}),
++        Ok(T::Implosion{origin,radius,count,life})=>json!({"origin":origin,"radius":radius,"count":count,"life":life}),
++        Ok(T::SpriteTrail{start,end,sprite,count,life,scale,velocity,randomness})=>json!({"start":start,"end":end,"sprite":resource(sprite),"count":count,"life":life,"scale":scale,"velocity":velocity,"randomness":randomness}),
++        Ok(T::Sprite{origin,sprite,scale,brightness})=>json!({"origin":origin,"sprite":resource(sprite),"scale":scale,"brightness":brightness}),
++        Ok(T::BeamSprite{start,end,beam_model,sprite_model})=>json!({"start":start,"end":end,"beamModel":resource(beam_model),"spriteModel":resource(sprite_model)}),
++        Ok(T::BeamFollow{entity,model,life,width,color,brightness})=>json!({"entity":entity,"model":resource(model),"life":life,"width":width,"color":color,"brightness":brightness}),
++        Ok(T::GlowSprite{origin,model,life,scale,brightness})=>json!({"origin":origin,"model":resource(model),"life":life,"scale":scale,"brightness":brightness}),
++        Ok(T::StreakSplash{origin,dir,color,count,speed,velocity_range})=>json!({"origin":origin,"direction":dir,"color":color,"count":count,"speed":speed,"velocityRange":velocity_range}),
++        Ok(T::DLight{origin,radius,color,life,decay})=>json!({"origin":origin,"radius":radius,"color":color,"life":life,"decay":decay}),
++        Ok(T::ELight{entity,origin,radius,color,life,decay})=>json!({"entity":entity,"origin":origin,"radius":radius,"color":color,"life":life,"decay":decay}),
++        Ok(T::TextMessage(m))=>json!({"channel":m.channel,"x":m.x,"y":m.y,"effect":m.effect,"color1":m.color1,"color2":m.color2,
++            "fadeIn":m.fade_in,"fadeOut":m.fade_out,"hold":m.hold,"fxTime":m.fx_time,"textExcluded":true}),
++        Ok(T::Line{start,end,life,color})=>json!({"start":start,"end":end,"life":life,"color":color}),
++        Ok(T::Box{mins,maxs,life,color})=>json!({"mins":mins,"maxs":maxs,"life":life,"color":color}),
++        Ok(T::KillBeam{entity})=>json!({"entity":entity}),
++        Ok(T::LargeFunnel{origin,sprite,flags})=>json!({"origin":origin,"sprite":resource(sprite),"flags":flags}),
++        Ok(T::BloodStream{origin,dir,color,speed}|T::Blood{origin,dir,color,speed})=>json!({"origin":origin,"direction":dir,"colorIndex":color,"speed":speed}),
++        Ok(T::Decal{origin,texture,entity})=>json!({"origin":origin,"texture":decal(i32::from(texture)),"entity":entity}),
++        Ok(T::Fizz{entity,sprite,density})=>json!({"entity":entity,"sprite":resource(sprite),"density":density}),
++        Ok(T::Model{origin,velocity,yaw,model,bounce_sound,life})=>json!({"origin":origin,"velocity":velocity,"yaw":yaw,"model":resource(model),"bounceSound":bounce_sound,"life":life}),
++        Ok(T::ExplodeModel{origin,velocity,model,count,life})=>json!({"origin":origin,"velocity":velocity,"model":resource(model),"count":count,"life":life}),
++        Ok(T::BreakModel{origin,size,velocity,random_velocity,model,count,life,flags})=>json!({"origin":origin,"size":size,"velocity":velocity,"randomVelocity":random_velocity,"model":resource(model),"count":count,"life":life,"flags":flags}),
++        Ok(T::GunshotDecal{origin,entity,decal:index})=>json!({"origin":origin,"entity":entity,"decal":decal(i32::from(index))}),
++        Ok(T::SpriteSpray{origin,velocity,sprite,count,speed,noise})=>json!({"origin":origin,"velocity":velocity,"sprite":resource(sprite),"count":count,"speed":speed,"noise":noise}),
++        Ok(T::ArmorRicochet{origin,scale})=>json!({"origin":origin,"scale":scale}),
++        Ok(T::PlayerDecal{player,origin,entity,decal:index})=>{
++            let digest=world.replay_custom_spray_history.iter().rev().find(|(t,slot,_)|*t<=time&&*slot==i32::from(player)).and_then(|(_,_,h)|*h).map(|h|h.iter().map(|b|format!("{b:02x}")).collect::<String>());
++            json!({"player":player,"origin":origin,"entity":entity,"decal":decal(i32::from(index)),"recordedCustomDigest":digest})
++        },
++        Ok(T::Bubbles{mins,maxs,height,model,count,speed}|T::BubbleTrail{mins,maxs,height,model,count,speed})=>json!({"mins":mins,"maxs":maxs,"height":height,"model":resource(model),"count":count,"speed":speed}),
++        Ok(T::BloodSprite{origin,sprite,drop_sprite,color,scale})=>json!({"origin":origin,"sprite":resource(sprite),"dropSprite":resource(drop_sprite),"colorIndex":color,"scale":scale}),
++        Ok(T::WorldDecal{origin,texture})=>json!({"origin":origin,"texture":decal(i32::from(texture))}),
++        Ok(T::Projectile{origin,velocity,model,life,owner})=>json!({"origin":origin,"velocity":velocity,"model":resource(model),"life":life,"owner":owner}),
++        Ok(T::Spray{origin,dir,model,count,speed,noise,rendermode})=>json!({"origin":origin,"direction":dir,"model":resource(model),"count":count,"speed":speed,"noise":noise,"renderMode":rendermode}),
++        Ok(T::PlayerSprites{player,model,count,variance})=>json!({"player":player,"model":resource(model),"count":count,"variance":variance}),
++        Ok(T::ParticleBurst{origin,radius,color,duration})=>json!({"origin":origin,"radius":radius,"color":color,"duration":duration}),
++        Ok(T::FireField{origin,radius,model,count,flags,duration})=>json!({"origin":origin,"radius":radius,"model":resource(model),"count":count,"flags":flags,"duration":duration}),
++        Ok(T::PlayerAttachment{entity,vertical_offset,model,life})=>json!({"entity":entity,"verticalOffset":vertical_offset,"model":resource(model),"life":life}),
++        Ok(T::KillPlayerAttachments{entity})=>json!({"entity":entity}),
++        Ok(T::MultiGunshot{origin,dir,noise,count,decal:index})=>json!({"origin":origin,"direction":dir,"noise":noise,"count":count,"decal":decal(i32::from(index))}),
++        Ok(T::UserTracer{origin,velocity,life,color,length})=>json!({"origin":origin,"velocity":velocity,"life":life,"color":color,"length":length}),
++        Err(_)=>json!({"kind":"unimplemented"}),
++    };
++    row["time"]=json!(time);row["tempType"]=json!(ty);row["message"]=json!(replay_inventory::temp_name(ty));row["payloadBytes"]=json!(bytes.len());
++    Some(row)
++}
++
++/// Decode whitelisted recorded fields without interpreting server text or
++/// executing client commands. All sizes checked before indexing.
++fn protocol_user_fields(time:f64,name:&str,p:&[u8],local:Option<i32>,max_clients:i32)->Option<Value>{
++    let len=p.len();let i16at=|i:usize|i16::from_le_bytes([p[i],p[i+1]]);
++    let coord=|i:usize|f32::from(i16at(i))/8.;
++    let safe_name=|bytes:&[u8]|{
++        let n=bytes.split(|&v|v==0).next()?;
++        (n.len()<=96&&n.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'|b'/'))).then(||cstr(n))
++    };
++    let slot_valid=|n:u8|(1..=max_clients).contains(&i32::from(n));
++    let row=match name{
++        "TeamInfo" if len>=2&&slot_valid(p[0])=>json!({"time":time,"slot":p[0],"team":safe_name(&p[1..])}),
++        "TeamScore" if len>=3=>{let at=p.iter().position(|&b|b==0)?;if at+3!=len{return None;}
++            json!({"time":time,"team":safe_name(&p[..at]),"score":i16at(at+1)})},
++        "DeathMsg" if len>=4=>json!({"time":time,"killer":p[0],"victim":p[1],"headshot":p[2]!=0,"weapon":safe_name(&p[3..])}),
++        "ScoreInfo" if len==9=>json!({"time":time,"slot":p[0],"frags":i16at(1),"deaths":i16at(3),"class":i16at(5),"team":i16at(7)}),
++        "SpecHealth2" if len==2=>json!({"time":time,"slot":p[1],"health":p[0]}),
++        "HLTV" if len==2&&p[1]&0x80!=0=>json!({"time":time,"slot":p[0],"health":p[1]&0x7f,"value":p[1]}),
++        "HLTV" if len==2=>json!({"time":time,"slot":p[0],"fov":if p[1]==0{90}else{p[1]},"value":p[1]}),
++        "ScoreAttrib" if len==2=>json!({"time":time,"slot":p[0],"flags":p[1]}),
++        "Account" if len==5=>json!({"time":time,"slot":p[0],"money":i32_at(p,1)}),
++        "Money" if len==5=>json!({"time":time,"slot":local,"money":i32_at(p,0),"flash":p[4]!=0}),
++        "Battery" if len==2=>json!({"time":time,"slot":local,"armor":i16at(0)}),
++        "CurWeapon" if len==3=>json!({"time":time,"slot":local,"active":p[0],"weaponId":p[1],"clip":if p[2]==255{None}else{Some(p[2])},"clipByte":p[2]}),
++        "AmmoX" if len==2=>json!({"time":time,"slot":local,"ammoType":p[0],"amount":p[1]}),
++        "WeaponList"=>{
++            let at=p.iter().position(|&v|v==0)?;let f=p.get(at+1..at+9)?;
++            json!({"time":time,"slot":local,"weapon":safe_name(&p[..at]),"primaryAmmoType":f[0],"primaryAmmoMax":f[1],
++                "secondaryAmmoType":f[2],"secondaryAmmoMax":f[3],"weaponSlot":f[4],"position":f[5],"weaponId":f[6],"flags":f[7]})
++        },
++        "BarTime" if len==2=>json!({"time":time,"slot":local,"seconds":i16at(0)}),
++        "BarTime2" if len==4=>json!({"time":time,"slot":local,"seconds":i16at(0),"percent":i16at(2)}),
++        "BombDrop" if len==7=>json!({"time":time,"origin":[coord(0),coord(2),coord(4)],"planted":p[6]!=0}),
++        "BombPickup" if len==0=>json!({"time":time,"pickedUp":true}),
++        "RoundTime" if len==2=>json!({"time":time,"seconds":i16at(0)}),
++        // The server-side sidecar retains only a known round-outcome token.
++        "TextMsg" if len>=2=>json!({"time":time,"destination":p[0],"roundOutcomeToken":cstr(&p[1..])}),
++        "ClCorpse"=>{
++            let mut r=MsgReader::new(p);let model=r.read_string();
++            let origin=[0;3].map(|_|r.read_i32()as f32/128.);let angles=r.read_coord3();
++            let delay=r.read_i32()as f32/100.;let sequence=r.read_u8();let body=r.read_u8();let team=r.read_u8();let slot=r.read_u8();
++            if r.bad(){return None;}json!({"time":time,"model":safe_name(model.as_bytes()),"origin":origin,"angles":angles,"animationDelay":delay,"sequence":sequence,"body":body,"team":team,"slot":slot})
++        },
++        "Brass"=>{
++            let mut r=MsgReader::new(p);let first=r.read_u8();let origin=r.read_coord3();let secondary=r.read_coord3();let velocity=r.read_coord3();
++            let rotation=r.read_angle();let model=r.read_i16();let sound=r.read_u8();let last=r.read_u8();let slot=r.read_u8();
++            if r.bad(){return None;}json!({"time":time,"leadingByte":first,"origin":origin,"secondaryOrigin":secondary,"velocity":velocity,
++                "rotation":rotation,"modelIndex":model,"soundType":sound,"trailingByte":last,"slot":slot})
++        },
++        "HealthInfo" if len==5=>json!({"time":time,"slot":p[0],"health":i32_at(p,1)}),
++        "Fog" if len==7=>json!({"time":time,"slot":local,"color":[p[0],p[1],p[2]],"density":f32_at(p,3)}),
++        "HostagePos" if len==8=>json!({"time":time,"flag":p[0],"hostage":p[1],"origin":[coord(2),coord(4),coord(6)]}),
++        "HostageK" if len==1=>json!({"time":time,"hostage":p[0]}),
++        "Radar" if len==7=>json!({"time":time,"slot":p[0],"origin":[coord(1),coord(3),coord(5)]}),
++        "Scenario" if len>=1&&p[0]==0=>json!({"time":time,"slot":local,"active":false}),
++        "Scenario" if len>=3=>{let at=p[1..].iter().position(|&v|v==0)?+1;let alpha=*p.get(at+1)?;
++            let extra=p.get(at+2..at+6).map(|_|[i16at(at+2),i16at(at+4)]);
++            json!({"time":time,"slot":local,"active":true,"icon":safe_name(&p[1..at]),"alpha":alpha,"flashTimingTicks":extra})},
++        "Crosshair" if len==1=>json!({"time":time,"slot":local,"value":p[0]}),
++        _=>return replay_hud_message(time,name,p,local,max_clients),
++    };Some(row)
++}
++
 +/// Typed HUD metadata. Messages without a recipient in HLTV retain a null
 +/// slot and are never attributed to a player by guesswork.
 +fn replay_hud_message(time:f64,name:&str,payload:&[u8],local:Option<i32>,max_clients:i32)->Option<Value>{
@@ -2987,6 +3189,11 @@ index 0000000..d0f5bb6
 +        "ResetHUD" if len<=1=>json!({"time":time,"kind":"hudReset","slot":local}),
 +        "Health" if len==1=>json!({"time":time,"kind":"health","slot":local,"health":payload[0]}),
 +        "SetFOV" if len==1=>json!({"time":time,"kind":"fov","slot":local,"fov":if payload[0]==0{90}else{payload[0]}}),
++        "ScreenFade" if len==10=>{
++            let u16at=|i:usize|u16::from_le_bytes([payload[i],payload[i+1]]);
++            json!({"time":time,"kind":"screenFade","slot":local,"durationTicks":u16at(0),"holdTicks":u16at(2),
++                "flags":u16at(4),"rgba":[payload[6],payload[7],payload[8],payload[9]]})
++        },
 +        "Damage" if len==12=>{
 +            let coord=|i:usize|f32::from(i16::from_le_bytes([payload[i],payload[i+1]]))/8.;
 +            json!({"time":time,"kind":"damageReceived","slot":local,"armorTaken":payload[0],"healthTaken":payload[1],
@@ -3207,6 +3414,7 @@ index 0000000..d0f5bb6
 +            data=&rest[len..];
 +            let name=cstr(&msg.name);
 +            if !matches!(name.as_str(),"ClCorpse"|"Brass"){continue;}
++            let before=effects.len();
 +            let mut r=MsgReader::new(bytes);
 +            if name=="ClCorpse"{
 +                let name=r.read_string().to_ascii_lowercase();
@@ -3228,6 +3436,7 @@ index 0000000..d0f5bb6
 +                if r.bad()||!frame.time.is_finite(){continue;}
 +                let model=world.replay_model_name(model_index).map(cstr).map(|s|s.to_ascii_lowercase()).filter(|s|matches!(s.as_str(),"models/rshell.mdl"|"models/rshell_big.mdl"|"models/pshell.mdl"|"models/shotgunshell.mdl"|"models/shell.mdl"|"models/bm_shell.mdl"));
 +                let owner=(1..=world.max_clients).contains(&i32::from(slot)).then_some(slot);
++                let (recorded_origin,recorded_velocity,recorded_rotation)=(origin,velocity,rotation);
 +                // Pinned CHud::MsgFunc_Brass cosmetic right-hand offset, not a
 +                // shot trajectory. The server message supplies the shell pose.
 +                #[allow(clippy::approx_constant)]
@@ -3236,7 +3445,12 @@ index 0000000..d0f5bb6
 +                origin[0]+=9.*s;origin[1]-=9.*c;
 +                if !origin.iter().chain(velocity.iter()).all(|v|v.is_finite()&&v.abs()<1e6){continue;}
 +                effects.push(json!({"time":frame.time,"kind":"recordedBrass","model":model,"origin":origin,"velocity":velocity,"rotation":rad,
-+                    "sound":sound,"slot":owner,"modelIndex":model_index,"assetAvailable":model.is_some(),"window":2.,"source":"Brass","estimatedTrajectory":true}));
++                    "sound":sound,"slot":owner,"modelIndex":model_index,"assetAvailable":model.is_some(),"window":2.,"source":"Brass","estimatedTrajectory":true,
++                    "recordedOrigin":recorded_origin,"recordedVelocity":recorded_velocity,"recordedRotation":recorded_rotation}));
++            }
++            if effects.len()>before{
++                let key=replay_inventory::user_key(cmd,&msg.name);
++                for row in &mut effects[before..]{row["messageKey"]=json!(key);row["message"]=json!(name);row["payloadBytes"]=json!(len);}
 +            }
 +        }
 +    }
@@ -3255,7 +3469,7 @@ index 0000000..d0f5bb6
 +        if !time.is_finite(){continue;}
 +        let mut reader=MsgReader::new(bytes);
 +        let Ok(effect)=tempent::parse(&mut reader) else { continue; };
-+        let row=match effect{
++        let mut row=match effect{
 +            T::Explosion{origin,sprite:idx,scale,frame_rate,flags}=>json!({"time":time,"kind":"explosion","origin":origin,"sprite":sprite(idx),"scale":scale,"fps":frame_rate,"flags":flags,"window":12}),
 +            T::Smoke{origin,sprite:idx,scale,frame_rate}=>json!({"time":time,"kind":"smoke","origin":origin,"sprite":sprite(idx),"scale":scale,"fps":frame_rate,"window":12}),
 +            T::Sprite{origin,sprite:idx,scale,brightness}=>json!({"time":time,"kind":"sprite","origin":origin,"sprite":sprite(idx),"scale":scale,"brightness":brightness,"fps":10,"window":12}),
@@ -3290,6 +3504,8 @@ index 0000000..d0f5bb6
 +            // reconstruction of a client-dependent particle/beam simulation.
 +            _=>json!({"time":time,"kind":"unimplemented","type":bytes.first().copied().unwrap_or_default(),"window":0}),
 +        };
++        row["tempType"]=json!(bytes.first().copied().unwrap_or_default());
++        row["payloadBytes"]=json!(bytes.len());
 +        effects.push(row);
 +    }
 +    // A replacement or departed slot clears the old custom decal in the native client.
@@ -3530,6 +3746,9 @@ index 0000000..d0f5bb6
 +    allowed.then(|| format!("sound/{dir}/{file}"))
 +}
 +fn sound_event(world: &World, time: f32, kind: u8, payload: &[u8]) -> Option<Value> {
++    sound_packet_metadata(world,time,kind,payload,false)
++}
++fn sound_packet_metadata(world:&World,time:f32,kind:u8,payload:&[u8],inspector:bool)->Option<Value>{
 +    if !time.is_finite() {
 +        return None;
 +    }
@@ -3537,7 +3756,7 @@ index 0000000..d0f5bb6
 +    if kind == 16 {
 +        let v = r.read_u16();
 +        return (!r.bad() && r.at_end())
-+            .then(|| json!({"time":time,"kind":"stop","entity":v>>3,"channel":v&7}));
++            .then(|| json!({"time":time,"kind":"stop","entity":v>>3,"channel":v&7,"serviceId":kind}));
 +    }
 +    let (flags, volume, attenuation, channel, entity, sound, origin, pitch, static_sound) =
 +        match kind {
@@ -3575,16 +3794,18 @@ index 0000000..d0f5bb6
 +        return None;
 +    }
 +    if flags & 32 != 0 {
-+        return Some(json!({"time":time,"kind":"stop","entity":entity,"channel":channel}));
++        return Some(json!({"time":time,"kind":"stop","entity":entity,"channel":channel,"serviceId":kind}));
 +    }
-+    let SoundName::Precache(index) = sound else {
-+        return None;
++    let (path,resource_kind,index)=match sound{
++        SoundName::Precache(index)=>(world.replay_sound_name(i32::from(index)).and_then(effect_path),"precache",index),
++        SoundName::Sentence(index)=>(None,"sentence",index),
++        SoundName::SentenceNumber(index)=>(None,"sentenceNumber",index),
 +    };
-+    let path = effect_path(world.replay_sound_name(i32::from(index))?)?;
-+    Some(
-+        json!({"time":time,"kind":"sound","path":path,"entity":entity,"channel":channel,
-+        "origin":origin,"volume":volume,"attenuation":attenuation,"pitch":pitch,"flags":flags,"static":static_sound}),
-+    )
++    if path.is_none()&&!inspector{return None;}
++    let mut row=json!({"time":time,"kind":"sound","path":path,"entity":entity,"channel":channel,"serviceId":kind,
++        "origin":origin,"volume":volume,"attenuation":attenuation,"pitch":pitch,"flags":flags,"static":static_sound});
++    if inspector {row["resourceKind"]=json!(resource_kind);row["resourceIndex"]=json!(index);row["resourceExcluded"]=json!(path.is_none());}
++    Some(row)
 +}
 +
 +/// Parse original map geometry using the upstream BSP format crate.
@@ -3804,12 +4025,12 @@ index 0000000..d0f5bb6
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..e808a71
+index 0000000..c970aad
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,148 @@
 +//! Metadata-only inspection of actual framed GoldSrc protocol messages.
-+//! The inventory never returns message payloads, executable text or audio data.
++//! The inventory only returns counts, indexed timing and occurrence ordinals; typed fields are separately decoded.
 +use gs_hltv::world::{ReplayMessageCount, World};
 +use gs_protocol::state::SVC_NAMES;
 +use serde_json::{json, Value};
@@ -3823,7 +4044,7 @@ index 0000000..e808a71
 +    json!({"group":group,"id":id,"name":name,"coverage":coverage,"count":c.count,
 +       "first":c.first,"last":c.last,"indexed":c.times.len()})
 +}
-+fn user_key(id:u8,name:&[u8;16])->String {
++pub(crate) fn user_key(id:u8,name:&[u8;16])->String {
 +    format!("{id}:{}",name.iter().map(|b|format!("{b:02x}")).collect::<String>())
 +}
 +fn user_coverage(name:&str)->&'static str {
@@ -3849,7 +4070,7 @@ index 0000000..e808a71
 +        _ => "Counted",
 +    }
 +}
-+fn temp_name(id:u8)->&'static str {
++pub(crate) fn temp_name(id:u8)->&'static str {
 +    match id {
 +      0=>"TE_BEAMPOINTS",1=>"TE_BEAMENTPOINT",2=>"TE_GUNSHOT",3=>"TE_EXPLOSION",
 +      4=>"TE_TAREXPLOSION",5=>"TE_SMOKE",6=>"TE_TRACER",7=>"TE_LIGHTNING",
@@ -3930,8 +4151,20 @@ index 0000000..e808a71
 +        _=>None,
 +    };
 +    let Some(c)=count else {return json!({"count":0,"indexed":0,"times":[]});};
-+    let start=offset.min(c.times.len());
-+    json!({"count":c.count,"indexed":c.times.len(),"offset":start,"times":&c.times[start..c.times.len().min(start+100)]})
++    let start=offset.min(c.times.len());let end=c.times.len().min(start+100);
++    // Duplicate timestamps are legitimate, especially in sign-on packets.
++    // Per-time ordinals must be computed across the entire index, not just
++    // this page, or paging would associate a different payload with an event.
++    let mut total=std::collections::HashMap::<u32,usize>::new();
++    for t in &c.times{*total.entry(t.to_bits()).or_default()+=1;}
++    let mut seen=std::collections::HashMap::<u32,usize>::new();
++    let mut ordinals=Vec::new();let mut same_time_counts=Vec::new();
++    for (i,t) in c.times[..end].iter().enumerate(){
++        let key=t.to_bits();let ordinal=seen.entry(key).or_default();
++        if i>=start{ordinals.push(*ordinal);same_time_counts.push(total.get(&key).copied().unwrap_or_default());}
++        *ordinal+=1;
++    }
++    json!({"count":c.count,"indexed":c.times.len(),"offset":start,"times":&c.times[start..end],"ordinals":ordinals,"sameTimeCounts":same_time_counts})
 +}
 +#[cfg(test)]
 +mod tests {
@@ -4019,6 +4252,83 @@ index 0000000..36ac7d2
 +    let mut rows:Vec<_>=cells.into_iter().map(|((x,y),z)|[x as f32*STEP,y as f32*STEP,z]).collect();
 +    rows.sort_by(|a,b|a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
 +    Some(json!({"step":STEP,"cells":rows,"seedCount":seed_count,"method":"static-hull-reachability"}))
++}
+diff --git a/crates/cstrike-web/src/replay_protocol_service.rs b/crates/cstrike-web/src/replay_protocol_service.rs
+new file mode 100644
+index 0000000..cf30511
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_protocol_service.rs
+@@ -0,0 +1,71 @@
++//! Numeric and simple identifier fields from safe, bounded recorded services.
++//! No raw bytes, userinfo, server names, commands, voices or audio contents.
++use gs_common::layout::clientdata as cd;
++use gs_hltv::world::{World,ReplayServiceRecord};
++use gs_protocol::MsgReader;
++use serde_json::{Value,json};
++fn ident(bytes:&[u8])->Option<String>{
++    let s=bytes.split(|&v|v==0).next()?;
++    (!s.is_empty()&&s.len()<=128&&s.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'.'|b'/'|b'-'|b'{'|b'}'))).then(||String::from_utf8_lossy(s).into_owned())
++}
++fn scalar(b:&[u8],i:usize)->i32{i32::from_le_bytes(b[i..i+4].try_into().unwrap())}
++fn float(b:&[u8],i:usize)->f32{f32::from_bits(scalar(b,i)as u32)}
++fn xyz(b:&[u8],i:usize)->[f32;3]{[float(b,i),float(b,i+4),float(b,i+8)]}
++fn fields(record:&ReplayServiceRecord)->Option<Value>{
++    let p=&record.fields;let len=p.len();let mut r=MsgReader::new(p);
++    let mut row=match record.id{
++        1|19|20|27|28|30|42=>json!({"signal":true}),
++        4 if len==4=>json!({"protocol":r.read_i32()}),
++        5 if len==2=>json!({"viewEntity":r.read_i16()}),
++        7 if len==4=>json!({"serverTime":r.read_f32()}),
++        10 if len==6=>json!({"angles":[r.read_hires_angle(),r.read_hires_angle(),r.read_hires_angle()]}),
++        11 if len>=17=>{
++            let protocol=r.read_i32();let count=r.read_i32();let crc=r.read_i32()as u32;let max=r.read_u8();let local=r.read_u8();let mode=r.read_u8();
++            let game=r.read_string();let level=r.read_string();
++            json!({"protocol":protocol,"serverCount":count,"mapCrc":crc,"maxClients":max,"playerIndex":local,"gameType":mode,
++                "gameDirectory":ident(game.as_bytes()),"map":ident(level.as_bytes()),"privateFieldsOmitted":true})
++        },
++        12 if len>=2=>{let index=r.read_u8();let style=r.read_string();json!({"styleIndex":index,"pattern":ident(style.as_bytes())})},
++        13 if len==5=>json!({"playerIndex":r.read_u8(),"userId":r.read_i32(),"privateFieldsOmitted":true}),
++        14 if len>0=>json!({"deltaName":ident(p),"descriptorDetailsUnavailable":true}),
++        15 if len==140=>json!({"origin":xyz(p,cd::ORIGIN),"velocity":xyz(p,cd::VELOCITY),"viewModelIndex":scalar(p,cd::VIEWMODEL),
++            "punchAngle":xyz(p,cd::PUNCHANGLE),"flags":scalar(p,cd::FLAGS),"waterLevel":scalar(p,cd::WATERLEVEL),"waterType":scalar(p,cd::WATERTYPE),
++            "viewOffset":xyz(p,cd::VIEW_OFS),"health":float(p,cd::HEALTH),"ducking":scalar(p,cd::IN_DUCK),"weaponInventoryBits":scalar(p,cd::WEAPONS)as u32,
++            "maxSpeed":float(p,cd::MAXSPEED),"fov":float(p,cd::FOV),"weaponAnimation":scalar(p,cd::WEAPONANIM),"weaponId":scalar(p,cd::M_ID),
++            "ammoSlots":[scalar(p,cd::AMMO_SHELLS),scalar(p,cd::AMMO_NAILS),scalar(p,cd::AMMO_CELLS),scalar(p,cd::AMMO_ROCKETS)],
++            "nextAttack":float(p,cd::NEXT_ATTACK),"deadFlag":scalar(p,cd::DEADFLAG),"privateFieldsOmitted":true}),
++        18 if len==11=>{let origin=r.read_coord3();let direction=[0;3].map(|_|f32::from(r.read_i8())*0.0625);let count=match r.read_u8(){255=>1024,c=>u16::from(c)};
++            json!({"origin":origin,"direction":direction,"count":count,"colorIndex":r.read_u8()})},
++        24 if len==1=>json!({"paused":r.read_u8()!=0}),
++        25 if len==1=>json!({"signonNumber":r.read_u8()}),
++        35 if len==2=>json!({"sequence":r.read_u8(),"body":r.read_u8()}),
++        36 if len>=2=>{let index=r.read_u8();let name=r.read_string();json!({"decalIndex":index,"name":ident(name.as_bytes())})},
++        37 if len==2=>json!({"roomType":r.read_i16()}),
++        38 if len==2=>json!({"angle":r.read_hires_angle()}),
++        39 if len==18=>{let id=r.read_u8();let size=r.read_u8();let name=r.read_bytes(16);json!({"messageId":id,"size":if size==255{-1}else{i16::from(size)},"name":ident(name)})},
++        40 if len==2=>json!({"entityCount":r.read_i16(),"delta":false}),
++        41 if len==3=>json!({"entityCount":r.read_i16(),"delta":true,"deltaSequenceByte":r.read_u8()}),
++        43 if len==2=>json!({"resourceCount":r.read_u16()&4095,"resourceNamesOmitted":true}),
++        44 if len>=97=>{
++            let v=[0;16].map(|_|r.read_f32());let footsteps=r.read_u8()!=0;
++            let rollangle=r.read_f32();let rollspeed=r.read_f32();let skycolor=[0;3].map(|_|r.read_f32());let skyvec=[0;3].map(|_|r.read_f32());
++            let sky=r.read_string();
++            json!({"gravity":v[0],"stopSpeed":v[1],"maxSpeed":v[2],"spectatorMaxSpeed":v[3],"accelerate":v[4],
++                "airAccelerate":v[5],"waterAccelerate":v[6],"friction":v[7],"edgeFriction":v[8],"waterFriction":v[9],
++                "entityGravity":v[10],"bounce":v[11],"stepSize":v[12],"maxVelocity":v[13],"zMax":v[14],"waveHeight":v[15],
++                "footsteps":footsteps,"rollAngle":rollangle,"rollSpeed":rollspeed,"skyColor":skycolor,"skyVector":skyvec,"sky":ident(sky.as_bytes())})
++        },
++        45 if len==8=>json!({"spawnCount":r.read_i32(),"startIndex":r.read_i32()}),
++        46 if len==2=>json!({"playerIndex":r.read_u8(),"resourceType":r.read_u8(),"resourceDetailsOmitted":true}),
++        47 if len==2=>json!({"pitch":f32::from(r.read_i8())*0.2,"yaw":f32::from(r.read_i8())*0.2}),
++        48 if len==4=>json!({"parameters":([0;4].map(|_|r.read_u8()))}),
++        50 if len==1=>json!({"subtype":p[0],"active":p[0]==0}),
++        _=>return None,
++    };
++    if r.bad(){return None;}
++    row["time"]=json!(record.time);row["serviceId"]=json!(record.id);row["payloadBytes"]=json!(record.payload_bytes);
++    Some(row)
++}
++pub fn records(world:&World,id:u8)->Value{
++    json!(world.replay_protocol_services.iter().filter(|r|r.id==id).filter_map(fields).collect::<Vec<_>>())
 +}
 diff --git a/crates/cstrike-web/src/replay_surface_marks.rs b/crates/cstrike-web/src/replay_surface_marks.rs
 new file mode 100644
@@ -4389,7 +4699,7 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..7589416 100644
+index 2cef6ec..5e91efa 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -314,0 +315,2 @@ impl Server {
@@ -4416,12 +4726,40 @@ index 2cef6ec..7589416 100644
 @@ -390,0 +405,2 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -465,0 +482,4 @@ impl Server {
+@@ -464,0 +481,2 @@ impl Server {
++            #[cfg(feature = "browser-replay")]
++            let payload_start=s.byte_pos();
+@@ -465,0 +484,29 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if !s.overflowed {
 +                world.replay_service_counts.entry(cmd as u8).or_default().record(self.time, &mut world.replay_count_budget);
++                if self.time.is_finite()&&world.replay_protocol_services.len()<200_000{
++                    let bytes=s.slice(payload_start,s.byte_pos());
++                    // Capture only known numeric or validated identifier fields.
++                    // Large entity streams, private userinfo, raw text, voice,
++                    // command payloads and download URLs are never copied here.
++                    let safe=match cmd{
++                        1|19|20|27|28|30|42=>Some(Vec::new()),
++                        4|5|7|10|18|24|25|35|37|38|45|47|48 if bytes.len()<=16=>Some(bytes.to_vec()),
++                        12|36|39 if bytes.len()<=96=>Some(bytes.to_vec()),
++                        14=>bytes.iter().position(|&b|b==0).filter(|n|*n<64).map(|n|bytes[..=n].to_vec()),
++                        13 if bytes.len()>=5=>Some(bytes[..5].to_vec()),
++                        15 if !self.is_hltv&&!bytes.is_empty()=>Some(self.client_data_struct[..140].to_vec()),
++                        40|43 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
++                        41 if bytes.len()>=3=>Some(bytes[..3].to_vec()),
++                        44 if (97..=130).contains(&bytes.len())=>Some(bytes.to_vec()),
++                        46 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
++                        50 if !bytes.is_empty()=>Some(bytes[..1].to_vec()),
++                        11 if bytes.len()>=31=>{
++                            let mut v=bytes[..8].to_vec();v.extend_from_slice(&world.server_crc.to_le_bytes());v.extend_from_slice(&bytes[28..31]);
++                            v.extend(cut(&world.game_dir,64));v.push(0);v.extend(cut(&world.level_name,128));v.push(0);Some(v)
++                        },
++                        _=>None,
++                    };
++                    if let Some(fields)=safe{world.replay_protocol_services.push(crate::world::ReplayServiceRecord{time:self.time,id:cmd as u8,fields,payload_bytes:bytes.len()});}
++                }
 +            }
-@@ -494,0 +515,7 @@ impl Server {
+@@ -494,0 +542,7 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if keep && self.time.is_finite() {
 +                let space = 32_768usize.saturating_sub(world.replay_unframed_sounds.len());
@@ -4429,19 +4767,22 @@ index 2cef6ec..7589416 100644
 +                    self.frame.replay_sounds.drain(..).take(space)
 +                        .map(|(kind,bytes)| (self.time,kind,bytes)));
 +            }
-@@ -520,0 +548,8 @@ impl Server {
+@@ -520,0 +575,11 @@ impl Server {
 +    /// Keep a bounded, typed packet sidecar, rather than rescanning mixed opcode streams.
 +    #[cfg(feature = "browser-replay")]
-+    fn capture_sound(&mut self, kind: u8, payload: &[u8]) {
-+        if self.frame.replay_sounds.len() < 256 && payload.len() <= 64 {
++    fn capture_sound(&mut self,world:&mut World, kind: u8, payload: &[u8],playback:bool) {
++        if self.time.is_finite()&&payload.len()<=64&&world.replay_protocol_sounds.len()<200_000{
++            world.replay_protocol_sounds.push((self.time,kind,payload.to_vec()));
++        }
++        if playback&&self.frame.replay_sounds.len() < 256 && payload.len() <= 64 {
 +            self.frame.replay_sounds.push((kind, payload.to_vec()));
 +        }
 +    }
 +
-@@ -542,0 +578,2 @@ impl Server {
+@@ -542,0 +608,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                let (mut last_args,mut last_delay)=([0u8;72],0f32);
-@@ -544,9 +581,16 @@ impl Server {
+@@ -544,9 +611,20 @@ impl Server {
 -                    s.skip_bits(10);
 -                    if s.read_bit() {
 -                        s.skip_bits(11);
@@ -4458,7 +4799,11 @@ index 2cef6ec..7589416 100644
 +                    #[cfg(feature = "browser-replay")]
 +                    {
 +                        if !s.overflowed {
-+                            world.replay_event_counts.entry(index).or_default().record(self.time + delay.unwrap_or(0.0), &mut world.replay_count_budget);
++                            let time=self.time+delay.unwrap_or(0.0);
++                            world.replay_event_counts.entry(index).or_default().record(time,&mut world.replay_count_budget);
++                            if time.is_finite()&&world.replay_protocol_events.len()<200_000{
++                                world.replay_protocol_events.push(crate::world::ReplayEventRecord{time,packet_time:self.time,index,packet_index:packet,args,delay,service:3});
++                            }
 +                        }
 +                        if let Some(a)=args {last_args=a;}
 +                        if let Some(d)=delay {last_delay=d;}
@@ -4467,33 +4812,33 @@ index 2cef6ec..7589416 100644
 +                                index,packet_index:packet,args:last_args,delay:last_delay
 +                            });
 +                        }
-@@ -553,0 +598,2 @@ impl Server {
+@@ -553,0 +632,2 @@ impl Server {
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(index,packet,args,delay);
-@@ -598,0 +645,2 @@ impl Server {
+@@ -598,0 +679,2 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
-+                    if !s.overflowed { self.capture_sound(6, &payload); }
-@@ -625,0 +674,2 @@ impl Server {
++                    if !s.overflowed { self.capture_sound(world,6,&payload,true); }
+@@ -625,0 +708,2 @@ impl Server {
 +                        #[cfg(feature = "browser-replay")]
 +                        world.replay_light_style(i,&style);
-@@ -642,0 +693,6 @@ impl Server {
+@@ -642,0 +727,6 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&(0..32).contains(&slot)&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192
 +                    && world.players.get(slot.max(0)as usize).is_some_and(|p|p.active&&(p.userid!=userid||info.is_empty()||info[0]==0))
 +                    && world.replay_custom_spray_history.iter().rev().find(|(_,id,_)|*id==slot+1).is_some_and(|(_,_,h)|h.is_some()){
 +                    world.replay_custom_spray_history.push((self.time,slot+1,None));
 +                }
-@@ -668,0 +725,2 @@ impl Server {
+@@ -668,0 +759,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
-+                if !s.overflowed { self.capture_sound(16, &(v as u16).to_le_bytes()); }
-@@ -674 +732,5 @@ impl Server {
++                if !s.overflowed { self.capture_sound(world,16,&(v as u16).to_le_bytes(),true); }
+@@ -674 +766,5 @@ impl Server {
 -                    s.read_bits(24);
 +                    let slot=s.read_bits(5) as u8;let ping=s.read_bits(12) as u16;let loss=s.read_bits(7) as u8;
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +751,11 @@ impl Server {
+@@ -689,4 +785,10 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -4503,38 +4848,42 @@ index 2cef6ec..7589416 100644
 +                let delay=if s.read_bit(){s.read_bits(16) as f32/100.0}else{0.0};
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed {
-+                    world.replay_event_counts.entry(index).or_default().record(self.time + delay, &mut world.replay_count_budget);
-+                }
++                    let time=self.time+delay;
++                    world.replay_event_counts.entry(index).or_default().record(time,&mut world.replay_count_budget);
++                    if time.is_finite()&&world.replay_protocol_events.len()<200_000 {
++                        world.replay_protocol_events.push(crate::world::ReplayEventRecord{time,packet_time:self.time,index,packet_index:None,args,delay:Some(delay),service:21});
++                    }
+@@ -693,0 +796,7 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
 +                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
-@@ -693,0 +763,2 @@ impl Server {
++                }
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
-@@ -738,0 +810,2 @@ impl Server {
+@@ -738,0 +848,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
-+                if matches!(self.state,7|8) && !s.overflowed { self.capture_sound(29, &p); }
-@@ -766,0 +840,2 @@ impl Server {
++                if !s.overflowed { self.capture_sound(world,29,&p,matches!(self.state,7|8)); }
+@@ -766,0 +878,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if (0..256).contains(&i) && !t.is_empty() && t.len()<=16 {world.replay_decal_names.insert(i,t.clone());}
-@@ -841 +916 @@ impl Server {
+@@ -841 +954 @@ impl Server {
 -                s.read_byte();
 +                let kind = s.read_byte();
-@@ -846,2 +921,4 @@ impl Server {
+@@ -846,2 +959,4 @@ impl Server {
 -                if flags & 4 != 0 {
 -                    s.skip_bytes(16);
 +                let digest=if flags&4!=0 {s.read_buf(16).and_then(|b|<[u8;16]>::try_from(b.as_slice()).ok())}else{None};
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&kind==3&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192{
 +                    world.replay_custom_spray_history.push((self.time,idx+1,digest));
-@@ -848,0 +926,2 @@ impl Server {
+@@ -848,0 +964,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(kind,digest);
-@@ -886 +965 @@ impl Server {
+@@ -886 +1003 @@ impl Server {
 -                    c.read_from_stream(s);
 +                    let valid=c.read_from_stream(s);
-@@ -887,0 +967,10 @@ impl Server {
+@@ -887,0 +1005,10 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if valid&&c.time.is_finite()&&c.data.len()+1==len&&world.replay_director_commands.len()<200_000 {
 +                        let mut record=c.clone();
@@ -4545,7 +4894,7 @@ index 2cef6ec..7589416 100644
 +                    }
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=valid;
-@@ -891,0 +981,8 @@ impl Server {
+@@ -891,0 +1019,8 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed&&len>0&&payload.len()==len+1&&self.time.is_finite()&&world.replay_director_commands.len()<200_000{
 +                        let kind=i32::from(payload[1]);
@@ -4554,12 +4903,12 @@ index 2cef6ec..7589416 100644
 +                            world.replay_director_commands.push(DirectorCmd{time:self.time,kind,data,index:0});
 +                        }
 +                    }
-@@ -921,0 +1019,4 @@ impl Server {
+@@ -921,0 +1057,4 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&self.time.is_finite()&&v.is_finite()&&world.replay_timescales.len()<200_000{
 +                    world.replay_timescales.push((self.time,v));
 +                }
-@@ -1084,0 +1186,12 @@ impl Server {
+@@ -1084,0 +1224,12 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -4572,7 +4921,7 @@ index 2cef6ec..7589416 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1263,10 @@ impl Server {
+@@ -1149,0 +1301,33 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -4581,13 +4930,36 @@ index 2cef6ec..7589416 100644
 +            if world.replay_user_counts.len() < 4096 || world.replay_user_counts.contains_key(&key) {
 +                world.replay_user_counts.entry(key).or_default().record(self.time, &mut world.replay_count_budget);
 +            }
++            if self.time.is_finite()&&size>=0&&world.replay_protocol_users.len()<100_000 {
++                let name=cut(&um.name,17);
++                let bytes=s.slice(begin,begin+size as usize);
++                let safe=matches!(name.as_slice(),
++                    b"TeamInfo"|b"TeamScore"|b"DeathMsg"|b"ScoreInfo"|b"SpecHealth2"|b"HLTV"|b"ScoreAttrib"|
++                    b"Account"|b"Money"|b"Battery"|b"CurWeapon"|b"AmmoX"|b"WeaponList"|b"BarTime"|b"BarTime2"|
++                    b"BombDrop"|b"BombPickup"|b"RoundTime"|b"ScreenFade"|b"ClCorpse"|b"Brass"|
++                    b"Location"|b"Spectator"|b"ShowTimer"|b"ResetHUD"|b"Health"|b"SetFOV"|b"Damage"|b"StatusIcon"|
++                    b"ReloadSound"|b"ItemStatus"|b"HideWeapon"|b"HealthInfo"|b"Fog"|b"HostagePos"|b"HostageK"|b"Radar"|b"Scenario"|b"Crosshair");
++                // Only known round-outcome localization tokens are retained
++                // from TextMsg; never retain arbitrary server message text.
++                let text=if name==b"TextMsg"&&bytes.len()>1{
++                    let token=cut(&bytes[1..],64);
++                    if matches!(token.as_slice(),b"#Terrorists_Win"|b"#Target_Bombed"|b"#VIP_Assassinated"|b"#Terrorists_Escaped"|b"#Hostages_Not_Rescued"|
++                       b"#CTs_Win"|b"#Bomb_Defused"|b"#Target_Saved"|b"#All_Hostages_Rescued"|b"#VIP_Escaped"|b"#CTs_PreventEscape"|b"#Terrorists_Not_Escaped"|
++                       b"#Round_Draw"|b"#Game_Commencing"|b"#Game_will_restart_in"){
++                        let mut v=vec![bytes[0]];v.extend(token);v.push(0);Some(v)
++                    }else{None}
++                }else{None};
++                if safe||text.is_some(){
++                    world.replay_protocol_users.push(crate::world::ReplayUserRecord{time:self.time,id:cmd as u8,name:um.name,payload:text.unwrap_or_else(||bytes.to_vec()),payload_bytes:size as usize});
++                }
++            }
 +        }
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..81e6672 100644
+index bd20619..8019859 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,46 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,66 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -4596,6 +4968,26 @@ index bd20619..81e6672 100644
 +    pub packet_index: Option<u16>,
 +    pub args: [u8; 72],
 +    pub delay: f32,
++}
++
++/// Protocol-inspector data kept at the original message timestamp, rather
++/// than an enclosing entity snapshot timestamp. User payloads are allowlisted,
++/// bounded and never exported as bytes.
++#[cfg(feature = "browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayUserRecord {
++    pub time:f32,pub id:u8,pub name:[u8;16],pub payload:Vec<u8>,pub payload_bytes:usize,
++}
++#[cfg(feature = "browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayServiceRecord{
++    pub time:f32,pub id:u8,pub fields:Vec<u8>,pub payload_bytes:usize,
++}
++#[cfg(feature = "browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayEventRecord {
++    pub time:f32,pub packet_time:f32,pub index:u16,pub packet_index:Option<u16>,
++    pub args:Option<[u8;72]>,pub delay:Option<f32>,pub service:u8,
 +}
 +
 +#[cfg(feature = "browser-replay")]
@@ -4634,19 +5026,19 @@ index bd20619..81e6672 100644
 +    pub movevars: [u8; MOVEVARS_SIZE],
 +}
 +
-@@ -58,0 +105,6 @@ pub struct Frame {
+@@ -58,0 +125,6 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_client_events: Vec<ReplayClientEvent>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_gait: Vec<ReplayGaitSample>,
-@@ -76,0 +129,4 @@ pub struct InFrame {
+@@ -76,0 +149,4 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_client_events: Vec<ReplayClientEvent>,
-@@ -122,0 +179,24 @@ pub struct Resource {
+@@ -122,0 +199,24 @@ pub struct Resource {
 +/// Bounded packet inventory, no payloads or private text retained.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Default)]
@@ -4671,7 +5063,7 @@ index bd20619..81e6672 100644
 +    }
 +}
 +
-@@ -144,0 +225,42 @@ pub struct World {
+@@ -144,0 +245,50 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -4679,6 +5071,14 @@ index bd20619..81e6672 100644
 +    /// Typed temp entity packets, including packets without an entity snapshot.
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_temps: Vec<(f32, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_protocol_users:Vec<ReplayUserRecord>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_protocol_events:Vec<ReplayEventRecord>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_protocol_sounds:Vec<(f32,u8,Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_protocol_services:Vec<ReplayServiceRecord>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_service_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
 +    #[cfg(feature = "browser-replay")]
@@ -4714,13 +5114,21 @@ index bd20619..81e6672 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +324,41 @@ impl World {
+@@ -201,0 +352,49 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_unframed_sounds: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_temps: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_protocol_users:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_protocol_events:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_protocol_sounds:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_protocol_services:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_service_counts: Default::default(),
 +            #[cfg(feature = "browser-replay")]
@@ -4756,12 +5164,13 @@ index bd20619..81e6672 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +441,20 @@ impl World {
+@@ -277,0 +477,21 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
++            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();
 +            self.replay_service_counts.clear();
 +            self.replay_user_counts.clear();
 +            self.replay_event_counts.clear();
@@ -4777,13 +5186,13 @@ index bd20619..81e6672 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +618,5 @@ impl World {
+@@ -434,0 +655,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +625,24 @@ impl World {
+@@ -436,0 +662,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -4808,7 +5217,7 @@ index bd20619..81e6672 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +660,9 @@ impl World {
+@@ -447,0 +697,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -4818,7 +5227,7 @@ index bd20619..81e6672 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +723,8 @@ impl World {
+@@ -502 +760,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -4828,7 +5237,7 @@ index bd20619..81e6672 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +836,24 @@ impl World {
+@@ -607,0 +873,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_sounds = nf.replay_sounds.clone();
@@ -4853,7 +5262,7 @@ index bd20619..81e6672 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +861,15 @@ impl World {
+@@ -608,0 +898,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -4869,7 +5278,7 @@ index bd20619..81e6672 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +884,73 @@ impl World {
+@@ -616,0 +921,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -4943,7 +5352,7 @@ index bd20619..81e6672 100644
 +        out
 +    }
 +
-@@ -754,7 +1094,8 @@ impl World {
+@@ -754,7 +1131,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -5329,10 +5738,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..e7af7d9
+index 0000000..a6791bc
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,152 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -5483,6 +5892,8 @@ index 0000000..e7af7d9
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
 +HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot.
++
++Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
 index 0000000..f5908f6
@@ -6954,7 +7365,7 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..fd0a407
+index 0000000..5afe395
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,330 @@
@@ -7041,11 +7452,11 @@ index 0000000..fd0a407
 +          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
 +          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
 +            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
-+            <p class="protocol-note">Counts reflect framed records in this DEM. Partial = at least one path used by playback, not exact reproduction. Counted = not yet presented. Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock; their timestamps are not seekable.</p>
++            <p class="protocol-note">Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = at least one path used by playback; Counted = not yet presented; Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock and cannot be used to seek.</p>
 +            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
 +            <div class="protocol-body">
 +              <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
-+              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button></div></section>
++              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button><button id="protocolExport" disabled>Export JSON</button></div></section>
 +            </div>
 +          </dialog>
 +          <div id="empty">Open a demo to watch recorded players.</div>
@@ -9158,10 +9569,10 @@ index 0000000..23d4631
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
-index 0000000..435c7c1
+index 0000000..a575212
 --- /dev/null
 +++ b/web/replay-inspector.js
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,123 @@
 +const $=id=>document.getElementById(id);
 +const fmt=n=>Number(n||0).toLocaleString();
 +const clock=t=>{
@@ -9176,18 +9587,19 @@ index 0000000..435c7c1
 +    $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
 +    $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
 +    $("protocolNext").onclick=()=>this.page(this.offset+100);
++    $("protocolExport").onclick=()=>this.exportPage();
 +    this.reset();
 +  }
 +  get open(){return this.dialog.open;}
 +  reset(){
 +    this.request++;
-+    this.rows=[];this.meta=null;this.selected=null;this.offset=0;
++    this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
 +    if(this.open)this.dialog.close();
 +    $("protocolToggle").disabled=true;
 +    $("protocolRows").replaceChildren();$("protocolOccurrences").replaceChildren();
 +    $("protocolSelected").textContent="Select a message";
 +    $("protocolOccurrenceSummary").textContent="";
-+    $("protocolPrev").disabled=$("protocolNext").disabled=true;
++    $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
 +  }
 +  load(rows,meta){
 +    this.reset();this.rows=rows;this.meta=meta;
@@ -9211,35 +9623,77 @@ index 0000000..435c7c1
 +    }
 +    $("protocolRows").replaceChildren(frag);
 +    if(this.selected&&!rows.includes(this.selected)){
-+      this.selected=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
-+      $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=true;
++      this.selected=null;this.currentPage=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
++      $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
 +    }
 +  }
 +  page(offset){
 +    if(!this.selected)return;
-+    const r=this.selected;this.offset=offset;
++    const r=this.selected;this.offset=offset;this.currentPage=null;
 +    $("protocolSelected").textContent=r.name;
 +    $("protocolOccurrenceSummary").textContent="Reading recorded occurrences…";
 +    $("protocolOccurrences").replaceChildren();
-+    $("protocolPrev").disabled=$("protocolNext").disabled=true;
++    $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
 +    this.send({kind:"protocolOccurrences",request:++this.request,group:r.group,id:r.id,offset});
 +  }
 +  receive(m){
 +    if(m.request!==this.request||!this.selected)return;
-+    this.offset=m.offset||0;
-+    const n=m.times?.length||0;
-+    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":""):"No indexed timestamps.";
-+    const frag=document.createDocumentFragment();
++    const r=this.selected;this.offset=m.offset||0;
++    const n=m.times?.length||0,decoded=(m.details||[]).filter(d=>d.records.length>0).length;
++    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
++    const frag=document.createDocumentFragment(),occurrences=[];
 +    for(const [i,t] of (m.times||[]).entries()){
-+      const button=document.createElement("button");button.type="button";
-+      const inRange=Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
-+      button.textContent="#"+fmt(this.offset+i+1)+" · "+(inRange?clock(t-this.meta.start):"Sign-on / outside playback");
++      const row=document.createElement("div"),button=document.createElement("button");button.type="button";row.className="protocol-occurrence";
++      const fileClock=r.group==="Demo record";
++      const inRange=!fileClock&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
++      const label=fileClock&&Number.isFinite(t)?"File "+clock(t):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
++      button.textContent="#"+fmt(this.offset+i+1)+" · "+label;
 +      button.disabled=!inRange;
-+      button.onclick=()=>{this.dialog.close();this.seek(t);};frag.append(button);
++      button.onclick=()=>{this.dialog.close();this.seek(t);};
++      row.append(button);
++      const detail=m.details?.[i]||{match:"unavailable",records:[],count:0,indexed:m.sameTimeCounts?.[i]??1};
++      const occurrence={number:this.offset+i+1,time:t,clock:fileClock?"demoFile":"playback",seekable:inRange,...detail};
++      occurrences.push(occurrence);
++      if(detail.records.length){
++        const disclosure=document.createElement("details"),summary=document.createElement("summary");
++        disclosure.className="protocol-fields";
++        const grouped=detail.match==="sameTimestamp";
++        summary.textContent=grouped?"Grouped fields ("+detail.count+")":"Decoded fields";
++        disclosure.append(summary);
++        if(grouped){
++          const info=document.createElement("p");info.className="protocol-field-note";
++          info.textContent="At this timestamp: "+detail.count+" decoded record(s), "+detail.indexed+" indexed occurrence(s). Individual association is not guaranteed.";
++          if(detail.omitted)info.textContent+=" "+detail.omitted+" additional records omitted from this row.";
++          disclosure.append(info);
++        }
++        for(const [j,record] of detail.records.entries()){
++          const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
++          if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
++          pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
++          for(const note of record.notes||[]){const caption=document.createElement("p");caption.className="protocol-field-note";caption.textContent=note;body.append(caption);}
++          disclosure.append(body);
++        }
++        row.append(disclosure);
++      }else{
++        const unavailable=document.createElement("small");unavailable.className="protocol-field-unavailable";
++        unavailable.textContent=r.coverage==="Excluded"?"Payload excluded":fileClock?"Separate file clock":"No decoded fields";
++        row.append(unavailable);
++      }
++      frag.append(row);
 +    }
 +    $("protocolOccurrences").replaceChildren(frag);
++    this.currentPage={group:r.group,id:r.id,name:r.name,coverage:r.coverage,count:m.count,indexed:m.indexed,offset:this.offset,occurrences};
 +    $("protocolPrev").disabled=this.offset===0;
 +    $("protocolNext").disabled=this.offset+n>=m.indexed;
++    $("protocolExport").disabled=!n;
++  }
++  exportPage(){
++    if(!this.currentPage?.occurrences.length)return;
++    const blob=new Blob([JSON.stringify(this.currentPage,null,2)],{type:"application/json"});
++    const url=URL.createObjectURL(blob),link=document.createElement("a");
++    const safe=s=>String(s).replace(/[^a-zA-Z0-9_-]+/g,"_").slice(0,80);
++    link.href=url;link.download="replay-"+safe(this.currentPage.group)+"-"+safe(this.currentPage.name)+"-"+(this.currentPage.offset+1)+".json";
++    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
 +  }
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
@@ -9295,6 +9749,99 @@ index 0000000..a503fc4
 +    const team=teams?.[trail.owner];c.strokeStyle=team==="CT"?"#78b7e5":team==="TERRORIST"?"#e3b24d":"#c4cbd6";
 +    for(const [a,b,alpha] of trail.segments){if(![...a,...b,alpha].every(Number.isFinite))continue;c.globalAlpha=Math.max(0,Math.min(1,alpha))*.9;c.beginPath();c.moveTo(a[0]*w,a[1]*h);c.lineTo(b[0]*w,b[1]*h);c.stroke();count++;}
 +  }c.restore();canvas.dataset.grenadeTrailSegments=String(count);
++}
+diff --git a/web/replay-protocol-fields.js b/web/replay-protocol-fields.js
+new file mode 100644
+index 0000000..5f2e081
+--- /dev/null
++++ b/web/replay-protocol-fields.js
+@@ -0,0 +1,87 @@
++// The payload inspector operates on typed, already decoded game data only.
++// It never loads resource paths, parses scripts or exports unparsed raw bytes.
++const directorIds={START:1,EVENT:2,MODE:3,CAMERA:4,TIMESCALE:5,MESSAGE:6,SOUND:7,STATUS:8,BANNER:9,STUFFTEXT:10,CHASE:11,INEYE:12,MAP:13,CAMPATH:14,WAYPOINTS:15};
++const keyOf=(group,id)=>group+"\u0000"+String(id);
++const timeOf=t=>Math.fround(Number(t));
++const internal=new Set(["time","messageKey","serviceId","tempType","eventIndex","window","estimatedParticles","estimatedTrajectory","estimatedRadius","estimatedVariant","assetAvailable","customImageUnavailable"]);
++function bounded(value,depth=0){
++  if(value===null||typeof value==="boolean")return value;
++  if(typeof value==="number")return Number.isFinite(value)?value:null;
++  if(typeof value==="string")return value.slice(0,512);
++  if(depth>=6)return "(nested data omitted)";
++  if(Array.isArray(value))return value.slice(0,256).map(v=>bounded(v,depth+1));
++  if(value&&typeof value==="object")return Object.fromEntries(Object.entries(value).slice(0,64).map(([k,v])=>[k.slice(0,80),bounded(v,depth+1)]));
++  return null;
++}
++function decodedRecord(row,group,id){
++  const notes=[];
++  if(row.excluded){return {fields:{kind:row.kind,excluded:true},notes:["Embedded text, sound or command payload intentionally excluded."]};}
++  const fields={};
++  for(const [k,v] of Object.entries(row)){
++    if(internal.has(k))continue;
++    if(group==="Temp entity"&&["sparks","ricochet"].includes(row.kind)&&["sprite","life"].includes(k))continue;
++    // The cosmetic Brass origin, velocity and rotation are reconstructed;
++    // only the original packet attributes belong in recorded fields.
++    if(row.kind==="recordedBrass"&&["origin","velocity","rotation"].includes(k))continue;
++    fields[k]=bounded(v);
++  }
++  if(group==="Temp entity"&&row.kind==="unimplemented")notes.push("Type retained; its remaining fields are not decoded.");
++  if(row.source==="Brass"||row.message==="Brass")notes.push("Recorded origin / velocity / rotation precede the renderer's cosmetic offset.");
++  if(row.customHash)notes.push("Recorded custom spray digest; the original image is not part of this event.");
++  if(row.slot===null)notes.push("No recipient slot is recorded; no player is inferred.");
++  if(group==="Client event")notes.push("Recorded virtual game-script parameters; absent arguments are not inferred.");
++  if(row.resourceExcluded)notes.push("Resource name/content omitted; not loaded or played.");
++  if(row.textExcluded)notes.push("Text deliberately omitted; numeric presentation fields only.");
++  if(row.privateFieldsOmitted)notes.push("Private or arbitrary string fields deliberately omitted.");
++  if(group==="Service"&&String(id)==="17")notes.push("A ping packet may contain multiple players.");
++  return {fields,notes};
++}
++export class ProtocolFieldIndex{
++  constructor(){this.groups=new Map();}
++  add(group,id,row){
++    if(id===null||id===undefined||!Number.isFinite(row?.time))return;
++    const key=keyOf(group,id),t=timeOf(row.time);
++    let at=this.groups.get(key);if(!at)this.groups.set(key,at=new Map());
++    let rows=at.get(t);if(!rows)at.set(t,rows=[]);rows.push(row);
++  }
++  ingestEvents(rows){
++    for(const row of rows){
++      if(row.messageKey)this.add("User",row.messageKey,row);
++      if(row.serviceId!==undefined)this.add("Service",row.serviceId,row);
++    }
++  }
++  ingestPings(rows){for(const row of rows)if(row.serviceId===17)this.add("Service",17,row);}
++  ingestTemps(rows){for(const row of rows)if(row.tempType!==undefined){this.add("Temp entity",row.tempType,row);this.add("Service",23,row);}}
++  ingestServices(rows){for(const row of rows)if(row.serviceId!==undefined)this.add("Service",row.serviceId,row);}
++  ingestSounds(rows){for(const row of rows)if(row.serviceId!==undefined)this.add("Service",row.serviceId,row);}
++  ingestEffects(rows){
++    for(const row of rows){
++      if(row.tempType!==undefined)this.add("Temp entity",row.tempType,row);
++      if(row.messageKey)this.add("User",row.messageKey,row);
++    }
++  }
++  ingestClient(rows){for(const row of rows){
++    this.add("Client event",row.eventIndex,row);
++    if(row.serviceId!==undefined)this.add("Service",row.serviceId,{...row,time:row.packetTime,eventTime:row.time});
++  }}
++  ingestDirector(rows){
++    for(const row of rows){
++      const id=row.source==="svc_timescale"?55:directorIds[row.kind];
++      if(id===undefined)continue;this.add("Director",id,row);
++      this.add("Service",id===55?55:51,row);
++    }
++  }
++  details(group,id,page){
++    const map=this.groups.get(keyOf(group,id));
++    return (page.times||[]).map((time,i)=>{
++      const rows=map?.get(timeOf(time))||[],count=rows.length;
++      const indexed=page.sameTimeCounts?.[i]??1,ordinal=page.ordinals?.[i]??0;
++      if(!count)return {match:"unavailable",records:[],count:0,indexed};
++      // A packet can contain multiple player pings; frame-based sources may
++      // also omit some sign-on records. Only align ordinal when counts agree.
++      const exact=count===indexed&&ordinal<count&&!(group==="Service"&&["3","17"].includes(String(id)));
++      const selected=exact?[rows[ordinal]]:rows.slice(0,16);
++      return {match:exact?"indexedOccurrence":"sameTimestamp",records:selected.map(row=>decodedRecord(row,group,id)),count,indexed,omitted:exact?0:Math.max(0,count-selected.length)};
++    });
++  }
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
@@ -10006,10 +10553,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..e52ae0d
+index 0000000..1d2f6c7
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1520 @@
+@@ -0,0 +1,1532 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -11530,6 +12077,18 @@ index 0000000..e52ae0d
 +.marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
 +
 +.follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
++
++/* Typed occurrence fields stay collapsed until requested, then use a readable JSON view. */
++.protocol-detail #protocolOccurrences{grid-template-columns:minmax(0,1fr);}
++.protocol-occurrence{display:grid;grid-template-columns:minmax(118px,1fr) minmax(0,1.25fr);align-items:start;gap:6px;border-bottom:1px solid #25313d;padding:4px 0;}
++.protocol-occurrence>button{width:100%;min-height:30px;}
++.protocol-fields{min-width:0;border:1px solid #2e4051;border-radius:4px;padding:4px 7px;background:#101b28;font-size:11px;}
++.protocol-fields[open]{grid-column:1/-1;}
++.protocol-fields summary{cursor:pointer;color:#a6d9fc;line-height:20px;overflow-wrap:anywhere;}
++.protocol-field-record pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#dfeafa;background:#0a111a;border-radius:4px;padding:7px;max-height:240px;overflow:auto;line-height:1.42;font-size:11px;margin:6px 0;}
++.protocol-field-note{color:#93a9be!important;font-size:11px!important;line-height:1.4;margin:4px 0!important;}
++.protocol-field-unavailable{font-size:11px;color:#8596a7;padding:7px 3px;}
++@media(max-width:600px){.protocol-occurrence{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}.protocol-fields{padding:3px 5px;}}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -13023,6 +13582,133 @@ index 0000000..3d1efc7
 + console.log('POV exact camera and gun origin',time,actual,await page.locator('#view3d').getAttribute('data-view-animation'),'samples',await page.locator('#view3d').getAttribute('data-samples'));assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
 + await page.locator('#canvas3d').screenshot({path:(process.env.REPLAY_SCREENSHOTS||'/tmp')+'/pov-crossfire-'+(gl?'gl':'gpu')+'.png'});
 +}finally{await browser.close()}
+diff --git a/web/test-protocol-fields-browser.mjs b/web/test-protocol-fields-browser.mjs
+new file mode 100644
+index 0000000..8c2ac10
+--- /dev/null
++++ b/web/test-protocol-fields-browser.mjs
+@@ -0,0 +1,43 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_URL}=process.env;assert(REPLAY_DEM);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:['--no-sandbox']});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true}),errors=[];page.on('pageerror',e=>errors.push(e.message));
++ await page.route('**/stock-assets/v1/**',r=>r.fulfill({status:404}));
++ await page.goto(REPLAY_URL||'http://127.0.0.1:8781/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:90000});
++ await page.locator('#protocolToggle').click();
++ async function select(group,name){
++   await page.locator('#protocolGroup').selectOption(group);await page.locator('#protocolFilter').fill(name);
++   await page.locator('#protocolRows tr').filter({has:page.getByRole('button',{name:new RegExp('^'+name.replace(/[.*+?^$${}()|[\]\\]/g,'\\$&'))})}).first().locator('button').click();
++   await page.waitForFunction(()=>document.querySelector('#protocolOccurrenceSummary').textContent.includes('of')||document.querySelector('#protocolOccurrenceSummary').textContent==='No indexed timestamps.',null,{timeout:60000});
++ }
++ await select('User','DeathMsg');
++ assert.equal(await page.locator('.protocol-occurrence').count(),100);
++ const first=page.locator('.protocol-occurrence').first();
++ await first.locator('summary').click();
++ const fields=JSON.parse(await first.locator('pre').textContent());
++ assert.equal(fields.killer,6);assert.equal(fields.victim,10);assert.equal(fields.headshot,true);
++ const downloadPromise=page.waitForEvent('download');await page.locator('#protocolExport').click();const dl=await downloadPromise;
++ const exported=JSON.parse(await fs.readFile(await dl.path(),'utf8'));assert.equal(exported.name,'DeathMsg');assert.equal(exported.occurrences.length,100);
++ assert.deepEqual(exported.occurrences[0].records[0].fields,fields);
++ await page.screenshot({path:'/tmp/replay-protocol-fields-desktop.png'});
++ await page.locator('#protocolNext').click();await page.waitForFunction(()=>document.querySelector('#protocolOccurrenceSummary').textContent.startsWith('101'));
++ await page.locator('#protocolPrev').click();await page.waitForFunction(()=>document.querySelector('#protocolOccurrenceSummary').textContent.startsWith('1–100'));
++ await select('Director','EVENT');
++ await page.locator('.protocol-occurrence details summary').first().click();const director=JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent());assert.equal(director.primary,6);
++ await select('Temp entity','TE_SMOKE');
++ await page.locator('.protocol-occurrence details summary').first().click();assert.equal(JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent()).frameRate,6);
++ await select('Service','svc_sound');
++ await page.locator('.protocol-occurrence details summary').first().click();assert(JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent()).channel>=0);
++ await select('Client event','events/ak47.sc');
++ await page.locator('.protocol-occurrence details summary').first().click();assert.equal(JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent()).script,'events/ak47.sc');
++ await select('User','SayText');assert.equal(await page.locator('.protocol-fields').count(),0);assert((await page.locator('#protocolOccurrences').innerText()).includes('Payload excluded'));
++ await page.setViewportSize({width:390,height:844});await select('User','DeathMsg');await page.locator('.protocol-occurrence details summary').first().click();
++ await page.screenshot({path:'/tmp/replay-protocol-fields-mobile.png'});
++ assert(await page.locator('#protocolDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));
++ const before=await page.locator('#seek').inputValue();await page.locator('.protocol-occurrence>button:not([disabled])').first().click();assert(!(await page.locator('#protocolDialog').isVisible()));assert.notEqual(await page.locator('#seek').inputValue(),before);
++ assert.deepEqual(errors,[]);
++ console.log('PASS actual fields, JSON export, pagination, six recorded groups, excluded text, mobile, seek');
++}finally{await browser.close()}
+diff --git a/web/test-protocol-fields-recording.mjs b/web/test-protocol-fields-recording.mjs
+new file mode 100644
+index 0000000..e36a64d
+--- /dev/null
++++ b/web/test-protocol-fields-recording.mjs
+@@ -0,0 +1,43 @@
++import fs from 'node:fs'; import assert from 'node:assert/strict'; import {initSync,Replay} from './pkg/cstrike_web.js'; import {ProtocolFieldIndex} from './replay-protocol-fields.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const r=new Replay(fs.readFileSync(process.env.REPLAY_DEM));while(!r.step(256)){}
++const ix=new ProtocolFieldIndex(),users=JSON.parse(r.protocol_user_metadata()),client=JSON.parse(r.protocol_client_metadata()),sounds=JSON.parse(r.protocol_sound_metadata()),temps=JSON.parse(r.protocol_temp_metadata()),director=JSON.parse(r.director_events());
++ix.ingestEvents(users);ix.ingestClient(client);ix.ingestSounds(sounds);ix.ingestTemps(temps);ix.ingestDirector(director);ix.ingestPings(JSON.parse(r.events()));
++for(const id of [7,11,12,13,39,40,41,43,44])ix.ingestServices(JSON.parse(r.protocol_service_metadata(id)));
++const rows=JSON.parse(r.protocol_inventory());
++function inspect(name,group,offset=0){
++  const row=rows.find(e=>e.name===name&&e.group===group);assert(row,name);
++  const page=JSON.parse(r.protocol_occurrences(row.group,row.id,offset)),details=ix.details(row.group,row.id,page);
++  return {row,page,details};
++}
++for(const [name,group,expected] of [
++ ['DeathMsg','User',251],['RoundTime','User',103],['Location','User',15],['ReloadSound','User',42],
++ ['ClCorpse','User',235],['Brass','User',204],['ScreenFade','User',1],['TE_SMOKE','Temp entity',298],
++ ['TE_SPARKS','Temp entity',4699],['TE_BLOODSPRITE','Temp entity',248],['EVENT','Director',573],['STATUS','Director',186],
++ ['svc_timescale','Service',63],['svc_sound','Service',30882],['events/ak47.sc','Client event',1572]
++]){
++  const {row,details}=inspect(name,group);assert.equal(row.count,expected);assert(details.every(d=>d.match==='indexedOccurrence'),name);
++}
++for(const [id,count] of [[7,28176],[11,1],[12,64],[13,430],[39,82],[40,1],[41,28174],[43,1],[44,1]]){
++  const row=rows.find(e=>e.group==='Service'&&String(e.id)===String(id));assert(row,id);assert.equal(row.count,count);
++  const page=JSON.parse(r.protocol_occurrences('Service',String(id),0));assert(ix.details('Service',String(id),page).every(d=>d.match==='indexedOccurrence'),id);
++}
++const server=inspect('svc_serverinfo','Service').details[0].records[0].fields;assert.equal(server.mapCrc,1159425449);assert.equal(server.map,'maps/de_dust2.bsp');assert.equal(server.privateFieldsOmitted,true);
++const delta=inspect('svc_deltapacketentities','Service').details[0].records[0].fields;assert.equal(delta.entityCount,47);assert.equal(delta.deltaSequenceByte,14);
++assert.equal(inspect('svc_updateuserinfo','Service').details[0].records[0].fields.privateFieldsOmitted,true);
++const death=inspect('DeathMsg','User');assert.deepEqual(death.details[0].records[0].fields,{headshot:true,killer:6,message:'DeathMsg',payloadBytes:8,victim:10,weapon:'ak47'});
++const excluded=inspect('SayText','User');assert(excluded.details.every(d=>d.records.length===0));
++const flash=inspect('ScreenFade','User');assert.equal(flash.details[0].records[0].fields.slot,null);
++const directorExcluded=inspect('MESSAGE','Director');assert(directorExcluded.details.every(d=>d.records.every(r=>r.fields.excluded===true)));
++const pings=inspect('svc_pings','Service');assert(pings.details.every(d=>d.match==='sameTimestamp'));
++const sparks=inspect('TE_SPARKS','Temp entity',100);assert(sparks.details.every(d=>d.match==='indexedOccurrence'));
++assert.equal(sparks.page.offset,100);assert.equal(sparks.details.length,100);
++console.log('PASS actual original packet metadata', {users:users.length,client:client.length,sounds:sounds.length,temps:temps.length,director:director.length});
++console.log('Exact first death',death.page.times[0],death.details[0].records[0].fields);
++console.log('Exact first client event',inspect('events/ak47.sc','Client event').details[0].records[0].fields);
++r.free();
++if(process.env.REPLAY_POV){
++  const pov=new Replay(fs.readFileSync(process.env.REPLAY_POV));while(!pov.step(256)){}
++  const local=JSON.parse(pov.protocol_service_metadata(15));assert.equal(local.length,737);assert(local.every(e=>e.privateFieldsOmitted));assert(local.some(e=>e.health===100));
++  pov.free();console.log('PASS actual local POV clientdata',local.length);
++}
+diff --git a/web/test-protocol-fields.mjs b/web/test-protocol-fields.mjs
+new file mode 100644
+index 0000000..5aaae9b
+--- /dev/null
++++ b/web/test-protocol-fields.mjs
+@@ -0,0 +1,23 @@
++import assert from "node:assert/strict";
++import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
++const index=new ProtocolFieldIndex();
++index.ingestEvents([
++ {time:10,messageKey:"66:x",message:"DeathMsg",killer:1,victim:2},
++ {time:10,messageKey:"66:x",message:"DeathMsg",killer:3,victim:4},
++ {time:10,messageKey:"66:x",message:"DeathMsg",killer:5,victim:6}
++]);
++const page={times:[10,10],ordinals:[1,2],sameTimeCounts:[3,3]};
++const detail=index.details("User","66:x",page);
++assert.equal(detail[0].match,"indexedOccurrence");assert.equal(detail[0].records[0].fields.killer,3);assert.equal(detail[1].records[0].fields.killer,5);
++const grouped=index.details("User","66:x",{times:[10],ordinals:[0],sameTimeCounts:[4]})[0];
++assert.equal(grouped.match,"sameTimestamp");assert.equal(grouped.records.length,3);assert.equal(grouped.indexed,4);
++assert.equal(index.details("User","66:x",{times:[9]})[0].match,"unavailable");
++index.ingestDirector([{time:20,kind:"MESSAGE",excluded:true,source:"svc_director",text:"never output this"}]);
++const excluded=index.details("Director","6",{times:[20],ordinals:[0],sameTimeCounts:[1]})[0];
++assert.deepEqual(excluded.records[0].fields,{kind:"MESSAGE",excluded:true});assert(!JSON.stringify(excluded).includes("never output this"));
++index.ingestClient([{time:30,packetTime:28,eventIndex:2,serviceId:3,argumentsPresent:false,packetEntityIndex:4,delay:2}]);
++assert.equal(index.details("Client event","2",{times:[30],ordinals:[0],sameTimeCounts:[1]})[0].records[0].fields.packetEntityIndex,4);
++assert.equal(index.details("Service","3",{times:[28],ordinals:[0],sameTimeCounts:[1]})[0].match,"sameTimestamp");
++index.ingestSounds([{time:40,serviceId:6,kind:"sound",resourceExcluded:true,resourceKind:"sentence",resourceIndex:4,path:null}]);
++assert(index.details("Service","6",{times:[40],ordinals:[0],sameTimeCounts:[1]})[0].records[0].notes.some(s=>s.includes("omitted")));
++console.log("PASS exact indexed ordinals, same-time grouping, excluded content, separate packet and event times");
 diff --git a/web/test-punch-browser.mjs b/web/test-punch-browser.mjs
 new file mode 100644
 index 0000000..690b8c4
@@ -14524,19 +15210,32 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..b46b686
+index 0000000..5acca18
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,74 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
-+let decoder,
++import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
++let decoder,fieldsIndex,loadedFields,
 +  ready = init();
++function fieldsFor(group,id){
++  if(!fieldsIndex)return;
++  const ensure=(key,load,ingest)=>{if(!loadedFields.has(key)){ingest(JSON.parse(load()));loadedFields.add(key);}};
++  if(group==="User")ensure("users",()=>decoder.protocol_user_metadata(),rows=>fieldsIndex.ingestEvents(rows));
++  if(group==="Service"&&String(id)==="17")ensure("pings",()=>decoder.events(),rows=>fieldsIndex.ingestPings(rows));
++  if(group==="Temp entity"||group==="Service"&&String(id)==="23")ensure("effects",()=>decoder.protocol_temp_metadata(),rows=>fieldsIndex.ingestTemps(rows));
++  if(group==="Client event"||group==="Service"&&["3","21"].includes(String(id)))ensure("client",()=>decoder.protocol_client_metadata(),rows=>fieldsIndex.ingestClient(rows));
++  if(group==="Director"||group==="Service"&&["51","55"].includes(String(id)))ensure("director",()=>decoder.director_events(),rows=>fieldsIndex.ingestDirector(rows));
++  if(group==="Service"&&["6","16","29"].includes(String(id)))ensure("sounds",()=>decoder.protocol_sound_metadata(),rows=>fieldsIndex.ingestSounds(rows));
++  if(group==="Service"&&!["3","6","16","17","21","23","29","51","55"].includes(String(id))&&/^\d+$/.test(String(id)))ensure("service:"+id,()=>decoder.protocol_service_metadata(Number(id)),rows=>fieldsIndex.ingestServices(rows));
++}
 +self.onmessage = async ({ data: m }) => {
 +  try {
 +    await ready;
 +    if (m.kind === "load") {
 +      decoder?.free();
 +      decoder = new Replay(new Uint8Array(m.bytes));
++      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();
 +      let n = 0;
 +      while (!decoder.step(64)) {
 +        if (++n % 8 === 0) {
@@ -14568,10 +15267,11 @@ index 0000000..b46b686
 +        frame: JSON.parse(decoder.frame(m.time)),
 +        request: m.request,
 +      });
-+    if(m.kind==="protocolOccurrences"&&decoder) self.postMessage({
-+      kind:"protocolOccurrences",request:m.request,
-+      ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
-+    });
++    if(m.kind==="protocolOccurrences"&&decoder){
++      const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
++      fieldsFor(m.group,m.id);
++      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:fieldsIndex.details(m.group,m.id,page)});
++    }
 +    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
 +    if (m.kind === "map") {
 +      const bytes = new Uint8Array(m.bytes);
