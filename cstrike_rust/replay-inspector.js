@@ -1,3 +1,4 @@
+import {SnapshotInspector,exportJson} from "./replay-snapshot-inspector.js";
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
 const clock=t=>{
@@ -5,9 +6,10 @@ const clock=t=>{
   return (t<0?"−":"")+Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
 };
 export class ProtocolInspector {
-  constructor(send,seek){
+  constructor(send,seek,currentTime){
     this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;
-    $("protocolToggle").onclick=()=>{if(this.rows.length){this.dialog.showModal();this.render();}};
+    this.snapshot=new SnapshotInspector(send,seek,currentTime,(active)=>this.snapshotMode(active));
+    $("protocolToggle").onclick=()=>{if(this.rows.length){this.snapshot.leave();this.dialog.showModal();this.render();}};
     $("protocolClose").onclick=()=>this.dialog.close();
     $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
     $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
@@ -18,6 +20,7 @@ export class ProtocolInspector {
   get open(){return this.dialog.open;}
   reset(){
     this.request++;
+    this.snapshot.reset();
     this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
     if(this.open)this.dialog.close();
     $("protocolToggle").disabled=true;
@@ -27,12 +30,13 @@ export class ProtocolInspector {
     $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
   }
   load(rows,meta){
-    this.reset();this.rows=rows;this.meta=meta;
+    this.reset();this.rows=rows;this.meta=meta;this.snapshot.reset(meta);
     $("protocolToggle").disabled=!rows.length;
     $("protocolGroup").value="";$("protocolFilter").value="";
-    const indexed=rows.reduce((n,r)=>n+r.indexed,0),total=rows.reduce((n,r)=>n+r.count,0);
+    const events=rows.filter(r=>r.group!=="Entity snapshot"), snapshots=rows.find(r=>r.group==="Entity snapshot")?.count??0;
+    const indexed=events.reduce((n,r)=>n+r.indexed,0),total=events.reduce((n,r)=>n+r.count,0);
     const container=meta.demoContainer;
-    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
+    $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
   }
   render(){
     const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
@@ -81,9 +85,13 @@ export class ProtocolInspector {
       const detail=m.details?.[i]||{match:"unavailable",records:[],count:0,indexed:m.sameTimeCounts?.[i]??1};
       const occurrence={number:this.offset+i+1,time:t,clock:fileClock?"demoFile":"playback",seekable:inRange,...detail};
       occurrences.push(occurrence);
+      if(Number.isInteger(detail.snapshotSequence)){
+        const inspect=document.createElement("button");inspect.type="button";inspect.className="snapshot-open";inspect.textContent="Inspect entities ("+fmt(detail.records?.[0]?.fields?.entityCount)+")";inspect.onclick=()=>this.snapshot.open(detail.snapshotSequence);row.append(inspect);
+      }
       if(detail.records.length){
         const disclosure=document.createElement("details"),summary=document.createElement("summary");
         disclosure.className="protocol-fields";
+        if(Number.isInteger(detail.snapshotSequence))disclosure.classList.add("snapshot-header-fields");
         const grouped=detail.match==="sameTimestamp";
         summary.textContent=grouped?"Grouped fields ("+detail.count+")":"Decoded fields";
         disclosure.append(summary);
@@ -114,12 +122,15 @@ export class ProtocolInspector {
     $("protocolNext").disabled=this.offset+n>=m.indexed;
     $("protocolExport").disabled=!n;
   }
+  snapshotMode(active){
+    $("protocolTitle").textContent=active?"Entity snapshot":"Event inspector";
+    for(const id of ["protocolSummary","protocolNote","protocolFilters","protocolBody"])$(id).hidden=active;
+    $("protocolSnapshotView").hidden=!active;
+  }
+  receiveSnapshot(m){this.snapshot.receive(m);}
   exportPage(){
     if(!this.currentPage?.occurrences.length)return;
-    const blob=new Blob([JSON.stringify(this.currentPage,null,2)],{type:"application/json"});
-    const url=URL.createObjectURL(blob),link=document.createElement("a");
     const safe=s=>String(s).replace(/[^a-zA-Z0-9_-]+/g,"_").slice(0,80);
-    link.href=url;link.download="replay-"+safe(this.currentPage.group)+"-"+safe(this.currentPage.name)+"-"+(this.currentPage.offset+1)+".json";
-    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+    exportJson(this.currentPage,"replay-"+safe(this.currentPage.group)+"-"+safe(this.currentPage.name)+"-"+(this.currentPage.offset+1)+".json");
   }
 }

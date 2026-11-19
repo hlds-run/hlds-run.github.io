@@ -20,7 +20,7 @@ const $ = (id) => document.getElementById(id),
   canvas = $("canvas");
 installReplayControls();
 const radar = new ReplayRadar();
-const inspector = new ProtocolInspector((message)=>worker?.postMessage(message),(at)=>{stop();seek(at);});
+const inspector = new ProtocolInspector((message)=>worker?.postMessage(message),(at)=>{stop();seek(at);},()=>time);
 const audio = new ReplayAudio((s) => {
   const toggle = $("soundToggle"),
     label = $("soundStatus");
@@ -611,6 +611,7 @@ function receive(m) {
     return;
   }
   if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
+  if(m.kind==="snapshot"){inspector.receiveSnapshot(m);return;}
   if (m.kind === "loaded") {
     clearTimeout(timer);
     $("progress").hidden = $("cancel").hidden = true;
