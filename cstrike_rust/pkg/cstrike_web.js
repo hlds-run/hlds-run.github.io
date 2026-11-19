@@ -193,6 +193,24 @@ export class Replay {
         }
     }
     /**
+     * Data-only game-script event fields. The event index identifies a
+     * registered resource; no scripts are executed, and arbitrary names
+     * outside the simple event resource convention are not exported.
+     * @returns {string}
+     */
+    protocol_client_metadata() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_client_metadata(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     protocol_inventory() {
@@ -235,6 +253,73 @@ export class Replay {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Typed network sound attributes; unapproved resources and sentence
+     * content are deliberately omitted, not loaded or played.
+     * Full typed temporary-entity parameters, independent of which
+     * visual effects the current renderer implements.
+     * @param {number} id
+     * @returns {string}
+     */
+    protocol_service_metadata(id) {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_service_metadata(this.__wbg_ptr, id);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
+    protocol_sound_metadata() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_sound_metadata(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
+    protocol_temp_metadata() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_temp_metadata(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Exact safe typed user payload fields from the original packet time,
+     * including sign-on messages. Never expose raw payload bytes.
+     * @returns {string}
+     */
+    protocol_user_metadata() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_user_metadata(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
     }
     /**
