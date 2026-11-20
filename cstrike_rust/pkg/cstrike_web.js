@@ -211,6 +211,42 @@ export class Replay {
         }
     }
     /**
+     * Typed network sound attributes; unapproved resources and sentence
+     * content are deliberately omitted, not loaded or played.
+     * Full typed temporary-entity parameters, independent of which
+     * visual effects the current renderer implements.
+     * One original local client-data packet's selected wire fields, decoded on demand.
+     * @param {number} index
+     * @returns {string}
+     */
+    protocol_client_receipt(index) {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_client_receipt(this.__wbg_ptr, index);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
+    protocol_client_receipt_summary() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_protocol_client_receipt_summary(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     protocol_inventory() {
@@ -256,10 +292,6 @@ export class Replay {
         }
     }
     /**
-     * Typed network sound attributes; unapproved resources and sentence
-     * content are deliberately omitted, not loaded or played.
-     * Full typed temporary-entity parameters, independent of which
-     * visual effects the current renderer implements.
      * @param {number} id
      * @returns {string}
      */
