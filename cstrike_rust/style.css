@@ -1558,3 +1558,6 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .snapshot-mode{display:flex;gap:4px;align-items:center;}
 .snapshot-mode button{min-height:28px;padding:4px 10px;font-size:12px;}
 .snapshot-mode button[aria-pressed=true]{background:#294f72;color:#e3f2ff;border-color:#5481a5;}
+.client-receipt-open{margin:4px 0 2px;max-width:100%;}
+.client-receipt-result{border-top:1px solid #354050;margin-top:8px;padding-top:5px;min-width:0;}
+.client-receipt-result pre{max-height:300px;}
