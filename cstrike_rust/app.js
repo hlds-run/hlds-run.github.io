@@ -616,7 +616,7 @@ function receive(m) {
     clearTimeout(timer);
     $("progress").hidden = $("cancel").hidden = true;
     meta = m.meta;
-    inspector.load(m.inventory||[],meta);
+    inspector.load(m.inventory||[],meta,m.wireSummary);
     effectAssets = m.effectAssets || [];
     sprayInventory=m.sprayInventory||{count:0,hashes:[]};
     $("sprayStatus").textContent=spraySummary();
