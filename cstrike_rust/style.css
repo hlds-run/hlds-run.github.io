@@ -1555,3 +1555,6 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .snapshot-field-table td:nth-child(3){color:#9aabba;}
 #snapshotSchemaFields{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.4;margin:6px 0;color:#dfeafa;}
 @media(max-width:640px){.snapshot-toolbar{gap:4px}.snapshot-toolbar button{min-width:0;font-size:11px;padding:4px 7px}.snapshot-filter input{width:140px}.snapshot-filter{gap:6px}.snapshot-content{padding:5px}.snapshot-entity{padding:4px 6px}.snapshot-field-table{font-size:10px}.snapshot-field-table td,.snapshot-field-table th{padding:4px 3px}#snapshotHeading{font-size:14px}}
+.snapshot-mode{display:flex;gap:4px;align-items:center;}
+.snapshot-mode button{min-height:28px;padding:4px 10px;font-size:12px;}
+.snapshot-mode button[aria-pressed=true]{background:#294f72;color:#e3f2ff;border-color:#5481a5;}

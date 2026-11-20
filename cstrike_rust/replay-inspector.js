@@ -29,14 +29,14 @@ export class ProtocolInspector {
     $("protocolOccurrenceSummary").textContent="";
     $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
   }
-  load(rows,meta){
+  load(rows,meta,wireSummary){
     this.reset();this.rows=rows;this.meta=meta;this.snapshot.reset(meta);
     $("protocolToggle").disabled=!rows.length;
     $("protocolGroup").value="";$("protocolFilter").value="";
     const events=rows.filter(r=>r.group!=="Entity snapshot"), snapshots=rows.find(r=>r.group==="Entity snapshot")?.count??0;
     const indexed=events.reduce((n,r)=>n+r.indexed,0),total=events.reduce((n,r)=>n+r.count,0);
     const container=meta.demoContainer;
-    $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
+    $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(wireSummary?" · "+fmt(wireSummary.retainedEntries)+" packet entries"+(wireSummary.cappedFrames?" (trace limited)":""):"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
   }
   render(){
     const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
