@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..d0009bd
+index 0000000..e404f88
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1895 @@
+@@ -0,0 +1,1896 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2566,6 +2566,7 @@ index 0000000..d0009bd
 +        replay_local_client::packet(&self.player.world,index).to_string()
 +    }
 +    pub fn protocol_client_receipt_summary(&self)->String{replay_local_client::summary(&self.player.world).to_string()}
++    pub fn local_hud_events(&self)->String{replay_local_client::hud_events(&self.player.world).to_string()}
 +    pub fn protocol_service_metadata(&self,id:u8)->String{
 +        replay_protocol_service::records(&self.player.world,id).to_string()
 +    }
@@ -4300,10 +4301,10 @@ index 0000000..a5ed148
 +}
 diff --git a/crates/cstrike-web/src/replay_local_client.rs b/crates/cstrike-web/src/replay_local_client.rs
 new file mode 100644
-index 0000000..dc83a78
+index 0000000..fd47a60
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_local_client.rs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,133 @@
 +//! Lazy typed receipts for original local client and weapon data delta masks.
 +//! No weapon state is inferred from zeroed or missing fields, and client strings
 +//! (including physinfo) are never exposed.
@@ -4330,6 +4331,112 @@ index 0000000..dc83a78
 +pub fn summary(world:&World)->Value{
 + let records=&world.replay_local_client_packets;let mut weapon_count=0;let mut numeric=0usize;let mut retained_weapons=0;for p in records{weapon_count+=p.trace.weapon_count;retained_weapons+=p.trace.weapons.len();numeric+=p.trace.client.as_ref().map_or(0,|r|r.values.len())+p.trace.weapons.iter().map(|(_,r)|r.values.len()).sum::<usize>();}
 + json!({"retainedPackets":records.len(),"weaponDeltaCount":weapon_count,"retainedWeaponDeltas":retained_weapons,"numericValues":numeric})
++}
++
++/// A virtual-game equipment value whose origin was an explicitly selected
++/// field. A later delta can inherit the value only from its referenced known
++/// base frame, never from a guessed chronological state.
++#[derive(Clone,Copy,Debug,PartialEq)]
++struct Observed<T>{value:T,time:f32,frame:u32,packet:u32}
++impl<T:Copy> Observed<T>{fn new(value:T,time:f32,frame:u32,packet:u32)->Self{Self{value,time,frame,packet}}}
++#[derive(Clone,Copy,Debug,Default,PartialEq)]
++struct WeaponKnown{id:Option<Observed<u8>>,clip:Option<Observed<Option<u8>>>,reloading:Option<Observed<bool>>}
++#[derive(Clone,Debug,PartialEq)]
++struct EquipmentKnown{active:Option<Observed<u8>>,inventory:Option<Observed<u32>>,weapons:[WeaponKnown;64]}
++impl Default for EquipmentKnown{fn default()->Self{Self{active:None,inventory:None,weapons:[WeaponKnown::default();64]}}}
++fn observation<T>(v:Option<Observed<T>>,value:impl FnOnce(T)->Value)->Value{v.map_or(Value::Null,|o|json!({"value":value(o.value),"observedTime":o.time,"observedFrame":o.frame,"sourcePacketSequence":o.packet}))}
++fn apply_weapon_id(w:&mut WeaponKnown,id:Option<Observed<u8>>){
++ if id.is_none_or(|o|o.value==0){*w=WeaponKnown::default();return;}
++ if w.id.map(|o|o.value)!=id.map(|o|o.value){*w=WeaponKnown::default();}
++ w.id=id;
++}
++/// Small, recipient-local equipment snapshot stream. Rebuild only explicitly
++/// observed values through the actual referenced delta-base frame. A missing
++/// base, missing schema, identity reset or unobserved field never invents data.
++/// Match receipt to exact stored packet for playback clock; other receipts
++/// remain available in the event inspector only.
++pub fn hud_events(world:&World)->Value{
++ use std::collections::{HashMap,VecDeque};
++ if world.is_hltv||!world.is_player_index(world.player_num+1){return json!([]);}
++ let slot=world.player_num+1;
++ let mut clock:HashMap<(u32,u32),Option<(f32,u32,Option<i32>)>>=HashMap::new();
++ for id in world.frame_ids(){if let Some(f)=world.frame(id){let p=f.replay_source;
++  if p.has_svc_time&&p.ingest_time.is_finite()&&f.time.is_finite()&&p.entity_packet.is_some_and(|p|p.decoded_valid){
++   let identity=world.player_history.partition_point(|(seq,_)|*seq<=f.seqnr).checked_sub(1).and_then(|i|world.player_history.get(i)).and_then(|(_,players)|players.get((slot-1)as usize)).and_then(|(name,_,uid)|(!name.is_empty()).then_some(*uid));
++   let key=(p.packet_sequence,p.ingest_time.to_bits());clock.entry(key).and_modify(|v|*v=None).or_insert(Some((f.time,f.seqnr,identity)));
++  }
++ }}
++ let mut rows=Vec::new();let mut cache:HashMap<u32,(Option<i32>,EquipmentKnown)>=HashMap::new();let mut order=VecDeque::new();let mut previous=EquipmentKnown::default();
++ // The actual GoldSrc reference sequence is an 8-bit packet index. Keeping
++ // 1024 stored frames is deliberately bounded; missing older bases invalidate
++ // inherited knowledge rather than reusing the wrong weapon mapping.
++ for packet in &world.replay_local_client_packets{
++  if packet.recipient!=Some(slot){continue;}
++  let Some(Some((time,frame_seq,identity)))=clock.get(&(packet.packet_sequence,packet.time.to_bits())).copied()else{continue};
++  let base=packet.delta_sequence_byte.and(packet.delta_base_frame).and_then(|b|cache.get(&b)).filter(|(who,_)|*who==identity).map(|(_,state)|state);
++  let base_resolved=packet.delta_sequence_byte.is_none()||base.is_some();
++  let mut state=base.cloned().unwrap_or_default();
++  let obs=|v|Observed::new(v,time,frame_seq,packet.packet_sequence);
++  if let Some(r)=&packet.trace.client{
++   if !schema_available(world,r,"clientdata_t")&&r.mask!=0{state.active=None;state.inventory=None;}
++   if let Some(value)=numeric_selected(world,r,"clientdata_t","m_iId"){state.active=value.and_then(weapon_id).map(obs);}
++   if let Some(mask)=numeric_selected(world,r,"clientdata_t","weapons"){
++    state.inventory=mask.and_then(inventory_mask).map(|v|Observed::new(v,time,frame_seq,packet.packet_sequence));
++    if let Some(mask)=state.inventory{for w in &mut state.weapons{if w.id.is_some_and(|id|mask.value&(1u32<<id.value)==0){*w=WeaponKnown::default();}}}
++   }
++  }else{state.active=None;state.inventory=None;}
++  if packet.trace.weapon_count!=packet.trace.weapons.len(){state.weapons=[WeaponKnown::default();64];}
++  for (index,r) in &packet.trace.weapons{
++   let Some(w)=state.weapons.get_mut(*index as usize)else{continue};
++   if !schema_available(world,r,"weapon_data_t")&&r.mask!=0{*w=WeaponKnown::default();continue;}
++   if let Some(id)=numeric_selected(world,r,"weapon_data_t","m_iId"){apply_weapon_id(w,id.and_then(weapon_id).map(obs));}
++   if w.id.is_none(){continue;}
++   if let Some(clip)=numeric_selected(world,r,"weapon_data_t","m_iClip"){w.clip=clip.and_then(clip_value).map(|v|Observed::new(v,time,frame_seq,packet.packet_sequence));}
++   if let Some(reload)=numeric_selected(world,r,"weapon_data_t","m_fInReload"){w.reloading=reload.and_then(bool_value).map(|v|Observed::new(v,time,frame_seq,packet.packet_sequence));}
++  }
++  if state!=previous{
++   let weapons=state.weapons.iter().enumerate().filter_map(|(i,w)|w.id.map(|_|json!({"weaponIndex":i,"id":observation(w.id,|v|json!(v)),"clip":observation(w.clip,|v|json!(v)),"reloading":observation(w.reloading,|v|json!(v))}))).collect::<Vec<_>>();
++   rows.push(json!({"kind":"localEquipmentSnapshot","slot":slot,"time":time,"source":"recorded_client_weapon_delta","sourcePacketSequence":packet.packet_sequence,"packetTime":packet.time,"frameSequence":frame_seq,"deltaBaseFrame":packet.delta_base_frame,"baseResolved":base_resolved,"active":observation(state.active,|v|json!(v)),"inventory":observation(state.inventory,|v|json!(v)),"weapons":weapons}));
++   previous=state.clone();
++  }
++  if !cache.contains_key(&frame_seq){order.push_back(frame_seq);}
++  cache.insert(frame_seq,(identity,state));
++  while order.len()>1024{if let Some(old)=order.pop_front(){cache.remove(&old);}}
++ }
++ json!(rows)
++}
++fn schema_available(world:&World,r:&ReplayLocalDeltaReceipt,name:&str)->bool{
++ r.schema_version.and_then(|v|world.replay_delta_schemas.get(v as usize)).is_some_and(|s|s.name==name)
++}
++// None means not selected by this original packet. Some(None) means selected
++// but unavailable or invalid, so a previous known value must not survive it.
++fn numeric_selected(world:&World,r:&ReplayLocalDeltaReceipt,schema_name:&str,name:&str)->Option<Option<Value>>{
++ let schema=world.replay_delta_schemas.get(r.schema_version?as usize)?;
++ if schema.name!=schema_name{return None;}
++ let mut matched=schema.delta.fields.iter().enumerate().take(64).filter(|(i,f)|r.mask&(1u64<<i)!=0&&field_label(f)==Some(name));
++ let (i,f)=matched.next()?;if matched.next().is_some()||r.numeric_mask&(1u64<<i)==0{return Some(None);}
++ let pos=(r.numeric_mask&((1u64<<i)-1)).count_ones()as usize;
++ Some(r.values.get(pos).and_then(|bits|decoded_wire_value(f,*bits)))
++}
++fn integral(v:Value)->Option<i64>{v.as_i64().or_else(||v.as_f64().filter(|x|x.is_finite()&&x.fract()==0.0&&*x>=i32::MIN as f64&&*x<=u32::MAX as f64).map(|x|x as i64))}
++fn weapon_id(v:Value)->Option<u8>{let x=integral(v)?;(0..=31).contains(&x).then_some(x as u8)}
++fn clip_value(v:Value)->Option<Option<u8>>{let x=integral(v)?;if x== -1||x==255{Some(None)}else{(0..=254).contains(&x).then_some(Some(x as u8))}}
++fn bool_value(v:Value)->Option<bool>{match integral(v)?{0=>Some(false),1=>Some(true),_=>None}}
++fn inventory_mask(v:Value)->Option<u32>{let x=integral(v)?;if x<0{i32::try_from(x).ok().map(|x|x as u32)}else{u32::try_from(x).ok()}}
++#[cfg(test)]
++mod tests{
++ use super::*;
++ #[test]fn weapon_mapping_change_or_zero_invalidates_inherited_clip(){
++  let mut w=WeaponKnown{id:Some(Observed::new(16,1.,1,1)),clip:Some(Observed::new(Some(12),1.,1,1)),reloading:Some(Observed::new(true,1.,1,1))};
++  apply_weapon_id(&mut w,Some(Observed::new(16,2.,2,2)));assert_eq!(w.clip.unwrap().value,Some(12));
++  apply_weapon_id(&mut w,Some(Observed::new(29,3.,3,3)));assert_eq!(w.id.unwrap().value,29);assert!(w.clip.is_none());assert!(w.reloading.is_none());
++  apply_weapon_id(&mut w,Some(Observed::new(0,4.,4,4)));assert_eq!(w,WeaponKnown::default());
++ }
++ #[test]fn equipment_values_keep_explicit_zero_and_no_magazine(){
++  assert_eq!(weapon_id(json!(0)),Some(0));assert_eq!(weapon_id(json!(32)),None);assert_eq!(weapon_id(json!(16.5)),None);
++  assert_eq!(clip_value(json!(0)),Some(Some(0)));assert_eq!(clip_value(json!(-1)),Some(None));assert_eq!(clip_value(json!(255)),Some(None));assert_eq!(clip_value(json!(-2)),None);
++  assert_eq!(inventory_mask(json!(2684420096u32)),Some(2684420096));assert_eq!(inventory_mask(json!(-1)),Some(u32::MAX));assert_eq!(bool_value(json!(0.0)),Some(false));assert_eq!(bool_value(json!(2)),None);
++ }
 +}
 diff --git a/crates/cstrike-web/src/replay_overview.rs b/crates/cstrike-web/src/replay_overview.rs
 new file mode 100644
@@ -6441,10 +6548,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..c8c6250
+index 0000000..bf62977
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,164 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -6580,6 +6687,8 @@ index 0000000..c8c6250
 +
 +**Local POV client/weapon deltas:** select Service → svc_clientdata, expand an occurrence and click Inspect original client / weapon delta. The receipt is fetched lazily for that exact packet and includes its source offset, delta sequence, recorded local recipient, client-data field mask, weapon-data record indices and actual transmitted numeric fields. The original local weapon index is not replaced with an inferred weapon ID. Fields absent from the mask, private strings (including physinfo), and missing weapon records are not synthesized. Export a receipt directly or include opened receipts in the page export. HLTV does not provide equivalent recipient-local client-data packets. Retention is bounded to 16 MiB, 200,000 packets and up to 64 weapon entries per packet; truncation is shown.
 +
++**Recorded local equipment in the HUD:** the recipient-local client and weapon-data receipts can supplement the original CurWeapon/AmmoX messages. A small equipment timeline follows the actual referenced delta-base frame, retaining only explicitly observed weapon IDs, clip values, inventory bitmasks, and reload flags. It is not a chronological guess at the weapon index; an unavailable base or unknown mapping clears the inherited knowledge. The original CurWeapon report wins at equal or newer playback time, while a strictly newer selected local packet clip can fill a missing/stale report. Reserve ammunition still comes from AmmoX only. Explicit zero active/inventory and removed weapon IDs clear state, and rewinding rebuilds the same result. ResetHUD alone does not erase confirmed packet equipment (some demos send it again without retransmitting weapon IDs). HUD tooltips identify the original clip/reserve source; a reload chip appears only for an explicitly recorded local reload flag. No HLTV recipient or inventory is inferred. The recorded model and render camera are untouched.
++
 +### Recorded temporary effects
 +
 +Blood sprites, short particle streams, and destructible-prop fragments use the recorded temporary-entity messages and approved visual assets. The pinned native effect routines are sampled from a deterministic event seed and the map's static collision hull; exact client RNG, frame timing, unrecorded entity collisions and base palette are not recoverable from the DEM. For the observed blood color indices, the viewer uses an explicitly approximate muted red color ramp; other indices are omitted rather than claiming exact color. Rendering is bounded for dense or malformed recordings. The recorded asset names are preloaded when opening 3D.
@@ -6609,7 +6718,7 @@ index 0000000..c8c6250
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..7adefad
+index 0000000..175f14d
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,1412 @@
@@ -6628,7 +6737,6 @@ index 0000000..7adefad
 +  assignObserverKeys,
 +  progressAt,
 +  equipmentAt,
-+  recordedInventory,
 +  loadScopeSprite,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
@@ -7237,7 +7345,7 @@ index 0000000..7adefad
 +    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
-+    events = m.events.sort((a, b) => a.time - b.time);
++    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
 +    timeline = new HudTimeline(events);
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
@@ -7459,7 +7567,7 @@ index 0000000..7adefad
 +  if(frame.pov&&!roster.has(frame.pov.slot))roster.set(frame.pov.slot,{slot:frame.pov.slot,name:"Recorded POV"});
 +  const allRows = [...roster.values()]
 +    .map((p) => {
-+      const v = visible.get(p.slot);
++      const v = visible.get(p.slot),equipment=equipmentAt(state,p.slot);
 +      return {
 +        slot: p.slot,
 +        name: p.name,
@@ -7471,9 +7579,8 @@ index 0000000..7adefad
 +          null,
 +        account: accounts[p.slot] ?? null,
 +        flags: attrs[p.slot] ?? null,
-+        weapon: (frame.pov?.slot===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? null,
-+        ...equipmentAt(state,p.slot),
-+        inventory:frame.pov?.slot===p.slot?recordedInventory(frame.pov.weapons):null,
++        weapon: equipment.activeSource==="clientdata_t"&&equipment.weaponId===0?null:(frame.pov?.slot===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? equipment.weaponName ?? null,
++        ...equipment,
 +        flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
 +        kills: stats[p.slot]?.kills ?? null,
 +        deaths: stats[p.slot]?.deaths ?? null,
@@ -7581,14 +7688,16 @@ index 0000000..7adefad
 +    $("chase").setAttribute("aria-pressed", "false");
 +  }
 +  const followedStats = followed ? stats[followed.slot] : null;
-+  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
++  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
++  // HUD names and packet equipment must not mutate the recorded render target.
++  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null}:null;
 +  setText("observedName", followed?.name || "No player recorded");
-+  renderFollowDetails($("observedStats"),followed,followedStats);
++  renderFollowDetails($("observedStats"),followedDetails,followedStats);
 +  setText(
 +    "classicTarget",
 +    followed
 +      ? followed.name +
-+          (followed.health !== null ? " (" + followed.health + ")" : "")
++          (followedDetails?.health != null ? " (" + followedDetails.health + ")" : "")
 +      : "No recorded target",
 +  );
 +  const deathSignature = JSON.stringify(deaths);
@@ -7928,7 +8037,7 @@ index 0000000..7adefad
 +    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
 +    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
 +    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
++    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:"Clip not recorded";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
 +    return row;
 +  };
 +  const grouped=[];
@@ -9868,10 +9977,10 @@ index 0000000..ccebb8a
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..23d4631
+index 0000000..6002dd9
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,463 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -9888,6 +9997,7 @@ index 0000000..23d4631
 +  identities: {},
 +  armor: {},
 +  activeWeapons: {},
++  localActiveWeapons:{},localWeaponData:{},localInventory:{},
 +  ammo: {},
 +  weaponList: {},
 +  progress: {},
@@ -9911,6 +10021,7 @@ index 0000000..23d4631
 +  identities: { ...s.identities },
 +  armor: { ...s.armor },
 +  activeWeapons: { ...s.activeWeapons },
++  localActiveWeapons:{...s.localActiveWeapons},localWeaponData:{...s.localWeaponData},localInventory:{...s.localInventory},
 +  ammo: { ...s.ammo },
 +  weaponList: { ...s.weaponList },
 +  progress: { ...s.progress },
@@ -9920,6 +10031,11 @@ index 0000000..23d4631
 +  roundEnd: s.roundEnd,
 +});
 +const byTime = (a, b) => a.time - b.time;
++const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
++function clearEquipment(s,slot){for(const k of ["activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo"])delete s[k][slot];}
++const validId=id=>Number.isInteger(id)&&id>=0&&id<=31;
++const validHudId=id=>Number.isInteger(id)&&id>=0&&id<=255;
++
 +function upper(events, t) {
 +  let lo = 0,
 +    hi = events.length;
@@ -9934,7 +10050,7 @@ index 0000000..23d4631
 +  if(e.kind==="identity"){
 +    const old=s.identities[e.slot];
 +    if(old!==undefined&&old!==e.userId||!e.connected) {
-+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
++      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
 +    }
 +    s.identities[e.slot]=e.connected?e.userId:0;
 +  }
@@ -9950,7 +10066,31 @@ index 0000000..23d4631
 +  } else if (e.kind === "account") s.accounts[e.slot] = e.money;
 +  else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
 +  else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
-+  else if(e.kind==="activeWeapon"&&e.slot!=null)s.activeWeapons[e.slot]=e;
++  else if(e.kind==="activeWeapon"&&e.slot!=null&&validHudId(e.weaponId))s.activeWeapons[e.slot]=e;
++  else if(e.kind==="localEquipmentSnapshot"&&Number.isInteger(e.slot)&&e.slot>0){
++    const old=s.localActiveWeapons[e.slot],active=e.active;
++    if(active&&validId(active.value)&&Number.isFinite(active.observedTime)){
++      const same=old?.id===active.value,unchanged=same&&old.observedFrame===active.observedFrame;
++      s.localActiveWeapons[e.slot]={id:active.value,time:unchanged?old.time:e.time,changedAt:same?old.changedAt:e.time,observedFrame:active.observedFrame};
++    }else delete s.localActiveWeapons[e.slot];
++    const inventory=e.inventory;
++    if(inventory&&Number.isInteger(inventory.value)&&inventory.value>=0&&inventory.value<=0xffffffff)s.localInventory[e.slot]=inventory.value;else delete s.localInventory[e.slot];
++    const previous=s.localWeaponData[e.slot]||{},list={};
++    // The decoder resolved each known field through the original referenced
++    // delta base. Replace the whole known snapshot: no guessed index-to-ID map
++    // or stale clip from a different branch of the packet history survives.
++    for(const w of e.weapons||[]){
++      if(!Number.isInteger(w.weaponIndex)||w.weaponIndex<0||w.weaponIndex>=64||!w.id||!validId(w.id.value)||w.id.value===0)continue;
++      const before=previous[w.weaponIndex],item={id:w.id.value};
++      if(w.clip&&(w.clip.value===null||Number.isInteger(w.clip.value)&&w.clip.value>=0&&w.clip.value<255)){
++        const same=before?.id===item.id&&before.clip===w.clip.value&&before.clipObservedFrame===w.clip.observedFrame;
++        item.clip=w.clip.value;item.clipAt=same?before.clipAt:e.time;item.clipObservedFrame=w.clip.observedFrame;
++      }
++      if(w.reloading&&typeof w.reloading.value==="boolean")item.reloading=w.reloading.value;
++      list[w.weaponIndex]=item;
++    }
++    s.localWeaponData[e.slot]=list;
++  }
 +  else if(e.kind==="ammo"&&e.slot!=null)s.ammo[e.slot]={...s.ammo[e.slot],[e.type]:e.count};
 +  else if(e.kind==="weaponList")s.weaponList[e.weaponId]=e;
 +  else if(e.kind==="progress"&&e.slot!=null){
@@ -9975,9 +10115,9 @@ index 0000000..23d4631
 +  }
 +  else if(e.kind==="bombDrop"){s.bomb=e;if(e.planted)s.timerShown=false;}
 +  else if(e.kind==="bombPickup") s.bomb=null;
-+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};}}
++  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
 +  else if(e.kind==="death"){
-+    delete s.progress[e.victim];delete s.statusIcons[e.victim];
++    delete s.progress[e.victim];delete s.statusIcons[e.victim];clearEquipment(s,e.victim);
 +    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
 +    if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
 +    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
@@ -10083,19 +10223,32 @@ index 0000000..23d4631
 +  if(state.deaths?.some(d=>d.victim===slot&&d.time>=bar.time&&d.time<=now))return null;
 +  return {fraction:Math.max(0,Math.min(1,(now-bar.start)/bar.total)),remaining:Math.max(0,bar.end-now),total:bar.total};
 +}
++const equipmentNames={1:"p228",3:"scout",4:"hegrenade",5:"xm1014",6:"c4",7:"mac10",8:"aug",9:"smokegrenade",10:"elite",11:"fiveseven",12:"ump45",13:"sg550",14:"galil",15:"famas",16:"usp",17:"glock18",18:"awp",19:"mp5",20:"m249",21:"m3",22:"m4a1",23:"tmp",24:"g3sg1",25:"flashbang",26:"deagle",27:"sg552",28:"ak47",29:"knife",30:"p90"};
 +export function recordedInventory(mask){
 +  if(!Number.isInteger(mask))return null;
-+  const ids={1:"p228",3:"scout",4:"hegrenade",5:"xm1014",6:"c4",7:"mac10",8:"aug",9:"smokegrenade",10:"elite",11:"fiveseven",12:"ump45",13:"sg550",14:"galil",15:"famas",16:"usp",17:"glock18",18:"awp",19:"mp5",20:"m249",21:"m3",22:"m4a1",23:"tmp",24:"g3sg1",25:"flashbang",26:"deagle",27:"sg552",28:"ak47",29:"knife",30:"p90"};
-+  return Object.entries(ids).filter(([id])=>(mask&(1<<Number(id)))!==0).map(([,name])=>name);
++  return Object.entries(equipmentNames).filter(([id])=>(mask&(1<<Number(id)))!==0).map(([,name])=>name);
 +}
 +export function equipmentAt(state,slot){
-+  const weapon=state.activeWeapons?.[slot],entry=weapon?state.weaponList?.[weapon.weaponId]:null;
-+  // CS 1.6's immutable ammunition shared indices are accepted only for an
-+  // actually-recorded weapon id, used where WeaponList was in omitted signon.
++  const hud=state.activeWeapons?.[slot],local=state.localActiveWeapons?.[slot];
++  // The actual CurWeapon message wins at the same or a later playback time.
++  // An explicitly recorded newer local active ID can supply missing state.
++  const fromLocal=!!local&&(!hud||local.time>hud.time&&(local.id!==hud.weaponId||local.changedAt>hud.time));
++  const weaponId=fromLocal?local.id:hud?.weaponId??null;
++  const activeSource=weaponId===null?null:fromLocal?"clientdata_t":"CurWeapon";
++  const candidates=weaponId>0?Object.values(state.localWeaponData?.[slot]||{}).filter(x=>x.id===weaponId):[];
++  const packet=candidates.length===1?candidates[0]:null;
++  const hudClip=weaponId>0&&hud?.weaponId===weaponId&&own(hud,"clip")&&(!local||local.id!==weaponId||hud.time>=local.changedAt);
++  const packetClip=packet&&own(packet,"clip");
++  // Never extrapolate magazine changes from firing. A newer actual incoming
++  // selected clip is a fallback; a same-time/newer original HUD value wins.
++  const usePacket=packetClip&&(!hudClip||packet.clipAt>hud.time);
++  const clip=usePacket?packet.clip:hudClip?hud.clip:null;
++  const clipSource=usePacket?"weapon_data_t":hudClip?"CurWeapon":null;
++  const entry=weaponId>0?state.weaponList?.[weaponId]:null;
 +  const csAmmo={1:9,3:2,5:5,7:6,8:4,10:10,11:7,12:6,13:2,14:4,15:4,16:6,17:10,18:1,19:10,20:3,21:5,22:4,23:10,24:2,26:8,27:4,28:2,30:7};
-+  const type=entry?.ammoType??csAmmo[weapon?.weaponId];
-+  return {armor:state.armor?.[slot]??null,clip:weapon?.clip??null,
-+    ammo:type!=null?state.ammo?.[slot]?.[type]??null:null};
++  const type=entry?.ammoType??csAmmo[weaponId];
++  const ammo=type!=null?state.ammo?.[slot]?.[type]??null:null;
++  return {armor:state.armor?.[slot]??null,weaponId,weaponName:equipmentNames[weaponId]??null,activeSource,clip,clipSource,ammo,ammoSource:ammo===null?null:"AmmoX",inventory:recordedInventory(state.localInventory?.[slot]),reloading:typeof packet?.reloading==="boolean"?packet.reloading:null};
 +}
 +export function eventIndex(events = []) {
 +  const m = new Map();
@@ -11025,10 +11178,10 @@ index 0000000..ce3dd2d
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..6e60701
+index 0000000..7d885e5
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,268 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -11231,7 +11384,7 @@ index 0000000..6e60701
 +  if (Array.isArray(p.inventory))
 +    for (const item of p.inventory) {
 +      const key = weaponKey(typeof item === "string" ? item : item?.name);
-+      if (["hegrenade", "flashbang", "smokegrenade"].includes(key)) list.push(key);
++      if (["hegrenade", "flashbang", "smokegrenade", "c4"].includes(key)&&key!==weaponKey(p.weapon)&&!list.includes(key))list.push(key);
 +    }
 +  return list;
 +}
@@ -11252,7 +11405,7 @@ index 0000000..6e60701
 +  } else {
 +    const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null,true));
 +    for (const item of items)equip.append(weaponGlyph(item,true));
-+    equip.title=p.inventory?"Recorded inventory":"Held weapon and recorded gear only";
++    equip.title=(p.inventory?"Recorded inventory":"Held weapon and recorded gear only")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
 +  }
 +  if(Number(p.flashAlpha)>10){const blind=textNode("✦","flash-indicator");blind.title="Recorded flash blindness";blind.setAttribute("aria-label","Blinded");equip.append(blind);}
 +  const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
@@ -11261,7 +11414,7 @@ index 0000000..6e60701
 +}
 +export function renderFollowDetails(container, p, stats) {
 +  if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
++  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
 +  if (container.dataset.followSignature === signature) return;
 +  container.dataset.followSignature = signature;
 +  const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -11272,9 +11425,13 @@ index 0000000..6e60701
 +  const equip = textNode("", "follow-equipment");
 +  const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null));
 +  for (const [i,item] of items.entries())equip.append(weaponGlyph(item,i!==0));
++  equip.title=(p.inventory?"Recorded local inventory":"Held weapon and recorded gear only")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
 +  const measured = [hp, cash, kd, equip];
 +  measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
-+  measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
++  const ammo=metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo");
++  ammo.title=`Clip: ${p.clipSource?"recorded "+p.clipSource:"not recorded"} · Reserve: ${p.ammoSource?"recorded "+p.ammoSource:"not recorded"}`;
++  ammo.dataset.clipSource=p.clipSource||"unavailable";ammo.dataset.reserveSource=p.ammoSource||"unavailable";measured.push(ammo);
++  if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
 +  measured.push(metric("ADR", "ADR —", "armor"));
 +  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
 +  for(const [name,icon] of Object.entries(p.statusIcons||{})){
@@ -14142,6 +14299,130 @@ index 0000000..5b23b00
 + }
 + assert.equal(weapons,summary.weaponDeltaCount);assert.equal(numeric,summary.numericValues);assert(excluded>0);assert(weapons>0);assert.equal(JSON.parse(r.protocol_client_receipt(99999999)).available,false);console.log('PASS independently parsed every local client/weapon packet mask and numeric field',file,{...summary,excludedStringFields:excluded,firstWeaponReceipt:rows.findIndex(x=>x.weaponDeltaCount>0)});r.free();
 +}
+diff --git a/web/test-local-hud-browser.mjs b/web/test-local-hud-browser.mjs
+new file mode 100644
+index 0000000..3e8b38f
+--- /dev/null
++++ b/web/test-local-hud-browser.mjs
+@@ -0,0 +1,28 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});
++ const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++ for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ await page.goto(new URL('?example=kz-highblock',url).href);await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>700.5);await page.keyboard.press('Space');
++ const ammo=page.locator('#observedStats .metric.ammo');assert.equal(await ammo.innerText(),'12 / 24');assert.equal(await ammo.getAttribute('data-clip-source'),'CurWeapon');
++ async function seek(t,txt,source){
++  // Use the ordinary seek handler at full precision; the visible range's .1s
++  // step is intentionally coarse, while recorded-frame hotkeys seek exactly.
++  await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},String(t));
++  await page.waitForFunction(([text,source])=>{const a=document.querySelector('#observedStats .metric.ammo');return a?.textContent===text&&a?.dataset.clipSource===source;},[txt,source],{timeout:30000});
++ }
++ await seek(687.72,'12 / —','weapon_data_t');assert((await ammo.getAttribute('title')).includes('recorded weapon_data_t'));
++ await seek(688,'12 / 24','CurWeapon');
++ await seek(756.31,'11 / 24','weapon_data_t');await seek(756.32,'11 / 24','CurWeapon');
++ await seek(781.78,'6 / 24','CurWeapon');assert(await page.locator('#observedStats').getByText('Reloading',{exact:true}).isVisible());await page.screenshot({path:'/tmp/replay-local-hud-desktop.png'});
++ await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/replay-local-hud-mobile.png'});assert(await ammo.isVisible());assert(await page.locator('#observedStats').getByText('Reloading',{exact:true}).isVisible());
++ await seek(784.481,'12 / 24','weapon_data_t');assert.equal(await page.locator('#observedStats').getByText('Reloading',{exact:true}).count(),0);
++ await seek(784.6,'12 / 18','CurWeapon');await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="economy"]').click();const clipCell=page.locator('#scoreboardRows .scoreboard-player-row').first().locator('td').nth(4);assert.equal(await clipCell.innerText(),'12');assert((await clipCell.getAttribute('title')).includes('CurWeapon'));await page.locator('#scoreboardClose').click();
++ await seek(859.0,'— / —','unavailable');await seek(781.78,'6 / 24','CurWeapon');assert(await page.locator('#observedStats').getByText('Reloading',{exact:true}).isVisible());
++ await page.setViewportSize({width:1440,height:900});await page.goto(new URL('?example=navi-fx-dust2',url).href);await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='de_dust2'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});assert.equal(await page.locator('#observedStats .metric.ammo').getAttribute('data-clip-source'),'unavailable');assert.equal(await page.locator('#observedStats').getByText('Reloading',{exact:true}).count(),0);
++ assert.deepEqual(errors,[]);console.log('PASS actual KZ initial clip, exact packet/HUD precedence, reload, reserve, economy tooltip, mobile, rewind and HLTV isolation');
++}finally{await browser.close()}
+diff --git a/web/test-local-hud-recording.mjs b/web/test-local-hud-recording.mjs
+new file mode 100644
+index 0000000..f5ac0b1
+--- /dev/null
++++ b/web/test-local-hud-recording.mjs
+@@ -0,0 +1,43 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';import {HudTimeline,equipmentAt} from './replay-hud.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++function observed(value,time,frame,packet){return {value,observedTime:time,observedFrame:frame,sourcePacketSequence:packet};}
++// Independently follow the receipt's referenced stored base frame; no implicit
++// weapon index mapping or chronological state is used. Compare the full event
++// stream, including provenance of every inherited known value.
++function reference(r,meta){
++ const headerRows=JSON.parse(r.protocol_inventory()).find(x=>x.group==='Entity snapshot'),clock=new Map();
++ for(let offset=0;offset<headerRows.indexed;offset+=100){for(const detail of JSON.parse(r.protocol_occurrences('Entity snapshot','frames',offset)).details){const f=detail.records[0].fields;if(f.hasRecordedPacketTime&&f.sourceDecodeValid){const key=f.sourcePacketSequence+'|'+Math.fround(f.ingestTime);clock.set(key,clock.has(key)?null:f);}}}
++ const receipts=JSON.parse(r.protocol_service_metadata(15)),snapshots=new Map(),output=[];let previous={active:null,inventory:null,weapons:[]},unmatched=0;
++ function find(receipt,name){return receipt?.fields.find(f=>f.name===name);}
++ for(const row of receipts){const p=JSON.parse(r.protocol_client_receipt(row.clientReceiptIndex)),f=clock.get(p.sourcePacketSequence+'|'+Math.fround(p.time));if(!f){unmatched++;continue;}
++  const base=p.deltaSequenceByte!==null?snapshots.get(p.deltaBaseFrame):undefined,state=base?structuredClone(base):{active:null,inventory:null,weapons:[]};
++  const observation=v=>observed(v,f.storedTime,f.frameSequence,p.sourcePacketSequence);
++  const a=find(p.clientData,'m_iId'),i=find(p.clientData,'weapons');if(a)state.active=a.available&&Number.isInteger(a.value)&&a.value>=0&&a.value<=31?observation(a.value):null;
++  if(i){state.inventory=i.available&&Number.isInteger(i.value)?observation(i.value>>>0):null;if(state.inventory)state.weapons=state.weapons.filter(w=>(state.inventory.value&(1<<w.id.value))!==0);}
++  for(const entry of p.weapons){let w=state.weapons.find(x=>x.weaponIndex===entry.weaponIndex),id=find(entry.delta,'m_iId'),clip=find(entry.delta,'m_iClip'),reload=find(entry.delta,'m_fInReload');
++   if(id){if(!id.available||id.value===0||id.value<0||id.value>31){state.weapons=state.weapons.filter(x=>x.weaponIndex!==entry.weaponIndex);continue;}
++    if(!w||w.id.value!==id.value){state.weapons=state.weapons.filter(x=>x.weaponIndex!==entry.weaponIndex);w={weaponIndex:entry.weaponIndex,id:null,clip:null,reloading:null};state.weapons.push(w);}w.id=observation(id.value);
++   }
++   if(!w)continue;
++   if(clip)w.clip=clip.available&&(clip.value===-1||clip.value===255||clip.value>=0&&clip.value<255)?observation(clip.value===-1||clip.value===255?null:clip.value):null;
++   if(reload)w.reloading=reload.available&&(reload.value===0||reload.value===1)?observation(Boolean(reload.value)):null;
++  }
++  state.weapons.sort((a,b)=>a.weaponIndex-b.weaponIndex);
++  if(JSON.stringify(state)!==JSON.stringify(previous)){output.push({kind:'localEquipmentSnapshot',slot:meta.localSlot,time:f.storedTime,source:'recorded_client_weapon_delta',sourcePacketSequence:p.sourcePacketSequence,packetTime:p.time,frameSequence:f.frameSequence,deltaBaseFrame:p.deltaBaseFrame,baseResolved:p.deltaSequenceByte===null||!!base,...state});previous=structuredClone(state);}
++  snapshots.set(f.frameSequence,state);
++ }
++ return {output,unmatched};
++}
++for(const file of process.argv.slice(2)){const r=new Replay(fs.readFileSync(file));while(!r.step(256)){};const meta=JSON.parse(r.metadata()),events=JSON.parse(r.events()),local=JSON.parse(r.local_hud_events());
++ if(meta.hltv){assert.deepEqual(local,[]);r.free();console.log('PASS no local equipment events on HLTV');continue;}
++ const expected=reference(r,meta);assert.deepEqual(local,expected.output);const h=new HudTimeline([...events,...local]);const at=t=>equipmentAt(h.at(t),meta.localSlot);
++ if(file.includes('kz')){
++  const initial=local.find(e=>e.active?.value===16);assert.equal(at(initial.time).clip,12);assert.equal(at(initial.time).activeSource,'clientdata_t');assert.equal(at(initial.time).clipSource,'weapon_data_t');assert.deepEqual(at(initial.time).inventory,['usp','knife']);assert.equal(at(initial.time-.001).clip,null);
++  const shot=local.find(e=>e.weapons.some(w=>w.id.value===16&&w.clip?.value===11));assert.equal(at(shot.time).clip,11);assert.equal(at(shot.time).clipSource,'weapon_data_t');const hud=events.find(e=>e.kind==='activeWeapon'&&e.clip===11);assert.equal(at(hud.time).clipSource,'CurWeapon');assert.equal(at(hud.time).clip,11);
++  const reload=local.find(e=>e.weapons.some(w=>w.id.value===16&&w.reloading?.value===true));assert(reload);assert.equal(at(reload.time).reloading,true);const done=local.find(e=>e.time>reload.time&&e.weapons.some(w=>w.id.value===16&&w.reloading?.value===false));assert(done);assert.equal(at(done.time).reloading,false);assert.equal(at(done.time).clip,12);
++  const exit=local.find(e=>e.active?.value===0);assert(exit);assert.equal(at(exit.time).clip,null);assert.deepEqual(at(exit.time).inventory,[]);assert.equal(at(reload.time).reloading,true);assert.equal(at(hud.time).clip,11);
++ }else{
++  const shot=local.find(e=>e.weapons.some(w=>w.id.value===16&&w.clip?.value===11));assert(shot);assert.equal(at(shot.time-.001).clip,12);assert.equal(at(shot.time).clip,11);assert.equal(at(shot.time).clipSource,'weapon_data_t');const hud=events.find(e=>e.kind==='activeWeapon'&&e.clip===11);assert.equal(at(hud.time).clipSource,'CurWeapon');const knife=events.find(e=>e.kind==='activeWeapon'&&e.weaponId===29);assert.equal(at(knife.time).clip,null);assert.equal(at(knife.time).weaponId,29);assert.equal(at(hud.time).clip,11);
++ }
++ assert.equal(equipmentAt(h.at(meta.end),2).clip,null);console.log('PASS independently reconstructed local HUD equipment from original packet bases',file,{snapshots:local.length,unmatched:expected.unmatched});r.free();
++}
+diff --git a/web/test-local-hud-state.mjs b/web/test-local-hud-state.mjs
+new file mode 100644
+index 0000000..631f3e9
+--- /dev/null
++++ b/web/test-local-hud-state.mjs
+@@ -0,0 +1,35 @@
++import assert from 'node:assert/strict';import {HudTimeline,equipmentAt} from './replay-hud.js';
++const o=(value,t,frame=t*10)=>({value,observedTime:t,observedFrame:frame,sourcePacketSequence:frame+100});
++const snapshot=(time,{active=null,inventory=null,weapons=[]}={})=>({kind:'localEquipmentSnapshot',slot:1,time,active,inventory,weapons});
++const w=(weaponIndex,id,clip=null,reloading=null)=>({weaponIndex,id,clip,reloading});
++const hud=(time,weaponId,clip)=>({kind:'activeWeapon',slot:1,time,weaponId,clip});
++const timeline=new HudTimeline([
++ {kind:'identity',slot:1,time:0,connected:true,userId:2},
++ snapshot(1,{active:o(16,1),inventory:o((1<<16)|(1<<29),1),weapons:[w(7,o(16,1),o(12,1))]}),
++ {kind:'hudReset',slot:1,time:1.5},
++ {kind:'ammo',slot:1,time:2,type:6,count:24},hud(2,16,12),
++ snapshot(3,{active:o(16,1),inventory:o((1<<16)|(1<<29),1),weapons:[w(7,o(16,1),o(11,3),o(true,3))]}),
++ hud(3,16,10), // original HUD wins the equal-time disagreement
++ snapshot(4,{active:o(16,1),inventory:o((1<<16)|(1<<29),1),weapons:[w(7,o(16,1),o(9,4),o(false,4))]}),
++ snapshot(5,{active:o(16,1),inventory:o((1<<16)|(1<<29),1),weapons:[w(7,o(16,1),null,null)]}), // base not known for clip
++ snapshot(6,{active:o(29,6),inventory:o((1<<16)|(1<<29),1),weapons:[w(1,o(29,6),o(null,6))]}),
++ snapshot(7,{active:o(0,7),inventory:o(0,7)}),
++ snapshot(8,{active:o(16,8),inventory:o(1<<16,8),weapons:[w(2,o(16,8),o(5,8))]}),
++ {kind:'death',killer:2,victim:1,time:9},
++ snapshot(10,{active:o(16,10),inventory:o(1<<16,10),weapons:[w(2,o(16,10),o(4,10))]}),
++ {kind:'identity',slot:1,time:11,connected:true,userId:3},
++ snapshot(12,{active:o(16,12),inventory:o(1<<16,12),weapons:[w(2,o(16,12),o(4,12)),w(3,o(16,12),o(2,12))]}), // ambiguous IDs
++ {kind:'roundOutcome',time:13,result:'RESTART'}
++]);
++const at=(t,s=1)=>equipmentAt(timeline.at(t),s);
++assert.equal(at(.5).clip,null);assert.equal(at(.5).inventory,null);
++assert.equal(at(1).clip,12);assert.equal(at(1).activeSource,'clientdata_t');assert.equal(at(1).clipSource,'weapon_data_t');assert.deepEqual(at(1.5).inventory,['usp','knife']);
++assert.equal(at(2).clipSource,'CurWeapon');assert.equal(at(2).ammo,24);assert.equal(at(3).clip,10);assert.equal(at(3).clipSource,'CurWeapon');assert.equal(at(3).reloading,true);
++assert.equal(at(4).clip,9);assert.equal(at(4).reloading,false);assert.equal(at(4).clipSource,'weapon_data_t');assert.equal(at(5).clip,10);assert.equal(at(5).clipSource,'CurWeapon');
++assert.equal(at(6).weaponId,29);assert.equal(at(6).clip,null);assert.equal(at(6).clipSource,'weapon_data_t');assert.equal(at(6).ammo,null);assert.equal(at(7).weaponId,0);assert.deepEqual(at(7).inventory,[]);assert.equal(at(7).clip,null);
++assert.equal(at(8).clip,5);assert.equal(at(9).clip,null);assert.equal(at(9).inventory,null);assert.equal(at(10).clip,4);assert.equal(at(11).clip,null);assert.equal(at(12).clip,null);assert.equal(at(13).clip,null);assert.equal(at(13).inventory,null);
++assert.equal(at(4,2).clip,null);assert.equal(at(4,2).inventory,null);
++// Checkpoint rewind with more than 256 non-equipment events and a base-derived
++// clip update. Repeated seeks must not mutate nested equipment maps.
++const large=new HudTimeline([...timeline.events,...Array.from({length:600},(_,i)=>({kind:'ping',slot:2,time:0.02*i,ping:50,loss:0}))]);const baseline=equipmentAt(large.at(4),1);for(let i=0;i<30;i++){large.at(13);large.at(.2);assert.deepEqual(equipmentAt(large.at(4),1),baseline);}
++console.log('PASS local equipment source precedence, reset, invalidated base, exact ID, no other recipient and seek checkpoints');
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -14272,7 +14553,7 @@ index 0000000..3dccfbb
 +}finally{await browser.close()}
 diff --git a/web/test-observer-state.mjs b/web/test-observer-state.mjs
 new file mode 100644
-index 0000000..0744670
+index 0000000..72f2a0e
 --- /dev/null
 +++ b/web/test-observer-state.mjs
 @@ -0,0 +1,38 @@
@@ -14299,7 +14580,7 @@ index 0000000..0744670
 + {time:21,kind:"progress",slot:3,seconds:0,percent:0},
 +]);
 +let s=timeline.at(3);
-+assert.deepEqual(equipmentAt(s,3),{armor:76,clip:7,ammo:19});
++{const q=equipmentAt(s,3);assert.deepEqual({armor:q.armor,clip:q.clip,ammo:q.ammo},{armor:76,clip:7,ammo:19});assert.equal(q.clipSource,"CurWeapon");assert.equal(q.ammoSource,"AmmoX");}
 +assert.equal(progressAt(s,3,3).fraction,.3);
 +assert.equal(progressAt(timeline.at(11),3,11),null,"Death must clear progress even after feed expiry");
 +s=timeline.at(18.5);assert.equal(s.teams[3],"TERRORIST");assert.equal(s.accounts[3],undefined);assert.equal(equipmentAt(s,3).clip,null);
@@ -16383,10 +16664,10 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..0572b8b
+index 0000000..0feeced
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,83 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
 +let decoder,fieldsIndex,loadedFields,
@@ -16426,6 +16707,7 @@ index 0000000..0572b8b
 +        kind: "loaded",
 +        meta,
 +        events: JSON.parse(decoder.events()),
++        localHudEvents: JSON.parse(decoder.local_hud_events()),
 +        sounds: JSON.parse(decoder.sound_events()),
 +        clientEvents: JSON.parse(decoder.client_events()),
 +        inventory: JSON.parse(decoder.protocol_inventory()),

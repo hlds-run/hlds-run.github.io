@@ -200,7 +200,7 @@ function gear(p, { armor = true } = {}) {
   if (Array.isArray(p.inventory))
     for (const item of p.inventory) {
       const key = weaponKey(typeof item === "string" ? item : item?.name);
-      if (["hegrenade", "flashbang", "smokegrenade"].includes(key)) list.push(key);
+      if (["hegrenade", "flashbang", "smokegrenade", "c4"].includes(key)&&key!==weaponKey(p.weapon)&&!list.includes(key))list.push(key);
     }
   return list;
 }
@@ -221,7 +221,7 @@ export function renderPlayerDetails(container, p) {
   } else {
     const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null,true));
     for (const item of items)equip.append(weaponGlyph(item,true));
-    equip.title=p.inventory?"Recorded inventory":"Held weapon and recorded gear only";
+    equip.title=(p.inventory?"Recorded inventory":"Held weapon and recorded gear only")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
   }
   if(Number(p.flashAlpha)>10){const blind=textNode("✦","flash-indicator");blind.title="Recorded flash blindness";blind.setAttribute("aria-label","Blinded");equip.append(blind);}
   const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
@@ -230,7 +230,7 @@ export function renderPlayerDetails(container, p) {
 }
 export function renderFollowDetails(container, p, stats) {
   if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
   if (container.dataset.followSignature === signature) return;
   container.dataset.followSignature = signature;
   const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -241,9 +241,13 @@ export function renderFollowDetails(container, p, stats) {
   const equip = textNode("", "follow-equipment");
   const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null));
   for (const [i,item] of items.entries())equip.append(weaponGlyph(item,i!==0));
+  equip.title=(p.inventory?"Recorded local inventory":"Held weapon and recorded gear only")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
   const measured = [hp, cash, kd, equip];
   measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
-  measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
+  const ammo=metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo");
+  ammo.title=`Clip: ${p.clipSource?"recorded "+p.clipSource:"not recorded"} · Reserve: ${p.ammoSource?"recorded "+p.ammoSource:"not recorded"}`;
+  ammo.dataset.clipSource=p.clipSource||"unavailable";ammo.dataset.reserveSource=p.ammoSource||"unavailable";measured.push(ammo);
+  if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
   measured.push(metric("ADR", "ADR —", "armor"));
   if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
   for(const [name,icon] of Object.entries(p.statusIcons||{})){
