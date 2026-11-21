@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <main>
+    <main id="replayMain" data-replay-ready="false">
       <header>
         <div>
           <div class="brand">HLDS.RUN / <span>REPLAY LAB</span></div>
@@ -29,8 +29,8 @@
           >Drop a protocol 5 / 48 DEM to start.</span
         ><progress id="progress" hidden></progress>
       </section>
-      <section class="examples" aria-label="Public demo examples">
-        <div class="examples-heading"><strong>Try an example</strong><small>Opens directly in the player · public recordings</small></div>
+      <section class="examples" id="examplesSection" data-expanded="true" aria-label="Public demo examples">
+        <div class="examples-heading"><strong>Try an example</strong><small>Opens directly in the player · public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
         <div id="examplesList" class="examples-list"></div>
       </section>
       <section class="viewer" aria-label="Replay viewer" id="viewer">
@@ -39,6 +39,7 @@
           <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
           <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
           <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
+          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
         </div>
         <div class="field">
           <div id="directorIndicator" class="director-indicator" hidden></div>
@@ -111,7 +112,7 @@
             aria-label="Replay timeline"
             disabled
           />
-          <div class="toolbar">
+          <div class="toolbar" id="replayToolbar" data-expanded="true">
             <button id="play" disabled>▶ Play</button
             ><button id="prev" disabled aria-label="Previous kill">
               ‹ Kill</button
@@ -312,7 +313,7 @@
             <button id="protocolToggle" disabled>Events</button>
             <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
             <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
-            ><button id="fullscreen">Fullscreen</button>
+            ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
           </div>
         </div>
       </section>
