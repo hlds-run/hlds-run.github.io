@@ -296,15 +296,15 @@ footer {
 #empty[hidden] {
   display: none;
 }
-.viewer:fullscreen .field {
+.viewer:is(:fullscreen,.immersive) .field {
   flex: 1;
   height: auto;
 }
-.viewer:fullscreen {
+.viewer:is(:fullscreen,.immersive) {
   height: 100%;
   border: 0;
 }
-.viewer:fullscreen .controls {
+.viewer:is(:fullscreen,.immersive) .controls {
   padding-bottom: max(12px, env(safe-area-inset-bottom));
 }
 @media (max-width: 700px) {
@@ -1200,7 +1200,7 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .death-weapon .weapon-glyph.small { width:38px; height:14px; }
 .death-weapon .headshot { width:13px;height:13px;color:#ecbd79; }
 
-.viewer:fullscreen {
+.viewer:is(:fullscreen,.immersive) {
   position:relative;
   width:100%;
   height:100%;
@@ -1208,7 +1208,7 @@ summary.icon-control::-webkit-details-marker { display:none; }
   border-radius:0;
   background:#080d14;
 }
-.viewer:fullscreen .field {
+.viewer:is(:fullscreen,.immersive) .field {
   position:absolute;
   inset:0;
   width:100%;
@@ -1216,7 +1216,7 @@ summary.icon-control::-webkit-details-marker { display:none; }
   min-height:0;
   flex:none;
 }
-.viewer:fullscreen .scoreline {
+.viewer:is(:fullscreen,.immersive) .scoreline {
   position:absolute;
   width:min(740px,96%);
   top:0;
@@ -1228,8 +1228,8 @@ summary.icon-control::-webkit-details-marker { display:none; }
   pointer-events:none;
   opacity:.97;
 }
-.viewer:fullscreen .scoreline .team { width: calc(50% - 65px); }
-.viewer:fullscreen .controls {
+.viewer:is(:fullscreen,.immersive) .scoreline .team { width: calc(50% - 65px); }
+.viewer:is(:fullscreen,.immersive) .controls {
   position:absolute;
   bottom:0;
   left:0;
@@ -1239,19 +1239,19 @@ summary.icon-control::-webkit-details-marker { display:none; }
   padding:6px 14px max(9px, env(safe-area-inset-bottom));
   background:linear-gradient(180deg,#121c27d9,#121c27ef);
 }
-.viewer:fullscreen .roster,
-.viewer:fullscreen #observedPlayer {
+.viewer:is(:fullscreen,.immersive) .roster,
+.viewer:is(:fullscreen,.immersive) #observedPlayer {
   bottom: calc(var(--hud-controls, 80px) + 10px);
 }
-.viewer:fullscreen #radarBox,
-.viewer:fullscreen #feed,
-.viewer:fullscreen #cameraInfo {
+.viewer:is(:fullscreen,.immersive) #radarBox,
+.viewer:is(:fullscreen,.immersive) #feed,
+.viewer:is(:fullscreen,.immersive) #cameraInfo {
   top: calc(var(--hud-score, 60px) + 10px);
 }
-.viewer:fullscreen #cameraInfo { left:50%; transform:translateX(-50%); }
-.viewer[data-hud-mode="clean"]:fullscreen .scoreline { display:none; }
-.viewer[data-hud-mode="clean"]:fullscreen #radarBox,
-.viewer[data-hud-mode="clean"]:fullscreen #feed { top:10px; }
+.viewer:is(:fullscreen,.immersive) #cameraInfo { left:50%; transform:translateX(-50%); }
+.viewer[data-hud-mode="clean"]:is(:fullscreen,.immersive) .scoreline { display:none; }
+.viewer[data-hud-mode="clean"]:is(:fullscreen,.immersive) #radarBox,
+.viewer[data-hud-mode="clean"]:is(:fullscreen,.immersive) #feed { top:10px; }
 
 @media (max-width: 700px) {
   .toolbar { gap:3px; margin-top:3px; }
@@ -1310,12 +1310,12 @@ summary.icon-control::-webkit-details-marker { display:none; }
   .kill { padding:3px 4px;gap:3px; font-size:9px; }
   .death-weapon .weapon-glyph.small { width:25px;height:12px; }
   .death-weapon .headshot { width:10px;height:10px; }
-  .viewer:fullscreen .scoreline { width:min(100%,540px); }
-  .viewer:fullscreen .scoreline .team { width:calc(50% - 42px); }
-  .viewer:fullscreen .controls { padding-inline:6px; }
-  .viewer:fullscreen #cameraInfo { top:calc(var(--hud-score, 49px) + 4px); }
-  .viewer:fullscreen #radarBox, .viewer:fullscreen #feed { top:calc(var(--hud-score, 49px) + 8px); }
-  .viewer:fullscreen .roster, .viewer:fullscreen #observedPlayer { bottom:calc(var(--hud-controls,70px) + 6px); }
+  .viewer:is(:fullscreen,.immersive) .scoreline { width:min(100%,540px); }
+  .viewer:is(:fullscreen,.immersive) .scoreline .team { width:calc(50% - 42px); }
+  .viewer:is(:fullscreen,.immersive) .controls { padding-inline:6px; }
+  .viewer:is(:fullscreen,.immersive) #cameraInfo { top:calc(var(--hud-score, 49px) + 4px); }
+  .viewer:is(:fullscreen,.immersive) #radarBox, .viewer:is(:fullscreen,.immersive) #feed { top:calc(var(--hud-score, 49px) + 8px); }
+  .viewer:is(:fullscreen,.immersive) .roster, .viewer:is(:fullscreen,.immersive) #observedPlayer { bottom:calc(var(--hud-controls,70px) + 6px); }
 }
 @media (max-width: 390px) {
   .scoreline .team-label { letter-spacing:0;font-size:7px; }
@@ -1369,8 +1369,8 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .scoreboard tbody tr:nth-child(even) { filter:brightness(.93); }
 .scoreboard .scoreboard-money { color:var(--hud-money); }
 .scoreboard td .weapon-glyph { color:#f0f3f8; vertical-align:middle; }
-.viewer:fullscreen .scoreboard { padding-top:calc(var(--hud-score,60px) + 10px);padding-bottom:calc(var(--hud-controls,80px) + 10px); }
-.viewer:fullscreen .scoreboard-panel { max-height:100%; }
+.viewer:is(:fullscreen,.immersive) .scoreboard { padding-top:calc(var(--hud-score,60px) + 10px);padding-bottom:calc(var(--hud-controls,80px) + 10px); }
+.viewer:is(:fullscreen,.immersive) .scoreboard-panel { max-height:100%; }
 @media (max-width:700px) {
   .scoreboard { padding:6px; }
   .scoreboard-panel { width:100%; }
@@ -1407,16 +1407,16 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .alive-panel > div { display:flex; align-items:center; gap:5px; font-size:11px; }
 .alive-panel .alive-count { font-size:15px; color:white; background:#168dc5; border-radius:1px; padding:1px 5px; min-width:22px; }
 .alive-panel .alive-count.t { background:#b7820c; }
-.viewer:fullscreen .scoreline { width:100%; max-width:none; top:6px; opacity:1; min-height:40px; }
-.viewer:fullscreen .scoreline .team { width:min(22%,245px); }
-.viewer:fullscreen #feed { top:54px; }
+.viewer:is(:fullscreen,.immersive) .scoreline { width:100%; max-width:none; top:6px; opacity:1; min-height:40px; }
+.viewer:is(:fullscreen,.immersive) .scoreline .team { width:min(22%,245px); }
+.viewer:is(:fullscreen,.immersive) #feed { top:54px; }
 #view2,#view3 { min-width:38px; min-height:36px; font-weight:800; padding:0 8px; }
 .scoreboard-tabs { display:flex; gap:3px; padding:5px 8px 0; background:#182636; }
 .scoreboard-tabs button { font-size:11px; color:#b8c5d4; border:0; border-bottom:2px solid transparent; background:transparent; padding:7px 12px; cursor:pointer; }
 .scoreboard-tabs button[aria-selected="true"] { color:#fff; border-bottom-color:#5bb8e8; background:#294158; }
 .scoreboard-hint { font-size:10px; color:#afbece; padding:6px 10px; background:#15202e; }
-@media (max-width:700px) { .scoreline,.viewer:fullscreen .scoreline{min-height:44px;} .scoreline .team,.viewer:fullscreen .scoreline .team{width:30%;height:34px;} .scoreline .team-label{font-size:9px;padding:0 2px;} .scoreline .stage{min-width:62px;height:34px;padding:0 2px;} .scoreline .team strong{min-width:27px;font-size:19px;padding:0 3px;} #roundClock{font-size:16px;} #roundNumber{font-size:8px;} .alive-panel{display:none;} #view2,#view3{min-height:32px;min-width:32px;padding:0 3px;font-size:11px;} .scoreboard-tabs button{font-size:10px;padding:6px 8px;} .scoreboard-hint{font-size:9px;} }
-@media (max-width:700px){.scoreline,.viewer:fullscreen .scoreline{min-height:56px;align-items:flex-start;padding-top:2px;}.alive-panel{display:block;top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);padding:0 4px;}.alive-panel .alive-caption{display:none;}.alive-panel .alive-count{font-size:11px;min-width:16px;padding:0 4px;}.alive-panel>div{font-size:9px;gap:4px;}}
+@media (max-width:700px) { .scoreline,.viewer:is(:fullscreen,.immersive) .scoreline{min-height:44px;} .scoreline .team,.viewer:is(:fullscreen,.immersive) .scoreline .team{width:30%;height:34px;} .scoreline .team-label{font-size:9px;padding:0 2px;} .scoreline .stage{min-width:62px;height:34px;padding:0 2px;} .scoreline .team strong{min-width:27px;font-size:19px;padding:0 3px;} #roundClock{font-size:16px;} #roundNumber{font-size:8px;} .alive-panel{display:none;} #view2,#view3{min-height:32px;min-width:32px;padding:0 3px;font-size:11px;} .scoreboard-tabs button{font-size:10px;padding:6px 8px;} .scoreboard-hint{font-size:9px;} }
+@media (max-width:700px){.scoreline,.viewer:is(:fullscreen,.immersive) .scoreline{min-height:56px;align-items:flex-start;padding-top:2px;}.alive-panel{display:block;top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);padding:0 4px;}.alive-panel .alive-caption{display:none;}.alive-panel .alive-count{font-size:11px;min-width:16px;padding:0 4px;}.alive-panel>div{font-size:9px;gap:4px;}}
 .scoreboard-panel, .scoreboard-tabs { pointer-events:auto; }
 .shortcut-help { position:absolute; inset:0; z-index:20; display:grid;place-items:center; background:#0a0e16ed; pointer-events:auto; padding:16px; }
 .shortcut-panel { width:min(100%,1040px); max-height:100%; overflow:auto; text-align:center; }
@@ -1561,3 +1561,76 @@ summary.icon-control::-webkit-details-marker { display:none; }
 .client-receipt-open{margin:4px 0 2px;max-width:100%;}
 .client-receipt-result{border-top:1px solid #354050;margin-top:8px;padding-top:5px;min-width:0;}
 .client-receipt-result pre{max-height:300px;}
+
+/* Compact mobile replay: start with full examples, then prioritize the active
+   viewport and primary playback controls. Desktop remains unchanged. */
+#examplesToggle,#mobileMore{display:none;}
+.pov-header[hidden]{display:none!important;}
+#viewer[data-header-mode="pov"] .scoreline>.team,#viewer[data-header-mode="pov"] .scoreline>.stage,#viewer[data-header-mode="pov"] .scoreline>.alive-panel{display:none!important;}
+.pov-header{display:flex;align-items:center;justify-content:space-between;gap:14px;min-width:0;width:min(540px,95%);height:36px;padding:0 12px;color:#e5edf6;background:#17222eea;border-left:3px solid #78b5e7;border-radius:3px;}
+.pov-header-label,.pov-header-clock{display:flex;align-items:center;min-width:0;gap:8px;white-space:nowrap;}
+.pov-header-label strong{font-size:15px;overflow:hidden;text-overflow:ellipsis;}
+.pov-badge{font-size:11px;font-weight:800;letter-spacing:.04em;color:#a6d9fc;}
+.pov-header small{color:#aab8ca;font-size:10px;}
+.pov-header-clock{font-variant-numeric:tabular-nums;}
+.pov-header-clock strong{font-size:18px;font-weight:900;}
+#viewer[data-header-mode="pov"]:is(:fullscreen,.immersive) .scoreline{width:100%;}
+
+@media (max-width:700px), (max-width:1000px) and (max-height:480px){
+  #replayMain[data-replay-ready="true"]{padding:7px;}
+  #replayMain[data-replay-ready="true"] header{align-items:center;gap:6px;margin-bottom:5px;}
+  #replayMain[data-replay-ready="true"] header .brand{font-size:8px;letter-spacing:.07em;}
+  #replayMain[data-replay-ready="true"] header h1{font-size:17px;margin:0;line-height:1.2;}
+  #replayMain[data-replay-ready="true"] header p{display:none;}
+  #replayMain[data-replay-ready="true"] header>a{font-size:11px;}
+  #replayMain[data-replay-ready="true"] .import{flex-wrap:nowrap;gap:6px;margin-bottom:5px;min-height:34px;}
+  #replayMain[data-replay-ready="true"] .import>.file{flex:0 0 auto;min-height:34px;height:34px;min-width:34px;width:34px;}
+  #replayMain[data-replay-ready="true"] #status{font-size:11px;line-height:1.25;min-width:0;overflow-wrap:anywhere;}
+  #replayMain[data-replay-ready="true"] .examples{gap:4px;margin:0 0 5px;}
+  #replayMain[data-replay-ready="true"] .examples-heading{gap:6px;}
+  #replayMain[data-replay-ready="true"] .examples-heading>strong,#replayMain[data-replay-ready="true"] .examples-heading>small{display:none;}
+  #replayMain[data-replay-ready="true"] #examplesToggle{display:inline-flex;align-items:center;min-height:27px;padding:2px 8px;font-size:11px;color:#c9d9e8;}
+  #replayMain[data-replay-ready="true"] .examples[data-expanded="false"] .examples-list{display:none;}
+  #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field{height:clamp(210px,48svh,510px);min-height:0;}
+  #replayMain[data-replay-ready="true"] .viewer{border-radius:8px;}
+  #replayMain[data-replay-ready="true"] .controls{padding:4px 5px 6px;}
+  #replayMain[data-replay-ready="true"] #markers{height:10px;}
+  #replayMain[data-replay-ready="true"] .toolbar{gap:3px;margin-top:3px;}
+  #replayMain[data-replay-ready="true"] .toolbar>*{order:15;}
+  #replayMain[data-replay-ready="true"] #play{order:1;}
+  #replayMain[data-replay-ready="true"] #prev{order:2;}
+  #replayMain[data-replay-ready="true"] #next{order:3;}
+  #replayMain[data-replay-ready="true"] #time{order:4;flex:0 1 auto;margin:0 auto 0 0;white-space:nowrap;}
+  #replayMain[data-replay-ready="true"] .speed-label{order:5;}
+  #replayMain[data-replay-ready="true"] .view-switch{order:6;}
+  #replayMain[data-replay-ready="true"] #fullscreen{order:7;}
+  #replayMain[data-replay-ready="true"] #scoreboardToggle{order:8;}
+  #replayMain[data-replay-ready="true"] #xrayToggle{order:9;}
+  #replayMain[data-replay-ready="true"] #observerSettings{order:10;}
+  #replayMain[data-replay-ready="true"] #mobileMore{order:11;display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:3px 7px;font-size:11px;font-weight:700;}
+  #replayMain[data-replay-ready="true"] .toolbar[data-expanded="false"] :is(#prevRound,#nextRound,#chase,#lighting,#audioSettings,#protocolToggle,#trailsToggle,#helpToggle,#reset){display:none!important;}
+  #viewer[data-header-mode="pov"] .scoreline{min-height:38px;align-items:center;padding:0;}
+  .pov-header{width:100%;height:34px;padding:0 7px;gap:6px;}
+  .pov-header-label,.pov-header-clock{gap:4px;}
+  .pov-header-label strong{font-size:12px;}
+  .pov-header-label small{display:none;}
+  .pov-header-clock strong{font-size:15px;}
+  .pov-header small,.pov-badge{font-size:9px;}
+  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] .roster{display:none!important;}
+  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer{width:min(72%,270px);max-width:100%;}
+  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats{grid-template-columns:repeat(4,minmax(0,1fr));font-size:11px;gap:4px 3px;padding:5px;}
+  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedName{font-size:12px;line-height:20px;}
+  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats .follow-hp{font-size:15px;}
+  #replayMain[data-replay-ready="true"] .viewer:is(:fullscreen,.immersive) .controls{padding:4px 6px max(5px,env(safe-area-inset-bottom));}
+}
+@media (max-height:480px) and (max-width:1000px){
+  #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field{height:max(140px,44svh);}
+  #replayMain[data-replay-ready="true"] header .brand{display:none;}
+  #replayMain[data-replay-ready="true"] .import{margin-bottom:3px;}
+  #replayMain[data-replay-ready="true"] .examples{margin-bottom:3px;}
+}
+
+/* Browser-local immersive fallback when native element fullscreen is unavailable.
+   The browser chrome may remain; the replay itself fills the visible viewport. */
+body.replay-immersive{overflow:hidden;overscroll-behavior:none;}
+.viewer.immersive{position:fixed;inset:0;width:100%;height:100dvh;max-height:none;z-index:1000;border:0;border-radius:0;}
