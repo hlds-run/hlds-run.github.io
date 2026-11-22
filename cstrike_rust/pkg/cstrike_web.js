@@ -22,7 +22,6 @@ export class Replay {
         return ret;
     }
     /**
-     * Direct entity state from a retained decoded frame; no render interpolation.
      * @param {number} index
      * @param {number} offset
      * @param {string} filter
@@ -408,6 +407,29 @@ export class Replay {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Direct entity state from a retained decoded frame; no render interpolation.
+     * @param {number} index
+     * @param {number} offset
+     * @param {string} filter
+     * @returns {string}
+     */
+    resource_receipt(index, offset, filter) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +index;
+            const val3 = +offset;
+            const ptr0 = passStringToWasm0(filter, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.replay_resource_receipt(this.__wbg_ptr, val2, val3, ptr0, len0);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
