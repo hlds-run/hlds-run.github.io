@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..440f900
+index 0000000..d752225
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1932 @@
+@@ -0,0 +1,2002 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2578,9 +2578,35 @@ index 0000000..440f900
 +        let world=&self.player.world;
 +        json!(world.replay_protocol_sounds.iter().filter_map(|(time,kind,data)|sound_packet_metadata(world,*time,*kind,data,true)).collect::<Vec<_>>()).to_string()
 +    }
++    /// Original local prediction events attached to a stored playback frame.
++    /// A DEM file clock is never substituted for packet playback time. Match
++    /// back to file provenance only when the exact numeric body is unique.
++    pub fn local_predicted_events(&self)->String{
++        let world=&self.player.world;
++        if world.is_hltv{return "[]".into();}
++        let file_index=self.demo_file_index.local_event_file_index();
++        let mut rows=Vec::new();
++        for id in world.frame_ids(){
++            let Some(frame)=world.frame(id)else{continue;};
++            if !frame.time.is_finite(){continue;}
++            for (ordinal,(kind,payload)) in demo_fields(&frame.demo_data).into_iter().enumerate(){
++                if kind!=6||rows.len()>=200_000{continue;}
++                let Ok(key)=<[u8;84]>::try_from(payload)else{continue;};
++                let index=i32_at(payload,4);let delay=f32_at(payload,8);
++                let args=EventArgs(Box::new(payload[12..84].try_into().unwrap()));
++                let script=world.replay_event_name(index).map(cstr).filter(|n|n.starts_with("events/")&&n.ends_with(".sc")&&n.len()<96&&!n.contains("..")&&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'.'|b'-')));
++                let matches=file_index.get(&key).map(Vec::as_slice).unwrap_or_default();
++                let file=if let [(section,offset,frame,time)]=matches{Some(json!({"directoryEntry":section,"fileOffset":offset,"fileFrame":frame,"fileTime":time}))}else{None};
++                let scheduled=(delay.is_finite()&&(0. ..=60.).contains(&delay)).then(||f64::from(frame.time)+f64::from(delay));
++                rows.push(json!({"kind":"recordedLocalPrediction","slot":world.player_num+1,"storedFrame":id,"packetSequence":frame.seqnr,"frameTime":frame.time,"scheduledEventTime":scheduled,"frameCommandOrdinal":ordinal,"eventIndex":index,"flags":i32_at(payload,0),"delay":delay,"script":script,"fileMatches":matches.len(),"file":file,
++                    "arguments":{"flags":args.flags(),"entity":args.entindex(),"origin":args.origin(),"angles":args.angles(),"velocity":args.velocity(),"ducking":args.ducking(),"floatParameters":[args.fparam1(),args.fparam2()],"integerParameters":[args.iparam1(),args.iparam2()],"booleanParameters":[args.bparam1(),args.bparam2()]}}));
++            }
++        }json!(rows).to_string()
++    }
 +    fn client_event_list(&self) -> Vec<Value> {
 +        let world = &self.player.world;
 +        let mut events = Vec::new();
++        let mut local_network=std::collections::HashSet::new();
 +        for id in world.frame_ids() {
 +            if let Some(frame) = world.frame(id) {
 +                for (n, event) in frame.replay_client_events.iter().enumerate() {
@@ -2588,6 +2614,33 @@ index 0000000..440f900
 +                        break;
 +                    }
 +                    if let Some(e) = client_event(world, frame.time, frame.seqnr, n, event) {
++                        if !world.is_hltv&&e["slot"].as_i64()==Some(i64::from(world.player_num+1)){
++                            local_network.insert(((frame.time+event.delay).to_bits(),event.index,event.args));
++                        }
++                        events.push(e);
++                    }
++                }
++            }
++        }
++        // A POV file may only record predicted local events, not svc_event.
++        // Use the stored frame to which native demo playback attaches command 6.
++        // Do not infer the original camera/animation (recorded refdef still wins)
++        // or merge two distinct, close-together original prediction commands.
++        if !world.is_hltv{
++            for id in world.frame_ids(){
++                let Some(frame)=world.frame(id)else{continue;};
++                for (n,(kind,data)) in demo_fields(&frame.demo_data).into_iter().enumerate(){
++                    if kind!=6||events.len()>=200_000{continue;}
++                    let Ok(index)=u16::try_from(i32_at(data,4))else{continue;};let delay=f32_at(data,8);
++                    if !delay.is_finite()||!(0. ..=60.).contains(&delay){continue;}
++                    let args:[u8;72]=data[12..84].try_into().unwrap();
++                    if EventArgs(Box::new(args)).entindex()!=world.player_num+1||local_network.contains(&((frame.time+delay).to_bits(),index,args)){continue;}
++                    let event=gs_hltv::world::ReplayClientEvent{index,packet_index:None,args,delay};
++                    if let Some(mut e)=client_event(world,frame.time,frame.seqnr,n,&event){
++                        e["source"]=json!("recordedLocalPrediction");e["eventIndex"]=json!(index);e["packetSequence"]=json!(frame.seqnr);e["frameTime"]=json!(frame.time);e["flags"]=json!(i32_at(data,0));
++                        if let Some(sound)=e.get_mut("sound").filter(|s|s.is_object()){
++                            sound["eventProvenance"]=json!("recordedLocalPrediction");sound["packetSequence"]=json!(frame.seqnr);
++                        }
 +                        events.push(e);
 +                    }
 +                }
@@ -2705,15 +2758,28 @@ index 0000000..440f900
 +            .filter_map(|e| e["time"].as_f64())
 +            .collect();
 +        local_fire.sort_by(f64::total_cmp);
++        let mut actual_local_fire=std::collections::BTreeMap::<String,Vec<f64>>::new();
++        if !world.is_hltv{
++            for e in sounds.iter().filter(|e|e["entity"].as_i64()==Some(i64::from(world.player_num+1))&&e["channel"]==1){
++                if let (Some(t),Some(p))=(e["time"].as_f64(),e["path"].as_str().filter(|p|p.starts_with("sound/weapons/"))){
++                    actual_local_fire.entry(weapon_sample_family(p).to_owned()).or_default().push(t);
++                }
++            }
++            for times in actual_local_fire.values_mut(){times.sort_by(f64::total_cmp);}
++        }
 +        for event in self.client_event_list() {
 +            if sounds.len() >= LIMIT {
 +                break;
 +            }
 +            if let Some(sound) = event.get("sound").filter(|v| !v.is_null()) {
 +                let time = sound["time"].as_f64().unwrap_or_default();
-+                let nearby = local_fire
-+                    .get(local_fire.partition_point(|t| *t < time - 0.045))
-+                    .is_some_and(|t| *t <= time + 0.045);
++                let nearby=if sound["eventProvenance"]=="recordedLocalPrediction"{
++                    // A nearby reload/selection sample is not a recorded shot.
++                    // Compare the approved weapon sample family (variant suffix
++                    // differences are allowed) as well as actor, channel and time.
++                    let family=weapon_sample_family(sound["path"].as_str().unwrap_or_default());
++                    actual_local_fire.get(family).is_some_and(|times|times.get(times.partition_point(|t|*t<time-0.045)).is_some_and(|t|*t<=time+0.045))
++                }else{local_fire.get(local_fire.partition_point(|t| *t < time - 0.045)).is_some_and(|t| *t <= time + 0.045)};
 +                // Prefer an actual local sample over the duplicate event-derived variant.
 +                if world.is_hltv
 +                    || sound["entity"].as_i64() != Some(i64::from(world.player_num + 1))
@@ -3301,6 +3367,10 @@ index 0000000..440f900
 +        data = &rest[len..];
 +    }
 +    fields
++}
++
++fn weapon_sample_family(path:&str)->&str{
++    path.strip_suffix(".wav").unwrap_or(path).trim_end_matches(|c:char|c.is_ascii_digit()||c=='-'||c=='_')
 +}
 +
 +fn client_event(
@@ -4090,10 +4160,10 @@ index 0000000..440f900
 +}
 diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
 new file mode 100644
-index 0000000..e008229
+index 0000000..5ec335d
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_demo_file.rs
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,108 @@
 +//! Bounded inspection of the original DEM container, independent of world reset and
 +//! network snapshot time. Nothing from the container is executed by the inspector.
 +use gs_common::layout::{demo_header as h,demo_entry as d,demo_info as di,ref_params as rp};
@@ -4156,6 +4226,15 @@ index 0000000..e008229
 +   }
 +   if !terminated{out.unterminated+=1;}
 +  }out
++ }
++ /// Match a local event's fixed, numeric 84-byte body to the original file
++ /// records. Duplicate equal bodies are returned as ambiguous, never assigned
++ /// an invented file offset based on a network clock.
++ pub(crate) fn local_event_file_index(&self)->BTreeMap<[u8;84],Vec<(usize,usize,i32,f32)>>{
++  let mut map=BTreeMap::<[u8;84],Vec<_>>::new();
++  if let Some(group)=self.groups.get(&6){for r in &group.records{
++   if let Ok(key)=r.fields.as_slice().try_into(){map.entry(key).or_default().push((r.section,r.offset,r.frame,r.time));}
++  }}map
 + }
 + pub fn status(&self)->Value{json!({"sections":self.sections,"framedRecords":self.scanned,"indexedRecords":self.indexed,"framingErrors":self.errors,"trailingBytesAfterTerminator":self.trailing,"unterminatedSections":self.unterminated,"scanLimitReached":self.limit,"complete":self.errors==0&&self.unterminated==0&&!self.limit})}
 + pub fn rows(&self)->Vec<Value>{self.groups.iter().map(|(&id,g)|{let (name,coverage)=label(id);json!({"group":"Demo record","id":id.to_string(),"name":name,"coverage":coverage,"count":g.count,"first":g.first,"last":g.last,"indexed":g.records.len()})}).collect()}
@@ -6631,10 +6710,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..ba16448
+index 0000000..3aa5d74
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,172 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -6758,7 +6837,7 @@ index 0000000..ba16448
 +
 +### Event inspector
 +
-+Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
++Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where known fields are decoded, not proof of exact visual parity or playback support. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek directly. An original local event may also have an independently matched playback frame and scheduled cue time, when its exact numeric command body is unique in both the file and stored frame stream. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
 +
 +### Stored entity snapshots
 +
@@ -6805,6 +6884,8 @@ index 0000000..ba16448
 +HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose the battery, an active NVG toggle and nonzero train HUD position, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 +
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media. The inspector separates type-level coverage from per-occurrence data. Numeric menu, MOTD and status-message headers are retained while their text is omitted, along with sign-on, resource-request, extra-info flags and original baseline packet summary counts. HLTV zero-payload clientdata markers are explicitly not player data. Local DEM events include the original typed arguments on their separate file clock. On the three pinned test recordings every discovered message type has typed numeric metadata or an explicit payload exclusion; this does not imply every field is available. The per-occurrence detail still reports exact, same-timestamp, excluded or unavailable records.
++
++Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef and weapon animation remain authoritative, and an exact duplicate network event or an actual nearby local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
 index 0000000..0452442
@@ -10613,10 +10694,10 @@ index 0000000..8985159
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
-index 0000000..3aa29d8
+index 0000000..e229c9d
 --- /dev/null
 +++ b/web/replay-inspector.js
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,163 @@
 +import {SnapshotInspector,exportJson} from "./replay-snapshot-inspector.js";
 +const $=id=>document.getElementById(id);
 +const fmt=n=>Number(n||0).toLocaleString();
@@ -10710,6 +10791,10 @@ index 0000000..3aa29d8
 +      const detail=m.details?.[i]||{match:"unavailable",records:[],count:0,indexed:m.sameTimeCounts?.[i]??1};
 +      const occurrence={number:this.offset+i+1,time:t,clock:fileClock?"demoFile":"playback",seekable:inRange,...detail};
 +      occurrences.push(occurrence);
++      const association=detail.records[0]?.fields?.playbackAssociation;
++      if(fileClock&&association?.source==="exactUniqueLocalCommandBody"&&Number.isFinite(association.scheduledEventTime)&&association.scheduledEventTime>=this.meta.start&&association.scheduledEventTime<=this.meta.end){
++        const related=document.createElement("button");related.type="button";related.className="snapshot-open local-event-seek";related.textContent="Seek associated event · "+clock(association.scheduledEventTime-this.meta.start);related.title="Recorded playback frame and event delay, not the file clock";related.onclick=()=>{this.dialog.close();this.seek(association.scheduledEventTime);};row.append(related);
++      }
 +      if(Number.isInteger(detail.snapshotSequence)){
 +        const inspect=document.createElement("button");inspect.type="button";inspect.className="snapshot-open";inspect.textContent="Inspect entities ("+fmt(detail.records?.[0]?.fields?.entityCount)+")";inspect.onclick=()=>this.snapshot.open(detail.snapshotSequence);row.append(inspect);
 +      }
@@ -14827,6 +14912,57 @@ index 0000000..631f3e9
 +// clip update. Repeated seeks must not mutate nested equipment maps.
 +const large=new HudTimeline([...timeline.events,...Array.from({length:600},(_,i)=>({kind:'ping',slot:2,time:0.02*i,ping:50,loss:0}))]);const baseline=equipmentAt(large.at(4),1);for(let i=0;i<30;i++){large.at(13);large.at(.2);assert.deepEqual(equipmentAt(large.at(4),1),baseline);}
 +console.log('PASS local equipment source precedence, reset, invalidated base, exact ID, no other recipient and seek checkpoints');
+diff --git a/web/test-local-prediction-browser.mjs b/web/test-local-prediction-browser.mjs
+new file mode 100644
+index 0000000..4fe7f9a
+--- /dev/null
++++ b/web/test-local-prediction-browser.mjs
+@@ -0,0 +1,13 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});page.on('pageerror',e=>errors.push(e.message));const requests=[];
++ await page.addInitScript(()=>{window.__starts=0;window.__peak=0;const C=window.AudioContext||window.webkitAudioContext;const src=C.prototype.createBufferSource;C.prototype.createBufferSource=function(){const s=src.call(this),start=s.start;s.start=function(...args){window.__starts++;return start.apply(s,args)};return s;};const gain=C.prototype.createGain;C.prototype.createGain=function(){const g=gain.call(this),connect=g.connect,ctx=this;g.connect=function(dest,...args){if(dest===ctx.destination){const meter=ctx.createAnalyser();meter.fftSize=1024;connect.call(g,meter);const data=new Float32Array(1024);setInterval(()=>{meter.getFloatTimeDomainData(data);for(const n of data)window.__peak=Math.max(window.__peak,Math.abs(n))},20);}return connect.call(g,dest,...args)};return g;};});
++ const catalog=JSON.parse(await fs.readFile(REPLAY_CATALOG,'utf8'));await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length);let file=null;if(name==='manifest.json')file=REPLAY_CATALOG;else if(catalog.files[name]&&(!name.startsWith('sound/')||name==='sound/weapons/usp_unsil-1.wav'))file=REPLAY_ASSETS+'/'+name;const body=file?await fs.readFile(file).catch(()=>null):null;if(name==='sound/weapons/usp_unsil-1.wav'&&body)requests.push(name);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});
++ const ex=examples[1],paths=new Map([[ex.demo.url,'/tmp/replay-example-kz.dem'],[ex.bsp.url,'/tmp/replay-example-kz.bsp'],...ex.sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);for(const [remote,local]of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ await page.goto(new URL('?example=kz-highblock',url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});if((await page.locator('#play').getAttribute('aria-label'))==='Pause')await page.locator('#play').click();
++ await page.locator('#protocolToggle').click();await page.locator('#protocolGroup').selectOption('Demo record');await page.locator('#protocolFilter').fill('Local event');await page.getByRole('button',{name:/^Local event/}).click();await page.waitForFunction(()=>document.querySelectorAll('.protocol-occurrence').length===9);const first=page.locator('.protocol-occurrence').first();assert(await first.locator('button').first().isDisabled());assert(await first.locator('.local-event-seek').isVisible());await first.locator('summary').click();const field=JSON.parse(await first.locator('pre').textContent());assert.equal(field.fileTime,68.58935546875);assert.equal(field.playbackAssociation.scheduledEventTime,756.3079833984375);assert.equal(field.playbackAssociation.script,'events/usp.sc');assert.notEqual(field.fileTime,field.playbackAssociation.frameTime);const download=page.waitForEvent('download');await page.locator('#protocolExport').click();assert.deepEqual(JSON.parse(await fs.readFile(await(await download).path(),'utf8')).occurrences[0].records[0].fields,field);
++ await first.locator('.local-event-seek').click();await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756.3079833984375)<.05);assert(!(await page.locator('#protocolDialog').isVisible()));
++ await page.locator('#seek').evaluate(e=>{e.step='any';e.value='756.0';e.dispatchEvent(new Event('input',{bubbles:true}));});await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756)<.05);const prior=await page.evaluate(()=>window.__starts);await page.locator('#play').click();await page.waitForFunction(n=>window.__starts>n&&window.__peak>.0005,prior,{timeout:20000});assert(requests.length>0);await page.locator('#play').click();await page.screenshot({path:'/tmp/replay-local-prediction-audio.png'});assert.deepEqual(errors,[]);console.log('PASS actual KZ local event association, file clock retained, associated seek, original approved game sample and nonzero audio graph',await page.evaluate(()=>({peak:window.__peak,starts:window.__starts})));
++}finally{await browser.close()}
+diff --git a/web/test-local-prediction-parity.mjs b/web/test-local-prediction-parity.mjs
+new file mode 100644
+index 0000000..da012c3
+--- /dev/null
++++ b/web/test-local-prediction-parity.mjs
+@@ -0,0 +1,3 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import crypto from 'node:crypto';import path from 'node:path';import {pathToFileURL} from 'node:url';
++const prev=process.env.REPLAY_BASELINE_PKG;assert(prev);const a=await import(pathToFileURL(path.resolve(prev,'cstrike_web.js')).href),b=await import('./pkg/cstrike_web.js');a.initSync({module:fs.readFileSync(prev+'/cstrike_web_bg.wasm')});b.initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
++for(const file of process.argv.slice(2)){const bytes=fs.readFileSync(file),snapshots=[];for(const mod of [a,b]){const r=new mod.Replay(bytes);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),times=Array.from({length:80},(_,i)=>meta.start+(meta.end-meta.start)*i/79);times.push(...times.slice().reverse());const methods={};for(const name of ['events','director_events','effect_assets','spray_inventory','overview_seeds','local_hud_events','wire_summary','protocol_temp_metadata','protocol_client_metadata','protocol_sound_metadata','protocol_user_metadata','protocol_inventory'])methods[name]=hash(r[name]());const sounds=JSON.parse(r.sound_events()).filter(e=>e.eventProvenance!=='recordedLocalPrediction'),events=JSON.parse(r.client_events()).filter(e=>e.source!=='recordedLocalPrediction');snapshots.push({meta,methods,sounds,events,frames:times.map(t=>hash(r.frame(t)))});r.free();}assert.deepEqual(snapshots[0],snapshots[1]);console.log('PASS original events/sounds, frame JSON, raw inspector and playback data unchanged except original local prediction cues',file,160);}
+diff --git a/web/test-local-prediction-recording.mjs b/web/test-local-prediction-recording.mjs
+new file mode 100644
+index 0000000..cc951fe
+--- /dev/null
++++ b/web/test-local-prediction-recording.mjs
+@@ -0,0 +1,17 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++for(const path of process.argv.slice(2)){
++ const bytes=fs.readFileSync(path),r=new Replay(bytes);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),rows=JSON.parse(r.local_predicted_events()),events=JSON.parse(r.client_events()).filter(e=>e.source==='recordedLocalPrediction'),sounds=JSON.parse(r.sound_events()).filter(e=>e.eventProvenance==='recordedLocalPrediction');
++ const count=meta.hltv?0:path.includes('kz')?9:10;assert.equal(rows.length,count);assert.equal(events.length,count);assert.equal(sounds.length,count);
++ if(count){
++  const file=JSON.parse(r.protocol_occurrences('Demo record','6',0));assert.equal(file.count,count);
++  for(const [i,row] of rows.entries()){
++   assert.equal(row.slot,meta.localSlot);assert.equal(row.arguments.entity,meta.localSlot);assert.equal(row.fileMatches,1);assert.equal(row.script,'events/usp.sc');assert.equal(row.eventIndex,12);assert.equal(row.delay,0);assert.equal(row.scheduledEventTime,row.frameTime);
++   const offset=row.file.fileOffset;assert.equal(bytes[offset],6);assert.equal(bytes.readFloatLE(offset+1),row.file.fileTime);assert.equal(bytes.readInt32LE(offset+5),row.file.fileFrame);assert.equal(bytes.readInt32LE(offset+9),row.flags);assert.equal(bytes.readInt32LE(offset+13),row.eventIndex);assert.equal(row.file.fileOffset,file.details[i].records[0].fields.fileOffset);
++   assert.equal(events[i].time,row.frameTime);assert.equal(events[i].script,row.script);assert.equal(sounds[i].time,row.frameTime);assert.equal(sounds[i].path,'sound/weapons/usp_unsil-1.wav');assert.equal(sounds[i].source,'clientEvent');assert.equal(sounds[i].entity,row.slot);
++  }
++  assert.notEqual(rows[0].file.fileTime,rows[0].frameTime,'file clock is not playback clock');
++  if(!path.includes('kz'))assert(rows[1].frameTime-rows[0].frameTime<.02,'distinct close event commands must survive');
++ }
++ console.log('PASS actual local prediction file receipts, frame association and derived cues',path,count);r.free();
++}
 diff --git a/web/test-local-visual-browser.mjs b/web/test-local-visual-browser.mjs
 new file mode 100644
 index 0000000..ccb344b
@@ -17189,13 +17325,13 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..0feeced
+index 0000000..48d2e80
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,100 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
-+let decoder,fieldsIndex,loadedFields,
++let decoder,fieldsIndex,loadedFields,localPredictionIndex,
 +  ready = init();
 +function fieldsFor(group,id){
 +  if(!fieldsIndex)return;
@@ -17214,7 +17350,7 @@ index 0000000..0feeced
 +    if (m.kind === "load") {
 +      decoder?.free();
 +      decoder = new Replay(new Uint8Array(m.bytes));
-+      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();
++      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
 +      let n = 0;
 +      while (!decoder.step(64)) {
 +        if (++n % 8 === 0) {
@@ -17251,6 +17387,23 @@ index 0000000..0feeced
 +    if(m.kind==="protocolOccurrences"&&decoder){
 +      const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
 +      fieldsFor(m.group,m.id);
++      if(m.group==="Demo record"&&String(m.id)==="6"&&Array.isArray(page.details)&&typeof decoder.local_predicted_events==="function"){
++        if(!localPredictionIndex){
++          localPredictionIndex=new Map();
++          for(const e of JSON.parse(decoder.local_predicted_events())){
++            if(e.fileMatches!==1||!Number.isInteger(e.file?.fileOffset))continue;
++            const key=e.file.fileOffset;
++            // A file record may only be linked if the associated stored command
++            // is unique on both sides. Do not select one of several matches.
++            localPredictionIndex.set(key,localPredictionIndex.has(key)?null:e);
++          }
++        }
++        for(const detail of page.details)for(const record of detail.records||[]){
++          const e=localPredictionIndex.get(record.fields?.fileOffset);if(!e)continue;
++          record.fields.playbackAssociation={source:"exactUniqueLocalCommandBody",frameTime:e.frameTime,scheduledEventTime:e.scheduledEventTime,storedFrame:e.storedFrame,packetSequence:e.packetSequence,script:e.script};
++          record.notes.push("Unique original local event body linked to its stored playback frame. The file time remains a separate clock.");
++        }
++      }
 +      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
 +    }
 +    if(m.kind==="clientReceipt"&&decoder)self.postMessage({kind:"clientReceipt",request:m.request,...JSON.parse(decoder.protocol_client_receipt(m.index))});

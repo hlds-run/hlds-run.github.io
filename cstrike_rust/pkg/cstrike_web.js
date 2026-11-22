@@ -137,6 +137,24 @@ export class Replay {
         }
     }
     /**
+     * Original local prediction events attached to a stored playback frame.
+     * A DEM file clock is never substituted for packet playback time. Match
+     * back to file provenance only when the exact numeric body is unique.
+     * @returns {string}
+     */
+    local_predicted_events() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_local_predicted_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     metadata() {

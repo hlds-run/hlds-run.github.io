@@ -91,6 +91,10 @@ export class ProtocolInspector {
       const detail=m.details?.[i]||{match:"unavailable",records:[],count:0,indexed:m.sameTimeCounts?.[i]??1};
       const occurrence={number:this.offset+i+1,time:t,clock:fileClock?"demoFile":"playback",seekable:inRange,...detail};
       occurrences.push(occurrence);
+      const association=detail.records[0]?.fields?.playbackAssociation;
+      if(fileClock&&association?.source==="exactUniqueLocalCommandBody"&&Number.isFinite(association.scheduledEventTime)&&association.scheduledEventTime>=this.meta.start&&association.scheduledEventTime<=this.meta.end){
+        const related=document.createElement("button");related.type="button";related.className="snapshot-open local-event-seek";related.textContent="Seek associated event · "+clock(association.scheduledEventTime-this.meta.start);related.title="Recorded playback frame and event delay, not the file clock";related.onclick=()=>{this.dialog.close();this.seek(association.scheduledEventTime);};row.append(related);
+      }
       if(Number.isInteger(detail.snapshotSequence)){
         const inspect=document.createElement("button");inspect.type="button";inspect.className="snapshot-open";inspect.textContent="Inspect entities ("+fmt(detail.records?.[0]?.fields?.entityCount)+")";inspect.onclick=()=>this.snapshot.open(detail.snapshotSequence);row.append(inspect);
       }
