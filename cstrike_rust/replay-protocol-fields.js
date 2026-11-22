@@ -30,7 +30,7 @@ function decodedRecord(row,group,id){
   if(row.customHash)notes.push("Recorded custom spray digest; the original image is not part of this event.");
   if(row.slot===null)notes.push("No recipient slot is recorded; no player is inferred.");
   if(row.hltvNoPayload)notes.push("HLTV clientdata marker with zero payload: no local client or weapon fields are recorded.");
-  if(row.decodedSummaryOnly)notes.push("Original baseline packet summary; individual baseline field masks are not retained in this view.");
+  if(row.decodedSummaryOnly)notes.push(row.baselineReceiptAvailable?"Original baseline packet summary; open its receipt for individual entity masks and numeric fields.":"Original baseline packet summary; individual baseline field masks are unavailable.");
   if(row.fallbackDirectoryOmitted)notes.push("Fallback directory string omitted; numeric cheats byte retained.");
   if(group==="Client event")notes.push("Recorded virtual game-script parameters; absent arguments are not inferred.");
   if(row.resourceExcluded)notes.push("Resource name/content omitted; not loaded or played.");
