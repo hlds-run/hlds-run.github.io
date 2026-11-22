@@ -1,4 +1,5 @@
 import {SnapshotInspector,exportJson} from "./replay-snapshot-inspector.js";
+import {ResourceInspector} from "./replay-resource-inspector.js";
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
 const clock=t=>{
@@ -9,7 +10,8 @@ export class ProtocolInspector {
   constructor(send,seek,currentTime){
     this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;this.clientReceiptRequest=0;this.clientReceiptPending=new Map();
     this.snapshot=new SnapshotInspector(send,seek,currentTime,(active,mode)=>this.snapshotMode(active,mode));
-    $("protocolToggle").onclick=()=>{if(this.rows.length){this.snapshot.leave();this.dialog.showModal();this.render();}};
+    this.resources=new ResourceInspector(send,(active)=>this.resourceMode(active));
+    $("protocolToggle").onclick=()=>{if(this.rows.length){this.resources.leave();this.snapshot.leave();this.dialog.showModal();this.render();}};
     $("protocolClose").onclick=()=>this.dialog.close();
     $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
     $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
@@ -20,7 +22,7 @@ export class ProtocolInspector {
   get open(){return this.dialog.open;}
   reset(){
     this.request++;this.clientReceiptPending.clear();
-    this.snapshot.reset();
+    this.snapshot.reset();this.resources.reset();
     this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
     if(this.open)this.dialog.close();
     $("protocolToggle").disabled=true;
@@ -115,6 +117,9 @@ export class ProtocolInspector {
           const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
           if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
           pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
+          if(Number.isInteger(record.fields?.resourceReceiptIndex)&&record.fields.resourceReceiptAvailable&&$("protocolResourceView")){
+            const open=document.createElement("button");open.type="button";open.className="resource-receipt-open";open.textContent="Inspect original resource list";open.onclick=()=>this.resources.open(record.fields.resourceReceiptIndex);body.append(open);
+          }
           if(Number.isInteger(record.fields?.baselineReceiptIndex)&&record.fields.baselineReceiptAvailable){
             const open=document.createElement("button");open.type="button";open.className="baseline-receipt-open";open.textContent="Inspect original baseline entities";open.onclick=()=>this.snapshot.openBaseline(record.fields.baselineReceiptIndex);body.append(open);
           }
@@ -149,6 +154,13 @@ export class ProtocolInspector {
     for(const id of ["protocolSummary","protocolCoverage","protocolNote","protocolFilters","protocolBody"])if($(id))$(id).hidden=active;
     $("protocolSnapshotView").hidden=!active;
   }
+  resourceMode(active){
+    $("protocolTitle").textContent=active?"Original resource list":"Event inspector";
+    for(const id of ["protocolSummary","protocolCoverage","protocolNote","protocolFilters","protocolBody"])if($(id))$(id).hidden=active;
+    if($("protocolResourceView"))$("protocolResourceView").hidden=!active;
+  }
+  setCatalog(catalog){this.resources.setCatalog(catalog);}
+  receiveResource(m){this.resources.receive(m);}
   receiveSnapshot(m){this.snapshot.receive(m);}
   receiveClientReceipt(m){
     const pending=this.clientReceiptPending.get(m.request);this.clientReceiptPending.delete(m.request);
