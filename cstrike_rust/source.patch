@@ -7061,7 +7061,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..78c4f87
+index 0000000..bf8c147
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,172 @@
@@ -7236,13 +7236,13 @@ index 0000000..78c4f87
 +
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media. The inspector separates type-level coverage from per-occurrence data. Numeric menu, MOTD and status-message headers are retained while their text is omitted, along with sign-on, resource-request, extra-info flags and original baseline packet summary counts. The original `svc_resourcelist` receipt also exposes the separately indexed precache records, resource types, wire flags, download sizes, validated asset names and original consistency index encoding. Custom checksums/reserved bytes and non-effect audio names are omitted. The resource inspector compares recognized paths with the existing stock catalog without fetching them, and marks catalog presence independently of the recording's historical asset revision. Across the three actual fixtures all 2,500 entries and 62 consistency entries were independently checked against the original wire packet. Expand an available `svc_spawnbaseline` occurrence and choose **Inspect original baseline entities** to view the original zero-state delta masks, selected numeric values, registered schema version and exact source packet reference. Regular entity IDs and their two-bit type headers are distinct from instanced baseline indices, which have neither header field. Absent or string fields are not inferred; receipt storage is bounded and explicitly labeled. The three pinned actual recordings have 305 regular baseline entries and no instanced baselines; an independent bit-level comparison covers all 3,065 numeric fields, and a synthetic native fixture checks instanced framing. HLTV zero-payload clientdata markers are explicitly not player data. Local DEM events include the original typed arguments on their separate file clock. On the three pinned test recordings every discovered message type has typed numeric metadata or an explicit payload exclusion; this does not imply every field is available. The per-occurrence detail still reports exact, same-timestamp, excluded or unavailable records.
 +
-+Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef and weapon animation remain authoritative, and an exact duplicate network event or an actual nearby local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
++Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..4ef06dc
+index 0000000..a324309
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1448 @@
+@@ -0,0 +1,1464 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,findExample,fetchPinned} from "./replay-examples.js";
@@ -7261,6 +7261,7 @@ index 0000000..4ef06dc
 +  loadScopeSprite,
 +  localVisualAt,
 +  localNightVisionLight,
++  localPredictionPose,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
@@ -7301,6 +7302,7 @@ index 0000000..4ef06dc
 +
 +  timeline = new HudTimeline(),
 +  clientIndex = new Map(),
++  localPredictionIndex = new Map(),
 +  rosterSignature = "",
 +  feedSignature = "",
 +  playerSignature = "",
@@ -7385,6 +7387,8 @@ index 0000000..4ef06dc
 +  delete $("view3d").dataset.renderedModels;
 +  delete $("view3d").dataset.replayFrameTime;
 +  delete $("view3d").dataset.viewAnimation;
++  delete $("view3d").dataset.viewAnimationSource;
++  delete $("view3d").dataset.viewAnimationEventTime;
 +  delete $("view3d").dataset.cameraPose;
 +  delete $("view3d").dataset.samples;
 +  delete $("view3d").dataset.renderWidth;
@@ -7652,17 +7656,21 @@ index 0000000..4ef06dc
 +  const size = resize3d();
 +  $("noFrame").hidden = !!chosen;
 +  if (!chosen) {
++    delete $("view3d").dataset.viewAnimationSource;
++    delete $("view3d").dataset.viewAnimationEventTime;
 +    drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
 +    return;
 +  }
 +  const hudState=timeline.at(snapshot.time);
 +  const localVisual=localVisualAt(hudState,meta,chosen,third);
 +  const nvgLight=localNightVisionLight(localVisual,snapshot);
++  const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot&&!third
++    ?localPredictionPose(snapshot.pov,latestEvent(localPredictionIndex,chosen.slot,snapshot.time),snapshot.time):null;
 +  drawing3d = instance;
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
++      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
 +      slot,
 +      third,
 +      size,
@@ -7672,6 +7680,12 @@ index 0000000..4ef06dc
 +    $("view3d").dataset.replayFrameTime = String(snapshot.time);
 +    $("view3d").dataset.renderMs = String(ms);
 +    $("view3d").dataset.viewAnimation = JSON.stringify(animation);
++    const renderData=$("view3d").dataset;
++    delete renderData.viewAnimationSource;delete renderData.viewAnimationEventTime;
++    if(camera?.recorded&&animation&&prediction&&animation.sequence===prediction.pov?.weaponAnimation){
++      renderData.viewAnimationSource=prediction.source;
++      if(prediction.eventTime!==null)renderData.viewAnimationEventTime=String(prediction.eventTime);
++    }
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
 +    const bomb=hudState.bomb;
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
@@ -7794,6 +7808,7 @@ index 0000000..4ef06dc
 +  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
 +  clientIndex = new Map();
++  localPredictionIndex = new Map();
 +  rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
 +  audio.setEvents([]);
@@ -7893,6 +7908,7 @@ index 0000000..4ef06dc
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
 +    clientIndex = eventIndex(m.clientEvents || []);
++    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
 +    rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
 +    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
@@ -10543,10 +10559,10 @@ index 0000000..ccebb8a
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..8985159
+index 0000000..2efda4a
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,521 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -10918,6 +10934,22 @@ index 0000000..8985159
 +  }catch{return false;}finally{scopeLoading=null;}})();
 +  return scopeLoading;
 +}
++// Local DEM command 6 executes the client weapon event, which itself calls
++// weapon_animation. Some recordings never send a separate command 7 for a
++// shot, so replaying the previous recorded idle forever misses that motion.
++// This is a render-only selection: the original refdef and decoded frame are
++// untouched. A later/equal direct recorded animation is authoritative.
++export function localPredictionPose(pov,event,now){
++  const original={pov,source:Number.isFinite(pov?.weaponAnimationTime)?"recordedWeaponAnimation":"recordedClientData",eventTime:null};
++  if(!pov||pov.intermission||Number.isFinite(pov.health)&&pov.health<=0||
++    Number.isInteger(pov.viewEntity)&&pov.viewEntity>0&&pov.viewEntity!==pov.slot||
++    !event||event.source!=="recordedLocalPrediction"||event.slot!==pov.slot||!Number.isFinite(now)||!Number.isFinite(event.time)||event.time>now||
++    !Number.isInteger(event.sequence)||event.sequence<0||event.sequence>127||!Number.isInteger(event.body)||event.body<0||event.body>255||
++    typeof event.weapon!=="string"||String(pov.viewModel??"").toLowerCase()!==`models/v_${event.weapon}.mdl`)return original;
++  if(Number.isFinite(pov.weaponAnimationTime)?event.time<=pov.weaponAnimationTime:now-event.time>0.8)return original;
++  return {pov:{...pov,weaponAnimation:event.sequence,weaponAnimationTime:event.time,weaponBody:event.body},source:"recordedLocalPrediction",eventTime:event.time};
++}
++
 +// A client-only HUD message has no general player recipient on HLTV. Even
 +// on a POV DEM it can only describe the original camera, never an observer's
 +// newly selected target or a chase camera.
@@ -15439,6 +15471,37 @@ index 0000000..631f3e9
 +// clip update. Repeated seeks must not mutate nested equipment maps.
 +const large=new HudTimeline([...timeline.events,...Array.from({length:600},(_,i)=>({kind:'ping',slot:2,time:0.02*i,ping:50,loss:0}))]);const baseline=equipmentAt(large.at(4),1);for(let i=0;i<30;i++){large.at(13);large.at(.2);assert.deepEqual(equipmentAt(large.at(4),1),baseline);}
 +console.log('PASS local equipment source precedence, reset, invalidated base, exact ID, no other recipient and seek checkpoints');
+diff --git a/web/test-local-prediction-animation-browser.mjs b/web/test-local-prediction-animation-browser.mjs
+new file mode 100644
+index 0000000..b713cab
+--- /dev/null
++++ b/web/test-local-prediction-animation-browser.mjs
+@@ -0,0 +1,15 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import fsSync from 'node:fs';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';import {initSync,Replay} from './pkg/cstrike_web.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++initSync({module:fsSync.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const decoder=new Replay(fsSync.readFileSync('/tmp/replay-example-kz.dem'));while(!decoder.step(256)){};const predicted=JSON.parse(decoder.client_events()).filter(e=>e.source==='recordedLocalPrediction');assert.equal(predicted.length,9);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});
++ const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ async function open(id){if(process.env.BACKEND){await page.goto(url);const details=page.locator('#observerSettings');await details.locator('summary').click();await page.locator('#gpuBackend').selectOption(process.env.BACKEND);await details.locator('summary').click();await page.locator('[data-example='+id+']').click();}else await page.goto(new URL('?example='+id,url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});if(process.env.BACKEND)assert.equal(await page.locator('#view3d').getAttribute('data-backend'),process.env.BACKEND);if((await page.locator('#play').getAttribute('aria-label'))==='Pause')await page.locator('#play').click();}
++ await open('kz-highblock');const view=page.locator('#view3d');
++ async function seek(t,source,seq,eventTime=null){await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},String(t));await page.waitForFunction(([t,source,seq,eventTime])=>{const v=document.querySelector('#view3d'),a=JSON.parse(v.dataset.viewAnimation||'null');return Math.abs(Number(v.dataset.replayFrameTime)-t)<.05&&v.dataset.viewAnimationSource===source&&a?.sequence===seq&&(eventTime===null?v.dataset.viewAnimationEventTime===undefined:Number(v.dataset.viewAnimationEventTime)===eventTime);},[t,source,seq,eventTime],{timeout:30000});const raw=JSON.parse(decoder.frame(Number(await view.getAttribute('data-replay-frame-time')))).pov,cam=JSON.parse(await view.getAttribute('data-camera-pose'));assert(cam.recorded);for(const [key,expected]of [['origin',raw.origin],['angles',raw.angles],['gunOrigin',raw.gunOrigin]])assert(cam[key]?.every((v,i)=>Math.abs(v-expected[i])<.001),key+JSON.stringify({actual:cam[key],expected}));return JSON.parse(await view.getAttribute('data-view-animation'));}
++ await seek(743.2,'recordedWeaponAnimation',8);let a=await seek(predicted[0].time+.025,'recordedLocalPrediction',predicted[0].sequence,predicted[0].time);assert(a.frame>=0);await page.screenshot({path:`/tmp/replay-prediction-animation-${process.env.BACKEND||'auto'}.png`});
++ await seek(predicted[1].time+.025,'recordedLocalPrediction',predicted[1].sequence,predicted[1].time);await seek(781.8,'recordedWeaponAnimation',13);await seek(743.2,'recordedWeaponAnimation',8);await seek(predicted[0].time+.025,'recordedLocalPrediction',predicted[0].sequence,predicted[0].time);
++ await page.setViewportSize({width:390,height:844});await page.waitForFunction(()=>document.querySelector('#view3d').dataset.viewAnimationSource==='recordedLocalPrediction');await page.screenshot({path:`/tmp/replay-prediction-animation-mobile-${process.env.BACKEND||'auto'}.png`});
++ await page.setViewportSize({width:1440,height:900});await open('navi-fx-dust2');assert.equal(await view.getAttribute('data-view-animation-source'),null);assert.deepEqual(errors,[]);console.log('PASS actual KZ original idle -> predicted shot sequence -> original reload; rewind/mobile; exact recorded camera and gun origin, HLTV isolated',process.env.BACKEND||'auto');
++}finally{decoder.free();await browser.close()}
+diff --git a/web/test-local-prediction-animation.mjs b/web/test-local-prediction-animation.mjs
+new file mode 100644
+index 0000000..b0d2b83
+--- /dev/null
++++ b/web/test-local-prediction-animation.mjs
+@@ -0,0 +1,4 @@
++import assert from 'node:assert/strict';import fs from 'node:fs';import {initSync,Replay} from './pkg/cstrike_web.js';import {localPredictionPose,eventIndex,latestEvent} from './replay-hud.js';
++const raw={slot:1,viewEntity:1,viewModel:'models/v_usp.mdl',health:100,origin:[1,2,3],angles:[4,5,6],gunOrigin:[7,8,9],weaponAnimation:8,weaponAnimationTime:1,weaponBody:0};const event={source:'recordedLocalPrediction',slot:1,weapon:'usp',sequence:10,body:2,time:2};const pristine=structuredClone(raw);const p=localPredictionPose(raw,event,2.1);assert.equal(p.source,'recordedLocalPrediction');assert.equal(p.pov.weaponAnimation,10);assert.equal(p.pov.weaponAnimationTime,2);assert.equal(p.pov.weaponBody,2);assert.deepEqual(p.pov.origin,raw.origin);assert.deepEqual(p.pov.angles,raw.angles);assert.deepEqual(p.pov.gunOrigin,raw.gunOrigin);assert.deepEqual(raw,pristine);
++for(const r of [{...raw,weaponAnimationTime:2},{...raw,weaponAnimationTime:2.1},{...raw,viewEntity:2},{...raw,health:0},{...raw,intermission:true},{...raw,viewModel:'models/v_ak47.mdl'}])assert.strictEqual(localPredictionPose(r,event,2.1).pov,r);assert.strictEqual(localPredictionPose(raw,{...event,source:'network'},2.1).pov,raw);assert.strictEqual(localPredictionPose(raw,{...event,slot:2},2.1).pov,raw);assert.strictEqual(localPredictionPose(raw,event,1.9).pov,raw);assert.strictEqual(localPredictionPose(raw,{...event,sequence:999},2.1).pov,raw);const noTime={...raw,weaponAnimationTime:null};assert.strictEqual(localPredictionPose(noTime,event,4).pov,noTime);assert.equal(localPredictionPose(noTime,event,2.3).source,'recordedLocalPrediction');
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});for(const path of process.argv.slice(2)){const r=new Replay(fs.readFileSync(path));while(!r.step(256)){};const events=JSON.parse(r.client_events()).filter(e=>e.source==='recordedLocalPrediction'),ix=eventIndex(events);let overrides=0;for(const e of events){const f=JSON.parse(r.frame(e.time)),before=structuredClone(f.pov);const pose=localPredictionPose(f.pov,latestEvent(ix,e.slot,e.time),e.time);assert.equal(pose.source,'recordedLocalPrediction');assert.equal(pose.pov.weaponAnimation,e.sequence);assert.equal(pose.pov.weaponAnimationTime,e.time);assert.deepEqual(f.pov,before);overrides++;}assert.equal(overrides,path.includes('kz')?9:path.includes('weapon')?10:0);if(path.includes('kz')){const f=JSON.parse(r.frame(781.8));assert.equal(localPredictionPose(f.pov,latestEvent(ix,1,781.8),781.8).source,'recordedWeaponAnimation');const r0=JSON.parse(r.frame(743.2));assert.equal(localPredictionPose(r0.pov,latestEvent(ix,1,743.2),743.2).source,'recordedWeaponAnimation');}console.log('PASS actual prediction animation priority without refdef mutation',path,overrides);r.free();}
 diff --git a/web/test-local-prediction-browser.mjs b/web/test-local-prediction-browser.mjs
 new file mode 100644
 index 0000000..4fe7f9a
