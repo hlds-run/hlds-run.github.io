@@ -21,6 +21,21 @@ export const examples=[
   skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))}
 ];
 export function findExample(id){return examples.find(e=>e.id===id)||null;}
+// A deep link names only a known pinned public example. Times are elapsed
+// replay seconds, not the GoldSrc packet's absolute clock or a file upload.
+export function readExampleLink(search){
+  const params=new URLSearchParams(search),example=findExample(params.get("example"));if(!example)return null;
+  const raw=params.get("t"),elapsed=raw!==null&&/^\d+(?:\.\d{1,6})?$/.test(raw)&&Number.isFinite(Number(raw))?Number(raw):null;
+  const slotRaw=params.get("slot"),slot=slotRaw!==null&&/^(?:[1-9]|[12]\d|3[0-2])$/.test(slotRaw)?Number(slotRaw):null;
+  return {example,elapsed,slot,autoplay:!["1","true"].includes(params.get("paused"))};
+}
+export function examplePositionUrl(base,id,{elapsed=null,slot=null,autoplay=true}={}){
+  if(!findExample(id))return null;
+  const url=new URL(base);url.search="";url.hash="";url.searchParams.set("example",id);
+  if(Number.isFinite(elapsed)&&elapsed>=0)url.searchParams.set("t",String(Math.round(elapsed*1000)/1000));
+  if(Number.isInteger(slot)&&slot>=1&&slot<=32)url.searchParams.set("slot",String(slot));
+  if(!autoplay)url.searchParams.set("paused","1");return url;
+}
 export async function fetchPinned(file,{signal,onProgress=()=>{},fetcher=fetch}={}){
   if(!file||!Number.isInteger(file.bytes)||file.bytes<1||file.bytes>128*1024*1024||!/^https:\/\/raw\.githubusercontent\.com\//.test(file.url)||!(/^[a-f0-9]{64}$/).test(file.sha256))throw Error("Invalid example resource");
   const res=await fetcher(file.url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});

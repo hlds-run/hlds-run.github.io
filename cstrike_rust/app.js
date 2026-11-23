@@ -1,6 +1,6 @@
 import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 import {DirectorTimeline} from "./replay-director.js";
-import {examples,findExample,fetchPinned} from "./replay-examples.js";
+import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 import { ProtocolInspector } from "./replay-inspector.js";
 import { ReplayAudio } from "./replay-audio.js";
 import { ReplayRadar } from "./replay-radar.js";
@@ -531,7 +531,23 @@ function setToolbarExpanded(expanded){
   if(!expanded)for(const id of ["lighting","audioSettings"]){$(id).open=false;}
 }
 function setPlayerReady(ready){
-  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);
+  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);updateShareButton();
+}
+function updateShareButton(){
+  const button=$("shareMoment");if(!button)return;
+  button.hidden=!(examplePlan&&meta&&!manualMap);button.disabled=button.hidden;
+}
+function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused"])url.searchParams.delete(k);history.replaceState(null,"",url);}
+if($("shareMoment")){
+  $("shareMoment").onclick=()=>{
+    if(!examplePlan||!meta||manualMap)return;stop();
+    const target=observedTarget(frame,selected,chase||!!directorView);const slot=target?.slot||null;
+    const link=examplePositionUrl(location.href,examplePlan.example.id,{elapsed:Math.max(0,time-meta.start),slot,autoplay:false});if(!link)return;
+    $("shareLinkValue").value=link.href;$("shareLinkStatus").textContent="Public example only; the local file is never uploaded. The link opens paused at this moment.";
+    $("shareLinkDialog").showModal();$("shareLinkValue").focus();$("shareLinkValue").select();
+  };
+  $("shareLinkCopy").onclick=async()=>{try{await navigator.clipboard.writeText($("shareLinkValue").value);$("shareLinkStatus").textContent="Link copied.";}catch{$("shareLinkValue").focus();$("shareLinkValue").select();$("shareLinkStatus").textContent="Select and copy the link.";}};
+  $("shareLinkClose").onclick=()=>$("shareLinkDialog").close();
 }
 function setReplayHeader(meta,events=[]){
   const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
@@ -546,6 +562,7 @@ function stop() {
 }
 function clear() {
   examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
+  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
   reset3d();
   stop();
   meta = null;
@@ -597,17 +614,17 @@ function restart() {
     $("progress").hidden = $("cancel").hidden = true;
   };
 }
-function decode(file, example=null) {
+function decode(file, example=null,position=null) {
   if (!file) return;
   exampleFetch?.abort();exampleFetch=null;
-  if(!example){const url=new URL(location.href);if(url.searchParams.has("example")){url.searchParams.delete("example");history.replaceState(null,"",url);}}
+  if(!example&&new URL(location.href).searchParams.has("example"))clearExampleUrl();
   if (file.size > 128 * 1024 * 1024) {
     status("DEM exceeds the 128 MiB limit.");
     return;
   }
   const gen = ++generation;
   clear();
-  if(example)examplePlan={example,gen,ready:false,started:false,assetController:new AbortController()};
+  if(example)examplePlan={example,gen,ready:false,started:false,position,autoplay:position?.autoplay!==false,assetController:new AbortController()};
   restart();
   $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
   $("empty").textContent = "Decoding local demo…";
@@ -669,8 +686,9 @@ function receive(m) {
     $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
     const sample=examplePlan?.example;
     if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
-    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,sample.startAt??meta.start)):meta.start;
-    if(examplePlan)selected=sample.slot||0;
+    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?meta.start+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
+    if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
+    updateShareButton();
     audio.setEvents(m.sounds || [], time);
     $("soundToggle").disabled = false;
     for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
@@ -740,6 +758,12 @@ function receive(m) {
       drawnReq = m.request;
       const changed = !frame || frame.time !== m.frame.time;
       frame = changed ? m.frame : frame;
+      if(examplePlan&&!examplePlan.positionValidated&&frame){
+        examplePlan.positionValidated=true;
+        if(selected&&frame.pov?.slot!==selected&&!frame.players?.some(p=>p.slot===selected)){
+          examplePlan.slotUnavailable=Number.isInteger(examplePlan.position?.slot);selected=0;
+        }
+      }
       if (changed) {
         updateHUD();
         updateAudioListener();
@@ -747,7 +771,7 @@ function receive(m) {
       }
       if(examplePlan?.ready&&!examplePlan.started&&frame){
         const plan=examplePlan;plan.started=true;
-        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen&&plan.autoplay!==false){if(!playing)toggle();if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
+        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){if(plan.autoplay!==false&&!playing)toggle();if(plan.slotUnavailable)shortcutNotice("Player unavailable at this time · auto follow");if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
       }
     }
     if (requestedTime !== time) request();
@@ -1101,14 +1125,14 @@ function jump(direction, round = false) {
       : kills.findLast((e) => e.time < time - 0.25);
   if (e) seek(e.time);
 }
-async function openExample(example){
+async function openExample(example,position=null){
   if(!example)return;
   exampleFetch?.abort();
   ++generation;worker?.terminate();clearTimeout(timer);clear();
   const controller=new AbortController();exampleFetch=controller;
   stop();$("progress").hidden=$("cancel").hidden=false;
   $("cancel").textContent="Cancel download";$("progress").max=example.demo.bytes;$("progress").value=0;
-  const link=new URL(location.href);link.searchParams.set("example",example.id);history.replaceState(null,"",link);
+  const link=examplePositionUrl(location.href,example.id,position||{});history.replaceState(null,"",link);
   status("Downloading "+example.label+"…");
   let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
   try{
@@ -1119,9 +1143,9 @@ async function openExample(example){
     }});
     if(exampleFetch!==controller)return;
     exampleFetch=null;
-    const url=new URL(location.href);url.searchParams.set("example",example.id);history.replaceState(null,"",url);
+    history.replaceState(null,"",link);
     $("progress").removeAttribute("value");
-    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example);
+    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example,position);
   }catch(e){
     if(exampleFetch!==controller)return;exampleFetch=null;
     $("progress").hidden=$("cancel").hidden=true;
@@ -1141,8 +1165,8 @@ function installExamples(){
     const source=document.createElement("a");source.className="example-source";source.href=example.source;source.target="_blank";source.rel="noopener noreferrer";source.textContent="Source";source.title="Public source: "+example.label;source.setAttribute("aria-label",source.title);
     card.append(link,source);root.append(card);
   }
-  const sample=findExample(new URLSearchParams(location.search).get("example"));
-  if(sample)void openExample(sample);
+  const position=readExampleLink(location.search);
+  if(position)void openExample(position.example,position);
 }
 $("demo").onchange = (e) => decode(e.target.files[0]);
 $("bsp").onchange = async (e) => {
@@ -1159,7 +1183,7 @@ $("bsp").onchange = async (e) => {
   const oldManifest = mapManifest;
   reset3d();
   mapManifest = oldManifest;
-  manualMap = true;
+  manualMap = true;updateShareButton();
   const token = viewRequest,
     gen = generation;
   const bytes = await file.arrayBuffer();
@@ -1257,7 +1281,7 @@ $("chase").onclick = () => {
   schedule3d();
 };
 $("cancel").onclick = () => {
-  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;const url=new URL(location.href);url.searchParams.delete("example");history.replaceState(null,"",url);status("Example download cancelled.");return;}
+  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;clearExampleUrl();status("Example download cancelled.");return;}
   ++generation;
   worker?.terminate();
   clearTimeout(timer);
