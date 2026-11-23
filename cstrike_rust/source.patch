@@ -7061,7 +7061,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..bf8c147
+index 0000000..4a90008
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,172 @@
@@ -7228,7 +7228,7 @@ index 0000000..bf8c147
 +
 +### Public examples
 +
-+Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples.
++Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
@@ -7239,13 +7239,13 @@ index 0000000..bf8c147
 +Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a324309
+index 0000000..4f5efaa
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1488 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
-+import {examples,findExample,fetchPinned} from "./replay-examples.js";
++import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
@@ -7776,7 +7776,23 @@ index 0000000..a324309
 +  if(!expanded)for(const id of ["lighting","audioSettings"]){$(id).open=false;}
 +}
 +function setPlayerReady(ready){
-+  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);
++  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);updateShareButton();
++}
++function updateShareButton(){
++  const button=$("shareMoment");if(!button)return;
++  button.hidden=!(examplePlan&&meta&&!manualMap);button.disabled=button.hidden;
++}
++function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused"])url.searchParams.delete(k);history.replaceState(null,"",url);}
++if($("shareMoment")){
++  $("shareMoment").onclick=()=>{
++    if(!examplePlan||!meta||manualMap)return;stop();
++    const target=observedTarget(frame,selected,chase||!!directorView);const slot=target?.slot||null;
++    const link=examplePositionUrl(location.href,examplePlan.example.id,{elapsed:Math.max(0,time-meta.start),slot,autoplay:false});if(!link)return;
++    $("shareLinkValue").value=link.href;$("shareLinkStatus").textContent="Public example only; the local file is never uploaded. The link opens paused at this moment.";
++    $("shareLinkDialog").showModal();$("shareLinkValue").focus();$("shareLinkValue").select();
++  };
++  $("shareLinkCopy").onclick=async()=>{try{await navigator.clipboard.writeText($("shareLinkValue").value);$("shareLinkStatus").textContent="Link copied.";}catch{$("shareLinkValue").focus();$("shareLinkValue").select();$("shareLinkStatus").textContent="Select and copy the link.";}};
++  $("shareLinkClose").onclick=()=>$("shareLinkDialog").close();
 +}
 +function setReplayHeader(meta,events=[]){
 +  const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
@@ -7791,6 +7807,7 @@ index 0000000..a324309
 +}
 +function clear() {
 +  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
++  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
 +  stop();
 +  meta = null;
@@ -7842,17 +7859,17 @@ index 0000000..a324309
 +    $("progress").hidden = $("cancel").hidden = true;
 +  };
 +}
-+function decode(file, example=null) {
++function decode(file, example=null,position=null) {
 +  if (!file) return;
 +  exampleFetch?.abort();exampleFetch=null;
-+  if(!example){const url=new URL(location.href);if(url.searchParams.has("example")){url.searchParams.delete("example");history.replaceState(null,"",url);}}
++  if(!example&&new URL(location.href).searchParams.has("example"))clearExampleUrl();
 +  if (file.size > 128 * 1024 * 1024) {
 +    status("DEM exceeds the 128 MiB limit.");
 +    return;
 +  }
 +  const gen = ++generation;
 +  clear();
-+  if(example)examplePlan={example,gen,ready:false,started:false,assetController:new AbortController()};
++  if(example)examplePlan={example,gen,ready:false,started:false,position,autoplay:position?.autoplay!==false,assetController:new AbortController()};
 +  restart();
 +  $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
 +  $("empty").textContent = "Decoding local demo…";
@@ -7914,8 +7931,9 @@ index 0000000..a324309
 +    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
 +    const sample=examplePlan?.example;
 +    if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
-+    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,sample.startAt??meta.start)):meta.start;
-+    if(examplePlan)selected=sample.slot||0;
++    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?meta.start+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
++    if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
++    updateShareButton();
 +    audio.setEvents(m.sounds || [], time);
 +    $("soundToggle").disabled = false;
 +    for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
@@ -7985,6 +8003,12 @@ index 0000000..a324309
 +      drawnReq = m.request;
 +      const changed = !frame || frame.time !== m.frame.time;
 +      frame = changed ? m.frame : frame;
++      if(examplePlan&&!examplePlan.positionValidated&&frame){
++        examplePlan.positionValidated=true;
++        if(selected&&frame.pov?.slot!==selected&&!frame.players?.some(p=>p.slot===selected)){
++          examplePlan.slotUnavailable=Number.isInteger(examplePlan.position?.slot);selected=0;
++        }
++      }
 +      if (changed) {
 +        updateHUD();
 +        updateAudioListener();
@@ -7992,7 +8016,7 @@ index 0000000..a324309
 +      }
 +      if(examplePlan?.ready&&!examplePlan.started&&frame){
 +        const plan=examplePlan;plan.started=true;
-+        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen&&plan.autoplay!==false){if(!playing)toggle();if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
++        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){if(plan.autoplay!==false&&!playing)toggle();if(plan.slotUnavailable)shortcutNotice("Player unavailable at this time · auto follow");if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
 +      }
 +    }
 +    if (requestedTime !== time) request();
@@ -8346,14 +8370,14 @@ index 0000000..a324309
 +      : kills.findLast((e) => e.time < time - 0.25);
 +  if (e) seek(e.time);
 +}
-+async function openExample(example){
++async function openExample(example,position=null){
 +  if(!example)return;
 +  exampleFetch?.abort();
 +  ++generation;worker?.terminate();clearTimeout(timer);clear();
 +  const controller=new AbortController();exampleFetch=controller;
 +  stop();$("progress").hidden=$("cancel").hidden=false;
 +  $("cancel").textContent="Cancel download";$("progress").max=example.demo.bytes;$("progress").value=0;
-+  const link=new URL(location.href);link.searchParams.set("example",example.id);history.replaceState(null,"",link);
++  const link=examplePositionUrl(location.href,example.id,position||{});history.replaceState(null,"",link);
 +  status("Downloading "+example.label+"…");
 +  let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
 +  try{
@@ -8364,9 +8388,9 @@ index 0000000..a324309
 +    }});
 +    if(exampleFetch!==controller)return;
 +    exampleFetch=null;
-+    const url=new URL(location.href);url.searchParams.set("example",example.id);history.replaceState(null,"",url);
++    history.replaceState(null,"",link);
 +    $("progress").removeAttribute("value");
-+    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example);
++    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example,position);
 +  }catch(e){
 +    if(exampleFetch!==controller)return;exampleFetch=null;
 +    $("progress").hidden=$("cancel").hidden=true;
@@ -8386,8 +8410,8 @@ index 0000000..a324309
 +    const source=document.createElement("a");source.className="example-source";source.href=example.source;source.target="_blank";source.rel="noopener noreferrer";source.textContent="Source";source.title="Public source: "+example.label;source.setAttribute("aria-label",source.title);
 +    card.append(link,source);root.append(card);
 +  }
-+  const sample=findExample(new URLSearchParams(location.search).get("example"));
-+  if(sample)void openExample(sample);
++  const position=readExampleLink(location.search);
++  if(position)void openExample(position.example,position);
 +}
 +$("demo").onchange = (e) => decode(e.target.files[0]);
 +$("bsp").onchange = async (e) => {
@@ -8404,7 +8428,7 @@ index 0000000..a324309
 +  const oldManifest = mapManifest;
 +  reset3d();
 +  mapManifest = oldManifest;
-+  manualMap = true;
++  manualMap = true;updateShareButton();
 +  const token = viewRequest,
 +    gen = generation;
 +  const bytes = await file.arrayBuffer();
@@ -8502,7 +8526,7 @@ index 0000000..a324309
 +  schedule3d();
 +};
 +$("cancel").onclick = () => {
-+  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;const url=new URL(location.href);url.searchParams.delete("example");history.replaceState(null,"",url);status("Example download cancelled.");return;}
++  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;clearExampleUrl();status("Example download cancelled.");return;}
 +  ++generation;
 +  worker?.terminate();
 +  clearTimeout(timer);
@@ -8762,10 +8786,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..773b0e6
+index 0000000..aa61c84
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,350 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -8874,6 +8898,7 @@ index 0000000..773b0e6
 +              <div class="protocol-pagination"><button id="resourcePrevious" type="button">‹ Resources</button><button id="resourceNext" type="button">Resources ›</button><button id="resourceExport" type="button">Export JSON</button></div>
 +            </section>
 +          </dialog>
++          <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
 +          <div id="empty">Open a demo to watch recorded players.</div>
 +        </div>
 +        <div class="controls">
@@ -9087,6 +9112,7 @@ index 0000000..773b0e6
 +                          </div>
 +            </details>
 +            <button id="protocolToggle" disabled>Events</button>
++            <button id="shareMoment" type="button" hidden disabled aria-label="Share moment">Share</button>
 +            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
 +            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
@@ -10512,10 +10538,10 @@ index 0000000..57d6e2f
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..ccebb8a
+index 0000000..cd8345c
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,56 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
 +// repositories; no recordings or custom map assets are mirrored by Replay Lab.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
@@ -10539,6 +10565,21 @@ index 0000000..ccebb8a
 +  skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))}
 +];
 +export function findExample(id){return examples.find(e=>e.id===id)||null;}
++// A deep link names only a known pinned public example. Times are elapsed
++// replay seconds, not the GoldSrc packet's absolute clock or a file upload.
++export function readExampleLink(search){
++  const params=new URLSearchParams(search),example=findExample(params.get("example"));if(!example)return null;
++  const raw=params.get("t"),elapsed=raw!==null&&/^\d+(?:\.\d{1,6})?$/.test(raw)&&Number.isFinite(Number(raw))?Number(raw):null;
++  const slotRaw=params.get("slot"),slot=slotRaw!==null&&/^(?:[1-9]|[12]\d|3[0-2])$/.test(slotRaw)?Number(slotRaw):null;
++  return {example,elapsed,slot,autoplay:!["1","true"].includes(params.get("paused"))};
++}
++export function examplePositionUrl(base,id,{elapsed=null,slot=null,autoplay=true}={}){
++  if(!findExample(id))return null;
++  const url=new URL(base);url.search="";url.hash="";url.searchParams.set("example",id);
++  if(Number.isFinite(elapsed)&&elapsed>=0)url.searchParams.set("t",String(Math.round(elapsed*1000)/1000));
++  if(Number.isInteger(slot)&&slot>=1&&slot<=32)url.searchParams.set("slot",String(slot));
++  if(!autoplay)url.searchParams.set("paused","1");return url;
++}
 +export async function fetchPinned(file,{signal,onProgress=()=>{},fetcher=fetch}={}){
 +  if(!file||!Number.isInteger(file.bytes)||file.bytes<1||file.bytes>128*1024*1024||!/^https:\/\/raw\.githubusercontent\.com\//.test(file.url)||!(/^[a-f0-9]{64}$/).test(file.sha256))throw Error("Invalid example resource");
 +  const res=await fetcher(file.url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
@@ -12306,10 +12347,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..e35763d
+index 0000000..325f97d
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1644 @@
+@@ -0,0 +1,1650 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -13920,7 +13961,7 @@ index 0000000..e35763d
 +  #replayMain[data-replay-ready="true"] #xrayToggle{order:9;}
 +  #replayMain[data-replay-ready="true"] #observerSettings{order:10;}
 +  #replayMain[data-replay-ready="true"] #mobileMore{order:11;display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:3px 7px;font-size:11px;font-weight:700;}
-+  #replayMain[data-replay-ready="true"] .toolbar[data-expanded="false"] :is(#prevRound,#nextRound,#chase,#lighting,#audioSettings,#protocolToggle,#trailsToggle,#helpToggle,#reset){display:none!important;}
++  #replayMain[data-replay-ready="true"] .toolbar[data-expanded="false"] :is(#prevRound,#nextRound,#chase,#lighting,#audioSettings,#protocolToggle,#trailsToggle,#helpToggle,#reset,#shareMoment){display:none!important;}
 +  #viewer[data-header-mode="pov"] .scoreline{min-height:38px;align-items:center;padding:0;}
 +  .pov-header{width:100%;height:34px;padding:0 7px;gap:6px;}
 +  .pov-header-label,.pov-header-clock{gap:4px;}
@@ -13954,6 +13995,12 @@ index 0000000..e35763d
 +#resourceSummary{font-size:11px;color:#a6bad1;}
 +.resource-entry summary strong{overflow-wrap:anywhere;min-width:0;}
 +#resourceConsistencyFields{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#d4e4f3;}
++
++.share-dialog{width:min(440px,calc(100vw - 24px));max-width:100%;margin:auto;background:#111b26;color:#e5edf5;border:1px solid #526779;border-radius:10px;padding:14px;box-sizing:border-box;}
++.share-dialog::backdrop{background:#04080bbd;}
++.share-dialog h3{margin:0 0 7px;font-size:16px;}
++.share-dialog p{color:#a7bacb;font-size:12px;line-height:1.4;}
++.share-dialog input{width:100%;box-sizing:border-box;margin:7px 0 12px;padding:8px;font-size:12px;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -14948,6 +14995,32 @@ index 0000000..0a2019e
 + assert.equal(await page.locator('#progress').isVisible(),false);assert.equal(await page.locator('#cancel').isVisible(),false);
 + console.log('PASS unknown example ignored, cancellation and source failure recover without corrupting player');
 +}finally{await browser.close()}
+diff --git a/web/test-example-position-browser.mjs b/web/test-example-position-browser.mjs
+new file mode 100644
+index 0000000..4669904
+--- /dev/null
++++ b/web/test-example-position-browser.mjs
+@@ -0,0 +1,10 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ async function open(query){await page.goto(new URL(query,url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});}
++ await open('?example=kz-highblock&t=753.715&slot=1&paused=1');const view=page.locator('#view3d');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756.3335)<.05);assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');const first=await view.getAttribute('data-replay-frame-time');await page.waitForTimeout(300);assert.equal(await view.getAttribute('data-replay-frame-time'),first);assert.equal(await page.locator('#classicPlayer').inputValue(),'1');assert.equal(await view.getAttribute('data-view-animation-source'),'recordedLocalPrediction');
++ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');assert(Math.abs(Number(link.searchParams.get('t'))-753.715)<.01);await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
++ await page.setViewportSize({width:390,height:844});await page.locator('#mobileMore').click();assert(await page.locator('#shareMoment').isVisible());await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));await page.screenshot({path:'/tmp/replay-example-position-mobile.png'});await page.locator('#shareLinkClose').click();
++ await page.setViewportSize({width:1440,height:900});await open('?example=navi-fx-dust2&t=89.287&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-179.1)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'5');assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');await open('?example=navi-fx-dust2&t=1410.187&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-1500)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'0');
++ await page.locator('#demo').setInputFiles('/tmp/replay-example-kz.dem');await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock');assert(!(await page.locator('#shareMoment').isVisible()));assert(!new URL(page.url()).searchParams.has('example'));assert(!new URL(page.url()).searchParams.has('t'));assert.deepEqual(errors,[]);console.log('PASS paused public deep link to actual shot with selected POV, share URL, mobile More, HLTV slot link and private DEM isolation');
++}finally{await browser.close()}
+diff --git a/web/test-example-position.mjs b/web/test-example-position.mjs
+new file mode 100644
+index 0000000..6105866
+--- /dev/null
++++ b/web/test-example-position.mjs
+@@ -0,0 +1,4 @@
++import assert from 'node:assert/strict';import {readExampleLink,examplePositionUrl} from './replay-examples.js';
++assert.equal(readExampleLink('?example=unknown'),null);let p=readExampleLink('?example=kz-highblock&t=753.715&slot=1&paused=1');assert.equal(p.example.id,'kz-highblock');assert.equal(p.elapsed,753.715);assert.equal(p.slot,1);assert.equal(p.autoplay,false);
++p=readExampleLink('?example=navi-fx-dust2&t=-1&slot=99&paused=other');assert.equal(p.elapsed,null);assert.equal(p.slot,null);assert.equal(p.autoplay,true);assert.equal(readExampleLink('?example=kz-highblock&t=Infinity').elapsed,null);
++const link=examplePositionUrl('https://hlds-run.github.io/cstrike_rust/?private=abc#x','kz-highblock',{elapsed:753.715481,slot:1,autoplay:false});assert.equal(link.href,'https://hlds-run.github.io/cstrike_rust/?example=kz-highblock&t=753.715&slot=1&paused=1');assert.equal(examplePositionUrl(link.href,'invalid'),null);assert.equal(examplePositionUrl(link.href,'navi-fx-dust2').search,'?example=navi-fx-dust2');console.log('PASS pinned example elapsed-time links, paused state, slot and sanitized URL');
 diff --git a/web/test-examples-browser.mjs b/web/test-examples-browser.mjs
 new file mode 100644
 index 0000000..b160d97
