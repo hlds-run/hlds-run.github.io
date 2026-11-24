@@ -2185,10 +2185,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..7fda429
+index 0000000..bcdd357
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2025 @@
+@@ -0,0 +1,2053 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2259,9 +2259,13 @@ index 0000000..7fda429
 +fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 +    a + ((b - a + 180.).rem_euclid(360.) - 180.) * t
 +}
++const MAX_DEM_BYTES:usize=1024*1024*1024;
++const MAX_DECODE_STEPS:usize=2_000_000;
++const MAX_REPLAY_FRAMES:u32=1_500_000;
 +fn header(bytes: &[u8]) -> Result<String, String> {
-+    if bytes.len() < h::SIZE || bytes.len() > 128 * 1024 * 1024 || &bytes[..6] != b"HLDEMO" {
-+        return Err("Expected a GoldSrc DEM under 128 MiB.".into());
++    if bytes.len()>MAX_DEM_BYTES{return Err("DEM exceeds the 1 GiB limit.".into());}
++    if bytes.len() < h::SIZE || &bytes[..6] != b"HLDEMO" {
++        return Err("Expected a GoldSrc DEM file.".into());
 +    }
 +    if i32_at(bytes, h::DEMO_PROTOCOL) != 5 || i32_at(bytes, h::NET_PROTOCOL) != 48 {
 +        return Err("Only demo protocol 5 / network protocol 48 is supported.".into());
@@ -2287,6 +2291,30 @@ index 0000000..7fda429
 +    }
 +    let map = cstr(&bytes[h::MAP_NAME..h::MAP_NAME + h::PATH_LEN]);
 +    Ok(map)
++}
++/// A chunked browser upload keeps the single complete DEM buffer in WASM.
++/// Each JS Blob slice is temporary; the final Vec is moved into Replay.
++#[wasm_bindgen]
++pub struct DemoInput{bytes:Vec<u8>,total:usize}
++#[wasm_bindgen]
++impl DemoInput{
++    #[wasm_bindgen(constructor)]
++    pub fn new(total:usize)->Result<DemoInput,JsValue>{
++        if total<h::SIZE||total>MAX_DEM_BYTES{return Err(JsValue::from_str("Expected a GoldSrc DEM file up to 1 GiB."));}
++        let mut bytes=Vec::new();
++        bytes.try_reserve_exact(total).map_err(|_|JsValue::from_str("Not enough browser memory to load this DEM."))?;
++        Ok(Self{bytes,total})
++    }
++    pub fn append(&mut self,chunk:&[u8])->Result<(),JsValue>{
++        if chunk.len()>8*1024*1024||chunk.len()>self.total-self.bytes.len(){
++            return Err(JsValue::from_str("Invalid DEM upload chunk."));
++        }
++        self.bytes.extend_from_slice(chunk);Ok(())
++    }
++    pub fn finish(self)->Result<Replay,JsValue>{
++        if self.bytes.len()!=self.total{return Err(JsValue::from_str("Incomplete DEM upload."));}
++        Replay::new(self.bytes)
++    }
 +}
 +#[wasm_bindgen]
 +pub struct Replay {
@@ -2341,9 +2369,9 @@ index 0000000..7fda429
 +                return Ok(true);
 +            }
 +            self.steps += 1;
-+            if self.steps > 200_000 || self.player.world.sequence_nr > 500_000 {
++            if self.steps > MAX_DECODE_STEPS || self.player.world.sequence_nr > MAX_REPLAY_FRAMES {
 +                return Err(JsValue::from_str(
-+                    "Demo exceeds the replay decoding budget.",
++                    "Demo exceeds the replay decoding budget (1.5 million entity frames).",
 +                ));
 +            }
 +            self.clock += 0.001;
@@ -7449,10 +7477,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..72c9873
+index 0000000..02cabc1
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,198 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7509,7 +7537,17 @@ index 0000000..72c9873
 +  Live HLTV requires a separate datagram gateway and browser transport adapter.
 +
 +The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
-+with an input-size limit, decoding budget, cancellation and timeout. When supported,
++with a 1 GiB local DEM limit, bounded 8 MiB upload chunks, a 1.5 million
++entity-frame guard, cancellation and an inactivity watchdog. The file is read
++in the worker rather than copying the complete buffer through the UI thread.
++Large recordings still require sufficient browser memory; unsupported or
++malformed records can be rejected independently of file size. A size-stress
++test uses a sparse fixture created with `python3 web/test-large-demo-fixture.py
++source.dem large.dem --size-mib 1024`: the original playable packets remain
++unchanged and padding is placed after the final section terminator. The
++browser test opens the 1 GiB fixture, seeks, cancels and reopens the same file,
++then opens the original recording; it rejects a synthetic file above 1 GiB.
++This verifies size handling, not the memory footprint of a full 1 GiB match. When supported,
 +3D initialization, asset decoding, model skinning and rendering run in a separate
 +OffscreenCanvas worker. Only one frame request is in flight; newer frame requests
 +replace the pending presentation. Model downloads/uploads are bounded to six at a
@@ -7643,16 +7681,17 @@ index 0000000..72c9873
 +The protocol inspector retains original `svc_event`, `svc_event_reliable` and `svc_pings` packet grouping with source packet sequence and payload offset. Client event entries include their original packet ordinal, presence flags and selected numeric `event_t` delta fields/mask, kept separately from decoded zero-base arguments. Ping entries retain both the zero-based wire slot and the displayed one-based player slot. Packet details expose a compact ping or selected-field table and individual event seeking; full typed JSON remains exportable. No raw payload bytes are exported. Independent original-packet validation checks 6,025 event entries, 35,137 selected numeric values and 4,263 ping entries from the three pinned fixtures. The 5,096 previously time-grouped packet occurrences are individually associated. Across 366,009 indexed occurrence views (overlapping groups), 343,315 have exact association or a stored snapshot, 22,694 are explicitly excluded, and none are time-grouped or unavailable. These fixture results do not imply universal field availability or support for arbitrary recordings.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..8b1d98b
+index 0000000..ada4280
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1488 @@
+@@ -0,0 +1,1496 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar } from "./replay-radar.js";
++import {MAX_DEM_BYTES,DEM_INACTIVITY_MS,DEM_LIMIT_LABEL,readableMiB} from "./replay-upload.js";
 +import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
 +import {
 +  HudTimeline,
@@ -8256,19 +8295,30 @@ index 0000000..8b1d98b
 +function restart() {
 +  worker?.terminate();
 +  worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-+  worker.onmessage = ({ data: m }) => receive(m);
-+  worker.onerror = (e) => {
-+    status("Decoder error: " + e.message);
++  const current=worker,gen=generation;
++  worker.onmessage = ({ data: m }) => {if(worker===current&&gen===generation)receive(m);};
++  worker.onerror = (e) => {if(worker!==current||gen!==generation)return;
++    status("Decoder error: "+(e.message||"Browser memory may be exhausted."));
 +    clearTimeout(timer);
 +    $("progress").hidden = $("cancel").hidden = true;
++    current.terminate();
 +  };
++}
++function armDecodeWatchdog(gen){
++  clearTimeout(timer);
++  timer=setTimeout(()=>{
++    if(gen!==generation)return;
++    ++generation;worker?.terminate();clear();
++    status("Decoder stopped responding. Reload the page or try a smaller demo.");
++    $("progress").hidden=$("cancel").hidden=true;
++  },DEM_INACTIVITY_MS);
 +}
 +function decode(file, example=null,position=null) {
 +  if (!file) return;
 +  exampleFetch?.abort();exampleFetch=null;
 +  if(!example&&new URL(location.href).searchParams.has("example"))clearExampleUrl();
-+  if (file.size > 128 * 1024 * 1024) {
-+    status("DEM exceeds the 128 MiB limit.");
++  if (file.size > MAX_DEM_BYTES) {
++    status("DEM exceeds the "+DEM_LIMIT_LABEL+" limit.");
 +    return;
 +  }
 +  const gen = ++generation;
@@ -8279,26 +8329,21 @@ index 0000000..8b1d98b
 +  $("empty").textContent = "Decoding local demo…";
 +  $("progress").hidden = $("cancel").hidden = false;
 +  status("Reading " + file.name);
-+  clearTimeout(timer);
-+  timer = setTimeout(() => {
-+    if (gen === generation) {
-+      worker.terminate();
-+      clear();
-+      status("Decoding timed out. Try a smaller or different demo.");
-+      $("progress").hidden = $("cancel").hidden = true;
-+    }
-+  }, 90000);
-+  file
-+    .arrayBuffer()
-+    .then((bytes) => {
-+      if (gen !== generation) return;
-+      worker.postMessage({ kind: "load", bytes }, [bytes]);
-+    })
-+    .catch((e) => status(String(e)));
++  armDecodeWatchdog(gen);
++  try{worker.postMessage({kind:"load",file});}
++  catch(e){clearTimeout(timer);worker?.terminate();$("progress").hidden=$("cancel").hidden=true;status("Could not read DEM: "+String(e.message||e));}
++
 +}
 +function receive(m) {
 +  if (m.kind === "progress") {
-+    status("Decoding " + m.meta.frames.toLocaleString() + " entity frames…");
++    armDecodeWatchdog(generation);
++    if(m.phase==="reading"){
++      $("progress").max=m.total;$("progress").value=m.read;
++      status("Reading DEM · "+readableMiB(m.read)+" / "+readableMiB(m.total));
++    }else{
++      $("progress").removeAttribute("value");
++      status(m.phase==="preparing"?"Preparing playback data…":"Decoding "+Number(m.meta?.frames||0).toLocaleString()+" entity frames…");
++    }
 +    return;
 +  }
 +  if (m.kind === "error") {
@@ -8307,6 +8352,7 @@ index 0000000..8b1d98b
 +      clearTimeout(timer);
 +      $("progress").hidden = $("cancel").hidden = true;
 +      $("empty").textContent = "Unable to decode demo.";
++      worker?.terminate();
 +    }
 +    status(m.message);
 +    return;
@@ -8817,7 +8863,7 @@ index 0000000..8b1d98b
 +  const position=readExampleLink(location.search);
 +  if(position)void openExample(position.example,position);
 +}
-+$("demo").onchange = (e) => decode(e.target.files[0]);
++$("demo").onchange = (e) => {const file=e.target.files[0];e.target.value="";decode(file);};
 +$("bsp").onchange = async (e) => {
 +  const file = e.target.files[0];
 +  if (!file) return;
@@ -9546,7 +9592,7 @@ index 0000000..2374442
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..7f07d77
+index 0000000..2b565a0
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -9556,7 +9602,7 @@ index 0000000..7f07d77
 +import {fileURLToPath,pathToFileURL} from 'node:url';
 +
 +const runtime = [
-+  'app.js','style.css','worker.js','render-worker.js','view3d.js',
++  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js',
@@ -12761,6 +12807,37 @@ index 0000000..8e51fbe
 +    container.append(s, textNode("Headshot", "sr-only"));
 +    container.title = "Headshot";
 +  }
++}
+diff --git a/web/replay-upload.js b/web/replay-upload.js
+new file mode 100644
+index 0000000..8af1e4d
+--- /dev/null
++++ b/web/replay-upload.js
+@@ -0,0 +1,25 @@
++// The same limit is enforced in the Rust decoder. Local files are passed
++// directly to a disposable worker and copied into WASM in bounded slices.
++export const MAX_DEM_BYTES=1024*1024*1024;
++export const DEM_CHUNK_BYTES=8*1024*1024;
++export const DEM_INACTIVITY_MS=180000;
++export const DEM_LIMIT_LABEL='1 GiB';
++export function readableMiB(bytes){return (bytes/1048576).toFixed(1)+' MiB';}
++export async function uploadDemo(file,Input,onProgress=()=>{}){
++  if(!(file instanceof Blob)||file.size<544||file.size>MAX_DEM_BYTES)
++    throw Error('Expected a GoldSrc DEM file up to '+DEM_LIMIT_LABEL+'.');
++  let input=new Input(file.size);
++  try{
++    onProgress(0,file.size);
++    for(let offset=0;offset<file.size;offset+=DEM_CHUNK_BYTES){
++      const end=Math.min(file.size,offset+DEM_CHUNK_BYTES);
++      const data=new Uint8Array(await file.slice(offset,end).arrayBuffer());
++      if(data.byteLength!==end-offset)throw Error('Incomplete DEM upload.');
++      input.append(data);
++      onProgress(end,file.size);
++    }
++    // wasm-bindgen transfers ownership of the input object to finish().
++    const complete=input;input=null;
++    return complete.finish();
++  }finally{input?.free();}
 +}
 diff --git a/web/replay-weapon-icons.md b/web/replay-weapon-icons.md
 new file mode 100644
@@ -15982,6 +16059,123 @@ index 0000000..66ff67a
 +  assert(rows.filter(r=>r.group==="Temp entity").reduce((n,r)=>n+r.count,0)<=rows.find(r=>r.name==="svc_temp_entity").count);
 +}
 +replay.free();
+diff --git a/web/test-large-demo-browser.mjs b/web/test-large-demo-browser.mjs
+new file mode 100644
+index 0000000..abf680f
+--- /dev/null
++++ b/web/test-large-demo-browser.mjs
+@@ -0,0 +1,65 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {MAX_DEM_BYTES,DEM_CHUNK_BYTES} from './replay-upload.js';
++const {REPLAY_DEM,REPLAY_LARGE_DEM,REPLAY_OVER_DEM,REPLAY_URL}=process.env;
++assert(REPLAY_DEM&&REPLAY_LARGE_DEM&&REPLAY_OVER_DEM);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++try{
++ const page=await browser.newPage({viewport:{width:1280,height:800}}),errors=[];
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error')console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',r=>r.fulfill({status:404}));
++ await page.addInitScript(()=>{
++  window.__loads=[];window.__reads=[];window.__meta=null;
++  const post=Worker.prototype.postMessage;
++  Worker.prototype.postMessage=function(m,...rest){
++   if(m?.kind==='load'){
++    window.__loads.push({file:m.file instanceof Blob,size:m.file?.size,fullBuffer:!!m.bytes});
++    this.addEventListener('message',e=>{
++     if(e.data.kind==='progress'&&e.data.phase==='reading')window.__reads.push(e.data.read);
++     if(e.data.kind==='loaded')window.__meta=e.data.meta;
++    });
++   }
++   return post.call(this,m,...rest);
++  };
++ });
++ await page.goto(REPLAY_URL||'http://127.0.0.1:8782/');
++ const choose=path=>page.locator('#demo').setInputFiles(path);
++ await choose(REPLAY_OVER_DEM);
++ await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('1 GiB limit'));
++ assert.deepEqual(await page.evaluate(()=>window.__loads),[]);
++ const size=(await fs.stat(REPLAY_LARGE_DEM)).size;
++ const smallSize=(await fs.stat(REPLAY_DEM)).size;
++ assert(size>128*1024*1024&&size<=MAX_DEM_BYTES);
++ await choose(REPLAY_LARGE_DEM);
++ await page.waitForFunction(()=>window.__reads.some(n=>n>0),null,{timeout:60000});
++ await page.locator('#cancel').click();
++ await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Decoding cancelled'));
++ await choose(REPLAY_LARGE_DEM);
++ const started=Date.now();while(Date.now()-started<180000){
++  const state=await page.evaluate(()=>({status:document.querySelector('#status').textContent,read:window.__reads.at(-1),meta:window.__meta,ready:!document.querySelector('#protocolToggle').disabled}));
++  console.log('STATE',state.status,state.read,state.meta?.frames,state.ready);
++  if(state.ready&&state.meta?.frames===28175)break;
++  if(/error|unable|memory|exceeds|stopped responding|invalid|incomplete/i.test(state.status))throw Error(state.status);
++  await page.waitForTimeout(1000);
++ }
++ await page.waitForFunction(()=>window.__meta?.frames===28175&&!document.querySelector('#protocolToggle').disabled,null,{timeout:1000});
++ const result=await page.evaluate(()=>({loads:window.__loads,reads:window.__reads,meta:window.__meta}));
++ assert.equal(result.loads.length,2);
++ assert(result.loads.every(l=>l.file&&l.size===size&&!l.fullBuffer));
++ const finalStart=result.reads.lastIndexOf(0),reads=result.reads.slice(finalStart);
++ assert.equal(reads.at(-1),size);
++ assert(reads.slice(1).every((n,i)=>n-reads[i]<=DEM_CHUNK_BYTES&&n>reads[i]));
++ assert.equal(result.meta.map,'de_dust2');
++ assert.equal(result.meta.frames,28175);
++ assert.equal(result.meta.demoContainer.trailingBytesAfterTerminator,size-smallSize);
++ await page.locator('#seek').evaluate(e=>{e.step='any';e.value='1500';e.dispatchEvent(new Event('input',{bubbles:true}));});
++ await page.waitForFunction(()=>document.querySelectorAll('.player').length===10,null,{timeout:60000});
++ await page.evaluate(()=>{window.__meta=null;});
++ await choose(REPLAY_DEM);
++ await page.waitForFunction(()=>window.__meta?.frames===28175&&!document.querySelector('#protocolToggle').disabled,null,{timeout:120000});
++ assert.equal((await page.evaluate(()=>window.__meta.demoContainer.trailingBytesAfterTerminator)),0);
++ assert.deepEqual(errors,[]);
++ console.log('PASS actual browser input, cancellation, bounded chunks, replay and replacement',size,'bytes',reads.length-1,'chunks; oversize rejected');
++}finally{await browser.close();}
+diff --git a/web/test-large-demo-fixture.py b/web/test-large-demo-fixture.py
+new file mode 100644
+index 0000000..0d4ece4
+--- /dev/null
++++ b/web/test-large-demo-fixture.py
+@@ -0,0 +1,40 @@
++"""Create sparse size-stress fixtures from a complete, user/approved DEM.
++No new match events are generated: padding goes after the last section's
++terminator and the directory/section length are updated consistently.
++"""
++import argparse
++import os
++import struct
++from pathlib import Path
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("source", type=Path)
++parser.add_argument("output", type=Path)
++parser.add_argument("--size-mib", type=int, default=1024)
++args = parser.parse_args()
++size = args.size_mib * 1024 * 1024
++if not 1 <= args.size_mib <= 1024:
++    parser.error("Choose 1–1024 MiB")
++b = args.source.read_bytes()
++assert b[:6] == b"HLDEMO" and 544 <= len(b) < size
++directory = struct.unpack_from("<i", b, 540)[0]
++assert 544 <= directory <= len(b)-4
++count = struct.unpack_from("<i", b, directory)[0]
++assert 1 <= count <= 1024
++entries = bytearray(b[directory:])
++assert len(entries) >= 4 + 92 * count
++last = max(range(count), key=lambda i: sum(struct.unpack_from("<ii", entries, 4 + 92*i + 84)))
++offset, length = struct.unpack_from("<ii", entries, 4 + 92*last + 84)
++assert offset + length == directory
++# Source fixtures must end with the actual 9-byte end-of-section record.
++assert b[directory-9] == 5, "Last section has no terminal record at its end"
++padding = size - len(b)
++prefix = bytearray(b[:directory])
++struct.pack_into("<i", prefix, 540, directory + padding)
++struct.pack_into("<i", entries, 4 + 92*last + 88, length + padding)
++with args.output.open("xb") as f:
++    f.write(prefix)
++    f.seek(padding, os.SEEK_CUR)
++    f.write(entries)
++assert args.output.stat().st_size == size
++print(f"Created {args.output.name}: {size} bytes, unchanged match records")
 diff --git a/web/test-lighting-browser.mjs b/web/test-lighting-browser.mjs
 new file mode 100644
 index 0000000..fb574c0
@@ -17769,6 +17963,31 @@ index 0000000..c073e18
 +} finally {
 +  await browser.close();
 +}
+diff --git a/web/test-replay-upload.mjs b/web/test-replay-upload.mjs
+new file mode 100644
+index 0000000..0b783f6
+--- /dev/null
++++ b/web/test-replay-upload.mjs
+@@ -0,0 +1,19 @@
++import assert from 'node:assert/strict';
++import {MAX_DEM_BYTES,DEM_CHUNK_BYTES,uploadDemo} from './replay-upload.js';
++const sizes=[],progress=[];
++class Input{
++  constructor(total){this.total=total;this.read=0;}
++  append(chunk){sizes.push(chunk.length);this.read+=chunk.length;}
++  finish(){assert.equal(this.read,this.total);return this.total;}
++  free(){assert.fail('successful input must not be freed twice');}
++}
++const bytes=2*DEM_CHUNK_BYTES+17,file=new Blob([new Uint8Array(bytes)]);
++assert.equal(await uploadDemo(file,Input,(read,total)=>progress.push([read,total])),bytes);
++assert.deepEqual(sizes,[DEM_CHUNK_BYTES,DEM_CHUNK_BYTES,17]);
++assert.deepEqual(progress,[[0,bytes],[DEM_CHUNK_BYTES,bytes],[2*DEM_CHUNK_BYTES,bytes],[bytes,bytes]]);
++let released=false;
++class Failed extends Input{append(){throw Error('test failure');}free(){released=true;}}
++await assert.rejects(uploadDemo(new Blob([new Uint8Array(544)]),Failed),/test failure/);assert(released);
++await assert.rejects(uploadDemo(new Blob(),Input),/1 GiB/);
++assert.equal(MAX_DEM_BYTES,2**30);
++console.log('PASS chunk bound, progress, ownership, failed allocation cleanup and limit');
 diff --git a/web/test-resource-browser.mjs b/web/test-resource-browser.mjs
 new file mode 100644
 index 0000000..f736673
@@ -19095,11 +19314,12 @@ index 0000000..05c03f7
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..069dff8
+index 0000000..2380d00
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,109 @@
-+import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
+@@ -0,0 +1,114 @@
++import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
++import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,
 +  ready = init();
@@ -19118,13 +19338,16 @@ index 0000000..069dff8
 +    await ready;
 +    if (m.kind === "load") {
 +      decoder?.free();
-+      decoder = new Replay(new Uint8Array(m.bytes));
++      // File is structured-cloned, not materialized on the UI thread.
++      decoder = m.file ? await uploadDemo(m.file,DemoInput,(read,total)=>self.postMessage({kind:"progress",phase:"reading",read,total}))
++        : new Replay(new Uint8Array(m.bytes));
++      self.postMessage({kind:"progress",phase:"decoding",meta:{frames:0}});
 +      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
 +      let n = 0;
 +      while (!decoder.step(64)) {
 +        if (++n % 8 === 0) {
 +          self.postMessage({
-+            kind: "progress",
++            kind: "progress",phase:"decoding",
 +            meta: JSON.parse(decoder.metadata()),
 +          });
 +          await new Promise((r) => setTimeout(r, 0));
@@ -19133,6 +19356,7 @@ index 0000000..069dff8
 +      const meta = JSON.parse(decoder.metadata());
 +      if (!meta.frames || !Number.isFinite(meta.end) || meta.end <= meta.start)
 +        throw Error("No playable entity frames were decoded.");
++      self.postMessage({kind:"progress",phase:"preparing",meta});
 +      self.postMessage({
 +        kind: "loaded",
 +        meta,
