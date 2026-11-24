@@ -2152,7 +2152,7 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..01130f0
+index 0000000..0b45b84
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
 @@ -0,0 +1,2009 @@
@@ -2878,7 +2878,7 @@ index 0000000..01130f0
 +    pub fn prepare_surface_marks(&mut self,bytes:&[u8])->Result<String,JsValue>{
 +        self.estimated_decal_index.clear();
 +        let crc=self.player.world.server_crc as u32;
-+        if bytes.len()>64*1024*1024||crc==0||gs_formats::bsp::map_crc(bytes).ok()!=Some(crc)||!self.player.world.is_hltv{
++        if bytes.len()>64*1024*1024||crc==0||gs_formats::bsp::map_crc(bytes).ok()!=Some(crc){
 +            return Ok(json!({"available":false,"count":0}).to_string());
 +        }
 +        self.ensure_effect_index();
@@ -5003,10 +5003,10 @@ index 0000000..0bd5b9c
 +}
 diff --git a/crates/cstrike-web/src/replay_surface_marks.rs b/crates/cstrike-web/src/replay_surface_marks.rs
 new file mode 100644
-index 0000000..8f06b62
+index 0000000..87468ba
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_surface_marks.rs
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,265 @@
 +//! Optional estimated surface marks for a recorded *virtual* CS event.
 +//!
 +//! The DEM does not contain the original client trace result. Project only the
@@ -5014,14 +5014,14 @@ index 0000000..8f06b62
 +//! when a recorded entity or brush could have occluded that surface. This is
 +//! not a replay of damage, penetration, hit attribution or a missing trajectory.
 +//! The projection is disabled unless the historical BSP checksum matches.
-+use gs_common::layout::entity_state as es;
++use gs_common::layout::{entity_state as es,demo_info as di,ref_params as rp};
 +use gs_formats::bsp::Bsp;
 +use gs_hltv::world::World as ReplayWorld;
 +use gs_pmove::math::angle_vectors;
 +use gs_protocol::structs::EventArgs;
 +use gs_world::{World,Variant};
 +use serde_json::{Value,json};
-+use std::collections::BTreeMap;
++use std::collections::{BTreeMap,BTreeSet};
 +
 +const MAX_MARKS:usize=80_000;
 +type V=[f32;3];
@@ -5063,6 +5063,11 @@ index 0000000..8f06b62
 +    }
 +    true
 +}
++fn zero_entity_vector(value:Option<&str>)->bool{
++    let Some(value)=value else{return true;};
++    let fields=value.split_ascii_whitespace().collect::<Vec<_>>();
++    fields.len()==3&&fields.into_iter().all(|v|v.parse::<f32>().ok()==Some(0.))
++}
 +fn static_brushes(bsp:&Bsp)->BTreeMap<usize,Bounds>{
 +    let entities=gs_formats::entities::parse(&bsp.entities).unwrap_or_default();
 +    entities.iter().filter_map(|e|{
@@ -5076,15 +5081,16 @@ index 0000000..8f06b62
 +}
 +/// Use the same event-view angle convention as the pinned virtual client. Only
 +/// single-projection scripts with recorded directional parameters participate;
-+/// random multi-pellet events and unrecorded local prediction are omitted.
-+fn surface_segment(name:&str,args:&EventArgs)->Option<(V,V)>{
++/// random multi-pellet events are omitted. Local command-6 angles are already
++/// client-view angles; only they can use their recorded refdef viewheight.
++fn surface_segment(name:&str,args:&EventArgs,local_viewheight:Option<V>)->Option<(V,V)>{
 +    let short=name.strip_prefix("events/")?.strip_suffix(".sc")?;
 +    if !matches!(short,"ak47"|"aug"|"awp"|"deagle"|"famas"|"fiveseven"|"g3sg1"|"galil"|"glock18"|"m249"|"m4a1"|"mac10"|"mp5n"|"p228"|"p90"|"scout"|"sg550"|"sg552"|"tmp"|"ump45"|"usp"){return None;}
 +    let org=args.origin();let mut angles=args.angles();
 +    if !finite(org)||!finite(angles){return None;}
 +    angles=angles.map(|a|(a+180.).rem_euclid(360.)-180.);
 +    // The networked player model pitch convention is used by CL_ParseEvent.
-+    angles[0]*=-3.;
++    if local_viewheight.is_none(){angles[0]*=-3.;}
 +    match short {
 +        "fiveseven"|"sg550"=>{}, // vectors formed before the event-angle adjustment in native client
 +        "famas"|"galil"=>{angles[0]+=(args.iparam1()/10_000_000)as f32;angles[1]+=(args.iparam2()/10_000_000)as f32;}
@@ -5097,7 +5103,7 @@ index 0000000..8f06b62
 +    if !x.is_finite()||!y.is_finite()||x.abs()>1.||y.abs()>1.{return None;}
 +    let dir=add(add(forward,scale(right,x)),scale(up,y));
 +    let magnitude=len(dir);if magnitude<0.1||!magnitude.is_finite(){return None;}
-+    let start=add(org,[0.,0.,if args.ducking()==1{12.}else{17.}]);
++    let start=add(org,local_viewheight.unwrap_or([0.,0.,if args.ducking()==1{12.}else{17.}]));
 +    // Virtual map units, bounded to the client's visual event extent. No
 +    // penetration, damage, target intersection or projectile simulation.
 +    let extent=if matches!(short,"glock18"|"usp"){4096.}else{8192.};
@@ -5106,44 +5112,86 @@ index 0000000..8f06b62
 +}
 +
 +pub fn estimate(recording:&mut ReplayWorld,bsp:&Bsp)->Vec<Value>{
-+    // The local POV's prediction inputs and complete client-side event list
-+    // are not recoverable from the HLTV packet event sidecar.
-+    if !recording.is_hltv{return Vec::new();}
 +    let world=World::from_bsp(bsp);
 +    let Some(hull)=world.hull(0,0)else{return Vec::new();};
 +    let Some(model)=world.models.first()else{return Vec::new();};
 +    let initial=static_brushes(bsp);
++    // A broad bounding box of a fixed, zero-transform func_wall may enclose
++    // large empty areas of custom maps. For local estimates only, the original
++    // point hull can prove that this bounding box did not occlude the surface.
++    // Unknown, transformed, duplicated or dynamic brushes remain conservative.
++    let mut fixed_walls=BTreeSet::new();
++    let mut wall_seen=BTreeSet::new();
++    for entity in gs_formats::entities::parse(&bsp.entities).unwrap_or_default(){
++        let Some(n)=entity.brush_model()else{continue;};
++        if !wall_seen.insert(n){fixed_walls.remove(&n);continue;}
++        if entity.classname()=="func_wall"&&zero_entity_vector(entity.get("origin"))&&
++           zero_entity_vector(entity.get("angles"))&&entity.get("angle").is_none(){
++            fixed_walls.insert(n);
++        }
++    }
 +    let max_clients=recording.max_clients;
 +    let mut result=Vec::new();
 +    for id in recording.frame_ids(){
 +        if result.len()>=MAX_MARKS{break;}
 +        let Some(f)=recording.frame(id)else{continue;};
 +        let time=f.time;
-+        if !time.is_finite()||f.replay_client_events.is_empty(){continue;}
++        if !time.is_finite(){continue;}
 +        let events=f.replay_client_events.clone();
-+        let candidates:Vec<_>=events.iter().enumerate().filter_map(|(n,event)|{
++        let mut candidates:Vec<_>=if recording.is_hltv{events.iter().enumerate().filter_map(|(n,event)|{
 +            // A delayed event may no longer correspond to this snapshot.
 +            if !event.delay.is_finite()||event.delay.abs()>0.1{return None;}
 +            let name=recording.replay_event_name(i32::from(event.index)).map(super::cstr)?.to_ascii_lowercase();
 +            let args=EventArgs(Box::new(event.args));
 +            let slot=args.entindex();
 +            if !(1..=max_clients).contains(&slot){return None;}
-+            let (start,end)=surface_segment(&name,&args)?;
-+            Some((n,time+event.delay,slot,name,event.index,start,end))
-+        }).collect();
++            let (start,end)=surface_segment(&name,&args,None)?;
++            Some((n,time+event.delay,slot,name,event.index,start,end,false))
++        }).collect()}else{Vec::new()};
++        if !recording.is_hltv{
++            // Original command 6 carries local event arguments, unlike a network
++            // entity pitch. Require the exact associated refdef and zero delay;
++            // do not infer missing viewheight or use a spectator's local camera.
++            let slot=recording.player_num+1;
++            let info=f.demo_info.as_ref().map(|b|&b[..]);
++            if let Some(info)=info.filter(|b|super::i32_at(b,di::REF_PARAMS+0x44)==0
++                && super::i32_at(b,di::REF_PARAMS+0x4c)==0
++                && super::i32_at(b,di::REF_PARAMS+0x8c)>0
++                && super::i32_at(b,di::REF_PARAMS+0xb0)==slot){
++                if let (Some(viewheight),Some(simorg))=(read_vec(info,di::REF_PARAMS+rp::VIEWHEIGHT),read_vec(info,di::REF_PARAMS+rp::SIMORG)){
++                    if (1..=max_clients).contains(&slot)&&viewheight[0].abs()<=8.&&viewheight[1].abs()<=8.&&(0. ..=40.).contains(&viewheight[2]){
++                        for (n,(kind,data)) in super::demo_fields(&f.demo_data).into_iter().enumerate(){
++                            if kind!=6||data.len()!=84||super::f32_at(data,8)!=0.{continue;}
++                            let Ok(index)=u16::try_from(super::i32_at(data,4))else{continue;};
++                            let args=EventArgs(Box::new(data[12..84].try_into().unwrap()));
++                            if args.entindex()!=slot||len(sub(simorg,args.origin()))>16.{continue;}
++                            let Some(name)=recording.replay_event_name(i32::from(index)).map(super::cstr).map(|s|s.to_ascii_lowercase())else{continue;};
++                            let Some((start,end))=surface_segment(&name,&args,Some(viewheight))else{continue;};
++                            candidates.push((n,time,slot,name,index,start,end,true));
++                        }
++                    }
++                }
++            }
++        }
 +        if candidates.is_empty(){continue;}
 +        let Some(sample)=recording.uncompressed(id)else{continue;};
 +        // Every other known solid or player is a possible occluder. Reject the
 +        // estimate instead of projecting a mark through it or claiming a hit.
 +        let mut brushes=initial.clone();
++        let mut exact_walls=fixed_walls.clone();
++        let mut seen_brushes=BTreeSet::new();
 +        let mut boxes=Vec::<(i32,Bounds)>::new();
 +        let mut origins=BTreeMap::new();
++        let mut unknown_local_occluder=false;
 +        for ent in &sample.ents {
 +            let slot=super::i32_at(ent,es::NUMBER);
 +            let model_index=super::i32_at(ent,es::MODELINDEX);
 +            if slot<=0||model_index<=0{continue;}
-+            let Some(origin)=read_vec(ent,es::ORIGIN)else{continue;};
 +            let solid=i16_at(ent,es::SOLID);
++            let Some(origin)=read_vec(ent,es::ORIGIN)else{
++                if !recording.is_hltv&&slot!=recording.player_num+1{unknown_local_occluder=true;}
++                continue;
++            };
 +            if slot<=max_clients{
 +                origins.insert(slot,origin);
 +                let ducked=super::i32_at(ent,es::USEHULL)==1;
@@ -5151,7 +5199,10 @@ index 0000000..8f06b62
 +                if let Some(b)=bounds([-20.,-20.,-half-5.],[20.,20.,half+5.],origin,false){boxes.push((slot,b));}
 +            }else if let Some(n)=recording.replay_model_name(model_index).map(super::cstr).and_then(|name|name.strip_prefix('*').and_then(|s|s.parse::<usize>().ok())){
 +                if let Some(m)=bsp.models.get(n){
-+                    let angles=read_vec(ent,es::ANGLES).unwrap_or([0.;3]);
++                    let raw_angles=read_vec(ent,es::ANGLES);
++                    let angles=raw_angles.unwrap_or([0.;3]);
++                    if !recording.is_hltv&&raw_angles.is_none(){unknown_local_occluder=true;}
++                    if !seen_brushes.insert(n)||origin!=[0.;3]||raw_angles!=Some([0.;3]){exact_walls.remove(&n);}
 +                    if let Some(b)=bounds(m.mins,m.maxs,origin,angles.iter().any(|a|a.abs()>0.01)){
 +                        if solid>1||brushes.contains_key(&n){brushes.insert(n,b);}
 +                    }
@@ -5164,13 +5215,23 @@ index 0000000..8f06b62
 +                }
 +            }
 +        }
-+        for (n,t,slot,script,event_index,start,end) in candidates{
++        if unknown_local_occluder{continue;}
++        for (n,t,slot,script,event_index,start,end,local) in candidates{
 +            if result.len()>=MAX_MARKS{break;}
-+            if !t.is_finite()||origins.get(&slot).is_none_or(|org|len(sub(start,*org))>80.){continue;}
++            // Local POV may have a zero network entity origin. Its own same-frame
++            // simulated origin was independently validated above.
++            if !t.is_finite()||(!local&&origins.get(&slot).is_none_or(|org|len(sub(start,*org))>80.)){continue;}
 +            let trace=hull.trace(start,end,end,Variant::Sv);
 +            if trace.startsolid||trace.allsolid||trace.fraction<=0.||trace.fraction>=1.||!finite(trace.endpos){continue;}
 +            let pos=trace.endpos;
-+            if boxes.iter().any(|(s,b)|*s!=slot&&blocked(start,pos,*b))||brushes.values().any(|b|blocked(start,pos,*b)){continue;}
++            if boxes.iter().any(|(s,b)|*s!=slot&&blocked(start,pos,*b))||brushes.iter().any(|(n,b)|{
++                if !blocked(start,pos,*b){return false;}
++                if local&&exact_walls.contains(n)&&let Some(h)=world.hull(*n,0){
++                    let tr=h.trace(start,pos,pos,Variant::Sv);
++                    return tr.startsolid||tr.allsolid||tr.fraction!=1.;
++                }
++                true
++            }){continue;}
 +            // Confirm an actual textured world face near the collision point.
 +            let dir=sub(end,start);let magnitude=len(dir);if magnitude<1.{continue;}
 +            let dir=scale(dir,1./magnitude);
@@ -5180,7 +5241,7 @@ index 0000000..8f06b62
 +            if info.flags&gs_formats::bsp::TEX_SPECIAL!=0||texture.is_empty()||texture.starts_with("sky")||texture.starts_with('!')||texture.starts_with("water")||texture.starts_with("scroll"){continue;}
 +            let variant=(f64::from(t).to_bits() as u32^slot as u32^(n as u32).wrapping_mul(123_457))%5+1;
 +            result.push(json!({"time":t,"kind":"estimatedDecal","origin":pos,"name":format!("{{shot{variant}"),"entity":0,
-+                "permanent":false,"estimated":true,"source":"recordedClientEventProjection","script":script,"eventIndex":event_index,"slot":slot}));
++                "permanent":false,"estimated":true,"source":if local{"recordedLocalPredictionProjection"}else{"recordedClientEventProjection"},"script":script,"eventIndex":event_index,"slot":slot}));
 +        }
 +    }
 +    result.sort_by(|a,b|a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
@@ -5189,6 +5250,21 @@ index 0000000..8f06b62
 +#[cfg(test)]
 +mod tests{
 +    use super::*;
++    #[test]fn malformed_or_nonzero_brush_transform_is_not_proven_static(){
++        assert!(zero_entity_vector(None));
++        assert!(zero_entity_vector(Some("0 0 -0")));
++        for value in ["bad 0 0","0 0","0 0 0 0","0 0 1","nan 0 0"]{assert!(!zero_entity_vector(Some(value)));}
++    }
++    #[test]fn local_angles_keep_the_recorded_view_convention(){
++        let mut bytes=[0u8;72];
++        // EventArgs layout: flags, entity, origin, angles, velocity, ducking.
++        bytes[8..12].copy_from_slice(&10f32.to_le_bytes());
++        bytes[20..24].copy_from_slice(&(-40f32).to_le_bytes());
++        let args=EventArgs(Box::new(bytes));
++        let (start,end)=surface_segment("events/usp.sc",&args,Some([0.,0.,12.])).unwrap();
++        assert_eq!(start,[10.,0.,12.]);assert!(end[2]>start[2]);
++        assert!(surface_segment("events/usp.sc",&args,None).is_none());
++    }
 +    #[test]fn conservative_box_rejects_occlusion(){
 +        let b=Bounds{min:[3.,-1.,-1.],max:[5.,1.,1.]};
 +        assert!(blocked([0.;3],[10.,0.,0.],b));
@@ -7061,7 +7137,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..4f4d51d
+index 0000000..a3ce09f
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,186 @@
@@ -7226,7 +7302,7 @@ index 0000000..4f4d51d
 +
 +Blood sprites, short particle streams, and destructible-prop fragments use the recorded temporary-entity messages and approved visual assets. The pinned native effect routines are sampled from a deterministic event seed and the map's static collision hull; exact client RNG, frame timing, unrecorded entity collisions and base palette are not recoverable from the DEM. For the observed blood color indices, the viewer uses an explicitly approximate muted red color ramp; other indices are omitted rather than claiming exact color. Rendering is bounded for dense or malformed recordings. The recorded asset names are preloaded when opening 3D.
 +
-+**Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching HLTV BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events, local prediction or exact hit positions. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
++**Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events or exact hit positions. For a local POV, only original zero-delay command-6 events with a valid same-frame local refdef and recorded viewheight are eligible; client-view angles stay in their recorded convention. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
 +
 +**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 +
@@ -7253,7 +7329,7 @@ index 0000000..4f4d51d
 +Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a7bca15
+index 0000000..8b1d98b
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,1488 @@
@@ -7834,7 +7910,7 @@ index 0000000..a7bca15
 +  $("sprayArchive").value=$("sprayWad").value="";
 +  updateSprayControls();
 +  inspector.reset();
-+  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires matching HLTV BSP";
++  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
 +  timeline = new HudTimeline();
 +  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
@@ -7997,7 +8073,7 @@ index 0000000..a7bca15
 +    updateSprayControls();
 +    const marks=m.surfaceMarks||{available:false,count:0};
 +    $("bulletMarks").disabled=!marks.available;
-+    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements in demo":"Requires matching HLTV BSP";
++    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements in demo":"Requires checksum-matching BSP";
 +    if(examplePlan&&examplePlan.gen===generation)examplePlan.ready=true;
 +    // The map-dependent visual state changed even when paused at the same time.
 +    frame=null;request();
@@ -8800,7 +8876,7 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..aa61c84
+index 0000000..6ffdff4
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,350 @@
@@ -8993,7 +9069,7 @@ index 0000000..aa61c84
 +              </select>
 +            </label>
 +                <label title="Estimated marks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
-+                <small id="bulletMarksHint" class="muted">Requires matching HLTV BSP</small>
++                <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
 +                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
 +                <label title="Optional HLTV camera recoil from recorded virtual fire events. Recorded POV camera remains unchanged.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
@@ -15698,6 +15774,105 @@ index 0000000..cc951fe
 + }
 + console.log('PASS actual local prediction file receipts, frame association and derived cues',path,count);r.free();
 +}
+diff --git a/web/test-local-surface-marks-browser.mjs b/web/test-local-surface-marks-browser.mjs
+new file mode 100644
+index 0000000..b92efd7
+--- /dev/null
++++ b/web/test-local-surface-marks-browser.mjs
+@@ -0,0 +1,51 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;
++assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);
++const url=REPLAY_URL||'http://127.0.0.1:8782/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{
++  const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;
++  const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});
++ });
++ const ex=examples[1],paths=new Map([[ex.demo.url,'/tmp/replay-example-kz.dem'],[ex.bsp.url,'/tmp/replay-example-kz.bsp'],...ex.sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++ for(const [remote,local] of paths) await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ await page.goto(new URL('?example=kz-highblock&t=753.715&slot=1&paused=1',url).href);
++ const camera=()=>page.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++ const waitMarks=n=>page.waitForFunction(n=>{const el=document.querySelector('#view3d'),p=JSON.parse(el.dataset.cameraPose||'{}');return n ? p.estimatedDecalPolygons>=n : p.estimatedDecalPolygons===0;},n,{timeout:100000});
++ await waitMarks(1);
++ const first=(await camera()).estimatedDecalPolygons;
++ assert(first>0);
++ assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');
++ assert.match(await page.locator('#bulletMarksHint').textContent(),/2 estimated placements/);
++ const settings=page.locator('#observerSettings');
++ await settings.locator('summary').click();
++ await page.locator('#bulletMarks').selectOption('recorded');
++ await waitMarks(0);
++ await page.locator('#bulletMarks').selectOption('estimated');
++ await waitMarks(first);
++ await settings.locator('summary').click();
++ const seek=async time=>{
++  await page.locator('#seek').evaluate((e,t)=>{e.value=String(t);e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++  await page.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.15,time,{timeout:30000});
++ };
++ await seek(755.7);await waitMarks(0);
++ await seek(756.8);await waitMarks(first+1);
++ const two=(await camera()).estimatedDecalPolygons;
++ assert(two>first);
++ await settings.locator('summary').click();
++ await page.locator('#gpuBackend').selectOption('webgl2');
++ await page.waitForFunction(()=>document.querySelector('#view3d').dataset.backend==='webgl2',null,{timeout:100000});
++ await waitMarks(two);
++ await settings.locator('summary').click();
++ await page.setViewportSize({width:390,height:844});await waitMarks(two);
++ await page.screenshot({path:'/tmp/replay-local-mark-mobile.png'});
++ console.log('PASS actual KZ projection HUD, first and second marks, Recorded only, rewind, WebGPU/WebGL2 and mobile',first,two);
++ assert.deepEqual(errors,[]);
++} finally {await browser.close();}
+diff --git a/web/test-local-surface-marks.mjs b/web/test-local-surface-marks.mjs
+new file mode 100644
+index 0000000..8274a56
+--- /dev/null
++++ b/web/test-local-surface-marks.mjs
+@@ -0,0 +1,36 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {pathToFileURL} from 'node:url';
++import {resolve,dirname,join} from 'node:path';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++const {REPLAY_KZ,REPLAY_KZ_BSP,REPLAY_DEM,REPLAY_BSP,REPLAY_POV,REPLAY_OLD_PKG}=process.env;
++assert(REPLAY_KZ&&REPLAY_KZ_BSP&&REPLAY_DEM&&REPLAY_BSP&&REPLAY_POV&&REPLAY_OLD_PKG);
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const old=await import(pathToFileURL(resolve(REPLAY_OLD_PKG,'cstrike_web.js')));
++old.initSync({module:fs.readFileSync(join(REPLAY_OLD_PKG,'cstrike_web_bg.wasm'))});
++function open(type,path){const d=new type(fs.readFileSync(path));while(!d.step(256)){}return d;}
++const kz=open(Replay,REPLAY_KZ),oldKz=open(old.Replay,REPLAY_KZ),events=JSON.parse(kz.local_predicted_events());
++assert.equal(events.length,9);assert.equal(kz.frame(756.33),oldKz.frame(756.33));
++assert.deepEqual(JSON.parse(kz.prepare_surface_marks(fs.readFileSync(REPLAY_KZ_BSP))),{available:true,count:2});
++const before=events[0].frameTime-.01,first=events[0].frameTime+.03,second=events[1].frameTime+.03;
++assert.deepEqual(JSON.parse(kz.frame(before)).estimatedDecals,[]);
++const one=JSON.parse(kz.frame(first)).estimatedDecals,two=JSON.parse(kz.frame(second)).estimatedDecals;
++assert.equal(one.length,1);assert.equal(two.length,2);
++assert.deepEqual(two.map(e=>e.time),events.slice(0,2).map(e=>e.frameTime));
++assert(two.every(e=>e.source==='recordedLocalPredictionProjection'&&e.estimated&&e.slot===1&&e.eventIndex===12&&e.script==='events/usp.sc'));
++assert(two.every(e=>e.name.startsWith('{shot')&&e.origin.every(Number.isFinite)));
++assert.deepEqual(JSON.parse(kz.frame(859)).estimatedDecals,two,'remaining seven have uncertain brush placement and must not be fabricated');
++assert.deepEqual(JSON.parse(kz.frame(first)).estimatedDecals,one,'rewind removes future mark');
++assert.deepEqual(JSON.parse(kz.frame(second)).estimatedDecals,two);
++for(const t of [before,first,second,758,800,859]){
++ const a=JSON.parse(kz.frame(t)),b=JSON.parse(oldKz.frame(t));delete a.estimatedDecals;delete b.estimatedDecals;assert.deepEqual(a,b);
++}
++assert.deepEqual(JSON.parse(kz.prepare_surface_marks(fs.readFileSync(REPLAY_BSP))),{available:false,count:0});
++assert.deepEqual(JSON.parse(kz.frame(859)).estimatedDecals,[]);kz.free();oldKz.free();
++const pov=open(Replay,REPLAY_POV);assert.equal(JSON.parse(pov.metadata()).mapCrc,0);
++assert.deepEqual(JSON.parse(pov.prepare_surface_marks(fs.readFileSync(REPLAY_KZ_BSP))),{available:false,count:0});pov.free();
++const hltv=open(Replay,REPLAY_DEM),oldHltv=open(old.Replay,REPLAY_DEM),bsp=fs.readFileSync(REPLAY_BSP);
++assert.deepEqual(JSON.parse(hltv.prepare_surface_marks(bsp)),JSON.parse(oldHltv.prepare_surface_marks(bsp)));
++const m=JSON.parse(hltv.metadata());
++for(let i=0;i<80;i++){const t=m.start+(m.end-m.start)*i/79;assert.deepEqual(JSON.parse(hltv.frame(t)),JSON.parse(oldHltv.frame(t)));}
++hltv.free();oldHltv.free();console.log('PASS actual KZ two time-accurate local projections, seven conservative omissions, rewind and wrong/zero CRC rejection; 80 full HLTV snapshots unchanged');
 diff --git a/web/test-local-visual-browser.mjs b/web/test-local-visual-browser.mjs
 new file mode 100644
 index 0000000..ccb344b
@@ -17263,10 +17438,10 @@ index 0000000..4e852a3
 +}finally{await browser.close()}
 diff --git a/web/test-surface-marks-browser.mjs b/web/test-surface-marks-browser.mjs
 new file mode 100644
-index 0000000..a088eb9
+index 0000000..d029c8d
 --- /dev/null
 +++ b/web/test-surface-marks-browser.mjs
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +// Recorded game event projections on the matching approved map, with a
 +// controlled camera used solely for framebuffer comparison.
 +import {chromium} from "playwright";
@@ -17277,7 +17452,8 @@ index 0000000..a088eb9
 +initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
 +const decoder=new Replay(await fs.readFile(REPLAY_DEM));while(!decoder.step(256)){}
 +const summary=JSON.parse(decoder.prepare_surface_marks(await fs.readFile(REPLAY_BSP)));assert(summary.available&&summary.count>0);
-+const frame=JSON.parse(decoder.frame(120));assert(frame.estimatedDecals.length>0);
++const local=process.env.REPLAY_LOCAL_MARK==="1",runtime=process.env.REPLAY_RELEASE?"./releases/"+process.env.REPLAY_RELEASE+"/view3d.js":"./view3d.js";
++const frame=JSON.parse(decoder.frame(local?757:120));assert(frame.estimatedDecals.length>0);
 +const backend=process.env.BACKEND||"webgpu";
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
 +const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -17290,11 +17466,11 @@ index 0000000..a088eb9
 +    return route.fulfill(file?{body:await fs.readFile(file),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
 +  });
 +  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
-+  await page.evaluate(async({root,backend})=>{
++  await page.evaluate(async({root,backend,local,runtime})=>{
 +    document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
-+    const api=await import("./view3d.js"),manifest=await fetch(root+"manifest.json").then(r=>r.json());
-+    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
-+    const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++    const api=await import(runtime),manifest=await fetch(root+"manifest.json").then(r=>r.json());
++    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=local?null:await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++    const view=await api.createView(document.querySelector("#testCanvas"),local?"kz_ea_highblock":"de_dust2",bsp,wad,null,manifest,backend,"main");
 +    await view.loadModels([],[],()=>true);
 +    window.testMark=async({mark,frame,yaw,enabled,match=true})=>{
 +      const a=yaw*Math.PI/180,org=mark.origin,d=48,cam=[org[0]-Math.cos(a)*d,org[1]-Math.sin(a)*d,org[2]+4],pitch=Math.atan2(4,d)*180/Math.PI;
@@ -17302,7 +17478,7 @@ index 0000000..a088eb9
 +      const snapshot={time:frame.time,players:[p],pov:p,lighting:frame.lighting,entities:[],effects:[],decals:[],estimatedDecals:[mark],replayEstimatedDecals:enabled,matchMapCrc:match,replayBob:false};
 +      return view.render(snapshot,1,false);
 +    };
-+  },{root,backend});
++  },{root,backend,local,runtime});
 +  let found=false;
 +  for(const mark of frame.estimatedDecals.slice(0,6)){
 +    for(const yaw of [0,45,90,135,180,225,270,315]){
