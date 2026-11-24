@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/e3abb16eaf3e53b498f3ba8a/style.css" />
+    <link rel="stylesheet" href="./releases/e69287ab0bda6a557edabbd0/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -82,7 +82,7 @@
           <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
           <dialog id="protocolDialog" aria-labelledby="protocolTitle">
             <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p><p id="protocolCoverage"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
-            <p class="protocol-note" id="protocolNote">Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = some recorded fields decoded; Counted = times/counts only; Excluded = content intentionally omitted. Categories overlap. Demo file records have a separate clock and cannot be used to seek.</p>
+            <details class="protocol-note" id="protocolNote"><summary>Coverage and clock help</summary><p>Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = some recorded fields decoded; Counted = times/counts only; Excluded = content intentionally omitted. Categories overlap. Demo file records have a separate clock; only explicitly associated playback events can be used to seek.</p></details>
             <div class="protocol-filters" id="protocolFilters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option><option>Entity snapshot</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label><button id="protocolCurrentSnapshot" type="button" disabled>Inspect current frame</button></div>
             <div class="protocol-body" id="protocolBody">
               <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Coverage</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
@@ -345,6 +345,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/e3abb16eaf3e53b498f3ba8a/app.js"></script>
+    <script type="module" src="./releases/e69287ab0bda6a557edabbd0/app.js"></script>
   </body>
 </html>
