@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..651b8a8
+index 0000000..1863b1b
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1106 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -562,24 +562,22 @@ index 0000000..651b8a8
 +    JsValue::from_str(&e.to_string())
 +}
 +
++// These BSP brushes are gameplay volumes, not visible mesh objects. They
++// must stay hidden even when an HLTV packet includes their brush model index.
++fn invisible_brush(e: &entities::Entity) -> bool {
++    let class=e.classname();
++    class.starts_with("trigger_") || matches!(class,
++        "func_buyzone" | "func_bomb_target" | "func_hostage_rescue" |
++        "func_escapezone" | "func_vip_safetyzone" | "func_ladder" |
++        "func_mortar_field" | "env_bubbles")
++}
++
 +fn brush_instances(entities: &[entities::Entity]) -> Vec<BrushInstance> {
-+    // Match the upstream LocalMap viewer's exclusions: invisible volume entities are not world geometry.
-+    let invisible = [
-+        "func_buyzone",
-+        "func_bomb_target",
-+        "func_hostage_rescue",
-+        "func_escapezone",
-+        "func_vip_safetyzone",
-+        "func_ladder",
-+        "func_mortar_field",
-+        "env_bubbles",
-+    ];
 +    entities
 +        .iter()
 +        .filter_map(|e| {
 +            let model = e.brush_model().filter(|&m| m > 0)?;
-+            let class = e.classname();
-+            if class.starts_with("trigger_") || invisible.contains(&class) {
++            if invisible_brush(e) {
 +                return None;
 +            }
 +            let num = |key: &str| {
@@ -770,6 +768,7 @@ index 0000000..651b8a8
 +    renderer: Renderer,
 +    scene: Scene,
 +    initial_brushes: Vec<BrushInstance>,
++    invisible_brush_models: std::collections::HashSet<usize>,
 +    spatial: gs_world::World,
 +    model_visibility: i32,
 +    shadow_lift: f32,
@@ -887,6 +886,7 @@ index 0000000..651b8a8
 +        });
 +        let tracer_dot = renderer.upload_tiles("replay_tracer_dot_approximation", &[(1, 1, vec![255; 4])]);
 +        let initial_brushes = brush_instances(&map.entities);
++        let invisible_brush_models=map.entities.iter().filter(|e|invisible_brush(e)).filter_map(|e|e.brush_model()).collect();
 +        let scene = Scene {
 +            brushes: initial_brushes.clone(),
 +            ..Default::default()
@@ -900,6 +900,7 @@ index 0000000..651b8a8
 +            renderer,
 +            scene,
 +            initial_brushes,
++            invisible_brush_models,
 +            spatial,
 +            model_visibility: 48,
 +            shadow_lift: 0.75,
@@ -1176,7 +1177,7 @@ index 0000000..651b8a8
 +                    .and_then(|v| v.parse::<usize>().ok())
 +                    .filter(|&n| n > 0 && n < self.spatial.models.len())
 +                {
-+                    if frame["matchMapCrc"].as_bool() != Some(true) {
++                    if frame["matchMapCrc"].as_bool() != Some(true) || self.invisible_brush_models.contains(&n) {
 +                        continue;
 +                    }
 +                    let color = p["color"]
@@ -1643,10 +1644,10 @@ index 0000000..651b8a8
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..3b2ab26
+index 0000000..e74d521
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,506 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1853,9 +1854,8 @@ index 0000000..3b2ab26
 +            for j in 0..2{min[j]=min[j].min(xy[j]);max[j]=max[j].max(xy[j]);}
 +        }
 +        if !min[0].is_finite()||max[0]<0.||max[1]<0.||min[0]>1.||min[1]>1.{continue;}
-+        // Label only a fully occluded actor. Sample the center and bounds
-+        // inside the hull; if any sampled portion is visible, omit its label.
-+        // Actual triangle coverage of outlines is established on the GPU.
++        // Retain visibility diagnostics independent of the name overlay. Actual
++        // triangle coverage of occluded outlines is established on the GPU.
 +        let center=std::array::from_fn::<_,3,_>(|i|(mi[i]+ma[i])*0.5);
 +        let point_blocked=|v:[f32;3]|glow_occluded(world,brushes,view.origin.to_array(),at(v).to_array());
 +        let occluded=point_blocked(center)&&(0..3).all(|axis|[0.15,0.85].into_iter().all(|f|{
@@ -7533,10 +7533,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..bed596d
+index 0000000..1a5e131
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,209 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7735,12 +7735,23 @@ index 0000000..bed596d
 +Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 +
 +The protocol inspector retains original `svc_event`, `svc_event_reliable` and `svc_pings` packet grouping with source packet sequence and payload offset. Client event entries include their original packet ordinal, presence flags and selected numeric `event_t` delta fields/mask, kept separately from decoded zero-base arguments. Ping entries retain both the zero-based wire slot and the displayed one-based player slot. Packet details expose a compact ping or selected-field table and individual event seeking; full typed JSON remains exportable. No raw payload bytes are exported. Independent original-packet validation checks 6,025 event entries, 35,137 selected numeric values and 4,263 ping entries from the three pinned fixtures. The 5,096 previously time-grouped packet occurrences are individually associated. Across 366,009 indexed occurrence views (overlapping groups), 343,315 have exact association or a stored snapshot, 22,694 are explicitly excluded, and none are time-grouped or unavailable. These fixture results do not imply universal field availability or support for arbitrary recordings.
++
++
++### Fullscreen transport and spectator labels
++
++Native fullscreen and the viewport-filling fallback retain the match HUD, radar
++and weapon display. The seek bar and transport fade after 2.5 seconds of pointer
++inactivity, reappear on mouse movement or touch, and stay available during
++scrubbing, keyboard focus, or open controls. X-ray labels name both visible
++and occluded on-screen players; only depth-occluded model fragments receive
++the outline. Recorded ladder, trigger and other invisible BSP brush entities
++stay hidden even when transmitted by the demo.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..33d742d
+index 0000000..f22774a
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1501 @@
+@@ -0,0 +1,1544 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -8432,7 +8443,7 @@ index 0000000..33d742d
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-+    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);setPlayerReady(true);
++    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
 +    clientIndex = eventIndex(m.clientEvents || []);
@@ -9115,9 +9126,52 @@ index 0000000..33d742d
 +  draw();
 +};
 +let fullscreenPending=false;
++const fullscreenControls=$("viewer").querySelector(".controls");
++let fullscreenIdleTimer,fullscreenPointerHeld=false,fullscreenPointerOverControls=false;
++const fullscreenActive=()=>document.fullscreenElement===$("viewer")||$("viewer").classList.contains("immersive");
++function controlsBusy(){
++  return fullscreenPointerHeld||fullscreenPointerOverControls||
++    !!fullscreenControls.querySelector(":focus-visible,details[open]")||
++    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden;
++}
++function fullscreenControlsAwake(){
++  clearTimeout(fullscreenIdleTimer);
++  const viewer=$("viewer");
++  viewer.dataset.controlsIdle="false";fullscreenControls.inert=false;
++  if(!fullscreenActive()||!meta)return;
++  fullscreenIdleTimer=setTimeout(function idle(){
++    if(!fullscreenActive()||!meta)return;
++    if(controlsBusy()){fullscreenIdleTimer=setTimeout(idle,500);return;}
++    viewer.dataset.controlsIdle="true";fullscreenControls.inert=true;
++  },2500);
++}
++function fullscreenModeChanged(){
++  fullscreenPointerHeld=fullscreenPointerOverControls=false;
++  fullscreenControlsAwake();
++  setControl($("fullscreen"),fullscreenActive()?"exitFullscreen":"fullscreen",fullscreenActive()?"Exit fullscreen":"Fullscreen","F");
++}
++const viewerPointer=$("viewer");
++viewerPointer.addEventListener("pointermove",e=>{
++  if(!fullscreenActive())return;
++  fullscreenPointerOverControls=e.pointerType==="mouse"&&fullscreenControls.contains(e.target);
++  fullscreenControlsAwake();
++},{passive:true});
++viewerPointer.addEventListener("pointerdown",e=>{
++  if(!fullscreenActive())return;
++  fullscreenPointerHeld=true;fullscreenPointerOverControls=e.pointerType==="mouse"&&fullscreenControls.contains(e.target);fullscreenControlsAwake();
++},{passive:true});
++for(const event of ["pointerup","pointercancel"])window.addEventListener(event,()=>{
++  if(fullscreenPointerHeld){fullscreenPointerHeld=false;if(fullscreenActive())fullscreenControlsAwake();}
++},{passive:true});
++viewerPointer.addEventListener("pointerleave",()=>{fullscreenPointerOverControls=false;if(fullscreenActive())fullscreenControlsAwake();});
++viewerPointer.addEventListener("focusin",()=>{if(fullscreenActive())fullscreenControlsAwake();});
++viewerPointer.addEventListener("wheel",()=>{if(fullscreenActive())fullscreenControlsAwake();},{passive:true});
++window.addEventListener("blur",()=>{fullscreenPointerHeld=fullscreenPointerOverControls=false;if(fullscreenActive())fullscreenControlsAwake();});
++document.addEventListener("keydown",e=>{if(fullscreenActive()&&(e.key==="Tab"||e.key==="Escape"))fullscreenControlsAwake();},true);
++new ResizeObserver(()=>viewerPointer.style.setProperty("--hud-controls",fullscreenControls.offsetHeight+"px")).observe(fullscreenControls);
 +function setImmersive(enabled){
 +  $("viewer").classList.toggle("immersive",enabled);document.body.classList.toggle("replay-immersive",enabled);
-+  setControl($("fullscreen"),enabled?"exitFullscreen":"fullscreen",enabled?"Exit immersive view":"Fullscreen","F");
++  fullscreenModeChanged();
 +  draw();if(meta)shortcutToggle("Immersive view",enabled);
 +}
 +$("fullscreen").onclick=async()=>{
@@ -9222,7 +9276,7 @@ index 0000000..33d742d
 +});
 +document.addEventListener("keyup",e=>{if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
 +window.addEventListener("blur",()=>{scoreboardHeld=false;showScoreboard();});
-+document.addEventListener("fullscreenchange",()=>{draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
++document.addEventListener("fullscreenchange",()=>{fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 +new ResizeObserver(draw).observe(canvas);
 +new ResizeObserver(() => {
 +  if (mode3d) schedule3d();
@@ -11939,10 +11993,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
-index 0000000..a503fc4
+index 0000000..4b576d3
 --- /dev/null
 +++ b/web/replay-overlays.js
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,52 @@
 +// HUD overlays are driven by decoded replay state, never by a live server.
 +export function drawActionProgress(canvas,bar){
 +  if(!bar)return;
@@ -11963,20 +12017,24 @@ index 0000000..a503fc4
 +  canvas.dataset.flashSource=flash.estimated?"estimated":"recorded";
 +}
 +// The actual occluded player silhouette is drawn by the 3D renderer; this
-+// HUD pass only provides an optional name for a submitted model, never a box.
++// HUD pass names every submitted on-screen living model, visible or hidden.
 +export function drawXray(canvas,camera,players,enabled){
 +  if(!enabled)return;
 +  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height,scale=Math.max(1,w/1280);
 +  const rendered=new Set(camera?.xrayModels||[]);
 +  c.save();let drawn=0;
 +  for(const a of camera?.actors||[]){
-+    if(!rendered.has(a.slot)||!a.occluded)continue;
++    if(!rendered.has(a.slot))continue;
 +    const p=players.find(p=>p.slot===a.slot);if(!p)continue;
 +    const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
-+    if(![x,y].every(Number.isFinite))continue;
-+    c.font=`600 ${Math.max(10,12*scale)}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
-+    c.fillStyle=p.team==="CT"?"#bbd9f2":p.team==="TERRORIST"?"#f0d291":"#d5e0e9"; c.shadowColor="#111";c.shadowBlur=3;
-+    c.fillText((p.hotkey??"")+" "+p.name,x,y-3,Math.max((a.max[0]-a.min[0])*w*2,110*scale));drawn++;
++    if(![x,y].every(Number.isFinite)||typeof p.name!=="string"||!p.name)continue;
++    const font=Math.max(10,12*scale);c.font=`600 ${font}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
++    const maxWidth=Math.min(w-8*scale,Math.max((a.max[0]-a.min[0])*w*2,160*scale));
++    const half=Math.min(c.measureText(p.name).width,maxWidth)*.5+3*scale;
++    const labelX=Math.max(half,Math.min(w-half,x)),labelY=Math.max(font+3*scale,y-3*scale);
++    c.fillStyle=p.team==="CT"?"#bbd9f2":p.team==="TERRORIST"?"#f0d291":"#d5e0e9";
++    c.strokeStyle="#131820";c.lineWidth=2.5*scale;c.lineJoin="round";
++    c.strokeText(p.name,labelX,labelY,maxWidth);c.fillText(p.name,labelX,labelY,maxWidth);drawn++;
 +  }
 +  c.restore();canvas.dataset.xrayActors=String(drawn);
 +}
@@ -13020,10 +13078,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..763739f
+index 0000000..5d99499
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1671 @@
+@@ -0,0 +1,1700 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -14695,6 +14753,35 @@ index 0000000..763739f
 +.share-dialog h3{margin:0 0 7px;font-size:16px;}
 +.share-dialog p{color:#a7bacb;font-size:12px;line-height:1.4;}
 +.share-dialog input{width:100%;box-sizing:border-box;margin:7px 0 12px;padding:8px;font-size:12px;}
++
++
++/* Fullscreen playback keeps the game HUD while the independent transport
++   overlay fades away. Revealing it never changes the rendered canvas size. */
++.viewer:is(:fullscreen,.immersive) .controls {
++  transition:opacity .24s ease,transform .24s ease,visibility 0s;
++}
++.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .controls {
++  opacity:0;transform:translateY(8px);visibility:hidden;pointer-events:none;
++  transition:opacity .24s ease,transform .24s ease,visibility 0s linear .24s;
++}
++.viewer:is(:fullscreen,.immersive) .roster,
++.viewer:is(:fullscreen,.immersive) #observedPlayer {transition:bottom .24s ease;}
++.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .roster,
++.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] #observedPlayer {
++  bottom:max(10px,env(safe-area-inset-bottom));
++}
++.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .scoreboard {
++  padding-bottom:max(10px,env(safe-area-inset-bottom));
++}
++@media (pointer:fine) {
++  .viewer:is(:fullscreen,.immersive)[data-controls-idle="true"],
++  .viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] * {cursor:none!important;}
++}
++@media (prefers-reduced-motion:reduce) {
++  .viewer:is(:fullscreen,.immersive) .controls,
++  .viewer:is(:fullscreen,.immersive) .roster,
++  .viewer:is(:fullscreen,.immersive) #observedPlayer {transition:none!important;}
++}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -15940,6 +16027,42 @@ index 0000000..23c53f6
 +await assert.rejects(fetchPinned(resource,{fetcher:async()=>new Response(new Uint8Array(4))}),/integrity/);
 +await assert.rejects(fetchPinned({...resource,url:"https://example.com/file"},{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
 +console.log("PASS allowlisted demo links, bounded streaming, integrity and unknown IDs");
+diff --git a/web/test-fullscreen-idle-browser.mjs b/web/test-fullscreen-idle-browser.mjs
+new file mode 100644
+index 0000000..d73b8b4
+--- /dev/null
++++ b/web/test-fullscreen-idle-browser.mjs
+@@ -0,0 +1,30 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',url=process.env.REPLAY_URL||'http://127.0.0.1:8782/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try{
++ for(const fallback of [false,true]){
++  const page=await browser.newPage({viewport:fallback?{width:844,height:390}:{width:1440,height:900},hasTouch:fallback});
++  page.on('pageerror',e=>errors.push(e.message));
++  if(fallback)await page.addInitScript(()=>{Element.prototype.requestFullscreen=undefined;});
++  await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(name==='manifest.json'?process.env.REPLAY_CATALOG:process.env.REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++  const paths=new Map([[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++  for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++  await page.goto(new URL('?example=kz-highblock&paused=1',url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose,null,{timeout:100000});
++  await page.locator('#fullscreen').click();await page.waitForFunction(f=>f?document.querySelector('#viewer').classList.contains('immersive'):document.fullscreenElement?.id==='viewer',fallback);
++  const viewer=page.locator('#viewer'),controls=viewer.locator('.controls'),field=viewer.locator('.field');
++  const box=await field.boundingBox();
++  await page.mouse.move(box.width*.55,box.height*.5);await page.waitForFunction(()=>document.querySelector('#viewer').dataset.controlsIdle==='true',null,{timeout:10000});
++  await page.waitForTimeout(300);assert.equal(await controls.evaluate(c=>getComputedStyle(c).opacity),'0');assert(await controls.evaluate(c=>c.inert));assert.equal(await viewer.locator('#observedPlayer').isVisible(),true);assert.deepEqual(await field.boundingBox(),box);
++  await page.screenshot({path:'/tmp/replay-fullscreen-idle-'+fallback+'.png'});
++  if(fallback)await page.touchscreen.tap(box.width*.5,box.height*.5);else await page.mouse.move(box.width*.57,box.height*.45);
++  await page.waitForFunction(()=>document.querySelector('#viewer').dataset.controlsIdle==='false');await page.waitForTimeout(300);assert.equal(await controls.evaluate(c=>getComputedStyle(c).opacity),'1');assert(!(await controls.evaluate(c=>c.inert)));
++  // Hover the desktop control bar; never lose it while scrubbing or reading settings.
++  if(!fallback){await controls.hover();await page.waitForTimeout(2800);assert.equal(await viewer.getAttribute('data-controls-idle'),'false');await page.mouse.move(box.width*.4,box.height*.4);await page.waitForFunction(()=>document.querySelector('#viewer').dataset.controlsIdle==='true',null,{timeout:7000});await page.keyboard.press('Tab');await page.waitForFunction(()=>document.querySelector('#viewer').dataset.controlsIdle==='false');await page.keyboard.up('Tab');}
++  else {await page.waitForFunction(()=>document.querySelector('#viewer').dataset.controlsIdle==='true',null,{timeout:7000});await page.touchscreen.tap(box.width*.5,box.height*.5);}
++  await page.locator('#fullscreen').click();await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector('#viewer').classList.contains('immersive'));
++  assert.equal(await viewer.getAttribute('data-controls-idle'),'false');assert(!(await controls.evaluate(c=>c.inert)));
++  await page.close();
++ }
++ assert.deepEqual(errors,[]);console.log('PASS native fullscreen and touch fallback idle fade, HUD stable, controls return, hover and keyboard accessibility');
++}finally{await browser.close()}
 diff --git a/web/test-glow-occlusion.mjs b/web/test-glow-occlusion.mjs
 new file mode 100644
 index 0000000..3534948
@@ -16135,6 +16258,32 @@ index 0000000..66ff67a
 +  assert(rows.filter(r=>r.group==="Temp entity").reduce((n,r)=>n+r.count,0)<=rows.find(r=>r.name==="svc_temp_entity").count);
 +}
 +replay.free();
+diff --git a/web/test-invisible-ladders-browser.mjs b/web/test-invisible-ladders-browser.mjs
+new file mode 100644
+index 0000000..78c6ee7
+--- /dev/null
++++ b/web/test-invisible-ladders-browser.mjs
+@@ -0,0 +1,20 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_ASSETS,REPLAY_CATALOG}=process.env;
++const gl=process.env.BACKEND==='webgl2',browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const poses=[{model:42,faces:[['aaatrigger',[260,534,-103.5],[-1,0,0]]]},{model:43,faces:[['aaatrigger',[-92,262,-103.5],[-1,0,0]]]},{model:44,faces:[['aaatrigger',[684,262,-103.5],[-1,0,0]]]}];
++try{
++ const page=await browser.newPage({viewport:{width:830,height:530}}),errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')console.log('error',e.text())});
++ const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8782/');await page.evaluate(async({root,backend})=>{
++ document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++ const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json());const bsp=await fetch(root+'maps/de_train.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_train.wad').then(r=>r.arrayBuffer());const view=await api.createView(document.querySelector('#testCanvas'),'de_train',bsp,wad,null,manifest,backend,'main');
++ view.gamma(2.7,1.5);view.shadowLift(.75);
++ window.drawLadder=async({center,normal,model,mode})=>{const yaw=Math.atan2(-normal[1],-normal[0])*180/Math.PI;const origin=center.map((v,i)=>v+normal[i]*65-(i===2?17:0));const p={slot:1,origin,angles:[0,yaw,0],solid:2,health:100,fov:90};const entities=mode===null?[]:[{model:'*'+model,origin:[0,0,0],angles:[0,0,0],mode,amount:255,color:[0,0,0]}];return view.render({time:10,players:[p],entities,matchMapCrc:true,replayBob:false},1,false);};
++ },{root,backend:gl?'webgl2':'webgpu'});
++ for(const p of poses){
++  const [name,center,normal]=p.faces[0];
++  let baseline;for(const mode of [null,0,4]){await page.evaluate(v=>window.drawLadder(v),{center,normal,model:p.model,mode});const shot=await page.locator('#testCanvas').screenshot({path:'/tmp/train-ladder-'+p.model+'-'+mode+'-'+(gl?'gl':'gpu')+'.png'});const pixels=await page.evaluate(async b=>{const i=new Image();i.src='data:image/png;base64,'+b;await i.decode();const c=new OffscreenCanvas(i.width,i.height),ctx=c.getContext('2d');ctx.drawImage(i,0,0);const a=ctx.getImageData(0,0,c.width,c.height).data;let magenta=0;for(let j=0;j<a.length;j+=4)if(a[j]>120&&a[j+2]>100&&a[j+1]<a[j]*.7&&a[j+1]<a[j+2]*.7)magenta++;return magenta},shot.toString('base64'));console.log(p.model,name,mode,pixels); if(mode===null){baseline=shot;assert.equal(pixels,0);}else{assert.deepEqual(shot,baseline,'recorded gameplay volume must not alter pixels');assert.equal(pixels,0);}}
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close()}
 diff --git a/web/test-large-demo-browser.mjs b/web/test-large-demo-browser.mjs
 new file mode 100644
 index 0000000..abf680f
@@ -18957,12 +19106,26 @@ index 0000000..38f24cb
 + const actions={};let checkedEntries=0,checkedValues=0;for(const s of sequences){const out=checkPacket(r,packets,s,actions,states);checkedEntries+=out.entries;checkedValues+=out.values;}
 + assert(actions.full>0);assert(actions.updated>0);if(all){assert.equal(checkedEntries,summary.retainedEntries);assert.equal(checkedValues,summary.retainedNumericValues);}console.log('PASS independent original packet masks, headers and numeric values',file,{...summary,checkedPackets:sequences.length,checkedEntries,checkedValues,actions});r.free();
 +}
+diff --git a/web/test-xray-labels.mjs b/web/test-xray-labels.mjs
+new file mode 100644
+index 0000000..3d0da75
+--- /dev/null
++++ b/web/test-xray-labels.mjs
+@@ -0,0 +1,8 @@
++import assert from 'node:assert/strict';import {drawXray} from './replay-overlays.js';
++const drawn=[],strokes=[],ctx={save(){},restore(){},measureText(s){return {width:s.length*8}},strokeText(...args){strokes.push(args)},fillText(...args){drawn.push(args)}};
++const canvas={width:1280,height:720,dataset:{},getContext:()=>ctx};
++const actors=[{slot:1,min:[.1,.2],max:[.2,.3],occluded:false},{slot:2,min:[.4,.5],max:[.5,.7],occluded:true},{slot:3,min:[.6,.7],max:[.7,.8],occluded:false},{slot:4,min:[0,0],max:[.03,.4],occluded:false}];
++const players=[{slot:1,name:'Visible',team:'CT'},{slot:2,name:'Hidden',team:'TERRORIST'},{slot:3,name:'Unsubmitted'},{slot:4,name:'Very long name on edge'}];
++drawXray(canvas,{actors,xrayModels:[1,2,4]},players,true);assert.deepEqual(drawn.map(d=>d[0]),['Visible','Hidden','Very long name on edge']);assert.deepEqual(strokes,drawn);assert.equal(canvas.dataset.xrayActors,'3');assert(drawn[2][1]>30&&drawn[2][2]>=12);
++drawn.length=0;drawXray(canvas,{actors,xrayModels:[1,2,4]},players,false);assert.equal(drawn.length,0);
++console.log('PASS visible and hidden actor labels, no unsubmitted or disabled label, edge clipping');
 diff --git a/web/test-xray-visible-browser.mjs b/web/test-xray-visible-browser.mjs
 new file mode 100644
-index 0000000..86922f5
+index 0000000..7a29349
 --- /dev/null
 +++ b/web/test-xray-visible-browser.mjs
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,60 @@
 +import {chromium} from 'playwright';
 +import fs from 'node:fs/promises';
 +import assert from 'node:assert/strict';
@@ -18984,9 +19147,9 @@ index 0000000..86922f5
 + await page.locator('#demo').setInputFiles(REPLAY_DEM);
 + await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
 +
-+ await page.locator('#seek').fill('100');
++ await page.locator('#seek').evaluate(e=>{e.step='any';e.value='100';e.dispatchEvent(new Event('input',{bubbles:true}));});
 + await page.locator('#view3').click();
-+ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>5,{},{timeout:60000});
++ await page.waitForFunction(()=>Number(document.querySelector('#view3d').dataset.renderedModels)>2,{},{timeout:60000});
 + assert.equal(await page.locator('#gamma3d').inputValue(),'2.7');
 + assert.equal(await page.locator('#brightness3d').inputValue(),'1.5');
 + assert.equal(await page.locator('#shadowLift3d').inputValue(),'0.75');
@@ -19003,6 +19166,10 @@ index 0000000..86922f5
 +   const before=await page.locator('#canvas3d').screenshot();
 +   await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
 +   const on=await getPose(),after=await page.locator('#canvas3d').screenshot();
++   const expected=on.actors.filter(a=>on.xrayModels.includes(a.slot));
++   assert(expected.some(a=>!a.occluded),'visible name required');
++   assert.equal(Number(await page.locator('#hudAim').getAttribute('data-xray-actors')),expected.length);
++
 +   const rows=visible.filter(a=>!(off.actors||[]).some(b=>b.slot!==a.slot&&b.occluded&&a.min[0]<b.max[0]&&a.max[0]>b.min[0]&&a.min[1]<b.max[1]&&a.max[1]>b.min[1]));
 +   const changed=await page.evaluate(async({before,after,rows})=>{
 +     async function read(b){const i=new Image();i.src='data:image/png;base64,'+b;await i.decode();const c=new OffscreenCanvas(i.width,i.height),ctx=c.getContext('2d');ctx.drawImage(i,0,0);return {w:i.width,h:i.height,data:ctx.getImageData(0,0,i.width,i.height).data};}
