@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..1863b1b
+index 0000000..438e12a
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1106 @@
+@@ -0,0 +1,1174 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -724,6 +724,54 @@ index 0000000..1863b1b
 +    } else {
 +        v.min(255.)
 +    }
++}
++
++
++// A sound can establish a melee action, not the original client RNG or the
++// input button. Look up the stock model's labels instead of applying indices
++// to an incompatible custom model. Unknown/shared cues get a generic melee
++// gesture, never a claimed primary or secondary attack.
++fn knife_sound_pose(model:&StudioModel,event:&Value,now:f64)->Option<(i32,f32,i32)> {
++    if event["source"]!="recordedKnifeSound" || event["weapon"]!="knife" { return None; }
++    let label=match event["knifeAttack"].as_str()? {
++        "stab"=>"stab",
++        "swing"|"unknown"=>if event["variant"].as_i64()==Some(1) {"midslash2"}else{"midslash1"},
++        _=>return None,
++    };
++    let seq=model.sequences.iter().position(|s|s.label.eq_ignore_ascii_case(label))?;
++    let desc=&model.sequences[seq];
++    if desc.numframes<=1||!desc.fps.is_finite()||desc.fps<=0. {return None;}
++    let elapsed=(now-event["time"].as_f64()?)as f32;
++    let duration=(desc.numframes-1)as f32/desc.fps;
++    if !(0. ..=duration).contains(&elapsed) {return None;}
++    Some((seq as i32,(elapsed/duration*256.).clamp(0.,255.),2))
++}
++
++// The server uses PLAYER_ATTACK1 for both knife actions. Preserve recorded
++// entity shoot sequences and their fractions; reconstruct the same generic
++// player gesture only when an original cue exists but the transmitted pose
++// is still the corresponding knife aim sequence.
++fn knife_player_pose(model:&StudioModel,p:&Value,now:f64)->Option<(i32,f32)> {
++    if p["weapon"].as_str() != Some("models/p_knife.mdl") || p["solid"].as_i64()==Some(0) ||
++       p["health"].as_i64().is_some_and(|h|h<=0) {return None;}
++    let event=&p["viewEvent"];
++    if event["weapon"]!="knife" {return None;}
++    if event["source"]=="recordedKnifeSound" {
++        if !matches!(event["knifeAttack"].as_str(),Some("swing"|"stab"|"unknown")) {return None;}
++    } else if !matches!(event["sequence"].as_i64(),Some(1|2|4|5|6|7)) {return None;}
++    let current=model.sequences.get(usize::try_from(p["sequence"].as_i64()?).ok()?)?;
++    let label=if current.label.eq_ignore_ascii_case("crouch_aim_knife") {"crouch_shoot_knife"}
++        else if current.label.eq_ignore_ascii_case("ref_aim_knife") {"ref_shoot_knife"}
++        else {return None;};
++    let seq=model.sequences.iter().position(|s|s.label.eq_ignore_ascii_case(label))?;
++    let desc=&model.sequences[seq];
++    if desc.numframes<=1||!desc.fps.is_finite()||desc.fps<=0. {return None;}
++    let duration=(desc.numframes-1)as f32/desc.fps;
++    let elapsed=(now-event["time"].as_f64()?)as f32;
++    // Stop at the native model's sequence duration; a newer cue or a change
++    // away from knife aim also terminates this presentation-only fallback.
++    if !(0. ..=duration).contains(&elapsed) {return None;}
++    Some((seq as i32,(elapsed/duration*256.).clamp(0.,255.)))
 +}
 +
 +enum BrowserCanvas {
@@ -1272,6 +1320,7 @@ index 0000000..1863b1b
 +        }
 +        let target_slot = if recorded_pov { local["viewEntity"].as_u64().filter(|v|*v>0).or_else(||local["slot"].as_u64()) } else { target["slot"].as_u64() };
 +        let mut xray_slots=Vec::new();
++        let mut knife_actors=Vec::new();
 +        for p in players {
 +            // The corpse is a separate recorded client object. Avoid drawing
 +            // the same dead player entity over its corpse when its packet pose remains.
@@ -1299,6 +1348,13 @@ index 0000000..1863b1b
 +                framerate: float("framerate"),
 +                ..Default::default()
 +            };
++            if p["weapon"].as_str()==Some("models/p_knife.mdl") {
++                let fallback=knife_player_pose(model,p,view.time);
++                if let Some((seq,phase))=fallback{a.sequence=seq;a.frame=phase;}
++                knife_actors.push(serde_json::json!({"slot":p["slot"],"sequence":a.sequence,"frame":a.frame,
++                    "source":if fallback.is_some(){"recordedKnifeCue"}else{"recordedEntitySequence"},
++                    "label":model.sequences.get(a.sequence.max(0) as usize).map(|s|s.label.as_str())}));
++            }
 +            for (key, dst) in [
 +                ("controller", a.controller.as_mut_slice()),
 +                ("blending", a.blending.as_mut_slice()),
@@ -1433,6 +1489,7 @@ index 0000000..1863b1b
 +                shell: None,
 +            });
 +        }
++        self.camera_pose["knifeActors"]=serde_json::json!(knife_actors);
 +        let vm_name = if recorded_pov {
 +            local["viewModel"].as_str().map(str::to_owned)
 +        } else {
@@ -1456,7 +1513,7 @@ index 0000000..1863b1b
 +                    .unwrap_or(0) as i32;
 +                let event = &target["viewEvent"];
 +                let event_weapon = event["weapon"].as_str().unwrap_or_default();
-+                let event_pose = event["sequence"].as_i64().and_then(|seq| {
++                let direct_pose = event["sequence"].as_i64().and_then(|seq| {
 +                    if !weapon
 +                        .strip_suffix(".mdl")
 +                        .is_some_and(|w| w == event_weapon)
@@ -1475,6 +1532,8 @@ index 0000000..1863b1b
 +                        event["body"].as_i64().unwrap_or(2) as i32,
 +                    ))
 +                });
++                let sound_pose=(!recorded_pov&&weapon=="knife.mdl").then(||knife_sound_pose(model,event,view.time)).flatten();
++                let event_pose=direct_pose.or(sound_pose);
 +                let recorded_pose = recorded_pov.then(|| {
 +                    let seq=i32::try_from(local["weaponAnimation"].as_i64()?).ok()?;
 +                    let desc=model.sequences.get(usize::try_from(seq).ok()?)?;
@@ -1489,6 +1548,15 @@ index 0000000..1863b1b
 +                let (sequence, anim_frame, body, firing) = recorded_pose.or_else(||(!recorded_pov).then_some(event_pose).flatten())
 +                    .map(|(s,f,b)|(s,f,b,true)).unwrap_or((idle,idle_frame,0,false));
 +                self.view_animation = Some((sequence, anim_frame, firing));
++                if !recorded_pov&&weapon=="knife.mdl"&&firing {
++                    self.camera_pose["knifeView"]=serde_json::json!({
++                        "source":if sound_pose.is_some(){"recordedKnifeSound"}else{"recordedKnifeEvent"},
++                        "attack":if sound_pose.is_some(){event["knifeAttack"].clone()}else{Value::Null},
++                        "time":event["time"],"sequence":sequence,
++                        "label":model.sequences.get(sequence.max(0) as usize).map(|s|s.label.as_str()),
++                        "estimated":sound_pose.is_some(),
++                    });
++                }
 +                let state = AnimState {
 +                    sequence,
 +                    frame: anim_frame,
@@ -1522,7 +1590,7 @@ index 0000000..1863b1b
 +                );
 +                if !pose.bones.is_empty() {
 +                    self.camera_pose["gunOrigin"]=serde_json::json!(gun_view.origin.to_array());self.camera_pose["gunAngles"]=serde_json::json!(gun_view.angles.to_array());
-+                    if firing {replay_effects::muzzle(&self.sprites,&mut self.scene,model,&pose.bones,sequence,anim_frame); }
++                    if firing&&weapon!="knife.mdl" {replay_effects::muzzle(&self.sprites,&mut self.scene,model,&pose.bones,sequence,anim_frame); }
 +                    let mut light = self
 +                        .renderer
 +                        .studio_light(
@@ -7615,10 +7683,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..fe1059e
+index 0000000..2f43019
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,273 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7874,12 +7942,30 @@ index 0000000..fe1059e
 +demo paths. Source files still have their original limits (e.g. 11,025 Hz/8-bit
 +steps and spray; 22,050 Hz/8- or 16-bit gunshots); resampling cannot recover
 +frequencies or quantization detail absent from the source.
++
++### Knife animation reconstruction
++
++Knife playback preserves recorded local weapon-animation sequences and explicit
++knife.sc animation events. HLTV recordings may omit those local events while
++still carrying knife weapon sounds and third-person model sequences. In that
++case, the first-person view selects a stock knife animation from the recorded
++sound cue at its original time. A player-hit slash or stab sound identifies the
++attack family; shared swing-miss and wall sounds do not identify the mouse
++button, so those use a generic estimated slash pose (the diagnostic attack type
++remains unknown). Third-person playback preserves recorded shooting sequences
++and frame fractions; only an omitted attack pose on a knife-aim sequence may
++use the recorded cue to select the corresponding stock standing/crouching
++attack sequence. No additional sound or muzzle flash is synthesized.
++
++Run `node web/test-knife-cues.mjs` for cue-selection regressions, and
++`REPLAY_DEM=... REPLAY_ASSETS=... node web/test-knife-browser.mjs` against the
++recorded Dust II fixture for first-person and third-person playback checks.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..fbd00e4
+index 0000000..d882f30
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1578 @@
+@@ -0,0 +1,1585 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -7900,6 +7986,8 @@ index 0000000..fbd00e4
 +  localVisualAt,
 +  localNightVisionLight,
 +  localPredictionPose,
++  knifeCueIndex,
++  knifeViewEvent,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
@@ -7942,6 +8030,7 @@ index 0000000..fbd00e4
 +  timeline = new HudTimeline(),
 +  clientIndex = new Map(),
 +  localPredictionIndex = new Map(),
++  knifeIndex = new Map(),
 +  rosterSignature = "",
 +  feedSignature = "",
 +  playerSignature = "",
@@ -8329,6 +8418,7 @@ index 0000000..fbd00e4
 +      renderData.viewAnimationSource=prediction.source;
 +      if(prediction.eventTime!==null)renderData.viewAnimationEventTime=String(prediction.eventTime);
 +    }
++    if(camera?.knifeView&&animation&&!camera.recorded){renderData.viewAnimationSource=camera.knifeView.source;renderData.viewAnimationEventTime=String(camera.knifeView.time);}
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
 +    const bomb=hudState.bomb;
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
@@ -8471,6 +8561,7 @@ index 0000000..fbd00e4
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
 +  clientIndex = new Map();
 +  localPredictionIndex = new Map();
++  knifeIndex = new Map();
 +  rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
 +  audio.setEvents([]);
@@ -8588,6 +8679,7 @@ index 0000000..fbd00e4
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
 +    clientIndex = eventIndex(m.clientEvents || []);
++    knifeIndex=knifeCueIndex(m.sounds||[]);
 +    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
 +    rosterSignature = feedSignature = playerSignature = "";
 +    keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";
@@ -8817,7 +8909,8 @@ index 0000000..fbd00e4
 +    p.fov = local?.fov ?? fov[p.slot] ?? 90;
 +    p.account = accounts[p.slot] ?? null;
 +    p.flags = attrs[p.slot] ?? null;
-+    p.viewEvent = latestEvent(clientIndex, p.slot, now);
++    const recordedEvent=latestEvent(clientIndex,p.slot,now);
++    p.viewEvent=p.weapon?.toLowerCase()==="models/p_knife.mdl"?knifeViewEvent(knifeIndex,p.slot,now,recordedEvent):recordedEvent;
 +    visible.set(p.slot, p);
 +  }
 +  // An HLTV frame can omit dead/occluded entities, but the historical userinfo
@@ -11555,10 +11648,10 @@ index 0000000..cdf2321
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..2efda4a
+index 0000000..0faabbb
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,557 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -11855,6 +11948,42 @@ index 0000000..2efda4a
 +  const list = index.get(slot) || [],
 +    i = upper(list, t);
 +  return i > 0 ? list[i - 1] : null;
++}
++// HLTV commonly omits knife.sc (the firing client's viewmodel event), but
++// records the original knife effect sample on the attacking entity. In CS
++// both primary and secondary misses use knife_slash1/2, and both wall impacts
++// use knife_hitwall1. Do not equate these shared samples with a mouse button.
++export function knifeCueIndex(sounds=[]){
++  const groups=new Map();
++  for(const s of sounds){
++    if(s.kind!=="sound"||s.static||(Number(s.flags)||0)&192||
++       !Number.isInteger(s.entity)||s.entity<1||s.entity>32||!Number.isFinite(s.time))continue;
++    const match=/^sound\/weapons\/knife_(hit[1-4]|stab|slash[12]|hitwall1|deploy1)\.wav$/.exec(s.path??"");
++    if(!match)continue;
++    const type=match[1];
++    // Ordinary attack sounds use CHAN_WEAPON=1; wall and deploy use
++    // CHAN_ITEM=3 (the server may transmit the wall material on 1).
++    if(type==="deploy1"?s.channel!==3: type==="hitwall1"? ![1,3].includes(s.channel):s.channel!==1)continue;
++    const key=s.entity+":"+s.time;
++    const attack=type==="stab"?"stab":/^hit[1-4]$/.test(type)?"swing":type==="deploy1"?"deploy":"unknown";
++    if(!groups.has(key))groups.set(key,{slot:s.entity,time:s.time,types:new Set(),paths:new Set()});
++    const group=groups.get(key);group.types.add(attack);group.paths.add(s.path);
++  }
++  return eventIndex([...groups.values()].map(({slot,time,types,paths})=>{
++    const swing=types.has("swing"),stab=types.has("stab");
++    const attack=swing&&stab?"unknown":swing?"swing":stab?"stab":types.has("unknown")?"unknown":"deploy";
++    return {slot,time,weapon:"knife",knifeAttack:attack,knifeEvidence:[...paths].sort(),source:"recordedKnifeSound",estimatedVariant:true,fire:false,muzzleFlash:false,
++      variant:(Math.floor(time*1000)^slot)&1};
++  }));
++}
++export function knifeViewEvent(cueIndex,slot,now,recorded){
++  const cue=latestEvent(cueIndex,slot,now);
++  // A direct knife event contains the actual sequence. Keep it even if the
++  // accompanying server sample arrived one HLTV packet later. Other weapon
++  // events or redeploys suppress older attacks, rather than replaying them.
++  if(!cue||recorded?.time>=cue.time||
++     (recorded?.weapon==="knife"&&Number.isInteger(recorded.sequence)&&cue.knifeAttack!=="deploy"&&cue.time-recorded.time<=0.12))return recorded;
++  return cue;
 +}
 +const IDs = {
 +  p228: 1,
@@ -16670,6 +16799,92 @@ index 0000000..78c6ee7
 + }
 + assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
+diff --git a/web/test-knife-browser.mjs b/web/test-knife-browser.mjs
+new file mode 100644
+index 0000000..f889d03
+--- /dev/null
++++ b/web/test-knife-browser.mjs
+@@ -0,0 +1,53 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import path from "node:path";
++import {chromium} from "playwright";
++const root=process.env.REPLAY_ASSETS,dem=process.env.REPLAY_DEM;
++assert(root&&dem,"Provide SHA-pinned recorded HLTV demo and approved asset directory.");
++const manifest=await fs.readFile(path.join(root,"manifest.json"));
++const catalog=JSON.parse(manifest);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:(process.env.CHROMIUM_FLAGS||"").split(" ").filter(Boolean)});
++const page=await browser.newPage({viewport:{width:1280,height:800}});
++const errors=[];page.on("pageerror",e=>errors.push(e.message));
++try {
++  await page.route("**/stock-assets/v1/**",async route=>{
++    const name=new URL(route.request().url()).pathname.split("/stock-assets/v1/")[1];
++    let body;
++    if(name==="manifest.json")body=manifest;
++    else if(catalog.files[name])body=await fs.readFile(path.join(root,name)).catch(()=>null);
++    return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:name==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});
++  });
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8782/");
++  await page.locator("#demo").setInputFiles(dem);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled&&!document.querySelector("#view3").disabled,null,{timeout:90000});
++  if(process.env.BACKEND==="webgl2") await page.locator("#gpuBackend").evaluate(e=>{e.value="webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});
++  const get=()=>page.locator("#view3d").evaluate(v=>({time:+v.dataset.replayFrameTime,anim:JSON.parse(v.dataset.viewAnimation||"null"),camera:JSON.parse(v.dataset.cameraPose||"null")}));
++  const seek=async time=>page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},time);
++  const moment=async (slot,time,attack,seq)=>{
++    await seek(time);
++    const player=page.locator(`.player[data-slot="${slot}"]:not([disabled])`);await player.waitFor({timeout:30000});await player.click();
++    await page.waitForFunction(([t,a,s])=>{const v=document.querySelector("#view3d"),pose=JSON.parse(v.dataset.cameraPose||"null"),anim=JSON.parse(v.dataset.viewAnimation||"null");return Math.abs(+v.dataset.replayFrameTime-t)<.03&&pose?.knifeView?.source==="recordedKnifeSound"&&pose.knifeView.attack===a&&anim&&s.includes(anim.sequence)&&anim.frame>0;},[time,attack,seq],{timeout:30000});
++    return get();
++  };
++  await seek(95.2);
++  await page.locator("#view3").click();
++  await page.waitForFunction(()=>!!document.querySelector("#view3d").dataset.cameraPose,null,{timeout:60000});
++  const a=await moment(7,95.2,"unknown",[6,7]),b=await moment(7,95.45,"unknown",[6,7]);
++  assert(b.anim.frame>a.anim.frame);
++  assert(Math.abs(a.camera.knifeView.time-95.05145263671875)<1e-6);
++  const stab=await moment(9,350.9,"stab",[4]);
++  const swing=await moment(9,379.05,"swing",[6,7]);
++  assert(stab.camera.knifeView.estimated&&swing.camera.knifeView.estimated);
++  await page.locator("#chase").click();
++  await page.waitForFunction(()=>{const v=document.querySelector("#view3d"),pose=JSON.parse(v.dataset.cameraPose||"null");return pose?.knifeActors?.some(a=>a.slot===9&&a.label==="ref_shoot_knife"&&a.source==="recordedEntitySequence");},null,{timeout:30000});
++  const chaseA=await get();
++  await seek(379.2);
++  await page.waitForFunction(()=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-379.2)<.03,null,{timeout:30000});
++  const chaseB=await get();
++  const x=chaseA.camera.knifeActors.find(a=>a.slot===9),y=chaseB.camera.knifeActors.find(a=>a.slot===9);
++  assert.equal(y.source,"recordedEntitySequence");
++  assert.equal(x.sequence,76);assert.equal(y.sequence,76);assert(y.frame>x.frame);
++  await page.locator("#canvas3d").screenshot({path:`/tmp/knife-chase-${process.env.BACKEND||"auto"}.png`});
++  assert.deepEqual(errors,[]);
++  console.log("PASS actual HLTV miss (unknown button), stab hit, swing hit, changing first-person frame fraction, exact third-person sequence76 preserving packet animation",{a:a.anim,b:b.anim,stab:stab.anim,swing:swing.anim,x,y});
++}finally{await browser.close();}
+diff --git a/web/test-knife-cues.mjs b/web/test-knife-cues.mjs
+new file mode 100644
+index 0000000..8b724c0
+--- /dev/null
++++ b/web/test-knife-cues.mjs
+@@ -0,0 +1,21 @@
++import assert from "node:assert/strict";
++import {knifeCueIndex,knifeViewEvent} from "./replay-hud.js";
++const cue=(name,time,extra={})=>({kind:"sound",entity:3,time,channel:1,path:"sound/weapons/knife_"+name+".wav",flags:10,...extra});
++const index=knifeCueIndex([
++  cue("slash1",1),cue("hitwall1",2,{channel:3}),cue("hit2",3),cue("stab",4),cue("deploy1",5,{channel:3}),
++  cue("hit1",6),cue("stab",6),cue("slash2",7,{kind:"stop"}),cue("slash2",8,{flags:64}),cue("slash2",9,{static:true}),cue("slash2",10,{channel:4}),cue("slash2",11,{entity:64}),
++  cue("slash2",12,{entity:2}),cue("hit4",12,{entity:2})
++]);
++assert.deepEqual(index.get(3).map(e=>[e.time,e.knifeAttack]),[[1,"unknown"],[2,"unknown"],[3,"swing"],[4,"stab"],[5,"deploy"],[6,"unknown"]]);
++assert.equal(index.get(2)[0].knifeAttack,"swing");
++assert.deepEqual(index.get(2)[0].knifeEvidence,["sound/weapons/knife_hit4.wav","sound/weapons/knife_slash2.wav"]);
++assert.equal(knifeViewEvent(index,3,3.05,null).knifeAttack,"swing");
++const direct={slot:3,time:2.95,weapon:"knife",sequence:7,body:2};
++assert.equal(knifeViewEvent(index,3,3.05,direct),direct);
++assert.equal(knifeViewEvent(index,3,4.1,direct).knifeAttack,"stab");
++assert.equal(knifeViewEvent(index,3,5.1,{...direct,time:4.96}).knifeAttack,"deploy");
++const other={slot:3,time:4.1,weapon:"usp",sequence:3};
++assert.equal(knifeViewEvent(index,3,4.15,other),other);
++assert.equal(knifeViewEvent(index,3,.99,null),null);
++assert(index.get(3).every(e=>e.fire===false&&e.muzzleFlash===false&&e.estimatedVariant));
++console.log("PASS knife cues distinguish unique hits, preserve direct events and do not claim a button for shared sounds");
 diff --git a/web/test-large-demo-browser.mjs b/web/test-large-demo-browser.mjs
 new file mode 100644
 index 0000000..abf680f
