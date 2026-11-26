@@ -7683,10 +7683,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..2f43019
+index 0000000..395cbbe
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,290 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7960,12 +7960,29 @@ index 0000000..2f43019
 +Run `node web/test-knife-cues.mjs` for cue-selection regressions, and
 +`REPLAY_DEM=... REPLAY_ASSETS=... node web/test-knife-browser.mjs` against the
 +recorded Dust II fixture for first-person and third-person playback checks.
++
++
++### Recorded Auto Director and frame-rate preference
++
++The transport bar's **Auto Director** button (D) follows the actual stored
++target changes or recorded camera cuts; selecting a player or manual camera
++disables it. Explicit recorded tracks such as Fastcup's flag-zero
++`svc_director EVENT(primary,0)` target selections enable it by default for
++HLTV recordings unless the user has selected a player or a shared link names
++a specific slot. Generic HLTV highlight events are available through the
++manual director switch but do not by themselves imply an exact automatic
++camera track. The recorded timeline remains authoritative; this does not
++fabricate coverage for kills the original director did not show.
++
++FPS limit defaults to **Off**; 30/60/120 remain optional, locally persisted
++browser settings. The actual frame rate is still limited by the browser's
++refresh scheduling, device and renderer.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..d882f30
+index 0000000..5e9bcb5
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1585 @@
+@@ -0,0 +1,1604 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -8016,7 +8033,7 @@ index 0000000..d882f30
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 +let exampleFetch=null, examplePlan=null, exampleSky=null;
-+let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false;
++let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false,directorTouched=false;
 +let worker,
 +  generation = 0,
 +  meta,
@@ -8042,7 +8059,7 @@ index 0000000..d882f30
 +  replayEstimatedDecals = true,
 +  radarSize = "small",
 +  rosterMode = "full",
-+  fpsLimit = 60,
++  fpsLimit = 0,
 +  lastRenderedAt = 0,
 +  frame,
 +  polys = [],
@@ -8343,11 +8360,13 @@ index 0000000..d882f30
 +  if(directorEnabled&&directorView&&snapshot===frame)return {...directorView,slot:0,name:"Recorded director camera",solid:0,health:null};
 +  return followTarget(snapshot,slot,third);
 +}
-+function setDirectorEnabled(value){
++function setDirectorEnabled(value,manual=true){
++  if(manual)directorTouched=true;
 +  const enabled=!!value&&!!meta?.hltv&&director.available;
 +  if(enabled&&!directorEnabled)manualChase=chase;
 +  if(!enabled&&directorEnabled){chase=manualChase;$("chase").setAttribute("aria-pressed",String(chase));}
 +  directorEnabled=enabled;$("directorFollow").checked=directorEnabled;
++  $("directorAuto").setAttribute("aria-pressed",String(directorEnabled));
 +  if(!directorEnabled)directorView=null;
 +}
 +function updateDirector(){
@@ -8557,7 +8576,8 @@ index 0000000..d882f30
 +  inspector.reset();
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
 +  timeline = new HudTimeline();
-+  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
++  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;directorTouched=false;
++  $("directorAuto").hidden=$("directorAuto").disabled=true;$("directorAuto").setAttribute("aria-pressed","false");
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
 +  clientIndex = new Map();
 +  localPredictionIndex = new Map();
@@ -8677,7 +8697,11 @@ index 0000000..d882f30
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
 +    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
-+    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
++    const directorAvailable=!!meta.hltv&&director.available;
++    $("directorFollow").disabled=!directorAvailable;$("directorAuto").hidden=$("directorAuto").disabled=!directorAvailable;
++    $("directorTimescale").disabled=!director.scales.length;
++    if(!directorTouched&&directorAvailable&&director.hasExplicitTrack(meta.start)&&!Number.isInteger(examplePlan?.position?.slot))setDirectorEnabled(true,false);
++    else if(!directorAvailable)setDirectorEnabled(false,false);
 +    clientIndex = eventIndex(m.clientEvents || []);
 +    knifeIndex=knifeCueIndex(m.sounds||[]);
 +    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
@@ -9337,9 +9361,14 @@ index 0000000..d882f30
 +$("barsSize").onchange = (e) => {
 +  $("viewer").style.setProperty("--bar-scale", e.target.value);
 +};
++try {
++  const saved=localStorage.getItem("replay.fpsLimit");
++  if(["0","30","60","120"].includes(saved)){$("fpsLimit").value=saved;fpsLimit=Number(saved);}
++}catch{}
 +$("fpsLimit").onchange = (e) => {
 +  fpsLimit = Number(e.target.value);
 +  lastRenderedAt = 0;
++  try{localStorage.setItem("replay.fpsLimit",String(fpsLimit));}catch{}
 +};
 +$("gpuBackend").onchange = $("renderThread").onchange = $("antiAlias").onchange = () => {
 +  if (!mode3d) return;
@@ -9351,7 +9380,13 @@ index 0000000..d882f30
 +  view3d?.hand(e.target.value === "right");
 +  draw();
 +};
-+$("directorFollow").onchange=e=>{setDirectorEnabled(e.target.checked);if(meta&&frame){updateHUD();updateAudioListener();draw();}shortcutToggle("Director",directorEnabled);};
++function toggleDirector(value){
++  setDirectorEnabled(value);
++  if(meta&&frame){updateHUD();updateAudioListener();draw();}
++  shortcutToggle("Auto Director",directorEnabled);
++}
++$("directorFollow").onchange=e=>toggleDirector(e.target.checked);
++$("directorAuto").onclick=()=>toggleDirector(!directorEnabled);
 +$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
 +$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
 +$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
@@ -9475,7 +9510,7 @@ index 0000000..d882f30
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -9518,6 +9553,7 @@ index 0000000..d882f30
 +  if(key==="end"){e.preventDefault();seek(meta.end);shortcutNotice("End of recording");return;}
 +  if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
 +  if(key==="v"){e.preventDefault();if(mode3d){$("view2").click();shortcutNotice("2D overview");}else if(!$("view3").disabled){shortcutNotice("Loading 3D…");void Promise.resolve(open3d()).then(()=>shortcutNotice(mode3d?"3D view":"3D unavailable"));}else shortcutNotice("3D unavailable");return;}
++  if(key==="d"){e.preventDefault();if(!$("directorAuto").disabled)toggleDirector(!directorEnabled);else shortcutNotice("No recorded director");return;}
 +  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();shortcutNotice(chase?"Chase camera":"First-person camera");return;}
 +  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
@@ -9627,10 +9663,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..acc910c
+index 0000000..3267a68
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,354 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9787,6 +9823,7 @@ index 0000000..acc910c
 +              <button id="view3" disabled aria-pressed="false">3D</button>
 +            </div>
 +            <button id="chase" hidden aria-pressed="false">Chase camera</button>
++            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" title="Follow recorded camera targets (D). Selecting a player switches to manual.">Auto Director</button>
 +            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
@@ -9884,9 +9921,9 @@ index 0000000..acc910c
 +                >FPS limit
 +                <select id="fpsLimit" aria-label="Rendering frame rate">
 +                  <option value="30">30</option>
-+                  <option value="60" selected>60</option>
++                  <option value="60">60</option>
 +                  <option value="120">120</option>
-+                  <option value="0">Off</option>
++                  <option value="0" selected>Off</option>
 +                </select></label
 +              >
 +                          </div>
@@ -11483,10 +11520,10 @@ index 0000000..161ef93
 +}
 diff --git a/web/replay-director.js b/web/replay-director.js
 new file mode 100644
-index 0000000..57d6e2f
+index 0000000..f49d3cd
 --- /dev/null
 +++ b/web/replay-director.js
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,105 @@
 +// Seek-stable director metadata; no text, sound or execution of demo commands.
 +function indexAt(rows,time){
 +  let lo=0,hi=rows.length;
@@ -11537,6 +11574,15 @@ index 0000000..57d6e2f
 +    this.scales=rows.filter(e=>e.kind==="TIMESCALE"&&e.source==="svc_timescale"&&Number.isFinite(e.scale)&&e.scale>=.05&&e.scale<=8);
 +    this.status=rows.filter(e=>e.kind==="STATUS"&&Number.isInteger(e.spectators)&&e.spectators>=0);
 +    this.available=this.targets.some(e=>e.kind!=="START");
++  }
++  // Explicit spectator targets/camera cuts, including Fastcup's flag-zero
++  // EVENT(primary,0) track, are different from generic HLTV highlight events
++  // (which commonly carry priority flags and a secondary victim).
++  hasExplicitTrack(start=-Infinity){
++    return this.targets.some(e=>e.time>=start&&(
++      ["INEYE","CHASE","CAMERA","CAMPATH","WAYPOINTS"].includes(e.kind)||
++      e.kind==="EVENT"&&e.flags===0&&e.secondary===0&&Number.isInteger(e.primary)&&e.primary>0
++    ));
 +  }
 +  at(time){
 +    const event=at(this.targets,time),mode=at(this.modes,time),status=at(this.status,time),scale=at(this.scales,time);
@@ -13538,10 +13584,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..bf53334
+index 0000000..fd0f960
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1703 @@
+@@ -0,0 +1,1709 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -15245,6 +15291,12 @@ index 0000000..bf53334
 +
 +.preview-notice{position:absolute;z-index:9;left:50%;top:8px;transform:translateX(-50%);white-space:nowrap;max-width:95%;overflow:hidden;text-overflow:ellipsis;padding:5px 10px;border:1px solid #477f9c;border-radius:6px;background:#142b3de8;color:#c1eaff;font-size:12px;pointer-events:none;}
 +.viewer:is(:fullscreen,.immersive) .preview-notice{top:calc(var(--hud-score,60px) + 10px);}
++
++#directorAuto{font-size:12px;font-weight:650;white-space:nowrap;min-height:36px;}
++#directorAuto[aria-pressed="true"]{background:#356e55;border-color:#78ba97;color:#fff;}
++@media (max-width:700px), (max-width:1000px) and (max-height:480px){
++  #replayMain[data-replay-ready="true"] #directorAuto{order:10;font-size:10px;min-height:32px;padding:4px 6px;}
++}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..1542a2c
@@ -16209,10 +16261,10 @@ index 0000000..18a7d54
 +console.log("PASS actual director records, excluded content, seek-stable primary, status/timescale and inventory",counts);r.free();
 diff --git a/web/test-director-state.mjs b/web/test-director-state.mjs
 new file mode 100644
-index 0000000..a4088cd
+index 0000000..bd6c6ea
 --- /dev/null
 +++ b/web/test-director-state.mjs
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,32 @@
 +import {DirectorTimeline} from "./replay-director.js";
 +import assert from "node:assert/strict";
 +const d=new DirectorTimeline([
@@ -16242,6 +16294,9 @@ index 0000000..a4088cd
 +const targeted=new DirectorTimeline([{time:0,kind:"CAMERA",origin:[0,0,17],angles:[0,0,0],fov:90,targetOrFlags:5}]);
 +assert.deepEqual(targeted.cameraAt(1,[{slot:5,origin:[0,100,0],solid:2}]).angles,[0,90,0]);
 +console.log("PASS exact recorded camera cut, interpolated synthetic waypoint, scale transition integration");
++
++const selectedTrack=new DirectorTimeline([{time:0,kind:"START"},{time:2,kind:"EVENT",flags:7,primary:1,secondary:2},{time:5,kind:"EVENT",flags:0,primary:3,secondary:0},{time:9,kind:"EVENT",flags:0,primary:4,secondary:0}]);
++assert(selectedTrack.hasExplicitTrack(4));assert(!selectedTrack.hasExplicitTrack(10));assert(!new DirectorTimeline([{time:2,kind:"EVENT",flags:7,primary:1,secondary:2}]).hasExplicitTrack(0));assert(cuts.hasExplicitTrack(0));console.log("PASS explicit camera tracks are distinct from generic HLTV highlight events");
 diff --git a/web/test-effects.mjs b/web/test-effects.mjs
 new file mode 100644
 index 0000000..ac38723
@@ -16542,6 +16597,53 @@ index 0000000..23c53f6
 +await assert.rejects(fetchPinned(resource,{fetcher:async()=>new Response(new Uint8Array(4))}),/integrity/);
 +await assert.rejects(fetchPinned({...resource,url:"https://example.com/file"},{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
 +console.log("PASS allowlisted demo links, bounded streaming, integrity and unknown IDs");
+diff --git a/web/test-fastcup-director-browser.mjs b/web/test-fastcup-director-browser.mjs
+new file mode 100644
+index 0000000..349341d
+--- /dev/null
++++ b/web/test-fastcup-director-browser.mjs
+@@ -0,0 +1,41 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import {chromium} from 'playwright';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const demo=process.env.REPLAY_DEM,assets=process.env.REPLAY_ASSETS,url=process.env.REPLAY_URL;assert(demo&&assets&&url);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(assets+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++ await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==='load')this.addEventListener('message',e=>{const d=e.data;if(d.kind==='preview'||d.kind==='loaded')window.replayMessages.push({kind:d.kind,meta:d.meta,at:performance.now()})});return post.call(this,m,...a);};});
++ await page.goto(url);assert.equal(await page.locator('#fpsLimit').inputValue(),'0');
++ await page.locator('#demo').setInputFiles(demo);
++ await page.waitForFunction(()=>document.querySelector('#directorAuto').getAttribute('aria-pressed')==='true'&&!document.querySelector('#directorAuto').hidden,null,{timeout:180000});
++ assert(!await page.evaluate(()=>window.replayMessages.some(x=>x.kind==='loaded')),'initial director should be available during prefix decoding');
++ await page.locator('#directorAuto').click();
++ assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'false');
++ await page.waitForFunction(()=>window.replayMessages.some(x=>x.kind==='loaded')&&!document.querySelector('#protocolToggle').disabled,null,{timeout:180000});
++ assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'false','manual camera choice survives final decode');
++ await page.locator('#directorAuto').click();
++ assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'true');
++ const data=await page.evaluate(()=>window.replayMessages);const final=data.find(x=>x.kind==='loaded');assert.equal(final.meta.frames,284995);assert.equal(final.meta.map,'de_train');
++ const preview=data.find(x=>x.kind==='preview');assert(preview&&preview.meta.frames<final.meta.frames);console.log('Actual Fastcup demo decode',data.map(x=>({kind:x.kind,frames:x.meta.frames,ms:x.at})));
++ const seek=t=>page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++ async function target(t,slot){await seek(t);await page.waitForFunction(slot=>document.querySelector('#directorStatus').dataset.directorTarget===String(slot),slot,{timeout:30000});assert.equal(await page.locator('.player.selected').getAttribute('data-slot'),String(slot));}
++ await target(604.1,1);await target(618.3,9);await target(709.3,12);await target(604.1,1);
++ // Ordinary playback naturally crosses Fastcup's recorded director cut.
++ await seek(618.0);await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.directorTarget==='1');
++ await page.locator('#play').click();await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.directorTarget==='9',null,{timeout:15000});
++ await page.locator('#play').click();assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'true');
++ await page.locator('.player[data-slot="1"]:not([disabled])').click();assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'false');assert.equal(await page.locator('#directorFollow').isChecked(),false);
++ await page.keyboard.press('d');await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.directorTarget==='9');
++ assert.equal(await page.locator('#directorAuto').getAttribute('aria-pressed'),'true');
++ await page.locator('#view3').click();await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#cameraInfo').textContent.includes('f a n 1 c h'),null,{timeout:90000});
++ const pose=JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose'));assert(pose.origin.every(Number.isFinite));console.log('Exact recorded target has real 3D camera',pose.origin,pose.angles);
++ await page.screenshot({path:'/tmp/fastcup-director-camera.png'});
++ await page.setViewportSize({width:390,height:844});assert(await page.locator('#directorAuto').isVisible());assert(await page.locator('#directorAuto').evaluate(e=>e.getBoundingClientRect().right<=innerWidth+1));await page.screenshot({path:'/tmp/fastcup-director-mobile.png'});
++ await page.locator('#fpsLimit').evaluate(e=>{e.value='30';e.dispatchEvent(new Event('change',{bubbles:true}));});
++ await page.reload();assert.equal(await page.locator('#fpsLimit').inputValue(),'30');
++ await page.locator('#fpsLimit').evaluate(e=>{e.value='0';e.dispatchEvent(new Event('change',{bubbles:true}));});
++ await page.reload();assert.equal(await page.locator('#fpsLimit').inputValue(),'0');
++ assert.deepEqual(errors,[]);console.log('PASS actual 175 MiB recording, default native director, seek and autoplay target cuts, manual override, 3D/mobile, unlimited FPS default and local persistence');
++}finally{await browser.close()}
 diff --git a/web/test-fullscreen-idle-browser.mjs b/web/test-fullscreen-idle-browser.mjs
 new file mode 100644
 index 0000000..d73b8b4
