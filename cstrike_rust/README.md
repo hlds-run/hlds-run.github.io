@@ -288,3 +288,19 @@ fabricate coverage for kills the original director did not show.
 FPS limit defaults to **Off**; 30/60/120 remain optional, locally persisted
 browser settings. The actual frame rate is still limited by the browser's
 refresh scheduling, device and renderer.
+
+### Smoke-aware observer X-ray
+
+In offline replays, dense reconstructed grenade smoke now occludes the posed player silhouette in addition to BSP geometry. Per-fragment finite sight segments test the same collision-clipped, fading smoke puffs as the effect renderer; unobscured pixels remain unhighlighted. The cloud volume is an approximation of the client particle effect, not an exact recorded particle simulation. Name labels include assigned observer keys (1–5, 6–0) when available.
+
+### Match timeline, statistics and render scheduling
+
+Numbered score-backed round segments, team-colored kills, and recorded C4 plant markers
+with striped countdown intervals. Unscored outcomes remain separate from numbered match
+rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
+shows scored round history between the teams and explicitly distinguishes unavailable armor,
+clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
+intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
+
+Both radar modes use a single readable C4 pictogram; the planted marker pulses with the
+replay clock and no duplicate label or world-entity marker is drawn.
