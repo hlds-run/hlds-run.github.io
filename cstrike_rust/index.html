@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/1f7f0f7e4681faed4b3967c2/style.css" />
+    <link rel="stylesheet" href="./releases/e00c6ea4d9a1da4396d41d54/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -154,6 +154,7 @@
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
             <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" title="Follow recorded camera targets (D). Selecting a player switches to manual.">Auto Director</button>
             <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
             <details id="observerSettings">
               <summary>Observer</summary>
@@ -251,9 +252,9 @@
                 >FPS limit
                 <select id="fpsLimit" aria-label="Rendering frame rate">
                   <option value="30">30</option>
-                  <option value="60" selected>60</option>
+                  <option value="60">60</option>
                   <option value="120">120</option>
-                  <option value="0">Off</option>
+                  <option value="0" selected>Off</option>
                 </select></label
               >
                           </div>
@@ -348,6 +349,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/1f7f0f7e4681faed4b3967c2/app.js"></script>
+    <script type="module" src="./releases/e00c6ea4d9a1da4396d41d54/app.js"></script>
   </body>
 </html>
