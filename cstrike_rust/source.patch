@@ -7738,10 +7738,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..08cce1e
+index 0000000..bd54809
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,321 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7929,7 +7929,7 @@ index 0000000..08cce1e
 +
 +### Public examples
 +
-+Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
++Open any of 13 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
@@ -8057,15 +8057,21 @@ index 0000000..08cce1e
 +states; a planted marker pulses from the recorded replay clock, without a separate animation
 +loop. World bomb models and explicit HUD bomb markers are merged into one marker, and repeated
 +plant reports retain the initial timestamp instead of restarting the pulse.
++
++### Expanded example catalog and phone layout
++
++The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes compressed transfer bytes.
++
++On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..4fd1629
+index 0000000..47b6f57
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1695 @@
+@@ -0,0 +1,1708 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
-+import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
++import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
 +import { ReplayRadar, radarActors } from "./replay-radar.js";
@@ -8297,6 +8303,11 @@ index 0000000..4fd1629
 +  // image on ultrawide monitors and when the fullscreen overlay reduces height.
 +  const scale = Math.min(dpr, 1.5, 1920 / width, 1080 / height);
 +  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
++  // The HUD is a separate 2D layer: keep its text and thin lines sharp on
++  // high-density phones without increasing the expensive 3D GPU render size.
++  const compact = width <= 700 || width <= 1000 && height <= 480;
++  const hudScale = compact ? Math.min(dpr, 2, 1920 / width, 1080 / height) : scale;
++  const hudSize = { width: Math.max(1, Math.round(width * hudScale)), height: Math.max(1, Math.round(height * hudScale)) };
 +  if (view3d?.thread !== "worker") {
 +    if (c.width !== w) c.width = w;
 +    if (c.height !== h) c.height = h;
@@ -8304,7 +8315,7 @@ index 0000000..4fd1629
 +  $("view3d").dataset.renderWidth = String(w);
 +  $("view3d").dataset.renderHeight = String(h);
 +  renderScaleDpr = dpr;
-+  return renderSize = { width: w, height: h };
++  return renderSize = { width: w, height: h, hudSize };
 +}
 +async function open3d(forcedThread) {
 +  if (!mapBytes || !meta || preparing3d) return;
@@ -8507,7 +8518,7 @@ index 0000000..4fd1629
 +  if (!chosen) {
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
-+    drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
++    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true);
 +    return;
 +  }
 +  const hudState=timeline.at(snapshot.time);
@@ -8549,7 +8560,7 @@ index 0000000..4fd1629
 +        angles: chosen.angles,
 +      },markers,snapshot.entities||[],snapshot.time);
 +    const hud=$("hudAim");
-+    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic");
++    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic");
 +    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
 +    const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
 +    drawFlash(hud,displayedFlash,chosen,third);
@@ -8968,12 +8979,14 @@ index 0000000..4fd1629
 +    if(example?.bsp&&example.map===name&&plan.gen===gen){
 +      status("Loading public example map…");
 +      const signal=plan.assetController.signal;
-+      const [bytes,sky]=await Promise.all([
++      const [bytes,sky,wads]=await Promise.all([
 +        fetchPinned(example.bsp,{signal}),
-+        Promise.all((example.sky||[]).map(file=>fetchPinned(file,{signal}))).catch(()=>null)
++        Promise.all((example.sky||[]).map(file=>fetchPinned(file,{signal}))).catch(()=>null),
++        Promise.all((example.wads||[]).map(file=>fetchPinned(file,{signal})))
 +      ]);
 +      if(gen!==generation||manualMap||examplePlan!==plan)return;
 +      mapBytes=bytes.buffer.slice(0);exampleSky=sky?.length===6?sky:null;
++      mapWad=wads.length?mergeExampleWads(wads):null;
 +      worker.postMessage({kind:"map",bytes:bytes.buffer,source:"example"},[bytes.buffer]);return;
 +    }
 +    const map = manifest.maps[name.toLowerCase()];
@@ -9338,7 +9351,7 @@ index 0000000..4fd1629
 +  status("Downloading "+example.label+"…");
 +  let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
 +  try{
-+    const bytes=await fetchPinned(example.demo,{signal:controller.signal,onProgress:(done,total)=>{
++    const bytes=await fetchExampleDemo(example.demo,{signal:controller.signal,onExtract:()=>{if(exampleFetch===controller){status("Unpacking "+example.label+"…");$("progress").removeAttribute("value");}},onProgress:(done,total)=>{
 +      if(exampleFetch!==controller)return;
 +      $("progress").value=done;
 +      status("Downloading "+example.label+" · "+Math.round(done/total*100)+"%");
@@ -9355,18 +9368,24 @@ index 0000000..4fd1629
 +  }finally{clearTimeout(timeout);}
 +}
 +function installExamples(){
-+  const root=$("examplesList");
++  const root=$("examplesList"),filter=$("examplesFilter"),count=$("examplesCount");
 +  for(const example of examples){
-+    const card=document.createElement("div");card.className="example-card";
++    const card=document.createElement("div");card.className="example-card";card.dataset.search=(example.label+" "+example.detail+" "+example.map).toLowerCase();
 +    const link=document.createElement("a");link.className="example-open";link.href="?example="+encodeURIComponent(example.id);link.dataset.example=example.id;
 +    const icon=document.createElement("span");icon.className="example-play";icon.setAttribute("aria-hidden","true");
 +    const title=document.createElement("span");title.className="example-title";
-+    const name=document.createElement("strong"),detail=document.createElement("small");name.textContent=example.label;detail.textContent=example.detail+" · "+(example.demo.bytes/1048576).toFixed(1)+" MiB";
++    const name=document.createElement("strong"),detail=document.createElement("small");name.textContent=example.label;detail.textContent=example.detail+" · "+(example.demo.bytes/1048576).toFixed(1)+" MiB"+(example.demo.entry?" ZIP":"");
 +    title.append(name,detail);link.append(icon,title);
 +    link.addEventListener("click",e=>{if(e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();void openExample(example);});
 +    const source=document.createElement("a");source.className="example-source";source.href=example.source;source.target="_blank";source.rel="noopener noreferrer";source.textContent="Source";source.title="Public source: "+example.label;source.setAttribute("aria-label",source.title);
 +    card.append(link,source);root.append(card);
 +  }
++  const updateFilter=()=>{
++    const query=filter.value.trim().toLowerCase();let shown=0;
++    for(const card of root.children){card.hidden=!!query&&!card.dataset.search.includes(query);if(!card.hidden)shown++;}
++    count.textContent=shown+" of "+examples.length+" recordings";
++  };
++  filter.addEventListener("input",updateFilter);updateFilter();
 +  const position=readExampleLink(location.search);
 +  if(position)void openExample(position.example,position);
 +}
@@ -9834,15 +9853,15 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..abb39d2
+index 0000000..d696067
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,358 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
 +    <meta charset="utf-8" />
-+    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 +    <meta name="color-scheme" content="dark" />
 +    <title>GoldSrc Replay | HLDS.run</title>
 +    <link rel="stylesheet" href="./style.css" />
@@ -9870,7 +9889,8 @@ index 0000000..abb39d2
 +        ><progress id="progress" hidden></progress>
 +      </section>
 +      <section class="examples" id="examplesSection" data-expanded="true" aria-label="Public demo examples">
-+        <div class="examples-heading"><strong>Try an example</strong><small>Opens directly in the player · public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
++        <div class="examples-heading"><strong>Try an example</strong><small id="examplesCount">Public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
++        <div class="examples-filter"><input type="search" id="examplesFilter" aria-label="Filter demo examples" placeholder="Find a map or mode (HLTV, POV, KZ)" autocomplete="off"></div>
 +        <div id="examplesList" class="examples-list"></div>
 +      </section>
 +      <section class="viewer" aria-label="Replay viewer" id="viewer">
@@ -9881,6 +9901,7 @@ index 0000000..abb39d2
 +          <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
 +          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
 +        </div>
++        <div class="replay-stage">
 +        <div class="field">
 +          <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
 +          <div id="directorIndicator" class="director-indicator" hidden></div>
@@ -9897,16 +9918,21 @@ index 0000000..abb39d2
 +                aria-label="Live recorded player positions"
 +              ></canvas>
 +            </div>
++            <div id="cameraInfo" class="sr-only" role="status"></div>
++            <div id="noFrame" hidden>No recorded player at this time.</div>
++          </div>
++          <div id="feed" aria-live="off"></div>
++          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
++          <div id="empty">Open a demo to watch recorded players.</div>
++        </div>
++        <div class="spectator-deck" aria-label="Observer player panels">
 +            <div id="observedPlayer" hidden>
 +              <div id="observedName"></div>
 +              <div id="observedStats"></div>
 +            </div>
-+            <div id="cameraInfo" class="sr-only" role="status"></div>
-+            <div id="noFrame" hidden>No recorded player at this time.</div>
-+          </div>
 +          <div class="roster left" id="rosterCT"></div>
 +          <div class="roster right" id="rosterT"></div>
-+          <div id="feed" aria-live="off"></div>
++        </div>
 +          <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
 +            <div class="scoreboard-panel">
 +              <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
@@ -9918,7 +9944,6 @@ index 0000000..abb39d2
 +              </table></div>
 +            </div>
 +          </div>
-+          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 +          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
 +          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
 +            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p><p id="protocolCoverage"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
@@ -9947,7 +9972,6 @@ index 0000000..abb39d2
 +            </section>
 +          </dialog>
 +          <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
-+          <div id="empty">Open a demo to watch recorded players.</div>
 +        </div>
 +        <div class="controls">
 +          <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
@@ -11801,10 +11825,10 @@ index 0000000..f49d3cd
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..cdf2321
+index 0000000..1dd6a4d
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,144 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
 +// repositories; no recordings or custom map assets are mirrored by Replay Lab.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
@@ -11817,6 +11841,15 @@ index 0000000..cdf2321
 +  "5f5cff50640e6615a3a6f26fc0d4124e01034eef6090cec66a9b2701168881df",
 +  "660eed6bd2c69e60ce85b0afb74d310605110762fb97e0bb38eb18d47847e665"
 +];
++const udsRoot="https://raw.githubusercontent.com/UnrealKaraulov/UnrealDemoRepository/1555ca717f5d909a3d0bb1a4912bf8fb914fb047/";
++const udsSource="https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047/";
++const zipDemo=(path,bytes,sha256,entry)=>({...asset(udsRoot+path,bytes,sha256),entry});
++const dust2SmallMap=asset("https://media.githubusercontent.com/media/TheBestPlan/cs16-maps/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2/cstrike/maps/de_dust2_2x2.bsp",1055520,"e57186338263df664480819f97730f1b2430f5c0ed73461c8dd2e265f7578c43");
++const stockRoot="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const dust2SmallWads=[
++  asset(stockRoot+"maps/de_dust2.wad",728628,"bc9fccbcbfdbf3151d97fec55e490bd263a9ce2fb7194517e16ab2a569a98233"),
++  asset(stockRoot+"wads/cs_dust.wad",1055884,"f6f5b83318d5445a0c44b1c783dfcb04dba568e5670c9271cf1f93071787fa19"),
++];
 +export const examples=[
 + {id:"navi-fx-dust2",label:"Na’Vi vs Frag eXecutors",detail:"Dust II · HLTV · IEM 5 (2011)",map:"de_dust2",startAt:114.2,slot:6,
 +  demo:asset("https://raw.githubusercontent.com/VitalyArt/hltv-demo-parser/1a52b126e735281bd8cb6e47f575eaa2b68deb70/test/phpunit/unit/demos/navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",18416422,"8c926054b1fe232d2b62a19575276d3225c2286e7ff579792add4ed4f2ee1fbc"),
@@ -11825,7 +11858,30 @@ index 0000000..cdf2321
 +  demo:asset(kzRoot+"replays/kz_ea_highblock.dem",10375101,"8362075aed4207422f07f2b48e16add4100464ba2bca5bcc314a73a1722b29df"),
 +  filename:"kz_ea_highblock.dem",source:"https://github.com/skyrim/hlviewer.js/tree/7b002358b6863c2f7e94b531fa9b599a28cefeba/res",
 +  bsp:asset(kzRoot+"maps/kz_ea_highblock.bsp",6414608,"45cc2200e404bcdaaba2b5ead6767d287f3ef9084b8d20ef9054c6f19f4c040d"),
-+  skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))}
++  skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))},
++ {id:"aztec-public",label:"Aztec · Public server",detail:"Aztec · Recorded POV · short match",map:"de_aztec",slot:12,startAt:41.759356,
++  demo:zipDemo("ClearDemos5/DemoPack3/cozy_dom%20-%20de_aztec.dem.zip",1537584,"9e707af8b058bd803880c0b249d7bf638d22f2cd40c9f8efe1d5c9a27c31c3e5",{"offset":53,"packedBytes":1537404,"method":8,"bytes":7247690,"sha256":"74c0f81e9bb79b42518302d71d26c9674f297cfa379264e2a906a265cd0f0d6c"}),filename:"aztec-public.dem",source:udsSource+"ClearDemos5/DemoPack3/cozy_dom%20-%20de_aztec.dem.zip"},
++ {id:"inferno-public",label:"Inferno · Public server",detail:"Inferno · Recorded POV · full session",map:"de_inferno",slot:28,startAt:718.56543,
++  demo:zipDemo("ClearDemos2/ClearDemos_PACK18/womenpower_100.dem.zip",7462650,"b476946039a79fc3bd273789a9048ce389e9f49dbf4ad9ecc014b69115fdb2a2",{"offset":48,"packedBytes":7462480,"method":8,"bytes":39424268,"sha256":"0a95a88a2371ccaceaca895e6d6730b1cbf0d09fb7b33ddd022a69ab071b6178"}),filename:"inferno-public.dem",source:udsSource+"ClearDemos2/ClearDemos_PACK18/womenpower_100.dem.zip"},
++ {id:"inferno-cozy",label:"Inferno · Cozy server",detail:"Inferno · Recorded POV · 17 min",map:"de_inferno",slot:19,startAt:9.413124,
++  demo:zipDemo("ClearDemos5/DemoPack3/cozy_dom%20-%20de_inferno.dem.zip",12419307,"c553b727b522ca7f16b28085094612d5d98568a16ddfd946f1eec6d1456e6fc9",{"offset":55,"packedBytes":12419123,"method":8,"bytes":61993940,"sha256":"a45fada515bd7b1a10aa0a7203981de6f654b7666378b94cf2e565a22e7e9fbe"}),filename:"inferno-cozy.dem",source:udsSource+"ClearDemos5/DemoPack3/cozy_dom%20-%20de_inferno.dem.zip"},
++ {id:"dust2-special",label:"Dust II · Public session",detail:"Dust II · Recorded POV · 5 min",map:"de_dust2",slot:13,startAt:4973.734863,
++  demo:zipDemo("ClearDemos3/DemoPack1/Demo_Special_Zone%20%281%29.dem.zip",2737311,"08fcbc7f03b6197a0dae8ac8efca866039d3532584a2eefc0c94b512a610f844",{"offset":55,"packedBytes":2737127,"method":8,"bytes":12116914,"sha256":"d868f57285b36954c81df3181e31c41d1a156c3575267b1547eb58fdc258ac1a"}),filename:"dust2-special.dem",source:udsSource+"ClearDemos3/DemoPack1/Demo_Special_Zone%20%281%29.dem.zip"},
++ {id:"dust2-full",label:"Dust II · Full session",detail:"Dust II · Recorded POV · 15 min",map:"de_dust2",slot:3,startAt:21.29873,
++  demo:zipDemo("ClearDemos2/ClearDemos_PACK12/ClearDemo5.dem.zip",9554671,"bf7ba54e81c0c09f53ed3456066312034e0c4d278d6d9fe05d6714569443cf6d",{"offset":44,"packedBytes":9554509,"method":8,"bytes":43802079,"sha256":"19533f63d89acb02bf3a3a58812e22905fb657be316b30366074d684b1e1f734"}),filename:"dust2-full.dem",source:udsSource+"ClearDemos2/ClearDemos_PACK12/ClearDemo5.dem.zip"},
++ {id:"dust2-cscool",label:"Dust II · CS Cool",detail:"Dust II · Recorded POV · 4 min",map:"de_dust2",slot:9,startAt:1617.577026,
++  demo:zipDemo("ClearDemos4/DemoPack1/cscool_de_dust2.dem.zip",3833890,"fb44d4b86206e323af59ac23e0187afdb22e86b64c6e05930bd6136e72c2adae",{"offset":49,"packedBytes":3833718,"method":8,"bytes":15622424,"sha256":"643f425ea02b5032c4567743e5e65eb5be0e6fdecf46cb72b8019d2274d6b5b7"}),filename:"dust2-cscool.dem",source:udsSource+"ClearDemos4/DemoPack1/cscool_de_dust2.dem.zip"},
++ {id:"dust2-movement",label:"Dust II · Movement recording",detail:"Dust II · Recorded POV · 56 s",map:"de_dust2",slot:1,
++  demo:asset("https://raw.githubusercontent.com/miyakejima/goldsrc-dem-graph/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem",1687138,"b618e963b6e40e8164fc24a2bc4d9bb9203ebc48f6a8a51f69ce0645eae0fafd"),
++  filename:"dust2-movement.dem",source:"https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem"},
++ {id:"dust2-2x2-pov",label:"Dust II 2×2 · Public session",detail:"Dust II 2×2 · Recorded POV · exact custom map",map:"de_dust2_2x2",slot:21,startAt:1339.154907,
++  demo:zipDemo("ClearDemos3/DemoPack1/Demo_Special_Zone%20%286%29.dem.zip",10381327,"9da6ad3f5d5f23349e96f95b5cc839261276009b422b2b2eb13010cea9e0e68f",{"offset":55,"packedBytes":10381143,"method":8,"bytes":36142538,"sha256":"a63e0200042c7cfcfa7602d95f4754d5ea55c5cd4057913215c97654466bc326"}),filename:"dust2-2x2-pov.dem",source:udsSource+"ClearDemos3/DemoPack1/Demo_Special_Zone%20%286%29.dem.zip",bsp:dust2SmallMap,wads:dust2SmallWads},
++ {id:"assault-ak47",label:"Assault · AK-47 practice",detail:"Assault · Recorded POV · rifle test",map:"cs_assault",slot:1,startAt:1391.848511,
++  demo:zipDemo("ClearDemos/ak47.zip",628977,"9a17f2213f81cb347052df907fa81254da3ce052ff58bf3ead8d03e34b12f914",{"offset":38,"packedBytes":628863,"method":8,"bytes":3383086,"sha256":"1429c0b266457df6b470e74cf0c84d9b97e101d7fb0a1ac605a73236cc95459f"}),filename:"assault-ak47.dem",source:udsSource+"ClearDemos/ak47.zip"},
++ {id:"assault-awp",label:"Assault · AWP scope",detail:"Assault · Recorded POV · sniper optics",map:"cs_assault",slot:1,startAt:1075.377563,
++  demo:zipDemo("ClearDemos/zoomsens.zip",299381,"8db9a986c01e213826a4f37034ca524afe53c43638725b3122149730c9a61aa3",{"offset":42,"packedBytes":299259,"method":8,"bytes":1418655,"sha256":"b9eeca8a0d93cd0f8cefd4f70b4238dce9b968cde443e398bb6b4b9cc2f50a26"}),filename:"assault-awp.dem",source:udsSource+"ClearDemos/zoomsens.zip"},
++ {id:"assault-reload",label:"Assault · Weapon reloads",detail:"Assault · Recorded POV · weapon animation",map:"cs_assault",slot:1,startAt:34.916723,
++  demo:zipDemo("ClearDemos/normalreloadtime.zip",1137220,"6440ecbc5c941e1225b3c8321abe46087698e16f8fccb79dd3ed81d24e7be43a",{"offset":50,"packedBytes":1137082,"method":8,"bytes":8121002,"sha256":"f7a463b402ed284ce3e78ea46479bdf06e56486a1c907de5ab20c43e223045a7"}),filename:"assault-reload.dem",source:udsSource+"ClearDemos/normalreloadtime.zip"}
 +];
 +export function findExample(id){return examples.find(e=>e.id===id)||null;}
 +// Legacy links use elapsed seconds from the first decoded (possibly sign-on)
@@ -11845,7 +11901,7 @@ index 0000000..cdf2321
 +  if(!autoplay)url.searchParams.set("paused","1");return url;
 +}
 +export async function fetchPinned(file,{signal,onProgress=()=>{},fetcher=fetch}={}){
-+  if(!file||!Number.isInteger(file.bytes)||file.bytes<1||file.bytes>128*1024*1024||!/^https:\/\/raw\.githubusercontent\.com\//.test(file.url)||!(/^[a-f0-9]{64}$/).test(file.sha256))throw Error("Invalid example resource");
++  if(!file||!Number.isInteger(file.bytes)||file.bytes<1||file.bytes>128*1024*1024||!/^https:\/\/(?:raw\.githubusercontent\.com\/|media\.githubusercontent\.com\/media\/)/.test(file.url)||!(/^[a-f0-9]{64}$/).test(file.sha256))throw Error("Invalid example resource");
 +  const res=await fetcher(file.url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
 +  if(!res.ok)throw Error("Source returned HTTP "+res.status);
 +  if(!res.body?.getReader)throw Error("Streaming download is unavailable");
@@ -11862,12 +11918,67 @@ index 0000000..cdf2321
 +  if(hash!==file.sha256)throw Error("Example integrity check failed");
 +  return out;
 +}
++
++
++// The catalog pins both the ZIP and its exact compressed DEM member. We do
++// not unpack arbitrary archive paths or other entries (no filesystem writes).
++// Archive bytes must pass SHA-256 before the member is inflated; size is
++// bounded while reading and the resulting DEM is independently hashed.
++export async function fetchExampleDemo(file,{signal,onProgress=()=>{},fetcher=fetch,onExtract=()=>{}}={}){
++  const archive=await fetchPinned(file,{signal,onProgress,fetcher});
++  const e=file.entry;if(!e)return archive;
++  if(![e.offset,e.packedBytes,e.bytes].every(Number.isSafeInteger)||e.offset<0||e.packedBytes<1||e.bytes<1||e.bytes>1024*1024*1024||e.offset+e.packedBytes>archive.length||![0,8].includes(e.method)||!/^([a-f0-9]{64})$/.test(e.sha256))throw Error("Invalid pinned ZIP member");
++  if(signal?.aborted)throw new DOMException("Aborted","AbortError");
++  onExtract();
++  const packed=archive.subarray(e.offset,e.offset+e.packedBytes),out=new Uint8Array(e.bytes);
++  let reader=null,offset=0;
++  try{
++    if(e.method===0){if(packed.length!==out.length)throw Error("Stored ZIP member length mismatch");out.set(packed);offset=packed.length;}
++    else{
++      if(typeof DecompressionStream!=="function")throw Error("This browser cannot decompress ZIP examples");
++      reader=new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
++      while(true){
++        if(signal?.aborted){await reader.cancel();throw new DOMException("Aborted","AbortError");}
++        const {done,value}=await reader.read();if(done)break;
++        if(offset+value.length>out.length){await reader.cancel();throw Error("ZIP member exceeds expected size");}
++        out.set(value,offset);offset+=value.length;
++      }
++    }
++  }finally{reader?.releaseLock();}
++  if(signal?.aborted)throw new DOMException("Aborted","AbortError");
++  if(offset!==out.length)throw Error("ZIP member was incomplete");
++  const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",out)),v=>v.toString(16).padStart(2,"0")).join("");
++  if(digest!==e.sha256)throw Error("ZIP member integrity check failed");
++  return out;
++}
++
++// Stock WADs are themselves pinned; merge first-occurrence texture lumps for
++// custom example maps that need more than one of those approved resources.
++export function mergeExampleWads(wads){
++  const entries=[],seen=new Set();let dataSize=12;
++  for(const w of wads){
++    if(w.length<12||String.fromCharCode(...w.subarray(0,4))!=="WAD3")throw Error("Invalid WAD3");
++    const v=new DataView(w.buffer,w.byteOffset,w.byteLength),n=v.getUint32(4,true),table=v.getUint32(8,true);
++    if(n>65536||table+n*32>w.length)throw Error("Invalid WAD directory");
++    for(let i=0;i<n;i++){
++      const row=table+32*i,offset=v.getUint32(row,true),len=v.getUint32(row+4,true);
++      if(offset+len>w.length)throw Error("Invalid WAD texture");
++      const key=new TextDecoder().decode(w.subarray(row+16,row+32)).split("\0")[0].toLowerCase();
++      if(seen.has(key))continue;seen.add(key);
++      entries.push({dir:w.subarray(row,row+32),data:w.subarray(offset,offset+len),offset:dataSize});dataSize+=len;
++      if(dataSize>64*1024*1024)throw Error("Merged WAD exceeds limit");
++    }
++  }
++  const bytes=new Uint8Array(dataSize+entries.length*32),v=new DataView(bytes.buffer);bytes.set([87,65,68,51]);v.setUint32(4,entries.length,true);v.setUint32(8,dataSize,true);
++  entries.forEach((e,i)=>{bytes.set(e.data,e.offset);bytes.set(e.dir,dataSize+i*32);v.setUint32(dataSize+i*32,e.offset,true);});
++  return bytes.buffer;
++}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..8901be8
+index 0000000..ed7f7b8
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,654 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -12503,15 +12614,23 @@ index 0000000..8901be8
 +  }
 +  dist = Math.min(15, Math.max(gap, dist));
 +  let len = Math.floor((dist - gap) * 0.5) + 5;
-+  const base = w <= 640 ? 1024 : w <= 1023 ? 800 : 640;
-+  dist = Math.max(1, Math.floor((dist * w) / base));
-+  len = Math.max(2, Math.floor((len * w) / base));
++  // Choose the visual crosshair size from CSS viewport dimensions on
++  // phones, not the higher-DPI HUD buffer. A 2x/3x phone shouldn't change
++  // the native-sized crosshair simply by changing pixel density.
++  const cssW=canvas.clientWidth||w,cssH=canvas.clientHeight||h;
++  const compact=cssW<=700||cssW<=1000&&cssH<=480;
++  const logicalW=compact?cssW:w,pixel=compact?w/Math.max(1,cssW):1;
++  const base = logicalW <= 640 ? 1024 : logicalW <= 1023 ? 800 : 640;
++  dist = Math.max(1, Math.round(Math.max(1,Math.floor((dist * logicalW) / base))*pixel));
++  len = Math.max(2, Math.round(Math.max(2,Math.floor((len * logicalW) / base))*pixel));
++  const stroke=Math.max(1,Math.round(pixel));
 +  c.fillStyle =
 +    (nightVision ? "rgba(250,50,50," : "rgba(50,250,50,") + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
-+  c.fillRect(cx - dist - len + 1, cy, len, 1);
-+  c.fillRect(cx + dist, cy, len, 1);
-+  c.fillRect(cx, cy - dist - len + 1, 1, len);
-+  c.fillRect(cx, cy + dist, 1, len);
++  const offset=Math.floor(stroke/2);
++  c.fillRect(cx - dist - len + stroke, cy-offset, len, stroke);
++  c.fillRect(cx + dist, cy-offset, len, stroke);
++  c.fillRect(cx-offset, cy - dist - len + stroke, stroke, len);
++  c.fillRect(cx-offset, cy + dist, stroke, len);
 +  canvas.dataset.aim = "crosshair";
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
@@ -12758,18 +12877,20 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
-index 0000000..dcc0957
+index 0000000..0504885
 --- /dev/null
 +++ b/web/replay-overlays.js
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,60 @@
 +// HUD overlays are driven by decoded replay state, never by a live server.
 +export function drawActionProgress(canvas,bar){
 +  if(!bar)return;
 +  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height;
-+  const width=Math.round(w*.5),x=Math.round((w-width)/2),y=Math.min(h-15,Math.round(h*.5+64*h/480));
++  const cssWidth=canvas.clientWidth||w,cssHeight=canvas.clientHeight||h;
++  const compact=cssWidth<=700||cssWidth<=1000&&cssHeight<=480,pixel=compact?w/Math.max(1,cssWidth):1;
++  const width=Math.round(w*.5),x=Math.round((w-width)/2),y=Math.min(h-15*pixel,Math.round(h*.5+64*h/480));
 +  c.save();
-+  c.strokeStyle="rgba(255,172,54,.55)";c.lineWidth=1;c.strokeRect(x+.5,y+.5,width-1,9);
-+  c.fillStyle="rgba(255,172,54,.85)";c.fillRect(x+2,y+2,Math.floor((width-4)*bar.fraction),6);
++  c.strokeStyle="rgba(255,172,54,.55)";c.lineWidth=pixel;c.strokeRect(x+.5*pixel,y+.5*pixel,width-pixel,9*pixel);
++  c.fillStyle="rgba(255,172,54,.85)";c.fillRect(x+2*pixel,y+2*pixel,Math.floor((width-4*pixel)*bar.fraction),6*pixel);
 +  c.restore();
 +  canvas.dataset.progress=bar.fraction.toFixed(5);
 +}
@@ -12785,7 +12906,10 @@ index 0000000..dcc0957
 +// HUD pass names every submitted on-screen living model, visible or hidden.
 +export function drawXray(canvas,camera,players,enabled){
 +  if(!enabled)return;
-+  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height,scale=Math.max(1,w/1280);
++  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height;
++  const cssWidth=canvas.clientWidth||w,cssHeight=canvas.clientHeight||h,pixel=w/Math.max(1,cssWidth);
++  const compact=cssWidth<=700||cssWidth<=1000&&cssHeight<=480;
++  const scale=compact?pixel:Math.max(1,w/1280);
 +  const rendered=new Set(camera?.xrayModels||[]);
 +  c.save();let drawn=0;
 +  for(const a of camera?.actors||[]){
@@ -12794,12 +12918,13 @@ index 0000000..dcc0957
 +    const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
 +    if(![x,y].every(Number.isFinite)||typeof p.name!=="string"||!p.name)continue;
 +    const label=/^[0-9]$/.test(p.hotkey??"")?`${p.hotkey} · ${p.name}`:p.name;
-+    const font=Math.max(10,12*scale);c.font=`600 ${font}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
-+    const maxWidth=Math.min(w-8*scale,Math.max((a.max[0]-a.min[0])*w*2,160*scale));
++    const font=compact?(cssWidth<=700?9:10)*scale:Math.max(10,12*scale);
++    c.font=`600 ${font}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
++    const maxWidth=compact?Math.min(w-8*scale,Math.max((a.max[0]-a.min[0])*w*2,96*scale),144*scale):Math.min(w-8*scale,Math.max((a.max[0]-a.min[0])*w*2,160*scale));
 +    const half=Math.min(c.measureText(label).width,maxWidth)*.5+3*scale;
 +    const labelX=Math.max(half,Math.min(w-half,x)),labelY=Math.max(font+3*scale,y-3*scale);
 +    c.fillStyle=p.team==="CT"?"#bbd9f2":p.team==="TERRORIST"?"#f0d291":"#d5e0e9";
-+    c.strokeStyle="#131820";c.lineWidth=2.5*scale;c.lineJoin="round";
++    c.strokeStyle="#131820";c.lineWidth=(compact?1.8:2.5)*scale;c.lineJoin="round";
 +    c.strokeText(label,labelX,labelY,maxWidth);c.fillText(label,labelX,labelY,maxWidth);drawn++;
 +  }
 +  c.restore();canvas.dataset.xrayActors=String(drawn);
@@ -12808,8 +12933,9 @@ index 0000000..dcc0957
 +// Actual DEM track segments, clipped in homogeneous camera space by Rust.
 +export function drawGrenadeTrails(canvas,camera,teams,enabled){
 +  if(!enabled)return;
-+  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height,scale=Math.max(1,w/Math.max(1,canvas.clientWidth||w));
-+  let count=0;c.save();c.lineWidth=1.6*scale;c.lineJoin="round";c.lineCap="round";
++  const c=canvas.getContext("2d"),w=canvas.width,h=canvas.height,cssWidth=canvas.clientWidth||w,cssHeight=canvas.clientHeight||h,scale=Math.max(1,w/Math.max(1,cssWidth));
++  const compact=cssWidth<=700||cssWidth<=1000&&cssHeight<=480;
++  let count=0;c.save();c.lineWidth=(compact?1.25:1.6)*scale;c.lineJoin="round";c.lineCap="round";
 +  for(const trail of camera?.grenadeTrails||[]){
 +    const team=teams?.[trail.owner];c.strokeStyle=team==="CT"?"#78b7e5":team==="TERRORIST"?"#e3b24d":"#c4cbd6";
 +    for(const [a,b,alpha] of trail.segments){if(![...a,...b,alpha].every(Number.isFinite))continue;c.globalAlpha=Math.max(0,Math.min(1,alpha))*.9;c.beginPath();c.moveTo(a[0]*w,a[1]*h);c.lineTo(b[0]*w,b[1]*h);c.stroke();count++;}
@@ -13884,10 +14010,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..2ba34ae
+index 0000000..9aeed30
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1730 @@
+@@ -0,0 +1,1972 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -15388,7 +15514,11 @@ index 0000000..2ba34ae
 +.examples-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;}
 +.examples-heading strong{font-size:13px;color:#e3e9f2;}
 +.examples-heading small{font-size:11px;color:#9daab9;}
-+.examples-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
++.examples-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;max-height:236px;overflow:auto;overscroll-behavior:contain;align-content:start;padding:1px;}
++.example-card[hidden]{display:none;}
++.examples-filter{margin-bottom:7px;}
++.examples-filter input{width:100%;box-sizing:border-box;font:inherit;background:#111a24;color:#edf4fc;border:1px solid #35465a;border-radius:6px;padding:7px 10px;}
++.examples[data-expanded="false"] :is(.examples-filter,.examples-list){display:none;}
 +.example-card{display:flex;align-items:center;gap:7px;min-width:0;border:1px solid #293744;background:#121b24;border-radius:8px;padding:4px;}
 +.example-open{display:flex;align-items:center;gap:10px;flex:1;min-width:0;text-decoration:none;padding:7px 8px;color:#edf4fc;border-radius:5px;}
 +.example-open:hover,.example-open:focus-visible{background:#203747;color:white;}
@@ -15399,7 +15529,7 @@ index 0000000..2ba34ae
 +.example-title small{font-size:11px;color:#9eafbf;white-space:normal;}
 +.example-source{color:#91a7bc;text-decoration:none;padding:5px;font-size:12px;}
 +.example-source:hover{color:white;}
-+@media(max-width:600px){.examples-list{grid-template-columns:minmax(0,1fr);}.examples-heading{gap:4px;}.example-open{padding:5px 7px;}.example-play{width:26px;height:26px;}}
++@media(max-width:600px){.examples-list{grid-template-columns:minmax(0,1fr);max-height:184px;}.examples-heading{gap:4px;}.example-open{padding:5px 7px;}.example-play{width:26px;height:26px;}}
 +
 +.director-controls{display:grid;gap:6px;border-bottom:1px solid #354050;padding:4px 0 9px;margin-bottom:6px;}
 +.director-controls label{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;}
@@ -15493,7 +15623,8 @@ index 0000000..2ba34ae
 +
 +/* Compact mobile replay: start with full examples, then prioritize the active
 +   viewport and primary playback controls. Desktop remains unchanged. */
-+#examplesToggle,#mobileMore{display:none;}
++#mobileMore{display:none;}
++#examplesToggle{display:inline-flex;align-items:center;min-height:28px;padding:3px 8px;font-size:11px;}
 +.pov-header[hidden]{display:none!important;}
 +#viewer[data-header-mode="pov"] .scoreline>.team,#viewer[data-header-mode="pov"] .scoreline>.stage,#viewer[data-header-mode="pov"] .scoreline>.alive-panel{display:none!important;}
 +.pov-header{display:flex;align-items:center;justify-content:space-between;gap:14px;min-width:0;width:min(540px,95%);height:36px;padding:0 12px;color:#e5edf6;background:#17222eea;border-left:3px solid #78b5e7;border-radius:3px;}
@@ -15617,6 +15748,243 @@ index 0000000..2ba34ae
 +#directorAuto[aria-pressed="true"]{background:#356e55;border-color:#78ba97;color:#fff;}
 +@media (max-width:700px), (max-width:1000px) and (max-height:480px){
 +  #replayMain[data-replay-ready="true"] #directorAuto{order:10;font-size:10px;min-height:32px;padding:4px 6px;}
++}
++
++/* The stage owns the actual game canvas and the spectator panels. On wide
++   screens display:contents preserves the existing in-game HUD coordinates.
++   Phone portrait instead places the panels below an undistorted video frame. */
++.replay-stage { position:relative; min-width:0; }
++.spectator-deck { display:contents; }
++.viewer:is(:fullscreen,.immersive) .replay-stage { position:absolute; inset:0; }
++@media (max-width:700px), (max-width:1000px) and (max-height:480px) {
++  #replayMain[data-replay-ready="true"] { padding-inline:max(7px,env(safe-area-inset-left)) max(7px,env(safe-area-inset-right)); }
++  #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field {
++    height:auto;
++    width:100%;
++    aspect-ratio:16 / 9;
++    min-height:0;
++  }
++  /* Interface dimensions are CSS pixels, never the canvas backing resolution. */
++  #viewer #radarBox { min-width:0; }
++  #viewer .radarCaption { font-size:8px; top:3px; left:4px; letter-spacing:.06em; }
++  #viewer #feed { margin:0; }
++  #viewer .kill { font-size:9px; gap:3px; padding:2px 4px; min-height:0; line-height:1.2; }
++  #viewer .death-weapon .weapon-glyph.small { width:27px; height:12px; }
++  #viewer .death-weapon .headshot { width:10px; height:10px; }
++  #viewer #directorIndicator { font-size:9px; line-height:1.2; padding:3px 5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
++  #viewer .preview-notice { font-size:10px; line-height:1.2; padding:4px 6px; }
++  #viewer .shortcut-toast { font-size:11px; padding:6px 9px; max-width:68%; }
++  #viewer #observedStats .metric { min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
++  #viewer .controls { min-width:0; }
++  #viewer .toolbar { min-width:0; }
++  #viewer .toolbar > * { max-width:100%; }
++  #viewer .settings-popover { width:min(320px,calc(100vw - 20px)); max-height:min(65dvh,420px); }
++  #viewer .scoreboard-panel { max-height:100%; }
++  #viewer .scoreboard-scroll { min-height:0; }
++}
++
++@media (max-width:700px) and (orientation:portrait) {
++  /* Transport immediately follows the widescreen video. Player cards are
++     real HTML buttons in a separate deck and can scroll without cropping 3D. */
++  #viewer { position:relative; display:grid; grid-template-areas:"score" "video" "transport" "deck"; grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto auto auto; align-content:start; }
++  #viewer .replay-stage { display:contents; }
++  #viewer .scoreline { grid-area:score; }
++  #viewer .field { grid-area:video; width:100%; height:auto; min-height:0; aspect-ratio:16/9; }
++  #viewer .controls { grid-area:transport; width:100%; }
++  #viewer .spectator-deck { grid-area:deck; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px; padding:4px; background:#0b131b; min-width:0; align-content:start; }
++  #viewer .spectator-deck:has(.roster:empty):not(:has(.roster .player)):not(:has(#observedPlayer:not([hidden]))) { display:none; }
++  #viewer:is([data-hud-mode="clean"],[data-hud-mode="classic"]) .spectator-deck,
++  #viewer[data-roster-mode="off"] .spectator-deck:not(:has(#observedPlayer:not([hidden]))) { display:none; }
++  #viewer .roster { position:static; width:100%; min-width:0; gap:3px; pointer-events:auto; }
++  #viewer .roster:empty { display:none; }
++  #viewer .roster.left { grid-column:1; }
++  #viewer .roster.right { grid-column:2; }
++  #viewer .player, #viewer .roster.right .player { grid-template-columns:18px minmax(0,1fr) 28px; grid-template-rows:19px 16px; padding:0 0 2px; min-height:0; }
++  #viewer .roster.right .player { grid-template-columns:28px minmax(0,1fr) 18px; }
++  #viewer .player .name { font-size:10px; line-height:19px; }
++  #viewer .player .stat { font-size:13px; }
++  #viewer .player .slot { font-size:10px; }
++  #viewer .player .detail { font-size:9px; gap:3px; }
++  #viewer .player .weapon-glyph.small { width:31px; height:12px; }
++  #viewer .player .weapon-glyph.small:not(:first-child) { width:11px; min-width:8px; }
++  #viewer[data-roster-mode="compact"] .player { grid-template-rows:25px; padding-bottom:2px; }
++  #viewer[data-roster-mode="compact"] .player .name { line-height:25px; }
++  #viewer #observedPlayer { grid-column:1/-1; grid-row:1; position:static; transform:none; min-width:0; max-width:none; width:100%; margin:0; pointer-events:none; }
++  #viewer #observedName { font-size:11px; line-height:18px; }
++  #viewer #observedStats { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 8px; padding:4px 5px; font-size:10px; }
++  #viewer #observedStats .follow-hp { font-size:14px; }
++  #viewer #observedStats .follow-equipment { flex:0 1 auto; }
++  #viewer #observedStats .weapon-glyph { width:44px; height:15px; }
++  #viewer #observedStats .weapon-glyph.small { width:14px; height:12px; }
++  #viewer #observedStats .armor,#viewer #observedStats .ammo { font-size:10px; }
++  #viewer #radarBox { top:4px; left:4px; width:clamp(54px,19%,78px); }
++  #viewer #radarBox[data-size="large"] { width:clamp(72px,25%,102px); }
++  #viewer #feed { top:4px; right:4px; max-width:60%; }
++  #viewer #directorIndicator { top:4px; max-width:56%; }
++  #viewer #directorIndicator:not([hidden]) ~ #feed { top:25px; }
++  #viewer #previewNotice { top:auto; bottom:4px; }
++  #viewer #classicTarget { bottom:4px; max-width:76%; }
++  #viewer .scoreboard { padding:5px; align-items:start; }
++  #viewer .shortcut-help { padding:6px; }
++  #viewer .shortcut-panel { max-height:100%; overflow:auto; }
++  #viewer .settings-popover { z-index:28; }
++  /* Fullscreen portrait keeps the same 16:9 scene and in-flow controls.
++     The deck may scroll on shorter devices; hiding controls must not resize
++     the rendered viewport (important for a stable camera projection). */
++  #replayMain[data-replay-ready="true"] #viewer:is(:fullscreen,.immersive) { height:100%; height:100dvh; max-height:100dvh; grid-template-rows:auto auto auto minmax(0,1fr); border-radius:0; }
++  #viewer:is(:fullscreen,.immersive) .scoreline { position:relative; top:auto; left:auto; transform:none; width:100%; min-height:49px; padding-top:max(2px,env(safe-area-inset-top)); }
++  #viewer:is(:fullscreen,.immersive) .field { position:relative; inset:auto; width:100%; height:auto; aspect-ratio:16/9; }
++  #viewer:is(:fullscreen,.immersive) .controls { position:relative; inset:auto; width:100%; padding-inline:max(5px,env(safe-area-inset-left)) max(5px,env(safe-area-inset-right)); }
++  #viewer:is(:fullscreen,.immersive) .spectator-deck { overflow:auto; overscroll-behavior:contain; padding-bottom:max(4px,env(safe-area-inset-bottom)); }
++  #viewer:is(:fullscreen,.immersive) .scoreboard { padding:6px; }
++  #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .scoreboard { padding:6px; }
++  #viewer:is(:fullscreen,.immersive) .roster,#viewer:is(:fullscreen,.immersive) #observedPlayer { transition:none; }
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer { width:100%; max-width:none; }
++}
++
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px) {
++  /* Landscape is still immersive: use the screen's natural aspect ratio.
++     Keep each HUD block in its own corner/center lane rather than stacking
++     the desktop-size radar, feed, player cards and transport on each other. */
++  #viewer { --mobile-hud-bottom:5px; --mobile-safe-l:max(5px,env(safe-area-inset-left)); --mobile-safe-r:max(5px,env(safe-area-inset-right)); }
++  #viewer .roster { width:min(25%,190px); bottom:var(--mobile-hud-bottom); gap:2px; }
++  #viewer .roster.left { left:var(--mobile-safe-l); }
++  #viewer .roster.right { right:var(--mobile-safe-r); }
++  #viewer .player,#viewer .roster.right .player { grid-template-columns:17px minmax(0,1fr) 27px; grid-template-rows:16px 13px; padding:0 0 2px; min-height:0; }
++  #viewer .roster.right .player { grid-template-columns:27px minmax(0,1fr) 17px; }
++  #viewer .player .name { font-size:10px; line-height:16px; padding:0 3px; }
++  #viewer .player .stat { font-size:12px; }
++  #viewer .player .slot { font-size:9px; }
++  #viewer .player .detail { font-size:8.5px; padding:1px 3px; gap:2px; grid-template-columns:minmax(22px,1fr) max-content max-content; }
++  #viewer .roster.right .player .detail { grid-template-columns:max-content max-content minmax(22px,1fr); }
++  #viewer .equipment { gap:2px; }
++  #viewer .player .weapon-glyph.small { width:32px; height:11px; }
++  #viewer .player .weapon-glyph.small:not(:first-child) { width:10px; min-width:8px; }
++  #viewer .player .dead-icon { width:10px; height:10px; }
++  #viewer .player::after { height:2px; }
++  #viewer .player .metric.kd::before { content:none; }
++  #viewer[data-roster-mode="compact"] .player { grid-template-rows:21px; }
++  #viewer[data-roster-mode="compact"] .player .name { line-height:21px; }
++  #viewer #observedPlayer { bottom:var(--mobile-hud-bottom); width:min(32%,255px); min-width:0; max-width:none; }
++  #viewer #observedName { line-height:18px; font-size:11px; padding-inline:5px; }
++  #viewer #observedStats { display:flex; flex-wrap:wrap; justify-content:center; gap:2px 6px; padding:3px 5px; font-size:9px; }
++  #viewer #observedStats .follow-hp { font-size:13px; }
++  #viewer #observedStats .follow-hp .ui-icon { width:10px; height:10px; }
++  #viewer #observedStats .follow-equipment { flex:0 1 auto; max-width:100px; }
++  #viewer #observedStats .weapon-glyph { width:37px; height:13px; }
++  #viewer #observedStats .weapon-glyph.small { width:13px; height:11px; }
++  #viewer #observedStats .armor,#viewer #observedStats .ammo { font-size:9px; }
++  #viewer #observedStats .metric.kd::before { font-size:8px; }
++  #viewer #radarBox { top:max(5px,env(safe-area-inset-top)); left:var(--mobile-safe-l); width:clamp(58px,24dvh,96px); }
++  #viewer #radarBox[data-size="large"] { width:clamp(76px,32dvh,125px); }
++  #viewer #feed { right:var(--mobile-safe-r); top:5px; max-width:34%; }
++  #viewer #directorIndicator { top:5px; max-width:30%; }
++  #viewer #directorIndicator:not([hidden]) ~ #feed { top:5px; }
++  #viewer #previewNotice { top:28px; max-width:44%; }
++  #viewer .scoreline { min-height:34px; padding:0; }
++  #viewer .scoreline .team { width:24%; height:28px; }
++  #viewer .scoreline .team-label { font-size:10px; padding:0 3px; }
++  #viewer .scoreline .team strong { min-width:28px; font-size:19px; padding:0 4px; }
++  #viewer .scoreline .stage { min-width:66px; padding:0 4px; height:28px; }
++  #viewer #roundClock { font-size:16px; }
++  #viewer #roundNumber { font-size:8px; }
++  #viewer .alive-panel { right:max(5px,env(safe-area-inset-right)); top:3px; bottom:auto; left:auto; transform:none; padding:2px 4px; }
++  #viewer .alive-panel .alive-caption { display:none; }
++  #viewer .alive-panel .alive-count { font-size:10px; min-width:16px; padding:1px 3px; }
++  #viewer .alive-panel > div { gap:3px; font-size:9px; }
++  #viewer:is(:fullscreen,.immersive) { --mobile-hud-bottom:calc(var(--hud-controls,68px) + 5px); }
++  #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] { --mobile-hud-bottom:max(5px,env(safe-area-inset-bottom)); }
++  #viewer:is(:fullscreen,.immersive) .roster,#viewer:is(:fullscreen,.immersive) #observedPlayer,
++  #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .roster,
++  #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] #observedPlayer { bottom:var(--mobile-hud-bottom); }
++  #viewer:is(:fullscreen,.immersive) .scoreline { width:min(52%,388px); min-height:34px; top:max(3px,env(safe-area-inset-top)); align-items:center; }
++  #viewer:is(:fullscreen,.immersive) .scoreline .team { width:calc(50% - 35px); }
++  #viewer:is(:fullscreen,.immersive) .scoreline .alive-panel { right:auto; top:100%; left:50%; transform:translateX(-50%); }
++  #viewer:is(:fullscreen,.immersive) #directorIndicator { top:calc(max(3px,env(safe-area-inset-top)) + var(--hud-score,34px) + 21px); max-width:32%; }
++  #viewer:is(:fullscreen,.immersive) #previewNotice { top:calc(max(3px,env(safe-area-inset-top)) + var(--hud-score,34px) + 42px); }
++  #viewer:is(:fullscreen,.immersive) #radarBox { top:max(5px,env(safe-area-inset-top)); }
++  #viewer:is(:fullscreen,.immersive) #feed { top:calc(max(3px,env(safe-area-inset-top)) + var(--hud-score,34px) + 4px); }
++  #viewer:is(:fullscreen,.immersive) .controls { padding-inline:var(--mobile-safe-l) var(--mobile-safe-r); }
++  #viewer:is(:fullscreen,.immersive) .scoreboard { padding-top:calc(var(--hud-score,34px) + 5px); }
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer { width:min(45%,270px); }
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats { font-size:9px; gap:2px 6px; padding:3px 5px; }
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedName { font-size:11px; line-height:18px; }
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats .follow-hp { font-size:13px; }
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:340px) {
++  #viewer .player,#viewer .roster.right .player { grid-template-rows:14px 11px; }
++  #viewer .player .name { font-size:9px; line-height:14px; }
++  #viewer .player .stat { font-size:11px; }
++  #viewer .player .detail { font-size:8px; }
++  #viewer .kill { font-size:8px; padding-block:1px; }
++  #viewer #radarBox { width:clamp(52px,22dvh,74px); }
++  #viewer #radarBox[data-size="large"] { width:clamp(66px,27dvh,95px); }
++}
++@media (max-width:700px) and (orientation:portrait) {
++  #viewer.immersive { position:fixed; }
++}
++@media (max-width:700px) and (orientation:portrait) {
++  #viewer .scoreline .team-label { font-size:0; padding:0 3px; }
++  #viewer .scoreline .team-label::after { font-size:11px; }
++  #viewer .scoreline .team.ct .team-label::after { content:"CT"; }
++  #viewer .scoreline .team.t .team-label::after { content:"T"; }
++  #viewer .settings-popover { max-height:min(calc(100vw * 9 / 16 + 30px),55dvh); }
++  /* Reclaim the transport row during idle; the video remains the same 16:9
++     grid track. Avoid the blank hole between the scene and player deck. */
++  #replayMain[data-replay-ready="true"] #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] { grid-template-rows:auto auto 0 minmax(0,1fr); }
++  #replayMain[data-replay-ready="true"] #viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .controls { min-height:0; height:0; padding-block:0; border-top:0; overflow:hidden; }
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px) {
++  #viewer { --mobile-roster-height:148px; --mobile-field-height:clamp(182px,calc(100dvh - 136px),56.25vw); }
++  #viewer[data-roster-mode="compact"] { --mobile-roster-height:116px; }
++  #viewer:is([data-roster-mode="off"],[data-hud-mode="clean"],[data-hud-mode="classic"],[data-solo-pov="true"]) { --mobile-roster-height:0px; }
++  #replayMain[data-replay-ready="true"] #viewer:not(:is(:fullscreen,.immersive)) .field {
++    height:var(--mobile-field-height);
++    aspect-ratio:auto;
++  }
++  #viewer .roster { width:min(21%,172px); max-height:var(--mobile-roster-height); overflow:auto; pointer-events:auto; }
++  #viewer .player,#viewer .roster.right .player { grid-template-rows:15px 11px; }
++  #viewer .player .name { font-size:9.5px; line-height:15px; }
++  #viewer .player .stat { font-size:11px; }
++  #viewer .player .detail { font-size:8px; padding:0 3px; }
++  #viewer #observedPlayer { width:min(27%,225px); }
++  #viewer #observedName { font-size:10px; line-height:16px; }
++  #viewer #observedStats { gap:2px 4px; padding:3px 4px; line-height:1.15; font-size:8.5px; }
++  #viewer #observedStats .armor,#viewer #observedStats .ammo { font-size:8.5px; }
++  #viewer #observedStats .follow-hp { font-size:12px; }
++  #viewer #observedStats .weapon-glyph { width:32px; height:11px; }
++  #viewer .toolbar .icon-control,#viewer .toolbar #play { width:30px; min-width:30px; height:30px; min-height:30px; }
++  #viewer .toolbar .icon-control>.ui-icon { width:17px; height:17px; }
++  #viewer #view2,#viewer #view3,#viewer .toolbar .speed-label select,#viewer #mobileMore,#viewer #directorAuto { min-height:30px; height:30px; font-size:10px; min-width:30px; padding:0 4px; }
++  #viewer .toolbar .view-switch { margin-inline:0; }
++  #viewer .toolbar .speed-label { font-size:10px; }
++  #viewer #time { font-size:11px; }
++  #viewer #markers[data-segmented="true"] { height:24px; margin-block:2px 0; }
++  #viewer #markers .timeline-round-label { font-size:9px; line-height:11px; }
++  #viewer #markers[data-segmented="true"] .kill-marker { height:9px; bottom:4px; }
++  #viewer #markers[data-segmented="true"] button.marker.bomb-marker { width:11px; height:11px; top:-4px; }
++  #viewer #seek { min-height:16px; height:16px; }
++  #viewer .settings-popover { max-height:min(65dvh,280px); }
++  #viewer:is(:fullscreen,.immersive) #directorIndicator:not([hidden]) ~ #feed,
++  #viewer:is(:fullscreen,.immersive) #feed { top:calc(max(3px,env(safe-area-inset-top)) + var(--hud-score,34px) + 4px); }
++  /* A large radar may not consume the roster's vertical lane when More is
++     expanded. The latest kills stay above the cards as space gets tight. */
++  #viewer:is(:fullscreen,.immersive) #radarBox { width:min(clamp(58px,24dvh,96px),max(42px,calc(100dvh - var(--mobile-hud-bottom) - var(--mobile-roster-height) - 12px))); }
++  #viewer:is(:fullscreen,.immersive) #radarBox[data-size="large"] { width:min(clamp(76px,32dvh,125px),max(42px,calc(100dvh - var(--mobile-hud-bottom) - var(--mobile-roster-height) - 12px))); }
++  #viewer:is(:fullscreen,.immersive) #feed { display:flex; flex-direction:column; justify-content:flex-end; gap:2px; overflow:hidden; max-height:max(22px,calc(100dvh - var(--mobile-hud-bottom) - var(--mobile-roster-height) - var(--hud-score,34px) - 12px)); }
++  #viewer:is(:fullscreen,.immersive) #feed .kill { flex:none; }
++  #viewer:not(:is(:fullscreen,.immersive)) #radarBox { width:min(clamp(52px,21dvh,82px),max(42px,calc(var(--mobile-field-height) - var(--mobile-roster-height) - 12px))); }
++  #viewer:not(:is(:fullscreen,.immersive)) #radarBox[data-size="large"] { width:min(clamp(62px,25dvh,96px),max(42px,calc(var(--mobile-field-height) - var(--mobile-roster-height) - 12px))); }
++  #viewer:not(:is(:fullscreen,.immersive)) #feed { display:flex; flex-direction:column; justify-content:flex-end; gap:2px; overflow:hidden; max-height:max(22px,calc(var(--mobile-field-height) - var(--mobile-roster-height) - 12px)); }
++  #viewer:not(:is(:fullscreen,.immersive)) #feed .kill { flex:none; }
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:340px) {
++  #viewer { --mobile-roster-height:116px; }
++  #viewer .player,#viewer .roster.right .player { grid-template-rows:13px 10px; padding-bottom:1px; }
++  #viewer .player .name { font-size:8.5px; line-height:13px; }
++  #viewer:not(:is(:fullscreen,.immersive)) .player { grid-template-rows:19px; }
++  #viewer:not(:is(:fullscreen,.immersive)) .player .detail { display:none; }
++  #viewer:not(:is(:fullscreen,.immersive)) .player .name { line-height:19px; }
 +}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
@@ -16888,7 +17256,7 @@ index 0000000..95e39b8
 +const normalized=examplePositionUrl(link.href,"kz-highblock",{elapsed:68.615,slot:1,autoplay:false,playbackClock:true});assert.equal(readExampleLink(normalized.search).playbackClock,true);assert.equal(readExampleLink(normalized.search).elapsed,68.615);assert.equal(readExampleLink(link.search).playbackClock,false);
 diff --git a/web/test-examples-browser.mjs b/web/test-examples-browser.mjs
 new file mode 100644
-index 0000000..489f132
+index 0000000..2993e15
 --- /dev/null
 +++ b/web/test-examples-browser.mjs
 @@ -0,0 +1,40 @@
@@ -16910,7 +17278,7 @@ index 0000000..489f132
 +  for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
 + }
 + const got=[];page.on('response',r=>{if(examples.some(e=>e.demo.url===r.url()||e.bsp?.url===r.url()||e.sky?.some(a=>a.url===r.url())))got.push([r.url(),r.status()]);});
-+ await page.goto(url);assert.equal(await page.locator('.example-open').count(),2);
++ await page.goto(url);assert.equal(await page.locator('.example-open').count(),examples.length);
 + await page.locator('[data-example="navi-fx-dust2"]').click();
 + await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='de_dust2'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});
 + await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>114.5,null,{timeout:30000});
@@ -16934,13 +17302,15 @@ index 0000000..489f132
 +}finally{await browser.close()}
 diff --git a/web/test-examples.mjs b/web/test-examples.mjs
 new file mode 100644
-index 0000000..23c53f6
+index 0000000..4f522e7
 --- /dev/null
 +++ b/web/test-examples.mjs
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,30 @@
 +import assert from "node:assert/strict";
-+import {examples,findExample,fetchPinned} from "./replay-examples.js";
-+assert.equal(examples.length,2);
++import {examples,findExample,fetchPinned,fetchExampleDemo,mergeExampleWads} from "./replay-examples.js";
++assert.equal(examples.length,13);
++assert.equal(new Set(examples.map(e=>e.id)).size,13);
++assert(new Set(examples.map(e=>e.map)).size>=5);
 +assert.equal(findExample("https://example.com/evil.dem"),null);
 +assert(examples.every(e=>e.demo.url.startsWith("https://raw.githubusercontent.com/")&&e.demo.sha256.length===64));
 +const bytes=new Uint8Array([0,2,7,9]),sha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
@@ -16953,6 +17323,60 @@ index 0000000..23c53f6
 +await assert.rejects(fetchPinned(resource,{fetcher:async()=>new Response(new Uint8Array(4))}),/integrity/);
 +await assert.rejects(fetchPinned({...resource,url:"https://example.com/file"},{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
 +console.log("PASS allowlisted demo links, bounded streaming, integrity and unknown IDs");
++
++import {deflateRawSync} from "node:zlib";
++const digest=async data=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",data)),x=>x.toString(16).padStart(2,"0")).join("");
++const packed=deflateRawSync(bytes),archive=new Uint8Array(packed.length+8);archive.set(packed,4);
++const zip={...resource,bytes:archive.length,sha256:await digest(archive),entry:{offset:4,packedBytes:packed.length,method:8,bytes:bytes.length,sha256:await digest(bytes)}};
++assert.deepEqual(await fetchExampleDemo(zip,{fetcher:async()=>new Response(archive)}),bytes);
++await assert.rejects(fetchExampleDemo({...zip,entry:{...zip.entry,bytes:1}},{fetcher:async()=>new Response(archive)}),/exceeds/);
++await assert.rejects(fetchExampleDemo({...zip,entry:{...zip.entry,sha256:"0".repeat(64)}},{fetcher:async()=>new Response(archive)}),/integrity/);
++await assert.rejects(fetchExampleDemo({...zip,entry:{...zip.entry,offset:999}},{fetcher:async()=>new Response(archive)}),/Invalid pinned ZIP member/);
++const empty=new Uint8Array(12);empty.set([87,65,68,51]);new DataView(empty.buffer).setUint32(8,12,true);
++assert.deepEqual(new Uint8Array(mergeExampleWads([empty,empty])),empty);
++assert.throws(()=>mergeExampleWads([bytes]),/Invalid WAD3/);
++console.log("PASS bounded ZIP member inflate, archive and member integrity, WAD merge bounds");
+diff --git a/web/test-expanded-examples-browser.mjs b/web/test-expanded-examples-browser.mjs
+new file mode 100644
+index 0000000..996dc80
+--- /dev/null
++++ b/web/test-expanded-examples-browser.mjs
+@@ -0,0 +1,35 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {examples} from "./replay-examples.js";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const url=process.env.REPLAY_URL||"http://127.0.0.1:8782/";
++const fixtureMap=new Map(process.env.EXAMPLE_FIXTURES?Object.entries(JSON.parse(await fs.readFile(process.env.EXAMPLE_FIXTURES,"utf8"))):[]);
++if(process.env.EXAMPLE_OFFLINE==="1")assert(fixtureMap.size>0,"EXAMPLE_FIXTURES must map pinned URLs to local files");
++const selected=examples.filter(e=>process.env.EXAMPLE_IDS?process.env.EXAMPLE_IDS.split(",").includes(e.id):e.id!=="navi-fx-dust2"&&e.id!=="kz-highblock");
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>{errors.push(e.message);console.log("PAGE ERROR",e.message)});
++ await page.route(root+"**",async r=>{const p=r.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++ if(process.env.EXAMPLE_OFFLINE==="1")for(const [remote,local] of fixtureMap)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}));
++ await page.goto(url);
++ assert.equal(await page.locator(".example-open").count(),examples.length);
++ await page.locator("#examplesFilter").fill("aztec");assert.equal(await page.locator(".example-card:visible").count(),1);
++ await page.locator("#examplesFilter").fill("");
++ await page.setViewportSize({width:390,height:844});assert(await page.locator("#examplesList").evaluate(e=>e.scrollWidth<=e.clientWidth));
++ await page.screenshot({path:"/tmp/expanded-examples-mobile.png"});
++ await page.setViewportSize({width:1280,height:800});
++ for(const e of selected){
++   const got=[];const handle=r=>{if(r.url()===e.demo.url||r.url()===e.bsp?.url)got.push([r.url(),r.status()]);};page.on("response",handle);
++   const started=Date.now();await page.goto(new URL("?example="+e.id+"&paused=1",url).href);
++   await page.waitForFunction(map=>document.querySelector("#mapname").textContent===map&&document.querySelector("#view3d").dataset.cameraPose&&document.querySelector("#view3d").dataset.backend,e.map,{timeout:150000});
++   const pose=JSON.parse(await page.locator("#view3d").getAttribute("data-camera-pose")),clock=Number(await page.locator("#view3d").getAttribute("data-replay-frame-time"));
++   assert(pose.origin.every(Number.isFinite)&&pose.angles.every(Number.isFinite));assert(pose.recorded,"POV camera should use recorded refdef");
++   if(Number.isFinite(e.startAt))assert(Math.abs(clock-e.startAt)<.2,"exact selected cue "+e.id+" "+clock+" vs "+e.startAt);
++   assert(got.some(([u,s])=>u===e.demo.url&&s===200),"original example request "+e.id);
++   console.log("PASS",e.id,"map",e.map,"frame",clock,"backend",await page.locator("#view3d").getAttribute("data-backend"),"status",await page.locator("#status").textContent(),"ms",Date.now()-started);
++   if(e.id==="dust2-2x2-pov"||e.id==="aztec-public"||e.id==="assault-awp")await page.screenshot({path:"/tmp/example-"+e.id+".png"});
++   page.off("response",handle);
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close();}
 diff --git a/web/test-fastcup-director-browser.mjs b/web/test-fastcup-director-browser.mjs
 new file mode 100644
 index 0000000..349341d
@@ -18197,6 +18621,131 @@ index 0000000..355817a
 +assert.equal(localNightVisionLight(nvg,{time:3,pov:{origin:[1,2,NaN]}}),null);
 +assert.equal(localNightVisionLight(null,{time:3,pov:{origin:[1,2,3]}}),null);
 +console.log('PASS default night vision presentation scoped to recorded local camera');
+diff --git a/web/test-mobile-layout-dpr-browser.mjs b/web/test-mobile-layout-dpr-browser.mjs
+new file mode 100644
+index 0000000..25a341b
+--- /dev/null
++++ b/web/test-mobile-layout-dpr-browser.mjs
+@@ -0,0 +1,119 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {examples} from "./replay-examples.js";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",
++ url=process.env.REPLAY_URL??"http://127.0.0.1:8782/";
++const example=examples.find(x=>x.id==="navi-fx-dust2");
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const errors=[];
++const boxes=async page=>page.evaluate(()=>{
++ const sels={viewer:"#viewer",field:".field",scoreline:".scoreline",ct:"#rosterCT",t:"#rosterT",radar:"#radarBox",feed:"#feed",director:"#directorIndicator",follow:"#observedPlayer",controls:".controls",canvas:"#canvas3d",hud:"#hudAim",deck:".spectator-deck",scoreboard:".scoreboard-panel",alive:".alive-panel"};
++ const out={};for(const [k,s] of Object.entries(sels)){const a=document.querySelector(s),r=a.getBoundingClientRect(),style=getComputedStyle(a);out[k]={x:r.x,y:r.y,w:r.width,h:r.height,shown:style.display!=="none"&&style.visibility!=="hidden"&&!!(r.width&&r.height)};}
++ return {...out,viewport:[innerWidth,innerHeight],documentWidth:document.documentElement.scrollWidth,render:[Number(document.querySelector("#view3d").dataset.renderWidth),Number(document.querySelector("#view3d").dataset.renderHeight)],hudPixels:[document.querySelector("#hudAim").width,document.querySelector("#hudAim").height],dpr:devicePixelRatio,players:[document.querySelectorAll("#rosterCT .player").length,document.querySelectorAll("#rosterT .player").length],kills:document.querySelectorAll("#feed .kill").length};
++});
++const collision=(a,b)=>a.shown&&b.shown&&Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x)>1&&Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y)>1;
++const out=[];
++const near=(a,b,tolerance=1)=>Math.abs(a-b)<=tolerance;
++function check(name,b,portrait,mobile,full=false,idle=false){
++  assert(b.documentWidth<=b.viewport[0]+1,name+" horizontal overflow");
++  assert(b.field.w>0&&b.field.h>0&&near(b.canvas.w,b.field.w)&&near(b.canvas.h,b.field.h),name+" field and canvas dimensions");
++  assert(near(b.hud.w,b.canvas.w)&&near(b.hud.h,b.canvas.h),name+" HUD aligns with scene");
++  assert(Math.abs(b.render[0]/b.render[1]-b.field.w/b.field.h)<.015,name+" 3D buffer aspect");
++  assert(Math.abs(b.hudPixels[0]/b.hudPixels[1]-b.field.w/b.field.h)<.015,name+" HUD buffer aspect");
++  if(mobile){
++    assert(b.hudPixels[0]>=b.render[0]&&b.hudPixels[0]<=b.field.w*2+2,name+" density-aware overlay");
++    assert(b.players[0]===5&&b.players[1]===5&&b.kills===4,name+" actual replay data");
++    for(const [a,c] of [["radar","ct"],["feed","t"],["follow","ct"],["follow","t"],["director","scoreline"],["director","radar"],["director","feed"],["scoreline","feed"],["controls","ct"],["controls","t"],["controls","follow"]])assert(!collision(b[a],b[c]),name+" overlap "+a+" / "+c);
++    if(portrait){
++      assert(Math.abs(b.field.w/b.field.h-16/9)<.01,name+" widescreen portrait");
++      assert(b.deck.shown&&b.follow.y>=b.field.y+b.field.h-1&&b.ct.y>=b.follow.y+b.follow.h-1,name+" detached player panels");
++      if(full&&idle)assert(b.follow.y-b.field.y-b.field.h<=8,name+" no empty transport gap");
++    }else{
++      assert(!collision(b.radar,b.feed),name+" separated HUD corners");
++      if(full)assert(near(b.field.w,b.viewport[0])&&near(b.field.h,b.viewport[1]),name+" fullscreen scene dimensions");
++      else assert(b.viewer.h<=b.viewport[1]+20,name+" landscape viewer fits the phone height");
++    }
++  }
++}
++try{
++ for(const [width,height,dpr,fallback] of [[390,844,3,true],[844,390,3,false],[320,700,2,true],[844,390,2,true],[1440,900,1,false]]){
++  const mobile=width<1000,label=width+"x"+height+"-"+dpr+(fallback?"-fallback":"-native");
++  if(process.env.MOBILE_CASE&&!(new RegExp(process.env.MOBILE_CASE)).test(label))continue;
++  const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,hasTouch:mobile,isMobile:mobile});
++  page.on("pageerror",e=>errors.push(String(e.message)));
++  page.on("console",e=>{if(e.type()==="error"&&!e.text().includes("404"))console.log("console",label,e.text())});
++  if(fallback)await page.addInitScript(()=>{Element.prototype.requestFullscreen=undefined;});
++  await page.route(root+"**",async route=>{
++    const f=route.request().url().slice(root.length);let b;
++    if(f==="manifest.json")b=await fs.readFile(process.env.REPLAY_CATALOG);else if(!f.includes("..")&&!f.startsWith("sound/"))try{b=await fs.readFile(process.env.REPLAY_ASSETS+"/"+f)}catch{}
++    return route.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:f==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});
++  });
++  const demo=await fs.readFile(process.env.REPLAY_DEM);
++  await page.route(example.demo.url,r=>r.fulfill({body:demo,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}));
++  await page.goto(new URL("?example=navi-fx-dust2&t=445.272371&slot=6&paused=1",url).href);
++  await page.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>1,{}, {timeout:100000});
++  await page.waitForFunction(()=>document.querySelectorAll("#rosterCT .player").length===5&&document.querySelectorAll("#rosterT .player").length===5);
++  await page.waitForTimeout(700);
++  assert(await page.locator("#observedPlayer").isVisible());
++  await page.locator("#xrayToggle").click();
++  await page.waitForFunction(()=>Number(document.querySelector("#hudAim").dataset.xrayActors)>=0);
++  // This real example has recorded director events, though the shared link
++  // intentionally starts with an explicitly chosen player.
++  if(await page.locator("#directorAuto").isVisible())await page.locator("#directorAuto").click();
++  await page.waitForTimeout(600);
++  if(mobile)await page.locator("#viewer").scrollIntoViewIfNeeded();
++  const normal=await boxes(page);out.push({label,mode:"normal",...normal});
++  console.log(label,"normal",JSON.stringify(normal));check(label+" normal",normal,width<height,mobile);
++  await page.locator("#viewer").screenshot({path:"/tmp/mobile-"+label+"-normal.png"});
++  await page.locator("#fullscreen").click();
++  await page.waitForFunction(f=>f?document.querySelector("#viewer").classList.contains("immersive"):document.fullscreenElement?.id==="viewer",fallback);
++  await page.waitForTimeout(700);
++  const awake=await boxes(page);out.push({label,mode:"fullscreen",...awake});
++  console.log(label,"fullscreen",JSON.stringify(awake));check(label+" fullscreen",awake,width<height,mobile,true);
++  await page.waitForTimeout(500);
++  await page.screenshot({path:"/tmp/mobile-"+label+"-fullscreen.png"});
++  if(mobile){
++    await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="true",{}, {timeout:10000});
++    await page.waitForTimeout(300);
++    const idle=await boxes(page);out.push({label,mode:"idle",...idle});
++    console.log(label,"idle",JSON.stringify(idle));check(label+" idle",idle,width<height,mobile,true,true);
++    assert.deepEqual(idle.field,awake.field,"fullscreen canvas geometry does not change on idle");
++    assert.deepEqual(idle.render,awake.render);
++    await page.screenshot({path:"/tmp/mobile-"+label+"-idle.png"});
++    await page.touchscreen.tap(Math.round(awake.field.x+awake.field.w*.5),Math.round(awake.field.y+awake.field.h*.5));
++    await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="false");
++    await page.waitForTimeout(250);
++  }
++  if(mobile){
++    await page.locator("#observerSettings summary").click();
++    assert(await page.locator("#radarSize").isVisible());
++    await page.locator("#radarSize").selectOption("large");
++    await page.locator("#observerSettings summary").click();
++    if(width>height){
++      await page.locator("#mobileMore").click();
++      await page.waitForTimeout(350);
++      const expanded=await boxes(page);out.push({label,mode:"expanded",...expanded});
++      console.log(label,"expanded",JSON.stringify(expanded));check(label+" expanded",expanded,false,true,true);
++      await page.screenshot({path:"/tmp/mobile-"+label+"-expanded.png"});
++      await page.locator("#mobileMore").click();
++    }
++  }
++  await page.locator("#scoreboardToggle").click();
++  assert(await page.locator("#scoreboard").isVisible());
++  await page.locator("#scoreboardClose").click();
++  await page.locator("#fullscreen").click();
++  await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector("#viewer").classList.contains("immersive"));
++  if(width===390&&fallback){
++    await page.setViewportSize({width:844,height:390});
++    await page.waitForFunction(()=>Math.abs(Number(document.querySelector("#view3d").dataset.renderWidth)/1.5-document.querySelector("#canvas3d").clientWidth)<2);
++    await page.locator("#viewer").scrollIntoViewIfNeeded();
++    const rotated=await boxes(page);out.push({label,mode:"rotated",...rotated});
++    check(label+" rotate",rotated,false,true);
++    await page.screenshot({path:"/tmp/mobile-"+label+"-rotated.png"});
++  }
++  await page.close();
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close()}
++await fs.writeFile("/tmp/mobile-layout-results.json",JSON.stringify(out,null,2));
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
