@@ -8065,10 +8065,10 @@ index 0000000..bd54809
 +On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..47b6f57
+index 0000000..0fef828
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1708 @@
+@@ -0,0 +1,1701 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -8145,7 +8145,7 @@ index 0000000..47b6f57
 +  replayFlash = true,
 +  replayPunch = true,
 +  replayEstimatedDecals = true,
-+  radarSize = "small",
++  radarSize = "off",
 +  rosterMode = "full",
 +  fpsLimit = 0,
 +  lastRenderedAt = 0,
@@ -8874,8 +8874,10 @@ index 0000000..47b6f57
 +      const nextPlant=plants.find(r=>r.time>e.time)?.time;
 +      const end=Math.min(meta.end,recordedEnd??Infinity,restart??Infinity,nextPlant??Infinity);
 +      if(!e.postRound&&end>e.time){
-+        const shade=document.createElement("span");shade.className="timeline-bomb-phase";
++        const shade=document.createElement("button");shade.type="button";shade.className="timeline-bomb-phase";
 +        shade.style.left=percent(e.time);shade.style.width=span(e.time,end);shade.title="Bomb planted · "+clock(e.time-meta.start);
++        shade.setAttribute("aria-label",shade.title);shade.dataset.time=String(e.time);
++        shade.addEventListener("click",()=>{stop();seek(e.time);});
 +        f.append(shade);
 +      }
 +    }
@@ -8896,15 +8898,6 @@ index 0000000..47b6f57
 +      const mark=document.createElement("span");mark.className="marker director-marker";
 +      mark.style.left=percent(e.time);
 +      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
-+      f.append(mark);
-+    }
-+    for(const e of plants){
-+      if(e.time<meta.start||e.time>meta.end)continue;
-+      const mark=document.createElement("button");mark.type="button";mark.className="marker bomb-marker";
-+      mark.style.left=percent(e.time);
-+      mark.title="Bomb planted"+(e.postRound?" (after round outcome)":"")+" · "+clock(e.time-meta.start);
-+      mark.setAttribute("aria-label",mark.title);mark.dataset.time=String(e.time);
-+      mark.addEventListener("click",()=>{stop();seek(e.time);});
 +      f.append(mark);
 +    }
 +    rail.replaceChildren(f);
@@ -9748,7 +9741,7 @@ index 0000000..47b6f57
 +  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
 +  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
-+  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"small":"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",radarSize!=="off");return;}
++  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"large":"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",radarSize!=="off");return;}
 +  if(key==="p"){e.preventDefault();const hidden=$("viewer").classList.toggle("hide-player-keys");shortcutToggle("Player keys",!hidden);return;}
 +  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));shortcutToggle("HUD",hudMode!=="clean");return;}
 +  if(/^[0-9]$/.test(key)&&keySlots.has(key)){
@@ -9853,10 +9846,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..d696067
+index 0000000..f8d1ed2
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,356 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9912,7 +9905,6 @@ index 0000000..d696067
 +            <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
 +            <div id="classicTarget" hidden></div>
 +            <div id="radarBox" hidden>
-+              <div class="radarCaption">RADAR</div>
 +              <canvas
 +                id="radarCanvas"
 +                aria-label="Live recorded player positions"
@@ -10088,9 +10080,8 @@ index 0000000..d696067
 +              <label
 +                >Radar
 +                <select id="radarSize" aria-label="Radar size">
-+                  <option value="small">Small</option>
++                  <option value="off" selected>Off</option>
 +                  <option value="large">Large</option>
-+                  <option value="off">Off</option>
 +                </select></label
 +              >
 +                <label>Overview geometry <select id="radarGeometry" aria-label="Overview geometry"><option value="playable">Playable floors</option><option value="all">All surfaces</option></select></label>
@@ -13042,7 +13033,7 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..267c595
+index 0000000..526360b
 --- /dev/null
 +++ b/web/replay-radar.js
 @@ -0,0 +1,373 @@
@@ -13259,7 +13250,7 @@ index 0000000..267c595
 +      c.fillStyle = "#ff9e86";
 +      c.textAlign = "center";
 +      c.textBaseline = "middle";
-+      c.fillText(site.label || "Site", x, y);
++      if(!compact || (w>=140 && /^[AB]$/i.test(site.label||""))) c.fillText(site.label || "Site", x, y);
 +    }
 +    if(!compact){
 +      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
@@ -14010,10 +14001,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..9aeed30
+index 0000000..b0c0ab1
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1972 @@
+@@ -0,0 +1,1957 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -14703,17 +14694,6 @@ index 0000000..9aeed30
 +  inset: 0;
 +  width: 100%;
 +  height: 100%;
-+}
-+.radarCaption {
-+  position: absolute;
-+  z-index: 1;
-+  top: 4px;
-+  left: 6px;
-+  font-size: 9px;
-+  font-weight: 800;
-+  letter-spacing: 0.13em;
-+  color: #a8b7c9;
-+  text-shadow: 0 1px 3px #000;
 +}
 +#viewer[data-radar="small"] #cameraInfo,
 +#viewer[data-radar="large"] #cameraInfo {
@@ -15545,15 +15525,13 @@ index 0000000..9aeed30
 +.timeline-round[data-result="TERRORIST"]{background:#463c2b;border-bottom-color:#caa147;}
 +.timeline-round-label{display:block;color:#d4dce6;padding:1px 3px;font-size:14px;line-height:17px;font-weight:700;white-space:nowrap;overflow:hidden;}
 +@container(max-width:16px){.timeline-round-label{visibility:hidden}}
-+.timeline-bomb-phase{position:absolute;z-index:1;inset-block:0 3px;pointer-events:none;background:repeating-linear-gradient(135deg,#dc4d3c85 0 5px,#3c1b2880 5px 10px);}
++#markers button.timeline-bomb-phase{position:absolute;z-index:1;inset-block:0 3px;min-height:0;padding:0;border:0;border-radius:0;background:repeating-linear-gradient(135deg,#dc4d3c85 0 5px,#3c1b2880 5px 10px);cursor:pointer;}
++#markers button.timeline-bomb-phase:hover,#markers button.timeline-bomb-phase:focus-visible{outline:2px solid #ffc096;outline-offset:-2px;z-index:2;}
 +#markers[data-segmented="true"] .kill-marker{z-index:2;top:auto;bottom:6px;height:16px;width:3px;opacity:.95;}
 +.kill-marker[data-team="CT"]{background:#82b5df;}
 +.kill-marker[data-team="TERRORIST"]{background:#d7ad52;}
 +#markers[data-segmented="true"] .director-marker{top:auto;bottom:0;height:4px;z-index:3;}
-+button.marker.bomb-marker{z-index:4;min-height:0;width:11px;height:11px;padding:0;top:-3px;background:#ff923f;border:2px solid #151a22;border-radius:3px;transform:translateX(-50%) rotate(45deg);cursor:pointer;}
-+#markers[data-segmented="true"] button.marker.bomb-marker{width:14px;height:14px;top:-6px;}
 +
-+button.marker.bomb-marker:hover,button.marker.bomb-marker:focus-visible{background:#fff1a0;outline:2px solid #fff1a0;outline-offset:1px;}
 +
 +.follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 +
@@ -15766,7 +15744,6 @@ index 0000000..9aeed30
 +  }
 +  /* Interface dimensions are CSS pixels, never the canvas backing resolution. */
 +  #viewer #radarBox { min-width:0; }
-+  #viewer .radarCaption { font-size:8px; top:3px; left:4px; letter-spacing:.06em; }
 +  #viewer #feed { margin:0; }
 +  #viewer .kill { font-size:9px; gap:3px; padding:2px 4px; min-height:0; line-height:1.2; }
 +  #viewer .death-weapon .weapon-glyph.small { width:27px; height:12px; }
@@ -15962,7 +15939,6 @@ index 0000000..9aeed30
 +  #viewer #markers[data-segmented="true"] { height:24px; margin-block:2px 0; }
 +  #viewer #markers .timeline-round-label { font-size:9px; line-height:11px; }
 +  #viewer #markers[data-segmented="true"] .kill-marker { height:9px; bottom:4px; }
-+  #viewer #markers[data-segmented="true"] button.marker.bomb-marker { width:11px; height:11px; top:-4px; }
 +  #viewer #seek { min-height:16px; height:16px; }
 +  #viewer .settings-popover { max-height:min(65dvh,280px); }
 +  #viewer:is(:fullscreen,.immersive) #directorIndicator:not([hidden]) ~ #feed,
@@ -18623,10 +18599,10 @@ index 0000000..355817a
 +console.log('PASS default night vision presentation scoped to recorded local camera');
 diff --git a/web/test-mobile-layout-dpr-browser.mjs b/web/test-mobile-layout-dpr-browser.mjs
 new file mode 100644
-index 0000000..25a341b
+index 0000000..cac5099
 --- /dev/null
 +++ b/web/test-mobile-layout-dpr-browser.mjs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,122 @@
 +import {chromium} from "playwright";
 +import fs from "node:fs/promises";
 +import assert from "node:assert/strict";
@@ -18685,6 +18661,9 @@ index 0000000..25a341b
 +  await page.waitForFunction(()=>document.querySelectorAll("#rosterCT .player").length===5&&document.querySelectorAll("#rosterT .player").length===5);
 +  await page.waitForTimeout(700);
 +  assert(await page.locator("#observedPlayer").isVisible());
++  assert.equal(await page.locator("#radarSize").inputValue(),"off");
++  assert(!await page.locator("#radarBox").isVisible());
++  assert.equal(await page.locator(".radarCaption,.bomb-marker").count(),0);
 +  await page.locator("#xrayToggle").click();
 +  await page.waitForFunction(()=>Number(document.querySelector("#hudAim").dataset.xrayActors)>=0);
 +  // This real example has recorded director events, though the shared link
@@ -19557,6 +19536,44 @@ index 0000000..ce630a9
 + assert(labels.every(x=>/^\d · /.test(x)));
 + assert.deepEqual(errors,[]);console.log("PASS actual Fastcup radar carried/plant/pulse/defuse, 2D and compact 3D, numbered xray labels");
 +}finally{await browser.close();}
+diff --git a/web/test-radar-clean-browser.mjs b/web/test-radar-clean-browser.mjs
+new file mode 100644
+index 0000000..9225509
+--- /dev/null
++++ b/web/test-radar-clean-browser.mjs
+@@ -0,0 +1,32 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {bombPlantMarkers,HudTimeline,replayTimelineSegments} from "./replay-hud.js";
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++let dem=await fs.readFile(process.env.REPLAY_DEM),replay=new Replay(dem);
++while(!replay.step(256)){}
++let ev=JSON.parse(replay.events()),meta=JSON.parse(replay.metadata()),tl=new HudTimeline(ev),plants=bombPlantMarkers(ev,tl.rounds).filter(p=>!p.postRound),rs=replayTimelineSegments(tl,meta.start,meta.end);
++replay.free();console.log({plants,rounds:rs.length});assert(plants.length>0);
++const b=await chromium.launch({executablePath:process.env.CHROMIUM,args:(process.env.CHROMIUM_FLAGS||"").split(" ").filter(Boolean)});
++try{
++ for(const [w,h,dpr] of [[390,844,3],[844,390,3],[1440,900,1]]){
++  const p=await b.newPage({viewport:{width:w,height:h},deviceScaleFactor:dpr,hasTouch:w<1000,isMobile:w<1000});const errors=[];
++  p.on("pageerror",e=>errors.push(e.message));await p.route("**/navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",r=>r.fulfill({body:dem,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}));
++  await p.goto(new URL("?example=navi-fx-dust2&paused=1",process.env.REPLAY_URL||"http://127.0.0.1:8782/").href);
++  await p.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>1,{}, {timeout:140000});
++  await p.waitForFunction(n=>document.querySelectorAll(".timeline-bomb-phase").length===n,plants.length,{timeout:90000});
++  assert.equal(await p.locator(".radarCaption,.bomb-marker").count(),0);
++  assert.equal(await p.locator("#radarSize").inputValue(),"off");assert(!await p.locator("#radarBox").isVisible());assert.equal(await p.locator(".timeline-round").count(),rs.length);
++  const marker=p.locator(".timeline-bomb-phase").first(),time=Number(await marker.getAttribute("data-time"));assert.equal(time,plants[0].time);
++  // Keyboard activation too, without position-dependent diamonds.
++  await marker.click({position:{x:1,y:2}});await p.waitForFunction(t=>Math.abs(Number(document.querySelector("#seek").value)-t)<.11,time);
++  await marker.focus();await p.keyboard.press("Enter");
++  await p.locator("#viewer").screenshot({path:"/tmp/radar-clean-"+w+".png"});
++  // Optional large radar is still available.
++  await p.locator("#observerSettings summary").click();await p.locator("#radarSize").selectOption("large");assert(await p.locator("#radarBox").isVisible());
++  await p.locator("#radarSize").selectOption("off");await p.locator("#observerSettings summary").click();assert(!await p.locator("#radarBox").isVisible());
++  assert.deepEqual(errors,[]);console.log("PASS",w,h,dpr,"rounds",rs.length,"bomb phases",plants.length,"seek",time);
++  await p.close();
++ }
++}finally{await b.close()}
 diff --git a/web/test-recorded-tents-browser.mjs b/web/test-recorded-tents-browser.mjs
 new file mode 100644
 index 0000000..090b475
@@ -20733,10 +20750,10 @@ index 0000000..543c9e4
 +replay.free();
 diff --git a/web/test-timeline-browser.mjs b/web/test-timeline-browser.mjs
 new file mode 100644
-index 0000000..abc7f3b
+index 0000000..519fa33
 --- /dev/null
 +++ b/web/test-timeline-browser.mjs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +import {chromium} from "playwright";
 +import fs from "node:fs/promises";
 +import assert from "node:assert/strict";
@@ -20751,11 +20768,12 @@ index 0000000..abc7f3b
 +  await page.route("**/stock-assets/v1/**",async r=>{let p=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];let b=await fs.readFile(p==="manifest.json"?REPLAY_CATALOG:REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
 +  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8782/");
 +  await page.locator("#demo").setInputFiles(REPLAY_DEM);
-+  await page.waitForFunction(n=>document.querySelectorAll(".bomb-marker").length===n,expected.plants.length,{timeout:90000});
++  await page.waitForFunction(n=>document.querySelectorAll(".timeline-bomb-phase").length===n,expected.plants.filter(p=>!p.postRound).length,{timeout:90000});
 +  assert.equal(await page.locator(".timeline-round").count(),expected.rounds.length);
 +  assert.equal(await page.locator(".timeline-bomb-phase").count(),expected.plants.filter(p=>!p.postRound).length);
-+  const marker=page.locator(".bomb-marker").first(),time=Number(await marker.getAttribute("data-time"));
-+  assert.equal(time,expected.plants[0].time);assert.match(await marker.getAttribute("aria-label"),/^Bomb planted/);
++  assert.equal(await page.locator(".bomb-marker").count(),0);
++  const marker=page.locator(".timeline-bomb-phase").first(),time=Number(await marker.getAttribute("data-time"));
++  assert.equal(time,expected.plants.find(p=>!p.postRound).time);assert.match(await marker.getAttribute("aria-label"),/^Bomb planted/);
 +  await marker.click();await page.waitForFunction(t=>Math.abs(Number(document.querySelector("#seek").value)-t)<.11,time);
 +  await page.locator(".controls").screenshot({path:"/tmp/replay-timeline-"+width+".png"});
 +  const dimensions=await page.locator("#markers").boundingBox();assert(dimensions.height>=30&&dimensions.width>200);
