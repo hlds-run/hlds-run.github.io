@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/d69790efbb89b3a5c2ef0d26/style.css" />
+    <link rel="stylesheet" href="./releases/2513a3216459745fd43cff96/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -30,7 +30,8 @@
         ><progress id="progress" hidden></progress>
       </section>
       <section class="examples" id="examplesSection" data-expanded="true" aria-label="Public demo examples">
-        <div class="examples-heading"><strong>Try an example</strong><small>Opens directly in the player · public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
+        <div class="examples-heading"><strong>Try an example</strong><small id="examplesCount">Public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
+        <div class="examples-filter"><input type="search" id="examplesFilter" aria-label="Filter demo examples" placeholder="Find a map or mode (HLTV, POV, KZ)" autocomplete="off"></div>
         <div id="examplesList" class="examples-list"></div>
       </section>
       <section class="viewer" aria-label="Replay viewer" id="viewer">
@@ -41,6 +42,7 @@
           <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
           <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
         </div>
+        <div class="replay-stage">
         <div class="field">
           <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
           <div id="directorIndicator" class="director-indicator" hidden></div>
@@ -57,16 +59,21 @@
                 aria-label="Live recorded player positions"
               ></canvas>
             </div>
+            <div id="cameraInfo" class="sr-only" role="status"></div>
+            <div id="noFrame" hidden>No recorded player at this time.</div>
+          </div>
+          <div id="feed" aria-live="off"></div>
+          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+          <div id="empty">Open a demo to watch recorded players.</div>
+        </div>
+        <div class="spectator-deck" aria-label="Observer player panels">
             <div id="observedPlayer" hidden>
               <div id="observedName"></div>
               <div id="observedStats"></div>
             </div>
-            <div id="cameraInfo" class="sr-only" role="status"></div>
-            <div id="noFrame" hidden>No recorded player at this time.</div>
-          </div>
           <div class="roster left" id="rosterCT"></div>
           <div class="roster right" id="rosterT"></div>
-          <div id="feed" aria-live="off"></div>
+        </div>
           <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
             <div class="scoreboard-panel">
               <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
@@ -78,7 +85,6 @@
               </table></div>
             </div>
           </div>
-          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
           <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
           <dialog id="protocolDialog" aria-labelledby="protocolTitle">
             <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p><p id="protocolCoverage"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
@@ -107,7 +113,6 @@
             </section>
           </dialog>
           <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
-          <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
           <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
@@ -348,6 +353,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/d69790efbb89b3a5c2ef0d26/app.js"></script>
+    <script type="module" src="./releases/2513a3216459745fd43cff96/app.js"></script>
   </body>
 </html>
