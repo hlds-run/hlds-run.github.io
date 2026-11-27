@@ -303,8 +303,9 @@ shows scored round history between the teams and explicitly distinguishes unavai
 clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
 intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
 
-The 3D radar is off by default; enable the larger overlay in settings or with B,
-or use the full 2D map. The overlay has no caption or generic overlapping site labels.
+The 3D radar uses Auto by default: small on desktop, hidden on touch-first or
+compact layouts. Choose Off, Small or Large in settings or toggle with B; the
+full 2D map remains available. The overlay has no caption or generic overlapping site labels.
 Both map modes use a single C4 pictogram; the planted marker pulses with the replay clock.
 
 ### Expanded example catalog and phone layout
@@ -313,4 +314,4 @@ The added POV recordings are the public clean/test fixtures from [UnrealDemoRepo
 
 On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 
-The compact 3D radar is hidden by default to preserve the game view, particularly on phones.
+The compact 3D radar is hidden by default on phones to preserve the game view.
