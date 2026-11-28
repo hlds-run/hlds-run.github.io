@@ -315,3 +315,38 @@ The added POV recordings are the public clean/test fixtures from [UnrealDemoRepo
 On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 
 The compact 3D radar is hidden by default on phones to preserve the game view.
+
+### Spectator camera and recorded settings
+
+Recorded native POV distinguishes the recorder's entity from the in-eye
+observer player (clientdata observer mode/target or an explicitly recorded
+view entity). The camera's world player and attached weapon are excluded from
+first-person rendering, but other players, dropped weapons and chase mode
+are preserved. Camera interpolation stops across recorded observer cuts.
+HLTV in-eye follow switches to a living teammate after the followed player's
+death or absence; the requested anchor is retained for rewind and share links.
+
+The **Recorded settings** disclosure lists validated, allowlisted typed client
+cvar assignments from original demo console records, not arbitrary command text
+or a reconstructed configuration. Unknown initial values, physical bindings
+and per-player HLTV client preferences stay unknown. The native POV additionally
+exposes recorded usercmd action bits, movement and camera FOV; these are not
+attributed to a remote observed player. Manual playback controls stay independent.
+
+### Movement audio and navigation
+
+The Enhanced audio profile uses a movement-only presence filter for original
+low-bandwidth footstep and ladder sounds, deterministic native-style dephasing
+of simultaneous remote duplicates, brief cutoff smoothing and bounded prefetch
+retry. Original recorded timestamps, pitch and source waveforms are retained;
+explosion/gun mix is not subjected to the movement filter. Classic retains
+neutral movement gain/filter.
+
+Round chips in TAB and timeline now have compact outcome icons for recorded
+objective tokens and corroborated eliminations. Unresolved causes use a neutral
+flag. Scroll the timeline with a vertical wheel or pinch to zoom at the cursor;
+horizontal trackpad scroll or Shift+wheel pans the enlarged rail. The native
+slider always uses the original absolute playback clock. Reset zoom restores the
+full recording. The ` , / . ` (Russian-layout Б/Ю) frame keys advance once for
+a tap; holding repeats only after the previous recorded snapshot is presented,
+without an operating-system key-repeat queue.
