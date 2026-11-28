@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/66722924b8c813826f3a3675/style.css" />
+    <link rel="stylesheet" href="./releases/1faa83575e59eaad30ae59fd/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -114,17 +114,22 @@
           <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
         </div>
         <div class="controls">
-          <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
-          <input
-            id="seek"
-            type="range"
-            min="0"
-            max="0"
-            step=".1"
-            value="0"
-            aria-label="Replay timeline"
-            disabled
-          />
+          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
+          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Wheel or pinch to zoom, horizontal scroll to pan. Plus, minus, or zero to reset." title="Wheel or pinch to zoom · Horizontal scroll to pan · Double-click to reset">
+            <div id="timelineContent">
+              <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
+              <input
+                id="seek"
+                type="range"
+                min="0"
+                max="0"
+                step=".1"
+                value="0"
+                aria-label="Replay timeline"
+                disabled
+              />
+            </div>
+          </div>
           <div class="toolbar" id="replayToolbar" data-expanded="true">
             <button id="play" disabled>▶ Play</button
             ><button id="prev" disabled aria-label="Previous kill">
@@ -323,7 +328,7 @@
                   aria-label="Sound volume"
               /></label>
               <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
-              <small>Stock effects; output uses the device’s native rate.</small>
+              <small>Original stock effects at the device rate. Enhanced clarity balances the existing footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
               <small id="soundStatus" role="status">Open a demo</small>
                           </div>
             </details>
@@ -353,6 +358,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/66722924b8c813826f3a3675/app.js"></script>
+    <script type="module" src="./releases/1faa83575e59eaad30ae59fd/app.js"></script>
   </body>
 </html>
