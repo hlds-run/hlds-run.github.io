@@ -2356,10 +2356,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..b21ab70
+index 0000000..24021c1
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2249 @@
+@@ -0,0 +1,2269 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -3008,6 +3008,20 @@ index 0000000..b21ab70
 +            if let Some(event) = sound_event(world, *time, *kind, bytes) {
 +                sounds.push(event);
 +            }
++        }
++        // The protocol receipt index also retains sign-on static starts that
++        // precede the first buffered frame. Only supplement exact named map
++        // ambience from those receipts, never re-read arbitrary precache paths.
++        // This keeps an initial loop restorable on seek, including demos whose
++        // server never retransmits the ambient_generic start in playback.
++        let mut static_map_sounds=sounds.iter().filter(|e|e["static"]==true&&
++            e["path"].as_str().is_some_and(|p|p.starts_with("sound/ambience/"))).map(Value::to_string).collect::<std::collections::BTreeSet<_>>();
++        for (time,kind,bytes) in &world.replay_protocol_sounds {
++            if sounds.len()>=LIMIT {break;}
++            if *kind!=29 {continue;}
++            let Some(e)=sound_event(world,*time,*kind,bytes)else{continue;};
++            if !e["path"].as_str().is_some_and(|p|p.starts_with("sound/ambience/"))||!static_map_sounds.insert(e.to_string()){continue;}
++            sounds.push(e);
 +        }
 +        if !world.is_hltv {
 +            for id in world.frame_ids() {
@@ -4250,7 +4264,9 @@ index 0000000..b21ab70
 +    let allowed = matches!(
 +        dir,
 +        "weapons" | "debris" | "items" | "doors" | "plats" | "buttons"
-+    ) || dir == "player"
++    ) || dir=="ambience"&&matches!(file,
++        "dog6.wav"|"dog7.wav"|"jetflyby1.wav"|"wren1.wav"|"flies.wav"|"tankidle1.wav")
++        || dir == "player"
 +        && [
 +            "pl_dirt",
 +            "pl_duct",
@@ -4569,10 +4585,14 @@ index 0000000..b21ab70
 +            effect_path(b"weapons/AK47-1.wav").as_deref(),
 +            Some("sound/weapons/ak47-1.wav")
 +        );
++        assert_eq!(effect_path(b"ambience/dog6.wav").as_deref(),Some("sound/ambience/dog6.wav"));
++        assert_eq!(effect_path(b"ambience/jetflyby1.wav").as_deref(),Some("sound/ambience/jetflyby1.wav"));
 +        for bad in [
 +            b"media/Half-Life01.mp3".as_slice(),
 +            b"radio/ctwin.wav",
 +            b"ambience/music.wav",
++            b"ambience/unknown.wav",
++            b"ambience/boomer.wav",
 +            b"weapons/../music.wav",
 +            b"player/die1.wav",
 +            b"http://test.wav",
@@ -8427,7 +8447,7 @@ index 0000000..bd54809
 +On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..aad395e
+index 0000000..34b54d4
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,1873 @@
@@ -9748,7 +9768,7 @@ index 0000000..aad395e
 +  const followedStats = followed ? stats[followed.slot] : null;
 +  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
 +  // HUD names and packet equipment must not mutate the recorded render target.
-+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
++  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followedEquipment.weaponName??followed.weapon,health:health[followed.slot]??followed.health,team:teams[followed.slot]??followed.team,flags:attrs[followed.slot]??followed.flags,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
 +  setText("observedName", followed?.name || "No player recorded");
 +  renderFollowDetails($("observedStats"),followedDetails,followedStats);
 +  setText(
@@ -10380,10 +10400,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..031e3e8
+index 0000000..faee498
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,362 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -10453,8 +10473,7 @@ index 0000000..031e3e8
 +        </div>
 +        <div class="spectator-deck" aria-label="Observer player panels">
 +            <div id="observedPlayer" hidden>
-+              <div id="observedName"></div>
-+              <div id="observedStats"></div>
++              <div id="observedStats"><div id="observedName"></div></div>
 +            </div>
 +          <div class="roster left" id="rosterCT"></div>
 +          <div class="roster right" id="rosterT"></div>
@@ -10875,14 +10894,21 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..c319cd7
+index 0000000..ef083e7
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1453 @@
+@@ -0,0 +1,1506 @@
 +// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +// Pinned list of identified stock discrete effect filenames; not arbitrary demo paths.
++// Exact approved map effect paths; never authorize the general ambience
++// namespace (it can contain arbitrary songs, speech and custom files).
++const MAP_AMBIENT_EFFECTS = new Set([
++  "sound/ambience/dog6.wav","sound/ambience/dog7.wav","sound/ambience/jetflyby1.wav",
++  "sound/ambience/wren1.wav","sound/ambience/flies.wav","sound/ambience/tankidle1.wav",
++]);
++export const isMapAmbientEffect=path=>MAP_AMBIENT_EFFECTS.has(path);
 +const STOCK_EFFECTS = new Set([
 +  "sound/buttons/bell1.wav",
 +  "sound/buttons/blip1.wav",
@@ -11386,14 +11412,14 @@ index 0000000..c319cd7
 +export function isEffectPath(path) {
 +  return (
 +    typeof path === "string" &&
-+    STOCK_EFFECTS.has(path) &&
++    (isMapAmbientEffect(path)||STOCK_EFFECTS.has(path) &&
 +    /^sound\/(?:weapons|debris|items|doors|plats|buttons|player)\/[a-z0-9_-]+\.wav$/.test(
 +      path,
 +    ) &&
 +    (!path.startsWith("sound/player/") ||
 +      /^sound\/player\/(?:pl_(?:dirt|duct|grate|jump|ladder|metal|shell|shot|slosh|snow|step|swim|tile|wade)|bhit_|headshot|sprayer|geiger)/.test(
 +        path,
-+      ))
++      )))
 +  );
 +}
 +// Match the upstream GoldSrc mixer: linear 1000-unit nominal clipping distance,
@@ -11522,6 +11548,33 @@ index 0000000..c319cd7
 +const isChange = (e) => (e.flags & 192) !== 0;
 +const channelId = (e) => e.entity + ":" + e.channel;
 +const dynamic = (e) => e.kind === "sound" && !e.static && e.channel !== 0;
++// Repeated named map static sounds are reassertions of distinct recorded
++// entity channels. Replace the previous voice instead of layering loops.
++// World/zero entity static sounds lack an unambiguous owner: do not infer one.
++const mapStatic = e=>e.kind==="sound"&&e.static&&e.entity>0&&isMapAmbientEffect(e.path);
++const replacing = e=>dynamic(e)||mapStatic(e);
++const soundPosition=(e,positions)=>e.static?e.origin:(positions?.get(e.entity)||e.origin);
++// Reconstruct previous *recorded* static starts for seek/unpause. No map
++// entity trigger simulation, no synthetic sounds, and no general loop guess.
++export function ambientAt(events,time){
++  const states=new Map();
++  for(const e of events){
++    if(e.time>=time)break;
++    const key=channelId(e),previous=states.get(key);
++    if(e.kind==="stop"){states.delete(key);continue;}
++    if(isChange(e)&&previous&&previous.event.path===e.path){
++      previous.offset+=(e.time-previous.at)*previous.event.pitch/100;
++      previous.at=e.time;
++      if(e.flags&64)previous.event.volume=e.volume;
++      if(e.flags&128&&e.pitch>0)previous.event.pitch=e.pitch;
++      continue;
++    }
++    if(mapStatic(e)&&e.pitch>0)states.set(key,{event:{...e},offset:0,at:e.time});
++    else if(replacing(e))states.delete(key);
++  }
++  return [...states.values()].filter(s=>s.event.endAt===null||s.event.endAt>time)
++    .map(s=>({event:s.event,offset:s.offset+(time-s.at)*s.event.pitch/100,time}));
++}
 +// A non-auto native channel has only one sound at a timestamp. Collapse
 +// simultaneous replacements before scheduling; keep raw event counts for
 +// diagnostics. A directly recorded sound is stronger evidence than a
@@ -11550,7 +11603,7 @@ index 0000000..c319cd7
 +    } else if (e.pitch === 0) {
 +      ++invalidPitch; // S_StartSound ignores an ordinary start with pitch 0.
 +      continue;
-+    } else if (dynamic(e)) {
++    } else if (replacing(e)) {
 +      if (starts.has(key)) {
 +        const previous = starts.get(key);
 +        if (
@@ -11582,10 +11635,10 @@ index 0000000..c319cd7
 +    }
 +    const cutoff = Math.min(
 +      nextStop.get(key) ?? Infinity,
-+      dynamic(e) ? (nextStart.get(key) ?? Infinity) : Infinity,
++      replacing(e) ? (nextStart.get(key) ?? Infinity) : Infinity,
 +    );
 +    events[i] = { ...e, endAt: Number.isFinite(cutoff) ? cutoff : null };
-+    if (dynamic(e) && !isChange(e)) nextStart.set(key, e.time);
++    if (replacing(e) && !isChange(e)) nextStart.set(key, e.time);
 +  }
 +  return { raw: sorted, events, coalesced, invalidPitch };
 +}
@@ -11728,6 +11781,8 @@ index 0000000..c319cd7
 +  constructor(report = () => {}) {
 +    this.report = report;
 +    this.events = [];
++    this.ambientEvents=[];
++    this.resumeAmbientTime=null;
 +    this.recordedEvents = [];
 +    this.coalesced = 0;
 +    this.invalidPitch = 0;
@@ -11765,6 +11820,8 @@ index 0000000..c319cd7
 +    const prepared = prepareEffects(events);
 +    this.recordedEvents = prepared.raw;
 +    this.events = prepared.events;
++    const ambientKeys=new Set(this.events.filter(mapStatic).map(channelId));
++    this.ambientEvents=this.events.filter(e=>ambientKeys.has(channelId(e)));
 +    this.coalesced = prepared.coalesced;
 +    this.invalidPitch = prepared.invalidPitch;
 +    this.effectPaths = new Set(
@@ -11952,7 +12009,8 @@ index 0000000..c319cd7
 +    if(!this.enabled)return;
 +    const ready=(async()=>{
 +      await this.unlock();if(!this.context||!this.manifest)return;
-+      const paths=new Set((this.pickupPaths||[]).filter(path=>this.has(path)&&!this.failed.has(path)));
++      const paths=new Set(ambientAt(this.ambientEvents,time).map(s=>s.event.path).filter(path=>this.has(path)&&!this.failed.has(path)));
++      for(const path of this.pickupPaths||[])if(paths.size<MAX_PRELOAD&&this.has(path)&&!this.failed.has(path))paths.add(path);
 +      for(let i=lowerBound(this.events,time);i<this.events.length&&this.events[i].time<time+.6&&paths.size<MAX_PRELOAD;i++){
 +        const path=this.events[i].path;if(this.has(path))paths.add(path);
 +      }
@@ -12004,6 +12062,8 @@ index 0000000..c319cd7
 +    const candidates = new Set();
 +    const eligible = path=>this.has(path)&&!this.cache.has(path)&&!this.failed.has(path)&&!this.pending.has(path)&&
 +      (this.context||(!this.rawCache.has(path)&&!this.rawPending.has(path)));
++    if(this.resumeAmbientTime!==null)for(const state of ambientAt(this.ambientEvents,this.resumeAmbientTime))
++      if(eligible(state.event.path))candidates.add(state.event.path);
 +    for(const path of this.pickupPaths||[])if(eligible(path))candidates.add(path);
 +    for (
 +      let i = lowerBound(this.events, time);
@@ -12025,6 +12085,7 @@ index 0000000..c319cd7
 +    this.epoch++;
 +    this.time = time;
 +    this.cursor = lowerBound(this.events, time);
++    this.resumeAmbientTime=time;
 +    for (const v of this.voices) {
 +      try {
 +        v.source.stop();
@@ -12043,7 +12104,7 @@ index 0000000..c319cd7
 +      const [left, right] = stereoGain(
 +        v.event,
 +        listener,
-+        positions?.get(v.event.entity) || v.event.origin,
++        soundPosition(v.event,positions),
 +      );
 +      v.left.gain.setTargetAtTime(
 +        effectGain(left,v.bits,this.profile),
@@ -12058,7 +12119,7 @@ index 0000000..c319cd7
 +    }
 +  }
 +  channelKey(e, index) {
-+    return !dynamic(e) ? "independent:" + index : channelId(e);
++    return !replacing(e) ? "independent:" + index : channelId(e);
 +  }
 +  stopVoice(voice, due) {
 +    if (due >= voice.endAt) return;
@@ -12090,6 +12151,17 @@ index 0000000..c319cd7
 +    this.prefetch(nowTime);
 +    const epoch = this.epoch,
 +      now = this.context.currentTime;
++    if(this.resumeAmbientTime!==null){
++      const seekTime=this.resumeAmbientTime;this.resumeAmbientTime=null;
++      for(const resume of ambientAt(this.ambientEvents,seekTime).slice(0,MAX_VOICES)){
++        const e=resume.event,key=channelId(e),due=now+(seekTime-nowTime)/speed;
++        if(!this.has(e.path))continue;
++        const sample=this.cache.get(e.path);
++        if(sample)this.play(e,key,sample,due,speed,epoch,resume);
++        else if(this.pending.has(e.path)||this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY)
++          void this.get(e.path).then(p=>{if(p&&epoch===this.epoch)this.play(e,key,p,due,speed,epoch,resume);});
++      }
++    }
 +    while (
 +      this.cursor < this.events.length &&
 +      this.events[this.cursor].time <= until
@@ -12116,7 +12188,7 @@ index 0000000..c319cd7
 +            const [left, right] = stereoGain(
 +              v.event,
 +              this.listener,
-+              this.positions?.get(e.entity) || v.event.origin,
++              soundPosition(v.event,this.positions),
 +            );
 +            v.left.gain.setValueAtTime(
 +              effectGain(left,v.bits,this.profile),
@@ -12138,9 +12210,9 @@ index 0000000..c319cd7
 +        // sample is playing (except stops, handled above).
 +      }
 +      if (e.pitch === 0) continue;
-+      if (dynamic(e))
++      if (replacing(e))
 +        for (const v of this.matchingVoices(e, due)) {
-+          if (!v.event.static) this.stopVoice(v, due);
++          if (!v.event.static || mapStatic(e)) this.stopVoice(v, due);
 +        }
 +      if (!this.has(e.path)) {
 +        this.counters.unavailable++;
@@ -12149,7 +12221,7 @@ index 0000000..c319cd7
 +      const p = this.cache.get(e.path);
 +      if (p) this.play(e, key, p, due, speed, epoch);
 +      else if (this.pending.has(e.path) || this.pending.size < MAX_PRELOAD ||
-+        (isPickupEffect(e.path)&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
++        ((isPickupEffect(e.path)||isMapAmbientEffect(e.path))&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
 +        // An already due, real pickup must not be discarded solely because
 +        // unrelated lookahead decodes are busy. getRaw keeps six concurrent
 +        // network requests and waits for a slot; late/cutoff gates stay exact.
@@ -12170,7 +12242,7 @@ index 0000000..c319cd7
 +      this.notify();
 +    }
 +  }
-+  play(e, key, sample, due, speed, epoch) {
++  play(e, key, sample, due, speed, epoch, resume=null) {
 +    if (
 +      epoch !== this.epoch ||
 +      !this.enabled ||
@@ -12179,9 +12251,9 @@ index 0000000..c319cd7
 +      return;
 +    const now = this.context.currentTime,
 +      lag = Math.max(0, now - due),
-+      cutoff = e.endAt === null ? Infinity : due + (e.endAt - e.time) / speed;
++      cutoff = e.endAt === null ? Infinity : due + (e.endAt - (resume?.time??e.time)) / speed;
 +    if (cutoff <= Math.max(now, due)) {
-+      this.counters.replaced++;
++      if(!resume)this.counters.replaced++;
 +      return;
 +    }
 +    if (lag > 0.25) {
@@ -12190,7 +12262,7 @@ index 0000000..c319cd7
 +    }
 +    const rate = (e.pitch / 100) * speed;
 +    if (!(rate > 0)) return;
-+    let offset = lag * rate;
++    let offset = (resume?.offset??0) + lag * rate;
 +    const loop =
 +      sample.loop &&
 +      sample.loop[0] >= 0 &&
@@ -12198,9 +12270,9 @@ index 0000000..c319cd7
 +      (sample.loop[1] ?? sample.buffer.duration) <= sample.buffer.duration+1/(sample.buffer.sampleRate||this.context.sampleRate)
 +        ? [sample.loop[0], Math.min(sample.loop[1] ?? sample.buffer.duration,sample.buffer.duration)]
 +        : null;
-+    if (offset >= sample.buffer.duration) {
++    if (offset >= (loop?loop[1]:sample.buffer.duration)) {
 +      if (!loop) {
-+        this.counters.late++;
++        if(!resume)this.counters.late++;
 +        return;
 +      }
 +      offset = loop[0] + ((offset - loop[0]) % (loop[1] - loop[0]));
@@ -12208,7 +12280,7 @@ index 0000000..c319cd7
 +    const [l, r] = stereoGain(
 +      e,
 +      this.listener,
-+      this.positions?.get(e.entity) || e.origin,
++      soundPosition(e,this.positions),
 +    );
 +    const leftGain = effectGain(l,sample.bits,this.profile),
 +      rightGain = effectGain(r,sample.bits,this.profile);
@@ -14480,10 +14552,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..41475fc
+index 0000000..dad76cf
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,485 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -14514,6 +14586,7 @@ index 0000000..41475fc
 +  scoreboard: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 9v11m6-11v11M3 14h18"/>',
 +  help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 1 1 5 2.3c-1.4 1-2.1 1.4-2.1 3.2m0 3h.01"/>',
 +  skull: '<path d="M5 11a7 7 0 1 1 14 0c0 3-1.6 4.9-4 5.7V20H9v-3.3C6.6 15.9 5 14 5 11zM10 20v-2m4 2v-2"/><circle cx="9" cy="11" r="1.3" fill="currentColor"/><circle cx="15" cy="11" r="1.3" fill="currentColor"/>',
++  armorShield: '<path d="M12 2 21 6v6c0 5-4 8-9 10-5-2-9-5-9-10V6z"/><path d="M8 11h8m-4-4v8"/>',
 +  heart: '<path d="M12 20 4.8 12.8A5.2 5.2 0 0 1 12 5.5a5.2 5.2 0 0 1 7.2 7.3z"/>',
 +  // Original compact round-result pictograms. They use the team's chip color;
 +  // titles/aria labels preserve the reason even when a narrow rail hides art.
@@ -14764,30 +14837,100 @@ index 0000000..41475fc
 +  const kda = metric("Kills / deaths", scalar(p.kills) + " / " + scalar(p.deaths), "kd");
 +  container.replaceChildren(equip, cash, kda);
 +}
++// Stock CS 1.6 ItemInfo max_clip values (upstream cs-client/weapons/info.rs).
++// A held 3D model alone does not establish a magazine or its current contents.
++const stockMagazineCapacity={1:13,3:10,5:7,7:30,8:30,10:30,11:20,12:25,13:30,14:35,15:25,16:12,17:20,18:10,19:30,20:100,21:8,22:30,23:30,24:20,26:7,27:30,28:30,30:50};
++export function recordedMagazineBar(p){
++  const max=stockMagazineCapacity[p?.weaponId];
++  return p?.clipSource&&Number.isInteger(max)&&Number.isInteger(p.clip)&&p.clip>=0&&p.clip<=max?{value:p.clip,max}:null;
++}
++function followBar(name,known,max,css){
++  const bar=textNode("","follow-bar "+css);
++  const valid=Number.isFinite(known)&&Number.isFinite(max)&&max>0;
++  bar.dataset.known=String(valid);
++  if(valid){
++    const fill=textNode("","follow-bar-fill");
++    const percent=Math.max(0,Math.min(1,known/max))*100;
++    fill.style.width=percent+"%";bar.append(fill);
++    bar.setAttribute("role","meter");bar.setAttribute("aria-valuemin","0");bar.setAttribute("aria-valuemax",String(max));bar.setAttribute("aria-valuenow",String(Math.max(0,Math.min(max,known))));
++    bar.setAttribute("aria-label",name);bar.title=name+": "+known+" / "+max;
++  }else{
++    bar.setAttribute("role","img");bar.setAttribute("aria-label",name+" unavailable");bar.title=name+" not recorded";
++  }
++  return bar;
++}
++function followGear(p){
++  const held=weaponKey(p.weapon),items=[];
++  // Defuser and C4 are explicit ScoreAttrib bits. The remaining items are
++  // only known if the original client recorded an inventory bitmask.
++  for(const item of gear(p,{armor:false}))if(item!==held&&!items.includes(item))items.push(item);
++  if(Array.isArray(p.inventory))for(const item of p.inventory){
++    const key=weaponKey(typeof item==="string"?item:item?.name);
++    if(key&&key!==held&&!items.includes(key))items.push(key);
++  }
++  return items;
++}
 +export function renderFollowDetails(container, p, stats) {
-+  if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons,p.localVisual]);
-+  if (container.dataset.followSignature === signature) return;
-+  container.dataset.followSignature = signature;
-+  const hp = metric("Health", scalar(p.health), "follow-hp");
-+  hp.classList.add("hp");
++  // Keep the existing name node stable for app.js, screen readers and the
++  // player-actions module. This module owns only its inner stats container.
++  const name=container.querySelector("#observedName")||document.getElementById("observedName");
++  if (!p) {
++    if(container.dataset.followSignature)container.replaceChildren(...(name?[name]:[]));
++    delete container.dataset.followSignature;delete container.dataset.team;return;
++  }
++  const signature=JSON.stringify([p.slot,p.team,p.pov,p.health,p.account,p.weapon,p.weaponId,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons,p.localVisual]);
++  if(container.dataset.followSignature===signature)return;
++  container.dataset.followSignature=signature;
++  const team=p.team==="CT"?"CT":p.team==="TERRORIST"?"T":"UNKNOWN";
++  container.dataset.team=team;
++  const left=textNode("","follow-side follow-left"),right=textNode("","follow-side follow-right");
++  if(name)left.append(name);
++
++  const healthRow=textNode("","follow-health-row"),hp=metric("Health",scalar(p.health),"follow-hp hp");
 +  hp.prepend(symbol("heart"));
-+  const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
-+  const kd = metric("Kills / deaths", scalar(stats?.kills) + " / " + scalar(stats?.deaths), "kd");
-+  const equip = textNode("", "follow-equipment");
-+  const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null));
-+  for (const [i,item] of items.entries())equip.append(weaponGlyph(item,i!==0));
-+  equip.title=(p.inventory?"Recorded local inventory":"Held weapon and recorded gear only")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
-+  const measured = [hp, cash, kd, equip];
-+  measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
-+  const ammo=metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo");
++  const hpBar=followBar("Health (stock 100 HP scale)",p.health,100,"follow-health-bar");
++  healthRow.append(hp,hpBar);left.append(healthRow);
++
++  const statsRow=textNode("","follow-combat-row");
++  const kd=metric("Kills / deaths","K "+scalar(stats?.kills)+"  D "+scalar(stats?.deaths),"kd");
++  const adr=metric("ADR","ADR —","follow-adr");adr.title="Average damage per round: attacker-attributed damage not recorded";
++  const armor=metric("Armor","Armor "+scalar(p.armor),"armor");
++  // A generic vest/shield is only a field marker. Do not invent a helmet.
++  armor.prepend(symbol("armorShield","ui-icon follow-armor-icon"));
++  armor.title=Number.isFinite(p.armor)?"Recorded armor: "+p.armor+(p.helmet===true?" · helmet recorded":p.helmet===false?" · no helmet":" · helmet state not recorded"):"Armor not recorded";
++  if(p.helmet===true)armor.append(weaponGlyph("assaultsuit",true));
++  statsRow.append(kd,adr,armor);left.append(statsRow);
++
++  const badge=textNode(team==="UNKNOWN"?(p.pov?"POV":"—"):team,"follow-team-badge");
++  badge.title=team==="CT"?"Counter-Terrorists":team==="T"?"Terrorists":p.pov?"Recorded POV; team unavailable":"Team not recorded";
++  badge.setAttribute("aria-label",badge.title);
++
++  const ammoRow=textNode("","follow-ammo-row"),ammo=metric("Ammo","","ammo");
++  ammo.append(textNode(scalar(p.clip),"follow-ammo-clip"),document.createTextNode(" / "),textNode(scalar(p.ammo),"follow-ammo-reserve"));
 +  ammo.title=`Clip: ${p.clipSource?"recorded "+p.clipSource:"not recorded"} · Reserve: ${p.ammoSource?"recorded "+p.ammoSource:"not recorded"}`;
-+  ammo.dataset.clipSource=p.clipSource||"unavailable";ammo.dataset.reserveSource=p.ammoSource||"unavailable";measured.push(ammo);
++  ammo.setAttribute("aria-label","Ammo "+scalar(p.clip)+" / "+scalar(p.ammo));
++  ammo.dataset.clipSource=p.clipSource||"unavailable";ammo.dataset.reserveSource=p.ammoSource||"unavailable";
++  const equip=textNode("","follow-equipment");
++  equip.append(weaponGlyph(p.weapon));
++  equip.title=(p.weapon?"Held weapon":"Held weapon not recorded")+(p.activeSource?" · Active weapon: recorded "+p.activeSource:"");
++  ammoRow.append(ammo,equip);right.append(ammoRow);
++  const clip=recordedMagazineBar(p);
++  right.append(followBar("Magazine (stock CS 1.6 capacity)",clip?.value,clip?.max,"follow-ammo-bar"));
++
++  const gearRow=textNode("","follow-gear-row"),items=textNode("","follow-gear-items");
++  const knownInventory=Array.isArray(p.inventory),otherGear=followGear(p);
++  items.dataset.inventory=knownInventory?"recorded":"partial";
++  items.title=knownInventory?"Recorded inventory and gear":"Other inventory not recorded; only explicit gear shown";
++  for(const item of otherGear)items.append(weaponGlyph(item,true));
++  if(!knownInventory)items.append(textNode(otherGear.length?"…":"Gear —","follow-gear-unknown"));
++  else if(!otherGear.length)items.append(textNode("No extra gear","follow-gear-unknown"));
++  const cash=metric("Money",Number.isFinite(p.account)?"$"+p.account.toLocaleString("en-US"):"$—","money");
++  gearRow.append(items,cash);right.append(gearRow);
++
++  const measured=[];
 +  if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
-+  measured.push(metric("ADR", "ADR —", "armor"));
 +  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
-+  // These values come from the original client HUD (or its recorded reset),
-+  // not from the observed player's entity model or inferred battery drain.
++  // Original client HUD fields, not guessed from the observed world model.
 +  const visual=p.localVisual;
 +  if(Number.isInteger(visual?.battery)&&visual.battery>=0&&visual.battery<=100){
 +    const battery=metric("Local flashlight battery",`Light ${visual.battery}%`,"follow-status");
@@ -14796,13 +14939,13 @@ index 0000000..41475fc
 +  }
 +  if(visual?.nightVision===true){const nvg=metric("Recorded local night vision","NVG","follow-status");nvg.title="Recorded toggle; default tint and reconstructed light";nvg.dataset.localVisual="nightVision";measured.push(nvg);}
 +  if(Number.isInteger(visual?.trainPosition)&&visual.trainPosition>0){const train=metric("Recorded train HUD position",`Train ${visual.trainPosition}`,"follow-status");train.dataset.localVisual="train";measured.push(train);}
-+
-+  for(const [name,icon] of Object.entries(p.statusIcons||{})){
-+    const chip=metric("Recorded status "+name,name.replace(/_/g," "),"follow-status");
++  for(const [key,icon] of Object.entries(p.statusIcons||{})){
++    const chip=metric("Recorded status "+key,key.replace(/_/g," "),"follow-status");
 +    if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";
 +    chip.title="Recorded status icon"+(icon.status===2?" (flashing)":"");measured.push(chip);
 +  }
-+  container.replaceChildren(...measured);
++  if(measured.length){const extra=textNode("","follow-extra");extra.append(...measured);container.replaceChildren(left,badge,right,extra);}
++  else container.replaceChildren(left,badge,right);
 +}
 +export function appendKillWeapon(container, weapon, headshot) {
 +  container.append(weaponGlyph(weapon, true));
@@ -15036,10 +15179,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..10213ee
+index 0000000..414f597
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2040 @@
+@@ -0,0 +1,2151 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -17080,6 +17223,117 @@ index 0000000..10213ee
 + .player-action-key[data-action="E"]{grid-area:2/5}
 + .player-action-key[data-action="R"]{grid-area:2/6}
 +}
++
++/* Center broadcast card only: left player/vital statistics, team badge,
++   right held weapon, exact magazine/reserve and known inventory. The side
++   player roster and the #playerActions sibling retain their own layout. */
++#viewer #observedPlayer {
++  width:min(50%,560px,calc(100% - 2 * min(calc(28% * var(--bar-scale,1)),calc(288px * var(--bar-scale,1))) - 32px));
++  max-width:50%;min-width:0;padding:0;
++  background:linear-gradient(120deg,#121c28ef,#0c131eef);
++  border:1px solid #53677d;border-radius:4px;
++  box-shadow:0 2px 12px #0007;container-type:inline-size;
++}
++#viewer #observedStats {
++  --follow-team:#99a8b7;
++  display:grid;grid-template-columns:minmax(0,1.05fr) 26px minmax(0,1fr);
++  align-items:stretch;gap:0 9px;margin:0;padding:8px 10px 7px;
++  color:#e4edf7;text-align:left;overflow:hidden;font-size:11px;line-height:1.15;
++}
++#viewer #observedStats[data-team="CT"]{--follow-team:var(--ct);}
++#viewer #observedStats[data-team="T"]{--follow-team:var(--t);}
++#viewer #observedStats .follow-side{display:grid;grid-template-rows:auto auto 1fr;min-width:0;gap:4px;align-items:center;}
++#viewer #observedStats #observedName{
++  min-width:0;max-width:100%;margin:0;padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
++  text-align:left;background:none;color:#f4f7fb;font-size:16px;font-weight:850;line-height:1.25;
++}
++#viewer #observedStats .follow-health-row{display:flex;align-items:center;min-width:0;gap:6px;}
++#viewer #observedStats .follow-hp{font-size:26px;font-weight:900;line-height:1;justify-content:flex-start;gap:4px;flex:none;color:#fff;}
++#viewer #observedStats .follow-hp .ui-icon{width:13px;height:13px;color:var(--follow-team);}
++#viewer #observedStats .follow-bar{height:5px;border-radius:2px;background:#233245;min-width:0;overflow:hidden;position:relative;}
++#viewer #observedStats .follow-health-bar{flex:1;}
++#viewer #observedStats .follow-bar-fill{display:block;height:100%;background:var(--follow-team);}
++#viewer #observedStats .follow-ammo-bar .follow-bar-fill{background:color-mix(in srgb,var(--follow-team) 70%,#e0e6ee);}
++#viewer #observedStats .follow-bar[data-known="false"]{background:repeating-linear-gradient(135deg,#253343 0 3px,#182431 3px 6px);}
++#viewer #observedStats .follow-combat-row{
++  min-width:0;align-self:end;display:flex;align-items:center;gap:5px 8px;flex-wrap:wrap;
++  padding-top:2px;color:#b8c5d6;font-size:10px;
++}
++#viewer #observedStats .metric.kd::before{content:none;}
++#viewer #observedStats .follow-adr{color:#c1cedd;}
++#viewer #observedStats .armor{display:inline-flex;align-items:center;gap:3px;color:#c1cedd;font-size:10px;}
++#viewer #observedStats .follow-armor-icon{width:12px;height:12px;color:#acbacb;}
++#viewer #observedStats .follow-team-badge{
++  justify-self:center;align-self:center;display:grid;place-items:center;
++  width:24px;height:32px;border-radius:3px;border:1px solid color-mix(in srgb,var(--follow-team) 62%,#435668);
++  background:color-mix(in srgb,var(--follow-team) 19%,#132131);color:var(--follow-team);
++  font-size:11px;font-weight:850;letter-spacing:.02em;
++}
++#viewer #observedStats .follow-ammo-row{
++  display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0;
++}
++#viewer #observedStats .metric.ammo{font-size:13px;color:#b9c9dc;line-height:1.1;flex:none;white-space:nowrap;overflow:visible;}
++#viewer #observedStats .follow-ammo-clip{font-size:25px;font-weight:900;color:#fff;}
++#viewer #observedStats .follow-ammo-reserve{font-size:15px;color:#c6d3e2;}
++#viewer #observedStats .follow-equipment{flex:1;justify-content:flex-end;min-width:0;max-width:none;color:#f3f6fa;}
++#viewer #observedStats .follow-equipment .weapon-glyph{width:min(112px,100%);height:27px;max-width:100%;}
++#viewer #observedStats .follow-gear-row{
++  min-width:0;display:flex;align-items:center;justify-content:space-between;gap:5px;align-self:end;
++}
++#viewer #observedStats .follow-gear-items{min-width:0;display:flex;flex:1;align-items:center;gap:3px;flex-wrap:wrap;color:#cbd7e3;}
++#viewer #observedStats .follow-gear-items .weapon-glyph.small,
++#viewer #observedStats .armor .weapon-glyph.small{width:15px;min-width:0;max-width:none;height:14px;}
++#viewer #observedStats .follow-gear-unknown{color:#9eafbf;font-size:9px;white-space:nowrap;}
++#viewer #observedStats .follow-gear-row .money{font-size:12px;font-weight:800;flex:none;color:var(--hud-money);}
++#viewer #observedStats .follow-extra{grid-column:1/-1;min-width:0;display:flex;flex-wrap:wrap;gap:3px 8px;
++  color:#aab8ca;font-size:10px;line-height:1.25;padding-top:5px;border-top:1px solid #37465b;margin-top:5px;}
++#viewer #observedStats .follow-extra .metric{color:inherit;}
++@container(max-width:420px) {
++  #viewer #observedStats{grid-template-columns:minmax(0,1.05fr) 20px minmax(0,1fr);gap:0 5px;padding:5px 6px;font-size:10px;}
++  #viewer #observedStats .follow-side{gap:3px;}
++  #viewer #observedStats #observedName{font-size:13px;}
++  #viewer #observedStats .follow-hp{font-size:20px;gap:2px;}
++  #viewer #observedStats .follow-hp .ui-icon{width:10px;height:10px;}
++  #viewer #observedStats .follow-health-row{gap:4px;}
++  #viewer #observedStats .follow-bar{height:4px;}
++  #viewer #observedStats .follow-combat-row{font-size:9px;gap:2px 5px;}
++  #viewer #observedStats .armor{font-size:9px;gap:2px;}
++  #viewer #observedStats .follow-armor-icon{width:10px;height:10px;}
++  #viewer #observedStats .follow-team-badge{width:19px;height:27px;font-size:9px;}
++  #viewer #observedStats .follow-ammo-row{gap:3px;}
++  #viewer #observedStats .metric.ammo{font-size:10px;}
++  #viewer #observedStats .follow-ammo-clip{font-size:19px;}
++  #viewer #observedStats .follow-ammo-reserve{font-size:12px;}
++  #viewer #observedStats .follow-equipment .weapon-glyph{width:min(72px,100%);height:19px;}
++  #viewer #observedStats .follow-gear-items{gap:2px;}
++  #viewer #observedStats .follow-gear-items .weapon-glyph.small,
++  #viewer #observedStats .armor .weapon-glyph.small{width:12px;height:11px;}
++  #viewer #observedStats .follow-gear-row .money{font-size:10px;}
++  #viewer #observedStats .follow-extra{font-size:9px;padding-top:3px;margin-top:3px;}
++}
++@container(max-width:280px) {
++  #viewer #observedStats{grid-template-columns:minmax(0,1.05fr) 17px minmax(0,1fr);gap:0 3px;padding:3px 4px;}
++  #viewer #observedStats #observedName{font-size:11px;}
++  #viewer #observedStats .follow-hp{font-size:17px;}
++  #viewer #observedStats .follow-ammo-clip{font-size:15px;}
++  #viewer #observedStats .follow-ammo-reserve{font-size:10px;}
++  #viewer #observedStats .follow-team-badge{width:16px;height:23px;font-size:8px;}
++  #viewer #observedStats .follow-equipment .weapon-glyph{width:min(55px,100%);height:16px;}
++  #viewer #observedStats .follow-combat-row,#viewer #observedStats .armor{font-size:8px;gap:2px 3px;}
++  #viewer #observedStats .follow-gear-row .money{font-size:9px;}
++  #viewer #observedStats .follow-gear-unknown{font-size:8px;}
++}
++@media(min-width:701px) and (max-width:1000px) and (min-height:481px){
++  #viewer #observedPlayer{width:min(31%,320px);max-width:31%;}
++}
++@media(max-width:700px) and (orientation:portrait){
++  #viewer #observedPlayer,#replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer{width:100%;max-width:none;}
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats{display:grid;grid-template-columns:minmax(0,1.05fr) 20px minmax(0,1fr);gap:0 5px;padding:5px 6px;}
++}
++@media(max-width:1000px) and (max-height:480px) and (orientation:landscape){
++  #viewer #observedPlayer,#replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer{width:min(45%,420px);max-width:45%;}
++  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats{display:grid;grid-template-columns:minmax(0,1.05fr) 20px minmax(0,1fr);gap:0 5px;padding:5px 6px;}
++}
 diff --git a/web/test-aim-layer-browser.mjs b/web/test-aim-layer-browser.mjs
 new file mode 100644
 index 0000000..b75ca74
@@ -18608,6 +18862,108 @@ index 0000000..349341d
 + await page.reload();assert.equal(await page.locator('#fpsLimit').inputValue(),'0');
 + assert.deepEqual(errors,[]);console.log('PASS actual 175 MiB recording, default native director, seek and autoplay target cuts, manual override, 3D/mobile, unlimited FPS default and local persistence');
 +}finally{await browser.close()}
+diff --git a/web/test-follow-card-browser.mjs b/web/test-follow-card-browser.mjs
+new file mode 100644
+index 0000000..4789158
+--- /dev/null
++++ b/web/test-follow-card-browser.mjs
+@@ -0,0 +1,83 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++import {examples} from "./replay-examples.js";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const url=process.env.REPLAY_URL,assets=process.env.REPLAY_ASSETS;assert(url&&assets);
++async function routeAssets(page){await page.route(root+"**",async route=>{const p=route.request().url().slice(root.length),body=await fs.readFile(assets+"/"+p).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});}
++async function inspect(page){
++ return page.locator("#observedPlayer").evaluate(card=>{
++  const q=s=>card.querySelector(s),box=e=>e?.getBoundingClientRect().toJSON(),view=document.querySelector("#viewer").getBoundingClientRect(),left=document.querySelector("#rosterCT"),right=document.querySelector("#rosterT");
++  const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).display!=="none";
++  const bar=s=>{const e=q(s);return {known:e?.dataset.known,width:e?.querySelector(".follow-bar-fill")?.style.width,title:e?.title}};
++  return {name:q("#observedName")?.textContent,hp:q(".follow-hp")?.textContent,hpBar:bar(".follow-health-bar"),
++   armor:q(".metric.armor")?.textContent,adr:q(".follow-adr")?.textContent,kd:q(".metric.kd")?.textContent,ammo:q(".metric.ammo")?.textContent,
++   ammoSource:q(".metric.ammo")?.dataset.clipSource,ammoBar:bar(".follow-ammo-bar"),team:q(".follow-team-badge")?.textContent,
++   money:q(".money")?.textContent,weapon:q(".follow-equipment .weapon-glyph")?.getAttribute("aria-label"),
++   inventory:q(".follow-gear-items")?.dataset.inventory,gear:[...card.querySelectorAll(".follow-gear-items .weapon-glyph")].map(e=>e.getAttribute("aria-label")),
++   unknown:q(".follow-gear-unknown")?.textContent,helmet:!!q(".armor .weapon-glyph"),actions:!!q("#playerActions:not([hidden])"),
++   card:box(card),left:box(q(".follow-left")),right:box(q(".follow-right")),badge:box(q(".follow-team-badge")),
++   viewWidth:view.width,overflow:q("#observedStats")?.scrollWidth-q("#observedStats")?.clientWidth,
++   rosterLeft:visible(left)?box(left):null,rosterRight:visible(right)?box(right):null,position:getComputedStyle(card).position};
++ });
++}
++async function layout(page,label){
++ for(const [w,h] of [[1440,900],[390,844],[844,390],[568,320]]){
++  await page.setViewportSize({width:w,height:h});await page.waitForTimeout(100);if(label==="known-fixture")await page.locator("#observedPlayer").evaluate(c=>c.hidden=false);
++  const x=await inspect(page);assert(x.card.width>100&&x.card.height>20);assert(x.overflow<=1,label+" horizontal overflow "+JSON.stringify(x));
++  assert(x.left.right<=x.badge.left+1&&x.badge.right<=x.right.left+1,"left/badge/right distinct");
++  if(x.position==="absolute"&&x.rosterLeft&&x.rosterRight){assert(x.rosterLeft.right<=x.card.left+2&&x.card.right<=x.rosterRight.left+2,label+" overlap "+JSON.stringify(x));}
++  await page.locator("#observedPlayer").screenshot({path:`/tmp/follow-card-${label}-${w}x${h}.png`});
++  console.log("layout",label,w,h,Math.round(x.card.width),Math.round(x.card.height),x.team,x.hp,x.ammo,x.ammoBar,x.inventory);
++ }
++}
++try {
++ const fixture=await browser.newPage({viewport:{width:1440,height:900}});await routeAssets(fixture);await fixture.goto(url);
++ await fixture.evaluate(async()=>{
++  const {renderFollowDetails}=await import("./replay-ui.js"),viewer=document.querySelector("#viewer"),card=document.querySelector("#observedPlayer"),stats=document.querySelector("#observedStats"),name=document.querySelector("#observedName");
++  viewer.dataset.hudMode="broadcast";card.hidden=false;name.textContent="f a n 1 c h";
++  const p={slot:9,team:"CT",health:63,armor:100,helmet:true,weapon:"models/p_awp.mdl",weaponId:18,clip:7,clipSource:"CurWeapon",ammo:10,ammoSource:"AmmoX",inventory:["awp","usp","knife","flashbang","hegrenade"],flags:8,account:1895};
++  const action=document.createElement("div");action.id="playerActions";action.hidden=true;card.append(action);
++  renderFollowDetails(stats,p,{kills:6,deaths:7});const originalName=document.querySelector("#observedName");
++  // Unknown values remain unknown; no helmet/gear/capacity fabricated.
++  renderFollowDetails(stats,{...p,team:"TERRORIST",armor:null,helmet:null,clip:null,clipSource:null,ammo:null,ammoSource:null,inventory:null,flags:0},{kills:6,deaths:7});
++  if(stats.querySelector(".follow-ammo-bar").dataset.known!=="false"||stats.querySelector(".follow-ammo-bar .follow-bar-fill")||stats.querySelector(".armor .weapon-glyph")||stats.querySelector(".follow-gear-items").dataset.inventory!=="partial")throw Error("fictitious equipment");
++  renderFollowDetails(stats,null,null);if(document.querySelector("#observedName")!==originalName||!card.contains(action))throw Error("lost persistent name or player actions");
++  renderFollowDetails(stats,p,{kills:6,deaths:7});if(document.querySelector("#observedName")!==originalName||!card.contains(action))throw Error("lost persistent node");
++ });
++ let x=await inspect(fixture);assert.equal(x.name,"f a n 1 c h");assert.equal(x.hp,"63");assert.equal(x.hpBar.width,"63%");assert.equal(x.ammo,"7 / 10");assert.equal(x.ammoBar.width,"70%");assert.match(x.armor,/^Armor 100/);assert(x.helmet);assert.equal(x.adr,"ADR —");assert.equal(x.team,"CT");assert.equal(x.money,"$1,895");assert(x.gear.some(s=>/Knife/i.test(s)));
++ await layout(fixture,"known-fixture");await fixture.close();
++
++ for(const [label,file,map,slot,time,expectedHP] of [["train",process.env.REPLAY_TRAIn||process.env.REPLAY_TRAIN,"de_train",9,1640.1,63],["dust2",process.env.REPLAY_DUST2,"de_dust2",7,100,100]]){
++  assert(file);
++  const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));await routeAssets(page);
++  await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==="load")this.addEventListener("message",e=>{if(e.data.kind==="loaded")window.replayMessages.push("loaded")});return post.call(this,m,...a);};});
++  await page.goto(url);await page.locator("#demo").setInputFiles(file);
++  await page.waitForFunction(m=>window.replayMessages.includes("loaded")&&document.querySelector("#mapname").textContent===m&&!document.querySelector("#view3").disabled,map,{timeout:180000});
++  await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},time);
++  await page.locator(`.player[data-slot="${slot}"]`).click();await page.locator("#view3").click();
++  await page.waitForFunction(expected=>document.querySelector("#observedStats .follow-hp")?.textContent===String(expected)&&document.querySelector("#view3d").dataset.cameraPose,expectedHP,{timeout:90000});
++  x=await inspect(page);console.log("actual",label,x.name,x.hp,x.weapon,x.kd,x.money,x.gear);
++  assert.equal(x.hpBar.width,expectedHP+"%");assert.equal(x.ammo,"— / —");assert.equal(x.armor,"Armor —");assert.equal(x.adr,"ADR —");assert.equal(x.ammoBar.known,"false");assert.equal(x.inventory,"partial");assert(!x.helmet);
++  if(label==="train"){assert.equal(x.name,"f a n 1 c h");assert.equal(x.money,"$1,895");assert(x.gear.some(s=>/defus/i.test(s)));}
++  await layout(page,label);
++  await page.setViewportSize({width:1440,height:900});await page.keyboard.press("k");await page.waitForFunction(()=>document.querySelector("#observedPlayer #playerActions:not([hidden])"));
++  await page.locator("#seek").evaluate((e,t)=>{e.value=t+1;e.dispatchEvent(new Event("input",{bubbles:true}));},time);await page.waitForTimeout(300);
++  assert(await page.locator("#observedPlayer #playerActions").isVisible());await page.locator("#observedPlayer").screenshot({path:`/tmp/follow-card-${label}-actions.png`});
++  assert.deepEqual(errors,[]);await page.close();
++ }
++ // Actual local POV uses packet-recorded values (including explicit 0 armor).
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));await routeAssets(page);
++ const kz=examples.find(x=>x.id==="kz-highblock");
++ const paths=new Map([[kz.demo.url,process.env.REPLAY_KZ+"/kz_ea_highblock.dem"],[kz.bsp.url,process.env.REPLAY_KZ+"/kz_ea_highblock.bsp"],...kz.sky.map(a=>[a.url,process.env.REPLAY_KZ+"/skies/"+a.url.split("/").at(-1)])]);
++ for(const [remote,local] of paths)await page.route(remote,async route=>route.fulfill({body:await fs.readFile(local),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}));
++ await page.goto(new URL("?example=kz-highblock&paused=1",url).href);
++ await page.waitForFunction(()=>document.querySelector("#mapname").textContent==="kz_ea_highblock"&&document.querySelector("#view3d").dataset.cameraPose,null,{timeout:120000});
++ async function seek(t,txt,percent,source){await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForFunction(([txt,source])=>document.querySelector("#observedStats .metric.ammo")?.textContent===txt&&document.querySelector("#observedStats .metric.ammo")?.dataset.clipSource===source,[txt,source],{timeout:30000});const x=await inspect(page);assert.equal(x.ammoBar.width,percent);assert.equal(x.armor,"Armor 0");assert.equal(x.inventory,"recorded");assert(x.gear.some(s=>/Knife/i.test(s)));assert.equal(x.adr,"ADR —");return x;}
++ await seek(688,"12 / 24","100%","CurWeapon");
++ await seek(756.31,"11 / 24","91.6667%","weapon_data_t");
++ await seek(781.78,"6 / 24","50%","CurWeapon");assert(await page.locator("#observedStats").getByText("Reloading",{exact:true}).isVisible());
++ await layout(page,"kz-local");assert.deepEqual(errors,[]);await page.close();
++ console.log("PASS known typed HUD, real Fastcup/Dust II HLTV missing semantics, local POV ammo/armor/gear, desktop/mobile and K overlay");
++}finally{await browser.close();}
+diff --git a/web/test-follow-card-state.mjs b/web/test-follow-card-state.mjs
+new file mode 100644
+index 0000000..09f973f
+--- /dev/null
++++ b/web/test-follow-card-state.mjs
+@@ -0,0 +1,7 @@
++import assert from "node:assert/strict";
++import {recordedMagazineBar} from "./replay-ui.js";
++assert.deepEqual(recordedMagazineBar({weaponId:18,clip:7,clipSource:"CurWeapon"}),{value:7,max:10});
++assert.deepEqual(recordedMagazineBar({weaponId:16,clip:12,clipSource:"weapon_data_t"}),{value:12,max:12});
++assert.deepEqual(recordedMagazineBar({weaponId:22,clip:0,clipSource:"CurWeapon"}),{value:0,max:30});
++for(const p of [{weaponId:18,clip:null},{weaponId:18,clip:7},{weaponId:18,clip:11,clipSource:"CurWeapon"},{weaponId:29,clip:0,clipSource:"CurWeapon"},{clip:7,clipSource:"CurWeapon"},{weaponId:18,clip:-1,clipSource:"CurWeapon"}])assert.equal(recordedMagazineBar(p),null);
++console.log("PASS magazine strip requires recorded nonnegative valid clip and known stock weapon ID; unknown/custom incompatible capacity stays unknown");
 diff --git a/web/test-frame-step-browser.mjs b/web/test-frame-step-browser.mjs
 new file mode 100644
 index 0000000..c66449c
@@ -19952,6 +20308,97 @@ index 0000000..355817a
 +assert.equal(localNightVisionLight(nvg,{time:3,pov:{origin:[1,2,NaN]}}),null);
 +assert.equal(localNightVisionLight(null,{time:3,pov:{origin:[1,2,3]}}),null);
 +console.log('PASS default night vision presentation scoped to recorded local camera');
+diff --git a/web/test-map-ambient-browser.mjs b/web/test-map-ambient-browser.mjs
+new file mode 100644
+index 0000000..75b75ee
+--- /dev/null
++++ b/web/test-map-ambient-browser.mjs
+@@ -0,0 +1,57 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++const base=process.env.REPLAY_URL??"http://127.0.0.1:8797/";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:(process.env.CHROMIUM_FLAGS||"").split(" ").filter(Boolean)});
++try{
++ const page=await browser.newPage({viewport:{width:1280,height:800}});
++ const errors=[],requests=[];page.on("pageerror",e=>errors.push(String(e.message)));
++ await page.route(root+"**",async route=>{
++  const name=route.request().url().slice(root.length);requests.push(name);
++  if(name==="manifest.json")return route.fulfill({body:await fs.readFile("/tmp/round-outcome-assets/manifest.json"),contentType:"application/json",headers:{"Access-Control-Allow-Origin":"*"}});
++  if(!/^(?:sound\/(?:weapons|debris|player|items|ambience)\/[a-z0-9_-]+\.wav|maps\/de_train\.(?:bsp|wad))$/.test(name))return route.fulfill({status:404});
++  let bytes=null;for(const dir of ["/tmp/map-ambient-assets","/tmp/pickup-audio-assets","/tmp/audio-quality-assets","/tmp/round-outcome-assets"])if(!bytes)bytes=await fs.readFile(dir+"/"+name).catch(()=>null);
++  return route.fulfill(bytes?{body:bytes,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++ });
++ await page.goto(base);
++ await page.evaluate(async()=>{
++  const {ReplayAudio}=await import("./replay-audio.js");
++  window.mapStarts=[];
++  const old=ReplayAudio.prototype.play;
++  ReplayAudio.prototype.play=function(e,key,sample,due,speed,epoch,resume){
++    const n=this.started; const value=old.call(this,e,key,sample,due,speed,epoch,resume);
++    if(this.started>n&&e.path.startsWith("sound/ambience/")){
++      const v=[...this.voices].findLast(x=>x.key===key&&x.event.time===e.time);
++      window.mapStarts.push({path:e.path,entity:e.entity,channel:e.channel,time:e.time,due,resume:resume?.offset??null,pitch:v?.source.playbackRate.value,duration:sample.buffer.duration,left:v?.left.gain.value,right:v?.right.gain.value,endAt:v?.endAt,startAt:v?.startAt,loop:v?.source.loop,origin:e.origin,volume:e.volume,attenuation:e.attenuation});
++    }
++    window.liveAmbient=()=>[...this.voices].filter(v=>v.event.path?.startsWith("sound/ambience/")).map(v=>({path:v.event.path,key:v.key}));
++    return value;
++  };
++ });
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM??"/tmp/scoreboard-train.dem");
++ await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,{}, {timeout:140000});
++ await page.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:90000});
++ const seek=async time=>page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},time);
++ const run=async({time,mark,slot,path,entity,origin})=>{
++  await seek(mark);await page.locator(".player[data-slot='"+slot+"']:not([disabled])").click();await page.waitForTimeout(300);
++  await page.locator("#play").click();
++  await page.waitForFunction(({time,path,entity})=>window.mapStarts.some(x=>x.path===path&&Math.abs(x.time-time)<.00001&&x.entity===entity),{time,path,entity},{timeout:20000});
++  const starts=await page.evaluate(()=>window.mapStarts),event=starts.find(x=>x.path===path&&Math.abs(x.time-time)<.00001&&x.entity===entity);
++  assert(event&&event.pitch===1&&event.channel===6&&event.loop===false);
++  assert.deepEqual(event.origin,origin);assert(event.left>0||event.right>0,"recorded positional cue should reach nearby camera");
++  const live=await page.evaluate(()=>window.liveAmbient());
++  assert.equal(new Set(live.map(x=>x.key)).size,live.length,"static sources do not stack");
++  await page.locator("#play").click();assert.equal((await page.evaluate(()=>window.liveAmbient())).length,0,"paused voices stopped");
++  console.log("PASS actual map cue",JSON.stringify(event));
++ };
++ await run({time:625.8610229492188,mark:625.70,slot:+process.env.JET_SLOT||5,path:"sound/ambience/jetflyby1.wav",entity:546,origin:[416,56,340]});
++ await run({time:1229.31103515625,mark:1229.15,slot:+process.env.DOG_SLOT||10,path:"sound/ambience/dog7.wav",entity:551,origin:[76,-1024,-320]});
++ await run({time:1508.6510009765625,mark:1508.48,slot:3,path:"sound/ambience/dog6.wav",entity:550,origin:[-96,-160,-184]});
++ assert(requests.includes("sound/ambience/jetflyby1.wav"));assert(requests.includes("sound/ambience/dog7.wav"));
++ assert(!requests.some(x=>x==="sound/ambience/boomer.wav"||x.includes("music")));
++ const starts=await page.evaluate(()=>window.mapStarts);
++ const ambientLoop=starts.find(x=>x.path==="sound/ambience/flies.wav"&&x.loop===true&&x.resume!==null);
++ assert(ambientLoop,"recorded active static loop must rehydrate on seek");console.log("PASS recorded ambient loop resume",JSON.stringify(ambientLoop));
++ assert.deepEqual(errors,[]);
++}finally{await browser.close();}
+diff --git a/web/test-map-ambient.mjs b/web/test-map-ambient.mjs
+new file mode 100644
+index 0000000..e1e04ee
+--- /dev/null
++++ b/web/test-map-ambient.mjs
+@@ -0,0 +1,22 @@
++import assert from "node:assert/strict";
++import {prepareEffects,ambientAt,ReplayAudio,isEffectPath,isMapAmbientEffect} from "./replay-audio.js";
++const dog="sound/ambience/dog7.wav",jet="sound/ambience/jetflyby1.wav",flies="sound/ambience/flies.wav";
++assert(isEffectPath(dog)&&isMapAmbientEffect(jet)&&isMapAmbientEffect(flies));
++assert(!isEffectPath("sound/ambience/boomer.wav")&&!isEffectPath("sound/ambience/music.wav")&&!isEffectPath("sound/ambience/arbitrary.wav"));
++const base={kind:"sound",time:1,entity:548,channel:6,origin:[160,1328,-192],volume:.4,attenuation:2,pitch:100,flags:0,static:true};
++const raw=[{...base,path:flies},{...base,path:flies},{...base,time:2,path:flies,flags:64,volume:.3},{...base,time:3,path:flies,flags:128,pitch:50},{...base,time:4,path:flies,entity:552},{...base,time:5,path:flies},{...base,time:6,kind:"stop"}];
++const events=prepareEffects(raw).events;
++assert.equal(events.filter(x=>x.kind==="sound"&&x.time===1).length,1,"same source duplicate coalesced");
++assert.equal(events.find(x=>x.kind==="sound"&&x.time===1).endAt,5,"new static receipt replaces same emitter");
++let at=ambientAt(events,4.5);assert.equal(at.length,2);
++const prev=at.find(x=>x.event.entity===548);assert.equal(prev.event.volume,.3);assert.equal(prev.event.pitch,50);assert.equal(prev.offset,2.75,"integrated actual pitch across change");
++at=ambientAt(events,5.5);assert.equal(at.find(x=>x.event.entity===548).offset,.5);assert.equal(at.length,2);
++at=ambientAt(events,6.1);assert.deepEqual(at.map(x=>x.event.entity),[552]);
++assert.deepEqual(ambientAt(events,0),[]);
++const audio=new ReplayAudio();audio.setEvents([{...base,path:dog}],1.5);
++audio.enabled=true;audio.manifest={files:{[dog]:{bytes:100}}};audio.context={state:"running",currentTime:10};
++audio.cache.set(dog,{buffer:{duration:1},loop:null,bits:8});
++let call;audio.play=(...args)=>{call=args;};
++audio.schedule(1.6,1,1.5);assert(call);assert.equal(call[0].path,dog);assert.equal(call[3],10);assert.equal(call[6].offset,.5);
++assert.equal(audio.resumeAmbientTime,null);audio.schedule(1.7,1,1.6);
++console.log("PASS exact named approved paths, entity-channel replacement, no duplicate/static source stack, stop, pitch/volume-preserving seek state and bounded replay");
 diff --git a/web/test-mobile-layout-dpr-browser.mjs b/web/test-mobile-layout-dpr-browser.mjs
 new file mode 100644
 index 0000000..82dcc4a
