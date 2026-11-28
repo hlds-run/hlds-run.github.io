@@ -350,3 +350,36 @@ slider always uses the original absolute playback clock. Reset zoom restores the
 full recording. The ` , / . ` (Russian-layout Б/Ю) frame keys advance once for
 a tap; holding repeats only after the previous recorded snapshot is presented,
 without an operating-system key-repeat queue.
+
+### Aim-focused observer overlays and pickup audio
+
+The reticle is composited last, over the other gameplay HUD layers. X-ray
+labels clear the central reticle and smoothly dim when their projected actor
+bounds approach aim center (including unscoped first-person sniper view).
+The occluded portion of a focused actor receives a brighter team-colored
+fill and edge; visible pixels are still excluded by the depth/smoke mask.
+Chase, free-camera and Clean views do not use aim focus.
+
+The optional **Player actions** overlay (K) shows conventional action labels
+from the recorder's true local POV usercmd buttons when available. HLTV
+direction is explicitly labelled as estimated movement from recorded poses;
+unknown mouse, jump, use and reload commands are not invented. P independently
+controls player index labels.
+
+Recorded item pickup cues are prewarmed and receive a bounded queue reserve
+when other audio decodes are busy. Item-channel playback is not interrupted
+by independent body-channel footsteps; genuine same-channel replacements
+still follow the recording, and no pickup sound is fabricated.
+
+The side roster animates only observed health reductions during continuous
+playback with a short trailing damage strip. HP itself updates immediately;
+seeking, identity changes, round resets, heals, unknown health and reduced-
+motion preferences do not generate a false damage animation.
+
+Recorded impact and spark messages are preferred at their original positions.
+When no such particle message was recorded, the existing estimated-surface-mark
+option may reconstruct a short metal spark at a checksum-verified first BSP
+contact with a conservatively identified metal texture name and recorded shot
+event. No exact historical material table or client-predicted impact position
+is claimed; the estimate is deduplicated against nearby native events, bounded
+in lifetime and disabled in Recorded only mode.
