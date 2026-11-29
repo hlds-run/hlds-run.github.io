@@ -33,8 +33,7 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
 - Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
   resolved through the recorded precache and the existing approved catalog. The browser uses
   a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
-  speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
-  radio speech or arbitrary demo paths are fetched. No game audio or model assets are bundled. The observer equipment icons are attributed in `replay-weapon-icons.md`.
+  speed and mute. Only identified stock discrete effects and stock CS radio/round announcements from recognized SendAudio receipts may be loaded; no music, player voice or arbitrary demo paths are fetched. Radio is centered, uses the recorded pitch, and is not inferred when a POV/HLTV did not receive it. A separate bounded receipt index retains up to 20,000 recognized radio messages independently of the ordinary effects budget; player voice, custom sounds and unknown sentence tokens remain excluded. The protocol is the stock byte/string/short SendAudio message (see [ReGameDLL_CS radio and round broadcasts](https://github.com/rehlds/ReGameDLL_CS)); approved radio WAVs are resolved from the existing stock manifest. No game audio or model assets are bundled. The observer equipment icons are attributed in `replay-weapon-icons.md`.
 - Older or unavailable WebGPU implementations fall back to the lazy WebGL 2 renderer, then 2D
   if neither GPU backend is usable. Sound effects can play in
   2D as well. Recorded POV uses the recorded refdef origin, angles and FOV, recorded
@@ -145,7 +144,7 @@ parity are not yet verified.
 
 ### Event inspector
 
-Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where known fields are decoded, not proof of exact visual parity or playback support. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek directly. An original local event may also have an independently matched playback frame and scheduled cue time, when its exact numeric command body is unique in both the file and stored frame stream. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
+Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where known fields are decoded, not proof of exact visual parity or playback support. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek directly. An original local event may also have an independently matched playback frame and scheduled cue time, when its exact numeric command body is unique in both the file and stored frame stream. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No arbitrary message payload text, player voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
 
 ### Stored entity snapshots
 
@@ -295,9 +294,7 @@ In offline replays, dense reconstructed grenade smoke now occludes the posed pla
 
 ### Match timeline, statistics and render scheduling
 
-Numbered score-backed round segments, team-colored kills, and striped recorded C4
-countdown intervals. Click the interval itself to seek to its plant time; there are
-no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
+Numbered score-backed round segments use translucent winner-team backgrounds and a strong matching bottom edge (unknown outcomes are neutral), with team-colored kills and striped recorded C4 countdown intervals. The timeline is one direct-manipulation seek rail: click, tap or drag the playhead on the round segments themselves. Click the bomb interval itself to seek to its exact plant time; there are no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
 rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
 shows scored round history between the teams and explicitly distinguishes unavailable armor,
 clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
@@ -345,8 +342,7 @@ neutral movement gain/filter.
 Round chips in TAB and timeline now have compact outcome icons for recorded
 objective tokens and corroborated eliminations. Unresolved causes use a neutral
 flag. Scroll the timeline with a vertical wheel or pinch to zoom at the cursor;
-horizontal trackpad scroll or Shift+wheel pans the enlarged rail. The native
-slider always uses the original absolute playback clock. Reset zoom restores the
+horizontal trackpad scroll, two-finger touch or Shift+wheel pans the enlarged rail. The accessible native slider is part of the same visible rail and always uses the original absolute playback clock. Reset zoom restores the
 full recording. The ` , / . ` (Russian-layout Б/Ю) frame keys advance once for
 a tap; holding repeats only after the previous recorded snapshot is presented,
 without an operating-system key-repeat queue.
@@ -407,3 +403,12 @@ Exact approved sign-on static receipts are also retained when absent from
 normal playback frames, so initial loops can be restored. Their replay phase
 is deterministic relative to receipt timestamps and is not asserted to be
 the original client's exact sign-on phase.
+
+### Adaptive compact radar
+
+The compact 3D radar smoothly frames the recorded living players and planted
+C4 as they converge, with a wide overview when they are spread out. The
+full 2D map remains unzoomed. The static map raster is cached and oversampled
+once; panning and scaling do not regenerate BSP geometry. Seeking resets
+the focus to the new recorded positions. Planted C4 maintains a fixed-size
+icon with a gentle red pulse rather than expanding rings.
