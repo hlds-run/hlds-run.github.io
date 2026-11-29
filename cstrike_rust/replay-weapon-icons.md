@@ -37,3 +37,5 @@ Source Git blob hashes:
 - `c4.svg`: `dc5fabf09c679bee3571f4717dab0700dc8c4b92`
 - `smokegrenade.svg`: `f43843262df0bcab717a9ba0cda6b96081e01e1c`
 - `scar20.svg`: `c992c2802f86543f7a4176d01fa6d98ba41445ed`
+
+- Killfeed headshot: [`icon_headshot.svg`](https://github.com/Juknum/counter-strike-icons/blob/211ef3eb1c1870299b82e4b28ff42f6ce2cba16d/cs2/panorama/images/hud/deathnotice/icon_headshot.svg), Valve CS2 death-notice art, original blob `c84d64113df9e6327de1e2d9cc8fb8fcd330c1a2`. Sanitized geometry; fixed white fill mapped to currentColor.
