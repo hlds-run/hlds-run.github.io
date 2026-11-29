@@ -2356,10 +2356,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..24021c1
+index 0000000..0f4f77b
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2269 @@
+@@ -0,0 +1,2297 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2862,7 +2862,7 @@ index 0000000..24021c1
 +        json!(events).to_string()
 +    }
 +    /// Recorded, typed game sound messages. Only allowlisted non-musical WAV effects
-+    /// are exported, not sentences, voice, soundtrack, radio or arbitrary URLs.
++    /// are exported, not arbitrary sentences, voice, soundtrack or URLs.
 +    pub fn client_events(&self) -> String {
 +        json!(self.client_event_list()).to_string()
 +    }
@@ -2878,7 +2878,7 @@ index 0000000..24021c1
 +    pub fn protocol_user_metadata(&self)->String{
 +        let world=&self.player.world;let local=(!world.is_hltv).then_some(world.player_num+1);
 +        let mut rows=Vec::new();
-+        for record in &world.replay_protocol_users{
++        for record in world.replay_protocol_users.iter().chain(&world.replay_radio_messages){
 +            let name=cstr(&record.name);
 +            if let Some(mut row)=protocol_user_fields(f64::from(record.time),&name,&record.payload,local,world.max_clients){
 +                row["messageKey"]=json!(replay_inventory::user_key(record.id,&record.name));
@@ -3065,6 +3065,29 @@ index 0000000..24021c1
 +                }
 +            }
 +        }
++        // A stock SendAudio sentence is a centered client-side radio cue, not
++        // a sound at the speaking player's world origin. Do not invent missing
++        // team-only messages in HLTV; retain the exact delivered pitch and time.
++        let mut radio=std::collections::BTreeMap::<&str,Vec<f64>>::new();
++        let mut receipt_keys=std::collections::BTreeSet::new();
++        let mut radio_sounds=Vec::new();
++        // The separate, bounded receipt index means even a long recording
++        // that fills the ordinary effect budget retains its radio cues.
++        for record in &world.replay_radio_messages{
++            let Some(cue)=gs_common::radio::parse_radio(&record.payload)else{continue;};
++            if !receipt_keys.insert((record.time.to_bits(),cue.sender,cue.path,cue.pitch)){continue;}
++            radio.entry(cue.path).or_default().push(f64::from(record.time));
++            radio_sounds.push(json!({"time":record.time,"kind":"sound","source":"recordedRadio","message":"SendAudio",
++                "path":cue.path,"sender":cue.sender,"entity":cue.sender,"channel":0,"origin":[0.,0.,0.],
++                "volume":1.0,"attenuation":0.0,"pitch":cue.pitch,"flags":0,"static":false}));
++        }
++        for times in radio.values_mut(){times.sort_by(f64::total_cmp);}
++        sounds.retain(|e|{
++            if e["source"]!="recordedLocal" {return true;}
++            let Some(path)=e["path"].as_str()else{return true;};
++            let t=e["time"].as_f64().unwrap_or_default();
++            !radio.get(path).is_some_and(|times|times.get(times.partition_point(|x|*x<t-0.09)).is_some_and(|x|*x<=t+0.09))
++        });
 +        if !world.is_hltv {
 +            // ReloadSound is a local client cue, not a positioned HLTV sound.
 +            let slot=world.player_num+1;
@@ -3134,6 +3157,7 @@ index 0000000..24021c1
 +                }
 +            }
 +        }
++        sounds.extend(radio_sounds);
 +        sounds.sort_by(|a, b| {
 +            a["time"]
 +                .as_f64()
@@ -3638,6 +3662,7 @@ index 0000000..24021c1
 +        "BombDrop" if len==7=>json!({"time":time,"origin":[coord(0),coord(2),coord(4)],"planted":p[6]!=0}),
 +        "BombPickup" if len==0=>json!({"time":time,"pickedUp":true}),
 +        "RoundTime" if len==2=>json!({"time":time,"seconds":i16at(0)}),
++        "SendAudio"=>{let cue=gs_common::radio::parse_radio(p)?;json!({"time":time,"sender":cue.sender,"path":cue.path,"pitch":cue.pitch})},
 +        // The server-side sidecar retains only a known round-outcome token.
 +        "TextMsg" if len>=2=>json!({"time":time,"destination":p[0],"roundOutcomeToken":cstr(&p[1..])}),
 +        "TextMsg" if len==1=>json!({"time":time,"destination":p[0],"textExcluded":true}),
@@ -4250,6 +4275,7 @@ index 0000000..24021c1
 +fn effect_path(name: &[u8]) -> Option<String> {
 +    let name = cstr(name).replace('\\', "/").to_ascii_lowercase();
 +    let name = name.strip_prefix("sound/").unwrap_or(&name);
++    if name.starts_with("radio/"){return gs_common::radio::stock_radio_path(name).map(str::to_owned);}
 +    let (dir, file) = name.split_once('/')?;
 +    if !file.ends_with(".wav")
 +        || !file.bytes().all(|c| {
@@ -4587,9 +4613,11 @@ index 0000000..24021c1
 +        );
 +        assert_eq!(effect_path(b"ambience/dog6.wav").as_deref(),Some("sound/ambience/dog6.wav"));
 +        assert_eq!(effect_path(b"ambience/jetflyby1.wav").as_deref(),Some("sound/ambience/jetflyby1.wav"));
++        assert_eq!(effect_path(b"radio/ctwin.wav").as_deref(),Some("sound/radio/ctwin.wav"));
 +        for bad in [
 +            b"media/Half-Life01.mp3".as_slice(),
-+            b"radio/ctwin.wav",
++            b"radio/unknown.wav",
++            b"radio/../ctwin.wav",
 +            b"ambience/music.wav",
 +            b"ambience/unknown.wav",
 +            b"ambience/boomer.wav",
@@ -4811,7 +4839,7 @@ index 0000000..b02e054
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..87da06a
+index 0000000..d260276
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
 @@ -0,0 +1,139 @@
@@ -4840,8 +4868,8 @@ index 0000000..87da06a
 +        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass"|"Location"|"Spectator"|"ShowTimer"|"ResetHUD"|"Health"|"SetFOV"|"Damage"|"StatusIcon"|"ReloadSound"|
 +        "ItemStatus"|"HideWeapon"|"HealthInfo"|"Fog"|"HostagePos"|"HostageK"|"Radar"|"Scenario"|"Crosshair"|
 +        "NVGToggle"|"FlashBat"|"Flashlight"|"Train"|
-+        "InitHUD"|"ViewMode"|"ADStop"|"GameMode"|"AllowSpec"|"Geiger"|"ForceCam"|"ShadowIdx"|"StatusValue"|"MOTD"|"StatusText"|"ShowMenu" => "Partial",
-+        "SayText"|"SendAudio"|"HudText"|"HudTextPro"|"HudTextArgs"|"ServerName" => "Excluded",
++        "InitHUD"|"ViewMode"|"ADStop"|"GameMode"|"AllowSpec"|"Geiger"|"ForceCam"|"ShadowIdx"|"StatusValue"|"MOTD"|"StatusText"|"ShowMenu"|"SendAudio" => "Partial",
++        "SayText"|"HudText"|"HudTextPro"|"HudTextArgs"|"ServerName" => "Excluded",
 +        _ => "Counted",
 +    }
 +}
@@ -6103,6 +6131,163 @@ index 344bff0..aa7c08a 100644
 +++ b/crates/gs-common/src/layout.rs
 @@ -201,0 +202 @@ pub mod ref_params {
 +    pub const PUNCHANGLE: usize = 0xA0;
+diff --git a/crates/gs-common/src/lib.rs b/crates/gs-common/src/lib.rs
+index 4aa8d89..ceba7ed 100644
+--- a/crates/gs-common/src/lib.rs
++++ b/crates/gs-common/src/lib.rs
+@@ -11,0 +12 @@ pub mod token;
++pub mod radio;
+diff --git a/crates/gs-common/src/radio.rs b/crates/gs-common/src/radio.rs
+new file mode 100644
+index 0000000..42db24f
+--- /dev/null
++++ b/crates/gs-common/src/radio.rs
+@@ -0,0 +1,145 @@
++//! Stock CS 1.6 radio sentence identifiers only. No arbitrary sentence, voice,
++//! or URL is admitted. SendAudio consists of sender byte, NUL-terminated
++//! sentence/sample, and a little-endian pitch short.
++pub const STOCK_RADIO_PATHS: &[&str] = &[
++    "sound/radio/blow.wav",
++    "sound/radio/bombdef.wav",
++    "sound/radio/bombpl.wav",
++    "sound/radio/circleback.wav",
++    "sound/radio/clear.wav",
++    "sound/radio/com_followcom.wav",
++    "sound/radio/com_getinpos.wav",
++    "sound/radio/com_go.wav",
++    "sound/radio/com_reportin.wav",
++    "sound/radio/ct_affirm.wav",
++    "sound/radio/ct_backup.wav",
++    "sound/radio/ct_coverme.wav",
++    "sound/radio/ct_enemys.wav",
++    "sound/radio/ct_fireinhole.wav",
++    "sound/radio/ct_imhit.wav",
++    "sound/radio/ct_inpos.wav",
++    "sound/radio/ct_point.wav",
++    "sound/radio/ct_reportingin.wav",
++    "sound/radio/ctwin.wav",
++    "sound/radio/elim.wav",
++    "sound/radio/enemydown.wav",
++    "sound/radio/fallback.wav",
++    "sound/radio/fireassis.wav",
++    "sound/radio/flankthem.wav",
++    "sound/radio/followme.wav",
++    "sound/radio/getout.wav",
++    "sound/radio/go.wav",
++    "sound/radio/hitassist.wav",
++    "sound/radio/hosdown.wav",
++    "sound/radio/letsgo.wav",
++    "sound/radio/locknload.wav",
++    "sound/radio/matedown.wav",
++    "sound/radio/meetme.wav",
++    "sound/radio/moveout.wav",
++    "sound/radio/negative.wav",
++    "sound/radio/position.wav",
++    "sound/radio/regroup.wav",
++    "sound/radio/rescued.wav",
++    "sound/radio/roger.wav",
++    "sound/radio/rounddraw.wav",
++    "sound/radio/sticktog.wav",
++    "sound/radio/stormfront.wav",
++    "sound/radio/takepoint.wav",
++    "sound/radio/terwin.wav",
++    "sound/radio/vip.wav",
++];
++
++pub fn stock_radio_path(name: &str) -> Option<&'static str> {
++    let path = name.to_ascii_lowercase();
++    STOCK_RADIO_PATHS.iter().copied().find(|p| *p==path || p.strip_prefix("sound/")==Some(path.as_str()))
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct RadioCue {
++    pub sender: u8,
++    pub path: &'static str,
++    pub pitch: u16,
++}
++
++pub fn parse_radio(payload: &[u8]) -> Option<RadioCue> {
++    let (&sender, rest) = payload.split_first()?;
++    if sender > 32 {return None;}
++    let end = rest.iter().position(|&b| b==0)?;
++    if end==0 || end>64 || rest.len()!=end+3 {return None;}
++    let name = std::str::from_utf8(&rest[..end]).ok()?.to_ascii_uppercase();
++    let pitch=u16::from_le_bytes([rest[end+1],rest[end+2]]);
++    if !(1..=255).contains(&pitch) {return None;}
++    // The MRAD names are the original stock sentences (single WAV each).
++    let path = if let Some(token)=name.strip_prefix("%!MRAD_") {
++        match token {
++            "GETINPOS" => "sound/radio/com_getinpos.wav",
++            "GO" => "sound/radio/com_go.wav",
++            "REPORTIN" => "sound/radio/com_reportin.wav",
++            "FOLLOWCOM" => "sound/radio/com_followcom.wav",
++            "AFFIRM" => "sound/radio/ct_affirm.wav",
++            "BACKUP" => "sound/radio/ct_backup.wav",
++            "COVERME" => "sound/radio/ct_coverme.wav",
++            "ENEMYSPOT" => "sound/radio/ct_enemys.wav",
++            "FIREINHOLE" => "sound/radio/ct_fireinhole.wav",
++            "IMHIT" => "sound/radio/ct_imhit.wav",
++            "INPOS" => "sound/radio/ct_inpos.wav",
++            "POINT" => "sound/radio/ct_point.wav",
++            "REPRTINGIN" => "sound/radio/ct_reportingin.wav",
++            "CTWIN" => "sound/radio/ctwin.wav",
++            "HOSDOWN" => "sound/radio/hosdown.wav",
++            "LETSGO" => "sound/radio/letsgo.wav",
++            "LOCKNLOAD" => "sound/radio/locknload.wav",
++            "MATEDOWN" => "sound/radio/matedown.wav",
++            "MOVEOUT" => "sound/radio/moveout.wav",
++            "RESCUED" => "sound/radio/rescued.wav",
++            "ROGER" => "sound/radio/roger.wav",
++            "TERWIN" => "sound/radio/terwin.wav",
++            "ENEMYDOWN" => "sound/radio/enemydown.wav",
++            "ROUNDDRAW" => "sound/radio/rounddraw.wav",
++            "ELIM" => "sound/radio/elim.wav",
++            "GETOUT" => "sound/radio/getout.wav",
++            "VIP" => "sound/radio/vip.wav",
++            "BLOW" => "sound/radio/blow.wav",
++            "BOMBDEF" => "sound/radio/bombdef.wav",
++            "BOMBPL" => "sound/radio/bombpl.wav",
++            "CLEAR" => "sound/radio/clear.wav",
++            "FALLBACK" => "sound/radio/fallback.wav",
++            "GOGOGO" => "sound/radio/com_go.wav",
++            "HITASSIST" => "sound/radio/fireassis.wav",
++            "REGROUP" => "sound/radio/regroup.wav",
++            "STICKTOG" => "sound/radio/sticktog.wav",
++            "TAKEPOINT" => "sound/radio/takepoint.wav",
++            "POSITION" => "sound/radio/position.wav",
++            "CIRCLEBACK" => "sound/radio/circleback.wav",
++            "FOLLOWME" => "sound/radio/followme.wav",
++            "MEETME" => "sound/radio/meetme.wav",
++            "STORMFRONT" => "sound/radio/stormfront.wav",
++            "NEGATIVE" => "sound/radio/negative.wav",
++            _=>return None,
++        }
++    } else {stock_radio_path(&name)?};
++    Some(RadioCue{sender,path,pitch})
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn packet(name:&str,sender:u8,pitch:u16)->Vec<u8>{
++        let mut p=vec![sender];p.extend(name.as_bytes());p.push(0);p.extend(pitch.to_le_bytes());p
++    }
++    #[test] fn stock_radio_and_direct_paths(){
++        for (name,path,sender,pitch) in [
++            ("%!MRAD_FIREINHOLE","sound/radio/ct_fireinhole.wav",7,102),
++            ("%!MRAD_ctwin","sound/radio/ctwin.wav",0,100),
++            ("%!MRAD_terwin","sound/radio/terwin.wav",0,100),
++            ("%!MRAD_BOMBPL","sound/radio/bombpl.wav",0,100),
++            ("%!MRAD_HITASSIST","sound/radio/fireassis.wav",2,98),
++            ("radio/ctwin.wav","sound/radio/ctwin.wav",0,100),
++        ] {assert_eq!(parse_radio(&packet(name,sender,pitch)),Some(RadioCue{sender,path,pitch}));}
++        for path in STOCK_RADIO_PATHS {assert_eq!(stock_radio_path(path),Some(*path));}
++        for name in ["%!MRAD_UNKNOWN","radio/unknown.wav","sound/music/theme.wav","radio/../ctwin.wav","https://example.com/ctwin.wav","text%!MRAD_CTWIN"] {assert!(parse_radio(&packet(name,0,100)).is_none());}
++        assert!(parse_radio(&packet("%!MRAD_CTWIN",33,100)).is_none());
++        assert!(parse_radio(&packet("%!MRAD_CTWIN",0,0)).is_none());
++        let mut p=packet("%!MRAD_CTWIN",0,100);p.pop();assert!(parse_radio(&p).is_none());
++    }
++}
 diff --git a/crates/gs-formats/src/custom_logo.rs b/crates/gs-formats/src/custom_logo.rs
 new file mode 100644
 index 0000000..a98ba1b
@@ -6315,7 +6500,7 @@ index f63e182..ce229f2 100644
 +    }
 +
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..e16e3a7 100644
+index 2cef6ec..5cb23f8 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -464,0 +465,2 @@ impl Server {
@@ -6703,7 +6888,7 @@ index 2cef6ec..e16e3a7 100644
 +            }
 +            world.replay_protocol_services.push(crate::world::ReplayServiceRecord{time:self.time,id:43,fields,payload_bytes});
 +        }
-@@ -1149,0 +1429,43 @@ impl Server {
+@@ -1149,0 +1429,51 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -6711,6 +6896,14 @@ index 2cef6ec..e16e3a7 100644
 +            // message names are protocol registrations, never payload text.
 +            if world.replay_user_counts.len() < 4096 || world.replay_user_counts.contains_key(&key) {
 +                world.replay_user_counts.entry(key).or_default().record(self.time, &mut world.replay_count_budget);
++            }
++            // Radio has its own small bounded receipt index so busy scoreboard
++            // traffic cannot exhaust it. Retain only fully recognized stock cues.
++            if self.time.is_finite()&&size>=0&&cut(&um.name,17)==b"SendAudio"&&world.replay_radio_messages.len()<20_000 {
++                let bytes=s.slice(begin,begin+size as usize);
++                if gs_common::radio::parse_radio(bytes).is_some(){
++                    world.replay_radio_messages.push(crate::world::ReplayUserRecord{time:self.time,id:cmd as u8,name:um.name,payload:bytes.to_vec(),payload_bytes:size as usize});
++                }
 +            }
 +            if self.time.is_finite()&&size>=0&&world.replay_protocol_users.len()<100_000 {
 +                let name=cut(&um.name,17);
@@ -6747,7 +6940,7 @@ index 2cef6ec..e16e3a7 100644
 +            }
 +        }
 +
-@@ -1356,0 +1679,27 @@ pub fn save_as_demo(world: &mut World, sys: &Sys, name: &str, director: &mut dyn
+@@ -1356,0 +1687,27 @@ pub fn save_as_demo(world: &mut World, sys: &Sys, name: &str, director: &mut dyn
 +
 +#[cfg(all(test,feature="browser-replay"))]
 +mod replay_resource_tests{
@@ -6776,7 +6969,7 @@ index 2cef6ec..e16e3a7 100644
 +    }
 +}
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..2231714 100644
+index bd20619..a0b3397 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,224 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -7051,7 +7244,7 @@ index bd20619..2231714 100644
 +    }
 +}
 +
-@@ -144,0 +413,68 @@ pub struct World {
+@@ -144,0 +413,70 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7061,6 +7254,8 @@ index bd20619..2231714 100644
 +    pub replay_temps: Vec<(f32, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_protocol_users:Vec<ReplayUserRecord>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_radio_messages:Vec<ReplayUserRecord>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_protocol_events:Vec<ReplayEventRecord>,
 +    #[cfg(feature = "browser-replay")]
@@ -7120,7 +7315,7 @@ index bd20619..2231714 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +538,67 @@ impl World {
+@@ -201,0 +540,69 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -7129,6 +7324,8 @@ index bd20619..2231714 100644
 +            replay_temps: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_protocol_users:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_radio_messages:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_protocol_events:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -7188,13 +7385,13 @@ index bd20619..2231714 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +681,20 @@ impl World {
+@@ -277,0 +685,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
-+            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();self.replay_delta_schemas.clear();self.replay_schema_current.clear();self.replay_wire_budget=REPLAY_WIRE_BUDGET;self.replay_local_client_packets.clear();self.replay_local_client_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_event_receipt_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_baseline_packets.clear();self.replay_baseline_budget=REPLAY_BASELINE_BUDGET;self.replay_resource_packets.clear();self.replay_resource_budget=REPLAY_RESOURCE_BUDGET;
++            self.replay_protocol_users.clear();self.replay_radio_messages.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();self.replay_delta_schemas.clear();self.replay_schema_current.clear();self.replay_wire_budget=REPLAY_WIRE_BUDGET;self.replay_local_client_packets.clear();self.replay_local_client_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_event_receipt_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_baseline_packets.clear();self.replay_baseline_budget=REPLAY_BASELINE_BUDGET;self.replay_resource_packets.clear();self.replay_resource_budget=REPLAY_RESOURCE_BUDGET;
 +            self.replay_service_counts.clear();
 +            self.replay_user_counts.clear();
 +            self.replay_event_counts.clear();
@@ -7209,12 +7406,12 @@ index bd20619..2231714 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -381,2 +804,2 @@ impl World {
+@@ -381,2 +808,2 @@ impl World {
 -    fn delta(&self, name: &str) -> Option<Delta> {
 -        self.registry.get(name).cloned()
 +    fn delta(&self, name: &str) -> Option<std::sync::Arc<Delta>> {
 +        self.registry.shared(name)
-@@ -432,0 +856,8 @@ impl World {
+@@ -432,0 +860,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn capture_resource_packet(&mut self,packet:ReplayResourcePacket)->Option<u32>{
 +        let size=std::mem::size_of::<ReplayResourcePacket>()+packet.entries.iter().map(|r|std::mem::size_of::<ReplayResourceEntry>()+r.name.as_ref().map_or(0,|s|s.len())).sum::<usize>()+packet.consistency.len()*std::mem::size_of::<ReplayConsistencyEntry>();
@@ -7223,13 +7420,13 @@ index bd20619..2231714 100644
 +        let index=u32::try_from(self.replay_resource_packets.len()).ok()?;self.replay_resource_packets.push(packet);Some(index)
 +    }
 +
-@@ -434,0 +866,5 @@ impl World {
+@@ -434,0 +870,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +873,24 @@ impl World {
+@@ -436,0 +877,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -7254,7 +7451,7 @@ index bd20619..2231714 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +908,9 @@ impl World {
+@@ -447,0 +912,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -7264,7 +7461,7 @@ index bd20619..2231714 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +971,8 @@ impl World {
+@@ -502 +975,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -7274,11 +7471,11 @@ index bd20619..2231714 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -587,2 +1063 @@ impl World {
+@@ -587,2 +1067 @@ impl World {
 -            let u = Uncompressed { time: nf.time, seqnr: 0, entitynum: nf.entitynum, ents: nf.entities.clone() };
 -            let n = self.compress_frame(&u, &mut stream);
 +            let n = self.compress_entities(nf.time,nf.entitynum,&nf.entities,&mut stream);
-@@ -607,0 +1083,29 @@ impl World {
+@@ -607,0 +1087,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
@@ -7308,7 +7505,7 @@ index bd20619..2231714 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +1113,15 @@ impl World {
+@@ -608,0 +1117,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -7324,7 +7521,7 @@ index bd20619..2231714 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +1136,73 @@ impl World {
+@@ -616,0 +1140,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -7398,7 +7595,7 @@ index bd20619..2231714 100644
 +        out
 +    }
 +
-@@ -644,0 +1237,20 @@ impl World {
+@@ -644,0 +1241,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -7419,7 +7616,7 @@ index bd20619..2231714 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -658 +1270,8 @@ impl World {
+@@ -658 +1274,8 @@ impl World {
 -    pub fn parse_baseline(&mut self, s: &mut BitBuffer) {
 +    pub fn parse_baseline(&mut self, s: &mut BitBuffer) -> Option<i32> {
 +        self.parse_baseline_traced(s,None)
@@ -7429,10 +7626,10 @@ index bd20619..2231714 100644
 +        let _=&mut trace;
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;}
-@@ -661 +1280 @@ impl World {
+@@ -661 +1284 @@ impl World {
 -            return;
 +            return None;
-@@ -673,0 +1293,10 @@ impl World {
+@@ -673,0 +1297,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7443,7 +7640,7 @@ index bd20619..2231714 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -686,0 +1316,10 @@ impl World {
+@@ -686,0 +1320,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7454,7 +7651,7 @@ index bd20619..2231714 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -693,0 +1333,10 @@ impl World {
+@@ -693,0 +1337,10 @@ impl World {
 +        (!s.overflowed).then_some(count)
 +    }
 +
@@ -7465,10 +7662,10 @@ index bd20619..2231714 100644
 +        self.replay_baseline_budget-=size;
 +        let index=u32::try_from(self.replay_baseline_packets.len()).ok()?;
 +        self.replay_baseline_packets.push(packet);Some(index)
-@@ -708,0 +1358,2 @@ impl World {
+@@ -708,0 +1362,2 @@ impl World {
 +        #[cfg(feature="browser-replay")]
 +        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
-@@ -710,0 +1362,7 @@ impl World {
+@@ -710,0 +1366,7 @@ impl World {
 +        } else {
 +            #[cfg(feature="browser-replay")]
 +            if let Some((delta,field_count))=recorded{
@@ -7476,13 +7673,13 @@ index bd20619..2231714 100644
 +                self.replay_schema_current.insert(name.clone(),version);
 +                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
 +            }else{self.replay_schema_current.remove(&name);}
-@@ -731,0 +1390,5 @@ impl World {
+@@ -731,0 +1394,5 @@ impl World {
 +        self.parse_client_data_traced(s,delta_seq,to,cd,None)
 +    }
 +    pub fn parse_client_data_traced(&mut self,s:&mut BitBuffer,delta_seq:u32,to:&mut BitBuffer,cd:&mut [u8;CLIENTDATA_SIZE],mut trace:Option<&mut ReplayLocalClientTrace>){
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -742 +1405,8 @@ impl World {
+@@ -742 +1409,8 @@ impl World {
 -        dc.parse(s, &base, cd, self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7492,10 +7689,10 @@ index bd20619..2231714 100644
 +        dc.parse(s,&base,cd,self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;trace.client=Some(ReplayLocalDeltaReceipt::new(self.replay_schema_index("clientdata_t"),mask_bytes,mask,&receipt));}
-@@ -747 +1417 @@ impl World {
+@@ -747 +1421 @@ impl World {
 -            s.read_bits(6);
 +            let index=s.read_bits(6)as u8;
-@@ -750,14 +1420,48 @@ impl World {
+@@ -750,14 +1424,48 @@ impl World {
 -            dw.parse(s, &from, &mut w, self.dtime);
 -        }
 -    }
@@ -7558,7 +7755,7 @@ index bd20619..2231714 100644
 +    }
 +
 +    fn entity_delta(&self, custom: bool, num: i32) -> Option<std::sync::Arc<Delta>> {
-@@ -772,0 +1477,8 @@ impl World {
+@@ -772,0 +1481,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
 +    #[cfg(feature="browser-replay")]
@@ -7567,13 +7764,13 @@ index bd20619..2231714 100644
 +        self.replay_schema_index(name)
 +    }
 +
-@@ -774,0 +1487,5 @@ impl World {
+@@ -774,0 +1491,5 @@ impl World {
 +        self.uncompress_full_traced(time,entitynum,dst,s,None)
 +    }
 +    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -811 +1528,14 @@ impl World {
+@@ -811 +1532,14 @@ impl World {
 -            d.parse(s, &from, &mut e, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7589,16 +7786,16 @@ index bd20619..2231714 100644
 +            }
 +            #[cfg(not(feature="browser-replay"))]
 +            let _=(mask_bytes,mask);
-@@ -833,0 +1564,5 @@ impl World {
+@@ -833,0 +1568,5 @@ impl World {
 +        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
 +    }
 +    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -871,0 +1607,2 @@ impl World {
+@@ -871,0 +1611,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
-@@ -880 +1617,10 @@ impl World {
+@@ -880 +1621,10 @@ impl World {
 -                d.parse(s, &from, &mut e, self.dtime);
 +                #[cfg(feature="browser-replay")]
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7610,10 +7807,10 @@ index bd20619..2231714 100644
 +                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                #[cfg(not(feature="browser-replay"))]
 +                let _=(mask_bytes,mask);
-@@ -885,0 +1632,2 @@ impl World {
+@@ -885,0 +1636,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
-@@ -890 +1638,10 @@ impl World {
+@@ -890 +1642,10 @@ impl World {
 -                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
 +                    #[cfg(feature="browser-replay")]
 +                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7625,27 +7822,27 @@ index bd20619..2231714 100644
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                    #[cfg(not(feature="browser-replay"))]
 +                    let _=(mask_bytes,mask);
-@@ -1066,0 +1824,4 @@ impl World {
+@@ -1066,0 +1828,4 @@ impl World {
 +        self.compress_entities(f.time,f.entitynum,&f.ents,s)
 +    }
 +
 +    fn compress_entities(&mut self,time:f32,entitynum:u32,ents:&[Ent],s:&mut BitBuffer)->usize{
-@@ -1068 +1829 @@ impl World {
+@@ -1068 +1833 @@ impl World {
 -        self.dtime.time = f64::from(f.time);
 +        self.dtime.time = f64::from(time);
-@@ -1071 +1832 @@ impl World {
+@@ -1071 +1836 @@ impl World {
 -        let n = (f.entitynum as usize).min(f.ents.len());
 +        let n = (entitynum as usize).min(ents.len());
-@@ -1073 +1834 @@ impl World {
+@@ -1073 +1838 @@ impl World {
 -            let e = &f.ents[i];
 +            let e = &ents[i];
-@@ -1086 +1847 @@ impl World {
+@@ -1086 +1851 @@ impl World {
 -                let other = &f.ents[j as usize];
 +                let other = &ents[j as usize];
-@@ -1098 +1859 @@ impl World {
+@@ -1098 +1863 @@ impl World {
 -            let from = if hdr.offset != 0 { f.ents[best] } else { base };
 +            let from = if hdr.offset != 0 { ents[best] } else { base };
-@@ -1266,0 +2028,9 @@ impl World {
+@@ -1266,0 +2032,9 @@ impl World {
 +    /// Exact sequence index and neighbors without a full-frame scan or changing
 +    /// the decoder dictionary cursor during interactive inspection.
 +    #[cfg(feature="browser-replay")]
@@ -7655,7 +7852,7 @@ index bd20619..2231714 100644
 +        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
 +    }
 +
-@@ -1376,0 +2147,24 @@ mod tests {
+@@ -1376,0 +2151,24 @@ mod tests {
 +    #[cfg(feature="browser-replay")]
 +    #[test]
 +    fn synthetic_instanced_baseline_has_no_entity_header_and_preserves_wire_mask(){
@@ -8120,10 +8317,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..bd54809
+index 0000000..576fc00
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,414 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -8159,8 +8356,7 @@ index 0000000..bd54809
 +- Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
 +  resolved through the recorded precache and the existing approved catalog. The browser uses
 +  a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
-+  speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
-+  radio speech or arbitrary demo paths are fetched. No game audio or model assets are bundled. The observer equipment icons are attributed in `replay-weapon-icons.md`.
++  speed and mute. Only identified stock discrete effects and stock CS radio/round announcements from recognized SendAudio receipts may be loaded; no music, player voice or arbitrary demo paths are fetched. Radio is centered, uses the recorded pitch, and is not inferred when a POV/HLTV did not receive it. A separate bounded receipt index retains up to 20,000 recognized radio messages independently of the ordinary effects budget; player voice, custom sounds and unknown sentence tokens remain excluded. The protocol is the stock byte/string/short SendAudio message (see [ReGameDLL_CS radio and round broadcasts](https://github.com/rehlds/ReGameDLL_CS)); approved radio WAVs are resolved from the existing stock manifest. No game audio or model assets are bundled. The observer equipment icons are attributed in `replay-weapon-icons.md`.
 +- Older or unavailable WebGPU implementations fall back to the lazy WebGL 2 renderer, then 2D
 +  if neither GPU backend is usable. Sound effects can play in
 +  2D as well. Recorded POV uses the recorded refdef origin, angles and FOV, recorded
@@ -8271,7 +8467,7 @@ index 0000000..bd54809
 +
 +### Event inspector
 +
-+Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where known fields are decoded, not proof of exact visual parity or playback support. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek directly. An original local event may also have an independently matched playback frame and scheduled cue time, when its exact numeric command body is unique in both the file and stored frame stream. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
++Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where known fields are decoded, not proof of exact visual parity or playback support. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek directly. An original local event may also have an independently matched playback frame and scheduled cue time, when its exact numeric command body is unique in both the file and stored frame stream. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No arbitrary message payload text, player voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
 +
 +### Stored entity snapshots
 +
@@ -8421,36 +8617,130 @@ index 0000000..bd54809
 +
 +### Match timeline, statistics and render scheduling
 +
-+The observer timeline uses numbered score-backed round spans, recorded team colors for kills,
-+and orange C4 plant markers. The striped planted phase ends at the recorded round outcome or
-+restart (or at the recording boundary if incomplete). Repeated planted HUD messages during an
-+intermission do not create new countdowns. A post-outcome plant is marked without a countdown.
-+Unscored knife/warmup outcomes are not competitive round numbers.
++Numbered score-backed round segments use translucent winner-team backgrounds and a strong matching bottom edge (unknown outcomes are neutral), with team-colored kills and striped recorded C4 countdown intervals. The timeline is one direct-manipulation seek rail: click, tap or drag the playhead on the round segments themselves. Click the bomb interval itself to seek to its exact plant time; there are no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
++rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
++shows scored round history between the teams and explicitly distinguishes unavailable armor,
++clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
++intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
 +
-+The scoreboard places numbered scored rounds between team rows. Armor and clip use recorded
-+recipient-local evidence when available; ADR requires attacker-attributed damage. Observed HP
-+lost is a distinct received-health statistic, not ADR or inferred attacker attribution.
-+
-+Playback retains the default FPS Off setting. A ready 3D renderer now applies one-frame-ahead
-+backpressure to the decoder; manual seek and pause retain exact clock requests. Paused playback
-+has no recurring animation heartbeat. Unchanged DOM details and render dimensions are reused.
-+
-+The overview and compact radar use one vector C4 pictogram for carried, dropped, and planted
-+states; a planted marker pulses from the recorded replay clock, without a separate animation
-+loop. World bomb models and explicit HUD bomb markers are merged into one marker, and repeated
-+plant reports retain the initial timestamp instead of restarting the pulse.
++The 3D radar uses Auto by default: small on desktop, hidden on touch-first or
++compact layouts. Choose Off, Small or Large in settings or toggle with B; the
++full 2D map remains available. The overlay has no caption or generic overlapping site labels.
++Both map modes use a single C4 pictogram; the planted marker pulses with the replay clock.
 +
 +### Expanded example catalog and phone layout
 +
 +The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes compressed transfer bytes.
 +
 +On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
++
++The compact 3D radar is hidden by default on phones to preserve the game view.
++
++### Spectator camera and recorded settings
++
++Recorded native POV distinguishes the recorder's entity from the in-eye
++observer player (clientdata observer mode/target or an explicitly recorded
++view entity). The camera's world player and attached weapon are excluded from
++first-person rendering, but other players, dropped weapons and chase mode
++are preserved. Camera interpolation stops across recorded observer cuts.
++HLTV in-eye follow switches to a living teammate after the followed player's
++death or absence; the requested anchor is retained for rewind and share links.
++
++The **Recorded settings** disclosure lists validated, allowlisted typed client
++cvar assignments from original demo console records, not arbitrary command text
++or a reconstructed configuration. Unknown initial values, physical bindings
++and per-player HLTV client preferences stay unknown. The native POV additionally
++exposes recorded usercmd action bits, movement and camera FOV; these are not
++attributed to a remote observed player. Manual playback controls stay independent.
++
++### Movement audio and navigation
++
++The Enhanced audio profile uses a movement-only presence filter for original
++low-bandwidth footstep and ladder sounds, deterministic native-style dephasing
++of simultaneous remote duplicates, brief cutoff smoothing and bounded prefetch
++retry. Original recorded timestamps, pitch and source waveforms are retained;
++explosion/gun mix is not subjected to the movement filter. Classic retains
++neutral movement gain/filter.
++
++Round chips in TAB and timeline now have compact outcome icons for recorded
++objective tokens and corroborated eliminations. Unresolved causes use a neutral
++flag. Scroll the timeline with a vertical wheel or pinch to zoom at the cursor;
++horizontal trackpad scroll, two-finger touch or Shift+wheel pans the enlarged rail. The accessible native slider is part of the same visible rail and always uses the original absolute playback clock. Reset zoom restores the
++full recording. The ` , / . ` (Russian-layout Б/Ю) frame keys advance once for
++a tap; holding repeats only after the previous recorded snapshot is presented,
++without an operating-system key-repeat queue.
++
++### Aim-focused observer overlays and pickup audio
++
++The reticle is composited last, over the other gameplay HUD layers. X-ray
++labels clear the central reticle and smoothly dim when their projected actor
++bounds approach aim center (including unscoped first-person sniper view).
++The occluded portion of a focused actor receives a brighter team-colored
++fill and edge; visible pixels are still excluded by the depth/smoke mask.
++Chase, free-camera and Clean views do not use aim focus.
++
++The optional **Player actions** overlay (K) shows conventional action labels
++from the recorder's true local POV usercmd buttons when available. HLTV
++direction is explicitly labelled as estimated movement from recorded poses;
++unknown mouse, jump, use and reload commands are not invented. P independently
++controls player index labels.
++
++Recorded item pickup cues are prewarmed and receive a bounded queue reserve
++when other audio decodes are busy. Item-channel playback is not interrupted
++by independent body-channel footsteps; genuine same-channel replacements
++still follow the recording, and no pickup sound is fabricated.
++
++The side roster animates only observed health reductions during continuous
++playback with a short trailing damage strip. HP itself updates immediately;
++seeking, identity changes, round resets, heals, unknown health and reduced-
++motion preferences do not generate a false damage animation.
++
++Recorded impact and spark messages are preferred at their original positions.
++When no such particle message was recorded, the existing estimated-surface-mark
++option may reconstruct a short metal spark at a checksum-verified first BSP
++contact with a conservatively identified metal texture name and recorded shot
++event. No exact historical material table or client-predicted impact position
++is claimed; the estimate is deduplicated against nearby native events, bounded
++in lifetime and disabled in Recorded only mode.
++
++### Broadcast player HUD and recorded map ambience
++
++The observed-player panel is a compact split broadcast card: player name,
++HP and health bar, K/D, ADR, armor and helmet on the left; team badge in
++the middle; active weapon, recorded clip/reserve, stock-capacity magazine bar
++where applicable, recorded equipment and money on the right. Missing values
++remain marked unknown (including HLTV clip, armor, ADR and partial inventory),
++and the local POV uses actual client-hud/weapon-data receipts. No player
++avatar or country is synthesized. The optional K action panel remains intact.
++
++The Train map's known non-musical static sound effects (dog barks, aircraft,
++bird, flies and engine idle) use the original recorded sound events and
++coordinates. The exact approved filenames are allowlisted; arbitrary
++ambience, music and voice paths remain excluded. Static channel updates
++replace the previous named emitter, and seeking reconstructs eligible loops
++from recorded start/change/stop history and the actual WAV loop points.
++This is playback of recorded sound events, not simulation of map trigger
++logic when an event was not transmitted.
++
++Exact approved sign-on static receipts are also retained when absent from
++normal playback frames, so initial loops can be restored. Their replay phase
++is deterministic relative to receipt timestamps and is not asserted to be
++the original client's exact sign-on phase.
++
++### Adaptive compact radar
++
++The compact 3D radar smoothly frames the recorded living players and planted
++C4 as they converge, with a wide overview when they are spread out. The
++full 2D map remains unzoomed. The static map raster is cached and oversampled
++once; panning and scaling do not regenerate BSP geometry. Seeking resets
++the focus to the new recorded positions. Planted C4 maintains a fixed-size
++icon with a gentle red pulse rather than expanding rings.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..34b54d4
+index 0000000..e976843
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1873 @@
+@@ -0,0 +1,1874 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
@@ -8483,7 +8773,7 @@ index 0000000..34b54d4
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
-+const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"));
++const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
 +const radar = new ReplayRadar();
 +// Match the compact layout and touch-first devices, independent of pixel density.
 +const compactRadarLayout = matchMedia("(max-width: 700px), (max-width: 1000px) and (max-height: 480px), (pointer: coarse)");
@@ -9483,7 +9773,7 @@ index 0000000..34b54d4
 +}
 +function seek(t, continuous = false) {
 +  if (!meta) return;
-+  if(!continuous)resetRosterDamage();
++  if(!continuous){resetRosterDamage();radar.resetFocus();}
 +  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
 +  if(!continuous){
@@ -9498,6 +9788,7 @@ index 0000000..34b54d4
 +  if(Number($("seek").value)!==time)$("seek").value = time;
 +  timelineZoom.playhead(time,continuous);
 +  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start);
++  if($("seek").getAttribute("aria-valuetext")!==label)$("seek").setAttribute("aria-valuetext",label);
 +  if($("time").textContent!==label)$("time").textContent=label;
 +  if($("clock").textContent!==elapsed)$("clock").textContent=elapsed;
 +}
@@ -10400,10 +10691,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..faee498
+index 0000000..2074d25
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,356 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -10520,19 +10811,13 @@ index 0000000..faee498
 +        </div>
 +        <div class="controls">
 +          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
-+          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Wheel or pinch to zoom, horizontal scroll to pan. Plus, minus, or zero to reset." title="Wheel or pinch to zoom · Horizontal scroll to pan · Double-click to reset">
++          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset." title="Click or drag to seek · Wheel or pinch to zoom · Two fingers or horizontal scroll to pan · Double-click to reset">
 +            <div id="timelineContent">
-+              <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
-+              <input
-+                id="seek"
-+                type="range"
-+                min="0"
-+                max="0"
-+                step=".1"
-+                value="0"
-+                aria-label="Replay timeline"
-+                disabled
-+              />
++              <div id="timelineRail" data-active="false">
++                <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
++                <input id="seek" type="range" min="0" max="0" step=".1" value="0" aria-label="Replay timeline" disabled />
++                <div id="timelinePlayhead" aria-hidden="true"></div>
++              </div>
 +            </div>
 +          </div>
 +          <div class="toolbar" id="replayToolbar" data-expanded="true">
@@ -10894,11 +11179,11 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..ef083e7
+index 0000000..bc587d2
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1506 @@
-+// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
+@@ -0,0 +1,1563 @@
++// Recorded effects and fixed stock radio cues. No arbitrary demo URLs, music or player voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +// Pinned list of identified stock discrete effect filenames; not arbitrary demo paths.
@@ -10909,6 +11194,54 @@ index 0000000..ef083e7
 +  "sound/ambience/wren1.wav","sound/ambience/flies.wav","sound/ambience/tankidle1.wav",
 +]);
 +export const isMapAmbientEffect=path=>MAP_AMBIENT_EFFECTS.has(path);
++const STOCK_RADIO = new Set([
++  "sound/radio/blow.wav",
++  "sound/radio/bombdef.wav",
++  "sound/radio/bombpl.wav",
++  "sound/radio/circleback.wav",
++  "sound/radio/clear.wav",
++  "sound/radio/com_followcom.wav",
++  "sound/radio/com_getinpos.wav",
++  "sound/radio/com_go.wav",
++  "sound/radio/com_reportin.wav",
++  "sound/radio/ct_affirm.wav",
++  "sound/radio/ct_backup.wav",
++  "sound/radio/ct_coverme.wav",
++  "sound/radio/ct_enemys.wav",
++  "sound/radio/ct_fireinhole.wav",
++  "sound/radio/ct_imhit.wav",
++  "sound/radio/ct_inpos.wav",
++  "sound/radio/ct_point.wav",
++  "sound/radio/ct_reportingin.wav",
++  "sound/radio/ctwin.wav",
++  "sound/radio/elim.wav",
++  "sound/radio/enemydown.wav",
++  "sound/radio/fallback.wav",
++  "sound/radio/fireassis.wav",
++  "sound/radio/flankthem.wav",
++  "sound/radio/followme.wav",
++  "sound/radio/getout.wav",
++  "sound/radio/go.wav",
++  "sound/radio/hitassist.wav",
++  "sound/radio/hosdown.wav",
++  "sound/radio/letsgo.wav",
++  "sound/radio/locknload.wav",
++  "sound/radio/matedown.wav",
++  "sound/radio/meetme.wav",
++  "sound/radio/moveout.wav",
++  "sound/radio/negative.wav",
++  "sound/radio/position.wav",
++  "sound/radio/regroup.wav",
++  "sound/radio/rescued.wav",
++  "sound/radio/roger.wav",
++  "sound/radio/rounddraw.wav",
++  "sound/radio/sticktog.wav",
++  "sound/radio/stormfront.wav",
++  "sound/radio/takepoint.wav",
++  "sound/radio/terwin.wav",
++  "sound/radio/vip.wav",
++]);
++export const isRadioEffect=path=>STOCK_RADIO.has(path);
 +const STOCK_EFFECTS = new Set([
 +  "sound/buttons/bell1.wav",
 +  "sound/buttons/blip1.wav",
@@ -11412,7 +11745,7 @@ index 0000000..ef083e7
 +export function isEffectPath(path) {
 +  return (
 +    typeof path === "string" &&
-+    (isMapAmbientEffect(path)||STOCK_EFFECTS.has(path) &&
++    (isMapAmbientEffect(path)||isRadioEffect(path)||STOCK_EFFECTS.has(path) &&
 +    /^sound\/(?:weapons|debris|items|doors|plats|buttons|player)\/[a-z0-9_-]+\.wav$/.test(
 +      path,
 +    ) &&
@@ -11426,6 +11759,7 @@ index 0000000..ef083e7
 +// source attenuation and left/right separation. Own-camera sounds are centered.
 +export function stereoGain(event, listener, position = event.origin) {
 +  const volume = Math.max(0, Math.min(1, event.volume || 0));
++  if(event.source==="recordedRadio"&&isRadioEffect(event.path))return [volume,volume];
 +  if (!listener || !Array.isArray(position) || !Array.isArray(listener.origin))
 +    return [0, 0];
 +  if (listener.slot === event.entity) return [volume, volume];
@@ -11546,7 +11880,7 @@ index 0000000..ef083e7
 +  return true;
 +}
 +const isChange = (e) => (e.flags & 192) !== 0;
-+const channelId = (e) => e.entity + ":" + e.channel;
++const channelId = (e) => e.source==="recordedRadio" ? "radio:"+e.sender : e.entity + ":" + e.channel;
 +const dynamic = (e) => e.kind === "sound" && !e.static && e.channel !== 0;
 +// Repeated named map static sounds are reassertions of distinct recorded
 +// entity channels. Replace the previous voice instead of layering loops.
@@ -11782,6 +12116,7 @@ index 0000000..ef083e7
 +    this.report = report;
 +    this.events = [];
 +    this.ambientEvents=[];
++    this.radioEvents=[];
 +    this.resumeAmbientTime=null;
 +    this.recordedEvents = [];
 +    this.coalesced = 0;
@@ -11822,6 +12157,7 @@ index 0000000..ef083e7
 +    this.events = prepared.events;
 +    const ambientKeys=new Set(this.events.filter(mapStatic).map(channelId));
 +    this.ambientEvents=this.events.filter(e=>ambientKeys.has(channelId(e)));
++    this.radioEvents=this.events.filter(e=>isRadioEffect(e.path)&&!isChange(e));
 +    this.coalesced = prepared.coalesced;
 +    this.invalidPitch = prepared.invalidPitch;
 +    this.effectPaths = new Set(
@@ -12010,6 +12346,9 @@ index 0000000..ef083e7
 +    const ready=(async()=>{
 +      await this.unlock();if(!this.context||!this.manifest)return;
 +      const paths=new Set(ambientAt(this.ambientEvents,time).map(s=>s.event.path).filter(path=>this.has(path)&&!this.failed.has(path)));
++      for(let i=lowerBound(this.radioEvents,time);i<this.radioEvents.length&&this.radioEvents[i].time<time+1&&paths.size<MAX_PRELOAD;i++){
++        const path=this.radioEvents[i].path;if(this.has(path)&&!this.failed.has(path))paths.add(path);
++      }
 +      for(const path of this.pickupPaths||[])if(paths.size<MAX_PRELOAD&&this.has(path)&&!this.failed.has(path))paths.add(path);
 +      for(let i=lowerBound(this.events,time);i<this.events.length&&this.events[i].time<time+.6&&paths.size<MAX_PRELOAD;i++){
 +        const path=this.events[i].path;if(this.has(path))paths.add(path);
@@ -12064,6 +12403,9 @@ index 0000000..ef083e7
 +      (this.context||(!this.rawCache.has(path)&&!this.rawPending.has(path)));
 +    if(this.resumeAmbientTime!==null)for(const state of ambientAt(this.ambientEvents,this.resumeAmbientTime))
 +      if(eligible(state.event.path))candidates.add(state.event.path);
++    for(let i=lowerBound(this.radioEvents,time);i<this.radioEvents.length&&this.radioEvents[i].time<time+8&&candidates.size<MAX_PRELOAD;i++){
++      const path=this.radioEvents[i].path;if(eligible(path))candidates.add(path);
++    }
 +    for(const path of this.pickupPaths||[])if(eligible(path))candidates.add(path);
 +    for (
 +      let i = lowerBound(this.events, time);
@@ -12131,8 +12473,7 @@ index 0000000..ef083e7
 +  matchingVoices(e, due, path = false) {
 +    return [...this.voices].filter(
 +      (v) =>
-+        v.event.entity === e.entity &&
-+        v.event.channel === e.channel &&
++        channelId(v.event)===channelId(e) &&
 +        (!path || v.event.path === e.path) &&
 +        v.startAt <= due &&
 +        v.endAt > due,
@@ -12221,7 +12562,7 @@ index 0000000..ef083e7
 +      const p = this.cache.get(e.path);
 +      if (p) this.play(e, key, p, due, speed, epoch);
 +      else if (this.pending.has(e.path) || this.pending.size < MAX_PRELOAD ||
-+        ((isPickupEffect(e.path)||isMapAmbientEffect(e.path))&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
++        ((isPickupEffect(e.path)||isMapAmbientEffect(e.path)||isRadioEffect(e.path))&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
 +        // An already due, real pickup must not be discarded solely because
 +        // unrelated lookahead decodes are busy. getRaw keeps six concurrent
 +        // network requests and waits for a slot; late/cutoff gates stay exact.
@@ -12316,8 +12657,9 @@ index 0000000..ef083e7
 +      const pick = active
 +        .filter(
 +          (v) =>
-+            v.event.entity !== this.listener?.slot ||
-+            e.entity === this.listener?.slot,
++            (e.source==="recordedRadio"||v.event.source!=="recordedRadio")&&
++            (e.source==="recordedRadio"||v.event.entity !== this.listener?.slot ||
++            e.entity === this.listener?.slot),
 +        )
 +        .sort((a, b) => a.endAt - b.endAt)[0];
 +      if (!pick) {
@@ -13937,10 +14279,10 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..8bcf130
+index 0000000..866b7c1
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,427 @@
 +import {recordedCameraPlayer} from "./replay-hud.js";
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
 + // In the recorded player's own view, use the same predicted position for
@@ -13965,19 +14307,45 @@ index 0000000..8bcf130
 +  const planted=state==="planted",pulse=planted?bombPulse(elapsed):0;
 +  c.save();c.translate(x,y);
 +  if(planted){
-+    c.globalAlpha=.35+.55*pulse;c.strokeStyle="#ff594d";c.lineWidth=1.6;
-+    c.beginPath();c.arc(0,0,size*(.85+.45*(1-pulse)),0,Math.PI*2);c.stroke();
-+    c.globalAlpha=.8;c.fillStyle="#401d22";c.beginPath();c.arc(0,0,size*.68,0,Math.PI*2);c.fill();
-+    c.globalAlpha=1;
++    // Fixed-size soft red glow; the planted icon never emits radar rings.
++    c.shadowColor="#ff403d";c.shadowBlur=3+4*pulse;
++    c.globalAlpha=.64+.36*pulse;
 +  }
 +  c.scale(size/16,size/16);
 +  c.fillStyle=planted?"#ff7666":"#edb45b";c.strokeStyle="#111923";c.lineWidth=1.4;c.lineJoin="round";
 +  // Case, loops/wires and keypad. No letter shorthand or competing labels.
 +  c.beginPath();if(c.roundRect)c.roundRect(-6,-5,12,12,2);else c.rect(-6,-5,12,12);c.fill();c.stroke();
 +  c.strokeStyle=planted?"#ffc4ac":"#f8d48b";c.lineWidth=1.7;c.beginPath();c.moveTo(-4,-5);c.lineTo(-4,-8);c.lineTo(1,-8);c.lineTo(3,-5);c.stroke();
-+  c.fillStyle="#282b31";c.fillRect(-3,-2,6,2.4);
++  c.shadowBlur=0;c.fillStyle="#282b31";c.fillRect(-3,-2,6,2.4);
 +  for(let col=0;col<2;col++)for(let row=0;row<2;row++)c.fillRect(-2.8+3.1*col,1.3+2.6*row,2.5,1.8);
 +  c.restore();
++}
++const validOrigin=p=>Array.isArray(p?.origin)&&p.origin.length>=2&&p.origin.slice(0,2).every(Number.isFinite);
++const liveActor=p=>validOrigin(p)&&!(p.flags&1)&&!(Number.isFinite(p.health)&&p.health<=0)&&p.solid!==0;
++const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
++// Focus in full-map pixel coordinates: a cached static raster can be panned
++// and scaled while actor glyphs remain at their original readable size.
++export function radarFocus(previous,w,h,points,time){
++  const maxZoom=3,margin=Math.min(24,Math.min(w,h)*.18);
++  if(!points.length)return {x:w/2,y:h/2,zoom:1,time,w,h};
++  const minX=Math.min(...points.map(p=>p[0])),maxX=Math.max(...points.map(p=>p[0])),
++    minY=Math.min(...points.map(p=>p[1])),maxY=Math.max(...points.map(p=>p[1]));
++  const fit=Math.min(maxZoom,(w-2*margin)/Math.max(1,maxX-minX),(h-2*margin)/Math.max(1,maxY-minY));
++  // Do not crop a broadly spread opening: retain the complete map until
++  // the combat envelope comfortably fits a closer view.
++  const targetZoom=Math.min(fit*.94,1+Math.max(0,fit-1.6)*1.3);
++  // A central spread already occupying the full map should keep the familiar
++  // overview; large spreads always get enough room rather than clipping.
++  const targetX=targetZoom<=1.05?w/2:(minX+maxX)/2;
++  const targetY=targetZoom<=1.05?h/2:(minY+maxY)/2;
++  const dt=time-(previous?.time??time);
++  const fresh=!previous||previous.w!==w||previous.h!==h||dt<0||dt>1.5;
++  const smoothing=fresh?1:1-Math.exp(-dt/0.55);
++  const zoom=fresh?targetZoom:Math.min(fit,previous.zoom+(targetZoom-previous.zoom)*smoothing);
++  const halfX=(w/2-margin)/zoom,halfY=(h/2-margin)/zoom;
++  const x=clamp(fresh?targetX:previous.x+(targetX-previous.x)*smoothing,maxX-halfX,minX+halfX);
++  const y=clamp(fresh?targetY:previous.y+(targetY-previous.y)*smoothing,maxY-halfY,minY+halfY);
++  return {x,y,zoom,time,w,h};
 +}
 +// One immutable static raster per map/viewport size. Playback updates only an
 +// image blit and the recorded actors, not thousands of BSP face paths each frame.
@@ -13993,7 +14361,9 @@ index 0000000..8bcf130
 +    this.rasters = 0;
 +    this.playable = null;
 +    this.geometryMode = "playable";
++    this.focus = null;
 +  }
++  resetFocus(){this.focus=null;}
 +  setMap(polygons = [], sites = [], landmarks = [], playable = null) {
 +    this.polygons = polygons;
 +    this.sites = sites;
@@ -14009,6 +14379,7 @@ index 0000000..8bcf130
 +    const radius=playable?this.playable.step*.5+12:0;
 +    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
 +    this.cache = new WeakMap();
++    this.resetFocus();
 +    this.bounds = null;
 +    let minX = Infinity,
 +      minY = Infinity,
@@ -14155,7 +14526,7 @@ index 0000000..8bcf130
 +      c.fillStyle = "#ff9e86";
 +      c.textAlign = "center";
 +      c.textBaseline = "middle";
-+      if(!compact || (w>=140 && /^[AB]$/i.test(site.label||""))) c.fillText(site.label || "Site", x, y);
++      if(!compact) c.fillText(site.label || "Site", x, y);
 +    }
 +    if(!compact){
 +      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
@@ -14191,13 +14562,38 @@ index 0000000..8bcf130
 +    }
 +    const c = canvas.getContext("2d");
 +    c.setTransform(ratio, 0, 0, ratio, 0, 0);
-+    const project = this.projection(w, h, players, compact);
++    const baseProject = this.projection(w, h, players, compact);
++    let project=baseProject;
++    const bomb=effects.findLast(e=>e.kind==="bomb"&&validOrigin(e));
++    if(compact&&baseProject&&this.bounds){
++      const points=players.filter(liveActor).map(p=>baseProject(p.origin));
++      if(bomb?.planted)points.push(baseProject(bomb.origin));
++      const focus=this.focus=radarFocus(this.focus,w,h,points,time);
++      project=p=>{const [x,y]=baseProject(p);return [w/2+(x-focus.x)*focus.zoom,h/2+(y-focus.y)*focus.zoom];};
++      canvas.dataset.focusZoom=focus.zoom.toFixed(3);
++      canvas.dataset.focusCenter=JSON.stringify([focus.x,focus.y]);
++    }else{
++      delete canvas.dataset.focusZoom;delete canvas.dataset.focusCenter;
++    }
 +    c.fillStyle = compact ? "#111721" : "#0c111a";
 +    c.fillRect(0, 0, w, h);
 +    if (!project) return;
 +    if (this.bounds) {
-+      const image = this.raster(canvas, w, h, ratio, project, compact);
-+      c.drawImage(image, 0, 0, w, h);
++      // Oversample the compact map once (bounded to ~2M pixels), so a
++      // zoomed combat area stays crisp without rebuilding BSP raster paths.
++      const rasterRatio=compact?Math.max(ratio,Math.min(ratio*3,1400/Math.max(w,h))):ratio;
++      const image = this.raster(canvas, w, h, rasterRatio, baseProject, compact);
++      if(compact&&this.focus){
++        const {x,y,zoom}=this.focus;
++        c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);
++        for(const site of this.sites){
++          if(w<140||! /^[AB]$/i.test(site.label||""))continue;
++          const point=site.origin||(site.mins&&site.maxs&&site.mins.map((v,i)=>(v+site.maxs[i])/2));
++          if(!point)continue;
++          const [sx,sy]=project(point);c.font="bold 10px system-ui";c.fillStyle="#ff9e86";
++          c.textAlign="center";c.textBaseline="middle";c.fillText(site.label,sx,sy);
++        }
++      } else c.drawImage(image, 0, 0, w, h);
 +    }
 +    const selectedPlayer =
 +      players.find((p) => p.slot === selected) ||
@@ -14215,7 +14611,6 @@ index 0000000..8bcf130
 +    }
 +    // Utility markers use only positions/resources present in the recording.
 +    const utilityStyle={bomb:"#ffb64a",smokeGrenade:"#aab6c9",smoke:"#aab6c9",flash:"#fff1a0",explosion:"#ff8155",hegrenade:"#ff8155",flashbang:"#fff1a0",smokegrenade:"#aab6c9"};
-+    const bomb=effects.findLast(e=>e.kind==="bomb"&&e.origin?.slice(0,2).every(Number.isFinite));
 +    const carried=players.some(p=>p.flags!=null&&(p.flags&2)&&!(p.flags&1)&&p.health!==0&&p.solid!==0);
 +    let worldBomb=null;
 +    for(const e of entities){
@@ -14552,10 +14947,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..dad76cf
+index 0000000..bdf9886
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,575 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -14957,18 +15352,19 @@ index 0000000..dad76cf
 +  }
 +}
 +
-+// A scrollable, scaled rail keeps the native range's absolute replay clock
-+// and every recorded event aligned. Zooming or panning never seeks playback.
++// One continuous scrollable rail contains the native accessible time range,
++// event marks and exact visual playhead. Zoom/pan never seek playback.
 +export class TimelineZoom {
-+  constructor(viewport,content,info,label,resetButton){
-+    Object.assign(this,{viewport,content,info,label,resetButton,start:0,end:0,scale:1,lastTime:null,gesture:null});
++  constructor(viewport,content,info,label,resetButton,rail,input){
++    Object.assign(this,{viewport,content,info,label,resetButton,rail,input,start:0,end:0,scale:1,lastTime:null,gesture:null});
++    this.pointers=new Map();this.drag=null;this.touchPinch=null;this.touchGesture=false;this.suppressClickUntil=0;
 +    this.width=viewport.clientWidth||1;
 +    viewport.addEventListener("wheel",e=>this.wheel(e),{passive:false});
 +    // Safari on macOS exposes trackpad pinch as GestureEvent; Chromium
 +    // represents it as a ctrl+wheel stream handled by wheel().
-+    viewport.addEventListener("gesturestart",e=>{if(!this.active)return;e.preventDefault();this.gesture={scale:this.scale,x:this.pointer(e)};},{passive:false});
-+    viewport.addEventListener("gesturechange",e=>{if(!this.gesture)return;e.preventDefault();this.zoomAt(this.gesture.scale*e.scale,this.gesture.x);},{passive:false});
-+    viewport.addEventListener("gestureend",e=>{if(!this.gesture)return;e.preventDefault();this.gesture=null;},{passive:false});
++    viewport.addEventListener("gesturestart",e=>{if(!this.active)return;e.preventDefault();if(!this.touchGesture)this.gesture={scale:this.scale,x:this.pointer(e)};},{passive:false});
++    viewport.addEventListener("gesturechange",e=>{if(this.touchGesture){e.preventDefault();return;}if(!this.gesture)return;e.preventDefault();this.zoomAt(this.gesture.scale*e.scale,this.gesture.x);},{passive:false});
++    viewport.addEventListener("gestureend",e=>{if(this.touchGesture){e.preventDefault();return;}if(!this.gesture)return;e.preventDefault();this.gesture=null;},{passive:false});
 +    viewport.addEventListener("dblclick",e=>{if(!e.target.closest("button,input"))this.reset();});
 +    viewport.addEventListener("keydown",e=>{
 +      if(e.target!==viewport||!this.active)return;
@@ -14979,6 +15375,16 @@ index 0000000..dad76cf
 +        e.preventDefault();e.stopPropagation();viewport.scrollLeft+=(e.key==="ArrowLeft"?-1:1)*viewport.clientWidth*.3;
 +      }
 +    });
++    // The range remains keyboard/screen-reader accessible, but pointer
++    // geometry uses the full rail rather than a browser-specific thumb offset.
++    rail?.addEventListener("pointerdown",e=>this.pointerDown(e));
++    rail?.addEventListener("pointermove",e=>this.pointerMove(e));
++    rail?.addEventListener("pointerup",e=>this.pointerEnd(e,false));
++    rail?.addEventListener("pointercancel",e=>this.pointerEnd(e,true));
++    rail?.addEventListener("lostpointercapture",e=>this.pointerEnd(e,true));
++    rail?.addEventListener("click",e=>{
++      if(e.isTrusted&&(e.detail>0||e.pointerType)&&performance.now()<this.suppressClickUntil){e.preventDefault();e.stopPropagation();}
++    },true);
 +    resetButton.addEventListener("click",()=>this.reset());
 +    this.resizeObserver=new ResizeObserver(()=>{
 +      const w=viewport.clientWidth;if(!w||w===this.width)return;
@@ -14991,6 +15397,80 @@ index 0000000..dad76cf
 +  get active(){return this.end>this.start;}
 +  get maximum(){return Math.max(1,Math.min(256,(this.end-this.start)/5));}
 +  pointer(e){const r=this.viewport.getBoundingClientRect();return Math.max(0,Math.min(r.width,Number.isFinite(e.clientX)?e.clientX-r.left:r.width/2));}
++  seekAt(clientX){
++    if(!this.active||!this.rail||!this.input||this.input.disabled)return;
++    const rect=this.rail.getBoundingClientRect();if(!rect.width)return;
++    const fraction=Math.max(0,Math.min(1,(clientX-rect.left)/rect.width));
++    const target=this.start+(this.end-this.start)*fraction;
++    if(Number(this.input.value)===target)return;
++    this.input.value=String(target);
++    this.input.dispatchEvent(new Event("input",{bubbles:true}));
++  }
++  touchPair(){
++    const pair=[...this.pointers.values()].filter(p=>p.touch).slice(0,2);
++    if(pair.length!==2)return null;
++    const [a,b]=pair,rect=this.viewport.getBoundingClientRect();
++    return {distance:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y)),x:(a.x+b.x)*.5-rect.left};
++  }
++  pointerDown(e){
++    if(!this.active||!this.input||this.input.disabled||e.button!==0&&e.pointerType!=="touch")return;
++    if(e.pointerType!=="touch"&&this.pointers.size)return;
++    e.preventDefault();
++    const touch=e.pointerType==="touch",p={x:e.clientX,y:e.clientY,touch};
++    this.pointers.set(e.pointerId,p);
++    try{this.rail.setPointerCapture(e.pointerId);}catch{}
++    const pair=this.touchPair();
++    if(pair){
++      this.touchGesture=true;this.drag=null;this.gesture=null;
++      const w=this.viewport.clientWidth||1;
++      this.touchPinch={distance:pair.distance,scale:this.scale,anchor:(this.viewport.scrollLeft+pair.x)/(w*this.scale)};
++      this.rail.dataset.dragging="false";return;
++    }
++    if(this.touchGesture)return;
++    // Mobile hit-test adjustment may retarget a tap to a nearby bomb button
++    // even when the actual touch coordinates are on a different round. Use
++    // the precise rail position for the plant shortcut and time projection.
++    const bomb=this.rail.ownerDocument.elementFromPoint(e.clientX,e.clientY)?.closest?.("button.timeline-bomb-phase")||null;
++    this.drag={id:e.pointerId,x:e.clientX,y:e.clientY,bomb,moved:false,touch};
++    this.rail.dataset.dragging="true";
++    this.input.focus({preventScroll:true});
++    // A touch tap is committed on release so a second finger can start
++    // pinch/pan without changing the playback clock. Bomb click retains the
++    // exact planted timestamp; dragging over it instead scrubs normally.
++    if(!touch&&!bomb)this.seekAt(e.clientX);
++  }
++  pointerMove(e){
++    const p=this.pointers.get(e.pointerId);if(!p)return;
++    p.x=e.clientX;p.y=e.clientY;
++    if(this.touchGesture){
++      const pair=this.touchPair(),pinch=this.touchPinch,w=this.viewport.clientWidth;
++      if(pair&&pinch&&w){
++        this.scale=Math.max(1,Math.min(this.maximum,pinch.scale*pair.distance/pinch.distance));
++        if(this.scale<1.005)this.scale=1;
++        this.update();this.viewport.scrollLeft=pinch.anchor*w*this.scale-pair.x;
++      }
++      return;
++    }
++    const drag=this.drag;if(!drag||drag.id!==e.pointerId)return;
++    if(!drag.moved&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<4)return;
++    drag.moved=true;this.seekAt(e.clientX);
++  }
++  pointerEnd(e,cancelled){
++    if(!this.pointers.has(e.pointerId))return;
++    this.pointers.delete(e.pointerId);
++    this.suppressClickUntil=performance.now()+500;
++    if(this.touchGesture){
++      if(this.pointers.size<2)this.touchPinch=null;
++      if(!this.pointers.size)this.touchGesture=false;
++      return;
++    }
++    const drag=this.drag;
++    if(!drag||drag.id!==e.pointerId)return;
++    this.drag=null;this.rail.dataset.dragging="false";
++    if(cancelled)return;
++    if(!drag.moved&&drag.bomb){drag.bomb.click();return;}
++    this.seekAt(e.clientX);
++  }
 +  update(){
 +    this.content.style.width=(100*this.scale)+"%";
 +    this.viewport.dataset.zoom=this.scale.toFixed(3);
@@ -15002,6 +15482,7 @@ index 0000000..dad76cf
 +    const w=this.viewport.clientWidth||this.width||1,oldDuration=this.end-this.start;
 +    const centre=this.start+oldDuration*(this.viewport.scrollLeft+w/2)/(w*this.scale),visible=oldDuration/this.scale;
 +    this.start=start;this.end=end;this.lastTime=null;
++    if(this.rail){this.rail.dataset.active=String(this.active);if(!this.active)this.rail.style.setProperty("--timeline-position","0%");}
 +    this.scale=preserve&&this.scale>1&&visible>0?Math.max(1,Math.min(this.maximum,(end-start)/visible)):1;
 +    this.update();
 +    this.viewport.scrollLeft=this.scale>1&&end>start?(centre-start)/(end-start)*w*this.scale-w/2:0;
@@ -15030,6 +15511,10 @@ index 0000000..dad76cf
 +  }
 +  reset(){this.scale=1;this.update();this.viewport.scrollLeft=0;}
 +  playhead(time,continuous=false){
++    if(this.rail&&this.active){
++      const fraction=Math.max(0,Math.min(1,(time-this.start)/(this.end-this.start)));
++      this.rail.style.setProperty("--timeline-position",fraction*100+"%");
++    }
 +    if(!this.active||this.scale<=1){this.lastTime=time;return;}
 +    const v=this.viewport,w=v.clientWidth;if(!w)return;
 +    const x=t=>(t-this.start)/(this.end-this.start)*w*this.scale;
@@ -15179,10 +15664,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..414f597
+index 0000000..5bfef3e
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2151 @@
+@@ -0,0 +1,2205 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -17334,6 +17819,121 @@ index 0000000..414f597
 +  #viewer #observedPlayer,#replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer{width:min(45%,420px);max-width:45%;}
 +  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats{display:grid;grid-template-columns:minmax(0,1.05fr) 20px minmax(0,1fr);gap:0 5px;padding:5px 6px;}
 +}
++
++/* A single direct-manipulation timeline: translucent round outcomes,
++   saturated winner baseline, marks and the white playhead on the same rail.
++   The native range supplies keyboard/assistive input but no duplicate track. */
++#viewer #timelineRail {
++  position:relative;width:100%;margin:3px 0 0;--timeline-position:0%;
++  touch-action:none;user-select:none;cursor:crosshair;
++}
++#viewer #timelineRail[data-active="false"]{cursor:default;}
++#viewer #timelineRail[data-dragging="true"]{cursor:ew-resize;}
++#viewer #timelineRail #markers{
++  margin:0;position:relative;width:100%;height:28px;box-sizing:border-box;
++  background:#182330;border-radius:3px;box-shadow:inset 0 0 0 1px #344253;
++}
++#viewer #timelineRail #markers[data-segmented="true"]{height:44px;background:#172330;}
++#viewer #timelineRail .timeline-round{
++  --round-fill:150,164,181;--round-edge:#617286;
++  background:linear-gradient(180deg,rgba(var(--round-fill),.10),rgba(var(--round-fill),.19));
++  border-bottom:3px solid var(--round-edge);border-right:1px solid #14202d;
++}
++#viewer #timelineRail .timeline-round[data-result="CT"]{--round-fill:103,172,230;--round-edge:#76bce9;}
++#viewer #timelineRail .timeline-round[data-result="TERRORIST"]{--round-fill:229,167,73;--round-edge:#e9ad52;}
++#viewer #timelineRail .timeline-round-label{color:#e0e9f4;}
++#viewer #timelineRail #seek{
++  position:absolute;inset:0;width:100%;height:100%;min-height:0;margin:0;
++  opacity:0;pointer-events:none;z-index:5;
++}
++#viewer #timelineRail:focus-within{outline:2px solid #aebdcd;outline-offset:1px;border-radius:3px;}
++#viewer #timelinePlayhead{
++  position:absolute;z-index:6;left:var(--timeline-position);top:0;bottom:0;
++  width:2px;transform:translateX(-50%);background:#f4f7fb;pointer-events:none;
++  box-shadow:0 0 0 1px #09111c88;
++}
++#viewer #timelinePlayhead::before{
++  content:"";position:absolute;left:50%;top:0;transform:translateX(-50%);
++  width:9px;height:7px;background:#f4f7fb;border-radius:2px 2px 1px 1px;
++  box-shadow:0 0 0 1px #09111c77;
++}
++#viewer #timelineRail[data-active="false"] #timelinePlayhead{display:none;}
++#viewer #timelineRail .marker,#viewer #timelineRail .timeline-round{cursor:crosshair;}
++#viewer #timelineRail button.timeline-bomb-phase{cursor:crosshair;}
++
++/* Keep the interactive rail tall enough on touch layouts without adding
++   back the previous second seek row. Round labels/ticks shrink as before. */
++@media(max-width:700px),(max-width:1000px) and (max-height:480px){
++  #viewer #timelineRail{margin-top:2px;}
++  #viewer #timelineRail #markers{height:25px;}
++  #viewer #timelineRail #markers[data-segmented="true"]{height:32px;}
++  #viewer #timelinePlayhead::before{width:7px;height:6px;}
++}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:340px){
++  #viewer #timelineRail #markers[data-segmented="true"]{height:27px;}
++  #viewer #timelineRail #markers{height:24px;}
++}
+diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
+new file mode 100644
+index 0000000..1fbd286
+--- /dev/null
++++ b/web/test-adaptive-radar-browser.mjs
+@@ -0,0 +1,33 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(String(e.message)));
++ const catalog=await fs.readFile("/tmp/radio-assets/manifest.json");
++ await page.route("**/stock-assets/v1/**",async r=>{const f=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];let b;if(f==="manifest.json")b=catalog;else if(!f.includes("..")&&!f.startsWith("sound/"))try{b=await fs.readFile("/tmp/radio-assets/"+f)}catch{}return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:f==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++ await page.goto(process.env.REPLAY_URL??"http://127.0.0.1:8797/");
++ await page.evaluate(async()=>{window.radarTrace=[];const {ReplayRadar}=await import("./replay-radar.js"),draw=ReplayRadar.prototype.draw;
++ ReplayRadar.prototype.draw=function(canvas,players,selected,compact,camera,effects,entities,time){draw.call(this,canvas,players,selected,compact,camera,effects,entities,time);if(compact&&this.focus&&this.bounds){
++ const f=this.focus,proj=this.projection(f.w,f.h,players,true),pts=players.filter(p=>p.origin?.slice(0,2).every(Number.isFinite)&&!(p.flags&1)&&!(Number.isFinite(p.health)&&p.health<=0)&&p.solid!==0).map(p=>p.origin);
++ const bomb=effects.findLast(e=>e.kind==="bomb"&&e.planted);if(bomb)pts.push(bomb.origin);
++ const outside=pts.map(proj).filter(([x,y])=>Math.abs((x-f.x)*f.zoom)>f.w/2-10||Math.abs((y-f.y)*f.zoom)>f.h/2-10).length;
++ radarTrace.push({time,zoom:f.zoom,actors:pts.length,outside,bomb:!!bomb,rasters:this.rasters});}};});
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM??"/tmp/dust-radio.dem");
++ await page.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:90000});
++ const seek=async t=>{await page.locator("#seek").evaluate((e,t)=>{e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForTimeout(500);};
++ await seek(Number(process.env.START??100));
++ await page.locator("#view3").click();
++ await page.waitForFunction(()=>radarTrace.length>0,{}, {timeout:90000});
++ await page.locator("#soundToggle").evaluate(e=>{if(e.getAttribute("aria-pressed")==="true")e.click()});
++ for(const t of (process.env.TIMES??"100,125,150,175,200,225,250,275,300,325,350,375,400,425,450,475,500,525,550,575,600,625,650").split(",").map(Number)){await seek(t);await page.waitForTimeout(50);}
++ const data=await page.evaluate(()=>radarTrace);
++ assert(data.length>=5);assert(data.every(x=>x.outside===0));assert(Math.max(...data.map(x=>x.zoom))>1.8);
++ assert.equal(await page.locator("#canvas").getAttribute("data-focus-zoom"),null);
++ const clustered=data.reduce((a,b)=>a.zoom>b.zoom?a:b);await seek(clustered.time);
++ await page.locator("#radarCanvas").screenshot({path:"/tmp/radar-focus-cluster.png"});
++ const prev=await page.evaluate(()=>radarTrace.at(-1));await page.locator("#play").click();await page.waitForTimeout(1600);await page.locator("#play").click();await page.waitForTimeout(500);
++ const after=await page.evaluate(()=>radarTrace.at(-1));assert.equal(after.rasters,prev.rasters);
++ assert.deepEqual(errors,[]);
++ console.log(JSON.stringify({samples:data.length,minZoom:Math.min(...data.map(x=>x.zoom)),maxZoom:Math.max(...data.map(x=>x.zoom)),outside:data.reduce((a,b)=>a+b.outside,0),clustered,prev,after}));
++}finally{await browser.close();}
+diff --git a/web/test-adaptive-radar.mjs b/web/test-adaptive-radar.mjs
+new file mode 100644
+index 0000000..3496542
+--- /dev/null
++++ b/web/test-adaptive-radar.mjs
+@@ -0,0 +1,16 @@
++import assert from "node:assert/strict";
++import {radarFocus,drawRadarBomb} from "./replay-radar.js";
++const w=240,h=200;
++let f=radarFocus(null,w,h,[[20,30],[220,170]],0);
++const spread=f.zoom;assert(spread<=1);
++const cluster=[[165,40],[181,53],[178,48]];
++let next=radarFocus(f,w,h,cluster,.1);assert(next.zoom>spread&&next.zoom<2);
++for(let time=.2;time<3;time+=.1)next=radarFocus(next,w,h,cluster,time);
++assert(next.zoom>2.7);
++function assertFit(view,points){for(const [x,y] of points){assert(Math.abs((x-view.x)*view.zoom)<=w/2-24+1e-8);assert(Math.abs((y-view.y)*view.zoom)<=h/2-24+1e-8);}}
++assertFit(next,cluster);
++const spreadAgain=[...cluster,[10,190]];next=radarFocus(next,w,h,spreadAgain,3.1);assertFit(next,spreadAgain);assert(next.zoom<1.1);
++assert.deepEqual(radarFocus(next,w,h,spreadAgain,0),radarFocus(null,w,h,spreadAgain,0));
++const c=new Proxy({arcs:0}, {get(o,k){if(k==="arc")return ()=>o.arcs++;return k in o?o[k]:(()=>{});},set(o,k,v){o[k]=v;return true;}});
++drawRadarBomb(c,100,100,16,"planted",0);assert.equal(c.arcs,0);
++console.log("PASS smooth zoom, immediate safe zoom-out, rewind reset, fixed C4 without rings",spread,next.zoom);
 diff --git a/web/test-aim-layer-browser.mjs b/web/test-aim-layer-browser.mjs
 new file mode 100644
 index 0000000..b75ca74
@@ -21683,6 +22283,113 @@ index 0000000..8ed536f
 +  await p.close();
 + }
 +}finally{await b.close()}
+diff --git a/web/test-radio-audio.mjs b/web/test-radio-audio.mjs
+new file mode 100644
+index 0000000..080154d
+--- /dev/null
++++ b/web/test-radio-audio.mjs
+@@ -0,0 +1,10 @@
++import assert from "node:assert/strict";
++import {isRadioEffect,isEffectPath,stereoGain,prepareEffects} from "./replay-audio.js";
++let e={kind:"sound",source:"recordedRadio",time:10,entity:0,sender:0,channel:0,origin:[0,0,0],volume:1,pitch:100,attenuation:0,flags:0,static:false,path:"sound/radio/ctwin.wav"};
++assert(isRadioEffect(e.path));assert(isEffectPath(e.path));
++assert(isEffectPath("sound/radio/ct_fireinhole.wav"));
++for(const path of ["radio/ctwin.wav","sound/radio/unknown.wav","sound/radio/music.wav","sound/radio/../ctwin.wav","https://example.com/ctwin.wav","sound/music/theme.wav"]){assert(!isEffectPath(path));}
++for(const listener of [null,{slot:1,origin:[10000,100,100],angles:[0,90,0]}])assert.deepEqual(stereoGain(e,listener),[1,1]);
++const events=prepareEffects([e,{kind:"stop",time:10.05,entity:0,channel:0},{...e,entity:1,sender:1,path:"sound/radio/bombdef.wav"},{...e,time:10.1,path:"sound/radio/terwin.wav"},{...e,kind:"sound",source:"recordedLocal",entity:1,channel:3,path:"sound/items/gunpickup2.wav"}]).events;
++assert.equal(events.length,5);assert(events.filter(e=>e.source==="recordedRadio").every(e=>e.endAt===null));
++console.log("PASS recognized centered radio, independent of positional channels, rejects unknown paths");
+diff --git a/web/test-radio-browser.mjs b/web/test-radio-browser.mjs
+new file mode 100644
+index 0000000..2f1ea3c
+--- /dev/null
++++ b/web/test-radio-browser.mjs
+@@ -0,0 +1,55 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++const base=process.env.REPLAY_URL??"http://127.0.0.1:8797/";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM??"/usr/bin/chromium",args:["--no-sandbox","--disable-dev-shm-usage","--use-angle=swiftshader","--enable-unsafe-swiftshader"]});
++const fixtures=process.argv.slice(2);
++try{
++ for(const f of fixtures){
++  const decoded=JSON.parse((await fs.readFile("/tmp/radio-recordings.log","utf8")).split("\n").find(x=>x.startsWith("{")&&JSON.parse(x).f===f));
++  const page=await browser.newPage({viewport:{width:1280,height:800}});
++  const errors=[],requests=[];page.on("pageerror",e=>errors.push(String(e.message)));
++  await page.route(root+"**",async route=>{
++   const name=route.request().url().slice(root.length);requests.push(name);
++   if(name==="manifest.json")return route.fulfill({body:await fs.readFile("/tmp/radio-assets/manifest.json"),contentType:"application/json",headers:{"Access-Control-Allow-Origin":"*"}});
++   if(!/^(?:sound\/radio\/[a-z0-9_-]+\.wav|maps\/de_(?:dust2|train)\.(?:bsp|wad))$/.test(name))return route.fulfill({status:404});
++   const bytes=await fs.readFile("/tmp/radio-assets/"+name).catch(()=>null);
++   return route.fulfill(bytes?{body:bytes,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto(base);
++  await page.evaluate(async()=>{
++    const {ReplayAudio}=await import("./replay-audio.js");window.radioStarts=[];
++    const old=ReplayAudio.prototype.play;
++    ReplayAudio.prototype.play=function(e,key,sample,due,speed,epoch,resume){
++      const n=this.started; const value=old.call(this,e,key,sample,due,speed,epoch,resume);
++      if(this.started>n&&e.source==="recordedRadio"){
++        const v=[...this.voices].findLast(x=>x.key===key&&x.event.time===e.time);
++        window.radioStarts.push({path:e.path,sender:e.sender,time:e.time,due,pitch:v?.source.playbackRate.value,duration:sample.buffer.duration,left:v?.left.gain.value,right:v?.right.gain.value,endAt:v?.endAt,startAt:v?.startAt,loop:v?.source.loop,sampleRate:sample.buffer.sampleRate});
++      }
++      window.liveRadio=()=>[...this.voices].filter(v=>v.event.source==="recordedRadio").length;
++      return value;
++    };
++  });
++  await page.locator("#demo").setInputFiles(f);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,{}, {timeout:140000});
++  await page.locator("#view2").click();
++  const cues=decoded.meta.hltv?[decoded.first.find(e=>e.path.endsWith("terwin.wav")),decoded.first.find(e=>e.path.endsWith("ctwin.wav"))].filter(Boolean):[decoded.fire].filter(Boolean);
++  for(const cue of cues){
++   const t=cue.time-0.65;
++   await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++   await page.waitForTimeout(500);
++   await page.locator("#play").click();
++   await page.waitForFunction(c=>window.radioStarts.some(x=>x.path===c.path&&x.time===c.time),cue,{timeout:20000});
++   const event=await page.evaluate(c=>window.radioStarts.find(x=>x.path===c.path&&x.time===c.time),cue);
++   assert(event.pitch===cue.pitch/100&&event.left===event.right&&event.left>0.9&&event.duration>0.5&&event.loop===false);
++   assert(event.sampleRate>=44100);
++   assert(requests.includes(event.path));
++   await page.locator("#play").click();assert.equal(await page.evaluate(()=>window.liveRadio()),0);
++   console.log("PASS actual replay radio",JSON.stringify(event));
++  }
++  assert(!requests.some(p=>/sound\/radio\/(?:unknown|music)|sound\/music\//.test(p)));
++  assert.deepEqual(errors,[]);
++  await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-radio-recording.mjs b/web/test-radio-recording.mjs
+new file mode 100644
+index 0000000..f4f5e50
+--- /dev/null
++++ b/web/test-radio-recording.mjs
+@@ -0,0 +1,24 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {isRadioEffect,prepareEffects,stereoGain} from "./replay-audio.js";
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++for(const f of process.argv.slice(2)){
++ const replay=new Replay(fs.readFileSync(f));while(!replay.step(1024)){}
++ const meta=JSON.parse(replay.metadata()),raw=JSON.parse(replay.sound_events());
++ const receipts=JSON.parse(replay.protocol_user_metadata()).filter(e=>e.message==="SendAudio");
++ const scheduled=prepareEffects(raw).events.filter(e=>e.source==="recordedRadio");
++ const counts={};
++ for(const e of scheduled){
++   assert(isRadioEffect(e.path));assert(e.time>=meta.start&&e.time<=meta.end);
++   assert(receipts.some(r=>r.time===e.time&&r.sender===e.sender&&r.pitch===e.pitch&&r.path===e.path));
++   assert.deepEqual(stereoGain(e,{slot:32,origin:[99999,0,0],angles:[0,90,0]}),[1,1]);
++   assert.deepEqual(stereoGain(e,null),[1,1]);assert.equal(e.endAt,null);
++   counts[e.path]=(counts[e.path]||0)+1;
++ }
++ const keys=new Set(receipts.map(r=>JSON.stringify([r.time,r.sender,r.pitch,r.path])));
++ assert.equal(scheduled.length,keys.size);
++ assert(scheduled.length>0);
++ console.log(JSON.stringify({f,meta,counts,receipts:receipts.length,scheduled:scheduled.length,first:scheduled.slice(0,5),fire:scheduled.find(e=>e.path.endsWith("ct_fireinhole.wav"))}));
++ replay.free();
++}
 diff --git a/web/test-recorded-settings-browser.mjs b/web/test-recorded-settings-browser.mjs
 new file mode 100644
 index 0000000..8200abf
@@ -23241,6 +23948,180 @@ index 0000000..95a277a
 +  assert.equal(await page.locator(".bomb-marker").count(),0);
 +  assert.deepEqual(errors,[]);
 +  console.log("PASS zoom anchor, wheel, ctrl-wheel, Safari gesture event, pan, exact clock, native seek, reset",w,h,dpr);
++  await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-unified-fullscreen-browser.mjs b/web/test-unified-fullscreen-browser.mjs
+new file mode 100644
+index 0000000..4bce369
+--- /dev/null
++++ b/web/test-unified-fullscreen-browser.mjs
+@@ -0,0 +1,23 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox"]});
++try{
++ for(const mobile of [false,true]){
++  const page=await browser.newPage({viewport:mobile?{width:844,height:390}:{width:1440,height:900},hasTouch:mobile,deviceScaleFactor:mobile?3:1});const errors=[];page.on("pageerror",e=>errors.push(String(e.message)));
++  if(mobile)await page.addInitScript(()=>{Element.prototype.requestFullscreen=undefined;});
++  await page.route("**/stock-assets/v1/**",async route=>{const name=new URL(route.request().url()).pathname.split("/stock-assets/v1/")[1];const bytes=await fs.readFile("/tmp/radio-assets/"+name).catch(()=>null);return route.fulfill(bytes?{body:bytes,headers:{"Access-Control-Allow-Origin":"*"},contentType:name==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++  await page.goto(process.env.REPLAY_URL??"http://127.0.0.1:8797/");await page.locator("#demo").setInputFiles("/tmp/dust-radio.dem");await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:100000});
++  await page.locator("#view2").click();
++  await page.locator("#fullscreen").click();
++  await page.waitForFunction(mobile=>mobile?document.querySelector("#viewer").classList.contains("immersive"):document.fullscreenElement?.id==="viewer",mobile,{timeout:10000});
++  const field=await page.locator(".field").boundingBox();await page.mouse.move(field.x+field.width*.65,field.y+field.height*.4);
++  await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="true",null,{timeout:10000});
++  assert.equal(await page.locator("#viewer .controls").evaluate(e=>e.inert),true);
++  if(mobile)await page.touchscreen.tap(field.x+field.width*.6,field.y+field.height*.4);else await page.mouse.move(field.x+field.width*.7,field.y+field.height*.45);
++  await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="false",null,{timeout:10000});await page.waitForTimeout(300);
++  assert.equal(await page.locator("#viewer .controls").evaluate(e=>e.inert),false);
++  assert(await page.locator("#timelineRail").isVisible());assert.deepEqual(errors,[]);
++  console.log("PASS fullscreen unified rail",mobile?"mobile fallback":"desktop native");await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-unified-timeline-browser.mjs b/web/test-unified-timeline-browser.mjs
+new file mode 100644
+index 0000000..ea33c2e
+--- /dev/null
++++ b/web/test-unified-timeline-browser.mjs
+@@ -0,0 +1,139 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {HudTimeline,replayTimelineSegments,bombPlantMarkers} from "./replay-hud.js";
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const url=process.env.REPLAY_URL,assets=process.env.REPLAY_ASSETS;assert(url&&assets);
++const near=(a,b,tol=1)=>assert(Math.abs(a-b)<=tol,JSON.stringify({a,b,tol}));
++async function state(page){
++ return page.evaluate(()=>{
++  const v=document.querySelector("#timelineViewport"),rail=document.querySelector("#timelineRail"),r=document.querySelector("#seek"),markers=document.querySelector("#markers"),head=document.querySelector("#timelinePlayhead");
++  const box=e=>e.getBoundingClientRect().toJSON();
++  return {zoom:+v.dataset.zoom,scroll:v.scrollLeft,view:box(v),rail:box(rail),marks:box(markers),input:box(r),head:box(head),
++   time:+r.value,min:+r.min,max:+r.max,aria:r.getAttribute("aria-valuetext"),doc:document.documentElement.scrollWidth,w:innerWidth,hasSecondTrack:getComputedStyle(r).opacity!=="0"||getComputedStyle(r).position!=="absolute"};
++ });
++}
++function verifyHead(s){
++ assert(!s.hasSecondTrack);near(s.rail.x,s.marks.x,.1);near(s.rail.y,s.marks.y,.1);near(s.rail.width,s.marks.width,.1);near(s.rail.height,s.marks.height,.1);
++ near(s.rail.x,s.input.x,.1);near(s.rail.y,s.input.y,.1);near(s.rail.width,s.input.width,.1);near(s.rail.height,s.input.height,.1);near(s.head.height,s.rail.height,.1);
++ near(s.head.x+s.head.width/2,s.rail.x+s.rail.width*(s.time-s.min)/(s.max-s.min),1);assert(s.doc<=s.w+1);assert(s.aria);
++}
++const expectedAt=(s,x)=>s.min+(s.max-s.min)*Math.max(0,Math.min(1,(x-s.rail.x)/s.rail.width));
++async function seekWait(page,expected,tol=.5){await page.waitForFunction(([expected,tol])=>Math.abs(+document.querySelector("#seek").value-expected)<=tol,[expected,tol],{timeout:10000});const s=await state(page);verifyHead(s);return s;}
++async function point(page,s,f=.4){
++ const y=s.rail.y+4;
++ // Prefer an ordinary round/blank span so plant-click shortcut is not hit.
++ for(let i=0;i<20;i++){const ratio=(f+i*.031)%1,x=s.view.x+Math.max(2,Math.min(s.view.width-2,s.view.width*ratio));let hit=await page.evaluate(([x,y])=>document.elementFromPoint(x,y)?.closest("button.timeline-bomb-phase")!==null,[x,y]);if(!hit)return [x,y];}
++ throw Error("No non-bomb rail point");
++}
++async function load(page,file,expected){
++ await page.route(root+"**",async route=>{const p=route.request().url().slice(root.length),body=await fs.readFile(assets+"/"+p).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==="load")this.addEventListener("message",e=>{if(e.data.kind==="loaded")window.replayMessages.push("loaded")});return post.call(this,m,...a);};});
++ await page.goto(url);await page.locator("#demo").setInputFiles(file);
++ await page.waitForFunction(n=>window.replayMessages.includes("loaded")&&document.querySelectorAll(".timeline-round").length===n&&+document.querySelector("#seek").max>1000,expected.length,{timeout:180000});
++ await page.locator("#timelineViewport").scrollIntoViewIfNeeded();
++}
++function decode(file){
++ return fs.readFile(file).then(raw=>{const r=new Replay(raw);while(!r.step(1024)){};const meta=JSON.parse(r.metadata()),tl=new HudTimeline(JSON.parse(r.events()));const rounds=replayTimelineSegments(tl,meta.start,meta.end),plants=bombPlantMarkers(tl.events,tl.rounds).filter(p=>!p.postRound);r.free();return {rounds,plants,meta};});
++}
++async function verifyColors(page,expected){
++ const observed=await page.locator(".timeline-round").evaluateAll(rows=>rows.map(r=>({result:r.dataset.result,label:r.textContent,reason:r.dataset.reason,background:getComputedStyle(r).backgroundImage,border:getComputedStyle(r).borderBottomColor,icon:!!r.querySelector("svg")})));
++ assert.equal(observed.length,expected.length);
++ for(let i=0;i<observed.length;i++){const r=observed[i],e=expected[i];assert.equal(r.result,e.result||"unknown");assert.equal(r.label,e.number===null?"–":String(e.number));assert.equal(r.reason,e.reason??"pending");assert.equal(r.icon,!!e.result);assert.match(r.background,/linear-gradient.*rgba/);if(r.result==="CT")assert.equal(r.border,"rgb(118, 188, 233)");else if(r.result==="TERRORIST")assert.equal(r.border,"rgb(233, 173, 82)");else assert.equal(r.border,"rgb(97, 114, 134)");}
++ assert.equal(await page.locator(".bomb-marker").count(),0);
++}
++try{
++ const selected=process.env.REPLAY_TESTS?.split(",")||["dust-desktop","dust-mobile","train-desktop"],cache=new Map();
++ for(const [name,file,w,h,dpr] of [
++  ["dust-desktop",process.env.REPLAY_DUST2,1440,900,1],
++  ["dust-mobile",process.env.REPLAY_DUST2,390,844,3],
++  ["train-desktop",process.env.REPLAY_TRAIN,1440,900,1],
++ ]){
++  if(!selected.includes(name))continue;
++  if(!cache.has(file))cache.set(file,await decode(file));const data=cache.get(file);
++  const page=await browser.newPage({viewport:{width:w,height:h},hasTouch:dpr>1,deviceScaleFactor:dpr,isMobile:dpr>1}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await load(page,file,data.rounds);await verifyColors(page,data.rounds);
++  let s=await state(page);verifyHead(s);const v=page.locator("#timelineViewport");assert.equal(s.zoom,1);
++  // Real click/tap directly in the unified marker rail, using its absolute extent.
++  let [x,y]=await point(page,s,.37),target=expectedAt(s,x);
++  if(dpr===1)await page.mouse.click(x,y);else await page.touchscreen.tap(x,y);
++  s=await seekWait(page,target,Math.max(.5,(s.max-s.min)/s.rail.width*1.5));
++  // Real drag scrubs the same rail; pointer capture survives crossing other marks.
++  [x,y]=await point(page,s,.14);let end=s.view.x+s.view.width*.72;target=expectedAt(s,end);
++  if(dpr===1){await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(end,y+5,{steps:10});await page.mouse.up();}
++  else{
++   const cdp=await page.context().newCDPSession(page);
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x,y,id:1}]});
++   for(let i=1;i<=5;i++)await cdp.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:x+(end-x)*i/5,y:y+4,id:1}]});
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
++  }
++  s=await seekWait(page,target,Math.max(.5,(s.max-s.min)/s.rail.width*1.5));
++  // The actual bomb plant button still seeks its exact recorded start.
++  const bomb=page.locator(".timeline-bomb-phase").first();if(await bomb.count()){
++    const at=Number(await bomb.getAttribute("data-time")),b=await bomb.boundingBox();await bomb.click({position:{x:b.width/2,y:2}});s=await seekWait(page,at,.001);
++  }
++  const clockBefore=s.time,anchorX=s.view.x+s.view.width*.63,anchor=(anchorX-s.rail.x)/s.rail.width;
++  // Wheel/trackpad and native touch pinch zoom/pan without seeking.
++  if(dpr===1){await page.mouse.move(anchorX,s.view.y+8);await page.mouse.wheel(0,-550);}
++  else{
++   const cdp=await page.context().newCDPSession(page),y=s.view.y+10,p=s.view.x+s.view.width*.5;
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:p-25,y,id:1},{x:p+25,y,id:2}]});
++   for(let i=1;i<=4;i++)await cdp.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:p-25-i*12,y,id:1},{x:p+25+i*12,y,id:2}]});
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
++  }
++  await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>2,null,{timeout:10000});
++  let z=await state(page);assert.equal(z.time,clockBefore);verifyHead(z);
++  if(dpr===1){
++    near((anchorX-z.rail.x)/z.rail.width,anchor,.004);
++    // Chromium trackpad pinch (ctrl+wheel) and Safari's gesture event path.
++    const previous=z.zoom;
++    await v.dispatchEvent("wheel",{ctrlKey:true,deltaY:-110,deltaX:0,clientX:anchorX,bubbles:true,cancelable:true});
++    z=await state(page);assert(z.zoom>previous);assert.equal(z.time,clockBefore);near((anchorX-z.rail.x)/z.rail.width,anchor,.004);
++    const beforeGesture=z.zoom;
++    await v.evaluate((el,clientX)=>{
++      for(const [type,scale] of [["gesturestart",1],["gesturechange",1.3],["gestureend",1.3]]){
++        const e=new Event(type,{bubbles:true,cancelable:true});Object.assign(e,{scale,clientX});el.dispatchEvent(e);
++      }
++    },anchorX);
++    z=await state(page);assert(z.zoom>beforeGesture);assert.equal(z.time,clockBefore);near((anchorX-z.rail.x)/z.rail.width,anchor,.004);
++  }
++  const oldScroll=z.scroll;
++  if(dpr===1)await v.dispatchEvent("wheel",{deltaX:70,deltaY:1,bubbles:true,cancelable:true,clientX:anchorX});
++  else{
++   const cdp=await page.context().newCDPSession(page),y=z.view.y+10,p=z.view.x+z.view.width*.5;
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:p-30,y,id:1},{x:p+30,y,id:2}]});
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:p-80,y,id:1},{x:p-20,y,id:2}]});
++   await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
++  }
++  z=await state(page);assert.equal(z.time,clockBefore);assert(z.scroll>oldScroll+20);verifyHead(z);
++  // Exact click on the visible zoomed section, not the full viewport.
++  [x,y]=await point(page,z,.46);target=expectedAt(z,x);
++  if(dpr===1)await page.mouse.click(x,y);else await page.touchscreen.tap(x,y);
++  z=await seekWait(page,target,Math.max(.5,(z.max-z.min)/z.rail.width*1.5));
++  await page.locator("#timelineZoomReset").click();s=await state(page);assert.equal(s.zoom,1);assert.equal(s.scroll,0);verifyHead(s);
++  // Accessible real native range keeps its existing keyboard input.
++  if(dpr===1){const before=s.time;await page.locator("#seek").focus();await page.keyboard.press("ArrowRight");s=await state(page);assert(s.time>before);verifyHead(s);
++   await v.focus();await page.keyboard.press("+");assert((await state(page)).zoom>1);await page.keyboard.press("0");assert.equal((await state(page)).zoom,1);
++  }
++  await page.locator("#timelineRail").screenshot({path:`/tmp/unified-timeline-${name}.png`});
++  if(name==="dust-desktop"){
++    // Fullscreen idle must not hide the rail during a held scrub. Pointer
++    // motion away then restores normal idle fade and subsequent mouse wake.
++    await page.locator("#fullscreen").click();
++    await page.waitForFunction(()=>document.fullscreenElement?.id==="viewer"||document.querySelector("#viewer").classList.contains("immersive"));
++    s=await state(page);[x,y]=await point(page,s,.29);await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+8,y,{steps:2});await page.waitForTimeout(2800);
++    assert.equal(await page.locator("#viewer").getAttribute("data-controls-idle"),"false");
++    await page.mouse.up();const field=await page.locator(".field").boundingBox();await page.mouse.move(field.x+field.width*.5,field.y+field.height*.5);
++    await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="true",null,{timeout:10000});
++    assert(await page.locator(".controls").evaluate(c=>c.inert));await page.mouse.move(field.x+field.width*.55,field.y+field.height*.45);
++    await page.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="false");
++    assert(!(await page.locator(".controls").evaluate(c=>c.inert)));
++    await page.locator("#fullscreen").click();await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector("#viewer").classList.contains("immersive"));
++  }
++  assert.deepEqual(errors,[]);console.log("PASS",name,"single rail, exact click/drag, exact bomb jump, zoom/pan, playhead, colors, accessible range",data.rounds.length);
 +  await page.close();
 + }
 +}finally{await browser.close();}
