@@ -446,3 +446,18 @@ exact [Internet Archive member](https://archive.org/details/officialf0rest-it-is
 with a pinned size and SHA-256; no demo is mirrored. The archive's transfer can
 be slow. Stock de_nuke CRC matches the recorded map. The original source link
 remains available in the examples list.
+
+
+### X-ray health and soft glow
+
+Occluded replay-only player silhouettes use a small soft team-colored halo
+instead of a hard outer stroke. The fill encodes the lost portion of the
+recorded health: from the bottom of the posed silhouette, red rises with
+missing HP (50 HP fills the lower half, 1 HP almost the entire model).
+Full or unknown HP adds no damage fill; dead players are not highlighted.
+Held weapons reuse the player's body height extent. The existing focus and
+world/smoke depth suppression remain active: visible model pixels are not
+recolored, while obscured portions can be read through walls and smoke.
+The existing mask/composite pass carries the health fraction; no extra
+full-screen pass or mask texture is added, and full/unknown HP avoids
+the additional posed-height calculation.
