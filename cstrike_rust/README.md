@@ -501,3 +501,15 @@ non-target gunfire/explosions are unchanged. The stock assets themselves
 are frequently 8-bit at 11,025 Hz (steps and spray) or 22,050 Hz (knife);
 resampling and EQ cannot recreate absent source bandwidth. Original pitch,
 duration and recorded paths are preserved.
+
+### Objective progress in replay
+The broadcast header shows a planted C4 badge, fuse countdown, plant/defuse
+progress, actor name and time margin, with compact seekable objective bands.
+POV BarTime/BarTime2 values are authoritative when associated with a recorded
+bomb action. For HLTV, a completed plant's preceding stock C4 attack animation
+provides an explicitly estimated start; defuse progress is derived from recorded
+start and completion sound/outcome receipts. If an interruption is not recorded,
+only a brief attempt cue is displayed. The fuse is exact to the recorded
+plant/explosion interval in that round; a consistent observed explosion interval
+in the same demo can supply an explicitly estimated fuse for other rounds.
+Missing timing data is never filled with an assumed server configuration.

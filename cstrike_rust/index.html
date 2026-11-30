@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/beddb879fcc716a0a51b5708/style.css" />
+    <link rel="stylesheet" href="./releases/205156eaea8a09c363841003/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -37,9 +37,9 @@
       <section class="viewer" aria-label="Replay viewer" id="viewer">
         <div class="scoreline">
           <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
-          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
+          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="bombBadgeIcon" hidden></span><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
           <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
-          <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
+          <div id="bombClockTrack" class="bomb-clock-track" hidden><span id="bombClockFill"></span><span id="bombActionTick" hidden></span></div><div id="bombAction" class="bomb-action" hidden><span id="bombActionIcon"></span><span id="bombActionName"></span><strong id="bombActionTime"></strong><small id="bombActionMargin"></small><span class="bomb-action-track"><span id="bombActionFill"></span></span></div><div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
           <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
         </div>
         <div class="replay-stage">
@@ -351,6 +351,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/beddb879fcc716a0a51b5708/app.js"></script>
+    <script type="module" src="./releases/205156eaea8a09c363841003/app.js"></script>
   </body>
 </html>
