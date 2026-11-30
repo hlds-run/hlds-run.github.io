@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..c039147
+index 0000000..ee224ae
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1322 @@
+@@ -0,0 +1,1359 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -858,6 +858,9 @@ index 0000000..c039147
 +    verified_sprays: HashMap<[u8;16],gs_formats::miptex::MipTex>,
 +    manual_sprays: HashMap<usize,([u8;16],gs_formats::miptex::MipTex)>,
 +    spray_stats: Value,
++    hd_sources: Vec<Option<(String,u32,u32,Option<Vec<bool>>)>>,
++    hd_sky: Option<(u32,u32)>,
++    hd_active: HashMap<usize,usize>,
 +}
 +#[wasm_bindgen]
 +impl BrowserRenderer {
@@ -965,6 +968,8 @@ index 0000000..c039147
 +            ..Default::default()
 +        };
 +        let spatial = gs_world::World::from_bsp(&map.bsp);
++        let hd_sources=map.textures.iter().map(|t|t.as_ref().and_then(|t|t.data.as_ref().map(|d|(t.name.clone(),t.width,t.height,t.is_masked().then(|| d.mips[0].iter().map(|&i|i==255).collect()))))).collect();
++        let hd_sky=map.sky.as_ref().map(|s|(s.faces[0].width,s.faces[0].height));
 +        Ok(Self {
 +            canvas,
 +            surface,
@@ -990,6 +995,7 @@ index 0000000..c039147
 +            verified_sprays: HashMap::new(),
 +            manual_sprays: HashMap::new(),
 +            spray_stats: Value::Null,
++            hd_sources,hd_sky,hd_active:HashMap::new(),
 +        })
 +    }
 +    pub fn resize(&self, width: u32, height: u32) {
@@ -1030,6 +1036,37 @@ index 0000000..c039147
 +    }
 +    /// Match only hashes actually recorded by the DEM. The user's local HPAK
 +    /// stays in the browser, and unrelated cached logo images are never decoded.
++    pub fn hd_replace_texture(&mut self,index:usize,name:&str,source_width:u32,source_height:u32,width:u32,height:u32,bytes:Vec<u8>)->Result<(),JsValue> {
++        let Some(Some((expected,w,h,mask)))=self.hd_sources.get(index) else {return Err(err("HD source texture absent"));};
++        let size=usize::try_from(u64::from(width)*u64::from(height)*4).map_err(err)?;
++        if !expected.eq_ignore_ascii_case(name)||*w!=source_width||*h!=source_height||width!=source_width.saturating_mul(4)||height!=source_height.saturating_mul(4)||width==0||height==0||width>2048||height>2048||bytes.len()!=size {
++            return Err(err("HD texture dimensions/name mismatch"));
++        }
++        // Cutouts retain exact binary alpha in the offline pack. Opaque textures must stay opaque.
++        if bytes.chunks_exact(4).enumerate().any(|(i,p)|{
++            let original=(i/(width as usize)/4)*(source_width as usize)+(i%(width as usize))/4;
++            let transparent=mask.as_ref().and_then(|m|m.get(original)).copied().unwrap_or(false);
++            p[3]!=if transparent{0}else{255}
++        }){return Err(err("HD texture alpha mask mismatch"));}
++        let existing=self.hd_active.get(&index).copied().unwrap_or(0);
++        if self.hd_active.values().sum::<usize>().saturating_sub(existing).saturating_add(size)>192*1024*1024{return Err(err("HD texture budget exceeded"));}
++        if !self.renderer.replace_world_texture_reversible(index,&RgbaImage{width,height,pixels:bytes}){return Err(err("HD texture GPU upload rejected"));}
++        self.hd_active.insert(index,size);
++        Ok(())
++    }
++    pub fn hd_replace_sky(&mut self,source_width:u32,source_height:u32,width:u32,height:u32,faces:Array)->Result<(),JsValue>{
++        if self.hd_sky!=Some((source_width,source_height))||width!=source_width.saturating_mul(4)||height!=source_height.saturating_mul(4)||width!=height||width==0||width>2048||faces.length()!=6{return Err(err("HD sky source/dimensions mismatch"));}
++        let size=(width as usize)*(height as usize)*4;
++        if self.hd_active.values().sum::<usize>().saturating_add(size*6)>192*1024*1024{return Err(err("HD sky budget exceeded"));}
++        let mut images=Vec::new();
++        for f in faces.iter(){let data=Uint8Array::new(&f).to_vec();if data.len()!=size||data.chunks_exact(4).any(|p|p[3]!=255){return Err(err("HD sky bytes invalid"));}images.push(RgbaImage{width,height,pixels:data});}
++        let images:[RgbaImage;6]=images.try_into().map_err(|_|err("HD sky requires six images"))?;
++        if !self.renderer.replace_sky_reversible(&images){return Err(err("HD sky GPU upload rejected"));}
++        self.hd_active.insert(usize::MAX,size*6);
++        Ok(())
++    }
++    pub fn hd_restore(&mut self){self.renderer.restore_world_images();self.hd_active.clear();}
++
 +    pub fn add_spray_archive(&mut self,bytes:Vec<u8>,hashes:&str)->Result<String,JsValue>{
 +        use md5::{Digest,Md5};
 +        if hashes.len()>131072{return Err(err("Too many requested spray hashes"));}
@@ -8219,7 +8256,7 @@ index 882d68a..78862ca 100644
 @@ -16,0 +17 @@ mod renderer;
 +mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..d44ec93 100644
+index de4c4b4..2dc95ba 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
 @@ -32,0 +33,5 @@ pub struct Scene {
@@ -8231,38 +8268,107 @@ index de4c4b4..d44ec93 100644
 @@ -404 +409 @@ fn world_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
 -        sky: pipeline("sky", "vs_main", "fs_sky", None, true, flat),
 +        sky: pipeline("sky", "vs_sky", "fs_sky", None, true, flat),
-@@ -476,0 +482,5 @@ struct WorldGpu {
+@@ -475,0 +481,3 @@ struct WorldGpu {
++    original_materials: HashMap<usize, Material>,
++    original_sky: Option<wgpu::Texture>,
++    upload_gamma: GammaTables,
+@@ -476,0 +485,5 @@ struct WorldGpu {
 +    world_faces: Vec<(usize, Batch)>,
 +    world_indices: Vec<u32>,
 +    visible_indices: wgpu::Buffer,
 +    visible_batches: Option<Vec<Batch>>,
 +    visible_leaf: Option<usize>,
-@@ -682,0 +693 @@ pub struct Renderer {
+@@ -682,0 +696 @@ pub struct Renderer {
 +    replay_outline: Option<crate::replay_outline::ReplayOutline>,
-@@ -862,0 +874 @@ impl Renderer {
+@@ -862,0 +877 @@ impl Renderer {
 +            replay_outline:None,
-@@ -1131 +1143 @@ impl Renderer {
+@@ -1131 +1146 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1154 +1166 @@ impl Renderer {
+@@ -1154 +1169 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1219,0 +1232,4 @@ impl Renderer {
+@@ -1219,0 +1235,4 @@ impl Renderer {
 +        let visible_indices = device.create_buffer(&wgpu::BufferDescriptor {
 +            label: Some("PVS world indices"), size: (mesh.indices.len() as u64 * 4).max(4),
 +            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
 +        });
-@@ -1230,0 +1247,3 @@ impl Renderer {
+@@ -1229,0 +1249 @@ impl Renderer {
++            original_materials: HashMap::new(), original_sky: None, upload_gamma:self.gamma.clone(),
+@@ -1230,0 +1251,3 @@ impl Renderer {
 +            world_faces: mesh.world_faces,
 +            world_indices: mesh.indices,
 +            visible_indices, visible_batches: None, visible_leaf: None,
-@@ -1326,0 +1346,5 @@ impl Renderer {
+@@ -1241,0 +1265,10 @@ impl Renderer {
++        self.replace_world_texture_inner(index, image, false);
++    }
++
++    /// Replay-only replacement: retain the exact original bind group and its texture.
++    /// Use the same gamma table that the map's original textures used at upload.
++    pub fn replace_world_texture_reversible(&mut self,index:usize,image:&RgbaImage)->bool {
++        self.replace_world_texture_inner(index,image,true)
++    }
++
++    fn replace_world_texture_inner(&mut self,index:usize,image:&RgbaImage,reversible:bool)->bool {
+@@ -1243 +1276 @@ impl Renderer {
+-        if w == 0 || h == 0 || image.pixels.len() != w * h * 4 {
++        if w == 0 || h == 0 || image.width>self.device.limits().max_texture_dimension_2d || image.height>self.device.limits().max_texture_dimension_2d || w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(image.pixels.len()) || self.world.as_ref().is_none_or(|world|index>=world.materials.len()) {
+@@ -1245 +1278 @@ impl Renderer {
+-            return;
++            return false;
+@@ -1246,0 +1280 @@ impl Renderer {
++        let gamma=if reversible {self.world.as_ref().map_or(&self.gamma,|w|&w.upload_gamma)}else{&self.gamma};
+@@ -1253 +1287 @@ impl Renderer {
+-                let [r, g, b] = self.gamma.palette_color([p[0], p[1], p[2]], !masked);
++                let [r, g, b] = gamma.palette_color([p[0], p[1], p[2]], !masked);
+@@ -1261,2 +1295,21 @@ impl Renderer {
+-        if let Some(slot) = self.world.as_mut().and_then(|world| world.materials.get_mut(index)) {
+-            *slot = material;
++        if let Some(world) = self.world.as_mut() {
++            if let Some(slot)=world.materials.get_mut(index) {
++                let previous=std::mem::replace(slot,material);
++                if reversible {world.original_materials.entry(index).or_insert(previous);}
++                return true;
++            }
++        }
++        false
++    }
++
++    /// Restore the exact previous GPU resources without rebuilding map geometry, lightmaps or PVS.
++    pub fn restore_world_images(&mut self) {
++        let original_sky=self.world.as_mut().and_then(|world| {
++            for (index,material) in world.original_materials.drain(){world.materials[index]=material;}
++            world.original_sky.take()
++        });
++        if let Some(sky)=original_sky {
++            if let Some(world)=self.world.as_ref(){
++                let frame_group=self.world_frame_group(&world.lightmap_texture,&sky);
++                if let Some(world)=self.world.as_mut(){world.sky=sky;world.frame_group=frame_group;}
++            }
+@@ -1265,0 +1319,16 @@ impl Renderer {
++    pub fn replace_sky_reversible(&mut self,faces:&[RgbaImage;6])->bool {
++        let Some(world)=self.world.as_ref() else{return false;};
++        let old_gamma=std::mem::replace(&mut self.gamma,world.upload_gamma.clone());
++        let next=self.sky_texture(Some(faces));
++        self.gamma=old_gamma;
++        let Some(sky)=next else{return false;};
++        let Some(world)=self.world.as_ref() else{return false;};
++        let frame_group=self.world_frame_group(&world.lightmap_texture,&sky);
++        if let Some(world)=self.world.as_mut() {
++            let previous=std::mem::replace(&mut world.sky,sky);
++            if world.original_sky.is_none(){world.original_sky=Some(previous);}
++            world.frame_group=frame_group;
++            true
++        }else{false}
++    }
++
+@@ -1326,0 +1396,5 @@ impl Renderer {
 +    /// Rebuild the recorded decal state after a replay seek; unlike the client
 +    /// round reset, this clears permanent geometry too before restoring it.
 +    pub fn clear_replay_decals(&mut self) {self.decals.clear();}
 +    pub fn decal_polygon_count(&self)->usize {self.decals.polygons().count()}
 +
-@@ -1602,0 +1627,12 @@ impl Renderer {
+@@ -1602,0 +1677,12 @@ impl Renderer {
 +        if let Some(world) = self.world.as_mut() {
 +            let leaf = world.spatial.point_leaf(view.origin.to_array());
 +            if world.visible_leaf != Some(leaf) {
@@ -8275,13 +8381,13 @@ index de4c4b4..d44ec93 100644
 +                });
 +            }
 +        }
-@@ -1635 +1671 @@ impl Renderer {
+@@ -1635 +1721 @@ impl Renderer {
 -                params: [view.time as f32, 0.0, view.zfar, 0.0],
 +                params: [view.time as f32, view.shadow_lift.clamp(0.0, 1.0), view.zfar, 0.0],
-@@ -1642 +1678 @@ impl Renderer {
+@@ -1642 +1728 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1703,0 +1740,35 @@ impl Renderer {
+@@ -1703,0 +1790,35 @@ impl Renderer {
 +        // Reuse the already skinned triangles, with a flat team tint rather
 +        // than guessed 2D geometry; alpha carries the optional aim focus. Far-to-near keeps overlapping silhouettes stable.
 +        let mut xray=scene.replay_xray.clone();
@@ -8317,13 +8423,13 @@ index de4c4b4..d44ec93 100644
 +        }
 +        let xray_range=append_range(&mut geo.vertices,&xray_vertices);
 +        let draw_outline=rect.is_none()&&!xray_range.is_empty();
-@@ -1728 +1799 @@ impl Renderer {
+@@ -1728 +1849 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1762 +1833 @@ impl Renderer {
+@@ -1762 +1883 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1764,0 +1836,7 @@ impl Renderer {
+@@ -1764,0 +1886,7 @@ impl Renderer {
 +        let replay_mask_active=draw_outline&&!backdrop&&!layered;
 +        if replay_mask_active&&self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
 +            self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
@@ -8331,13 +8437,13 @@ index de4c4b4..d44ec93 100644
 +        if replay_mask_active {
 +            if let Some(outline)=&self.replay_outline { outline.set_smoke(&self.queue,view.origin.to_array(),&scene.replay_smoke); }
 +        }
-@@ -1790 +1868 @@ impl Renderer {
+@@ -1790 +1918 @@ impl Renderer {
 -            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
 +            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into), None);
-@@ -1810 +1888 @@ impl Renderer {
+@@ -1810 +1938 @@ impl Renderer {
 -                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
 +                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
-@@ -1820 +1898,7 @@ impl Renderer {
+@@ -1820 +1948,7 @@ impl Renderer {
 -                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None);
 +                let replay_mask=if replay_mask_active {
 +                    self.replay_outline.as_ref().zip(self.studio.vertices.as_ref()).map(|(outline,vertices)| ReplayMaskPass {
@@ -8346,26 +8452,26 @@ index de4c4b4..d44ec93 100644
 +                    })
 +                }else{None};
 +                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None, replay_mask.as_ref());
-@@ -1882,0 +1967,6 @@ impl Renderer {
+@@ -1882,0 +2017,6 @@ impl Renderer {
 +        if replay_mask_active {
 +            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){
 +                outline.draw_visible(&mut encoder,&depth,vertices,xray_range);
 +                outline.composite(&mut encoder,target);
 +            }
 +        }
-@@ -1897 +1987 @@ impl Renderer {
+@@ -1897 +2037 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -1924 +2014 @@ impl Renderer {
+@@ -1924 +2064 @@ impl Renderer {
 -    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
 +    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>, replay_mask: Option<&ReplayMaskPass>) {
-@@ -1969,2 +2059,3 @@ impl Renderer {
+@@ -1969,2 +2109,3 @@ impl Renderer {
 -            pass.set_index_buffer(world.indices.slice(..), wgpu::IndexFormat::Uint32);
 -            for batch in &world.models[0] {
 +            let (indices,batches) = world.visible_batches.as_ref().map_or((&world.indices,&world.models[0]), |b| (&world.visible_indices,b));
 +            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 +            for batch in batches {
-@@ -1987,0 +2079,22 @@ impl Renderer {
+@@ -1987,0 +2129,22 @@ impl Renderer {
 +        }
 +        // Capture the occluded mesh only against map geometry. If we wait
 +        // until after the studio passes, back-facing/overlapping parts of a
@@ -8388,7 +8494,7 @@ index de4c4b4..d44ec93 100644
 +        }
 +        {
 +            let pass=pass!();
-@@ -2188,0 +2302,9 @@ struct LightPass<'a> {
+@@ -2188,0 +2352,9 @@ struct LightPass<'a> {
 +struct ReplayMaskPass<'a> {
 +    outline: &'a crate::replay_outline::ReplayOutline,
 +    vertices: &'a wgpu::Buffer,
@@ -8398,13 +8504,13 @@ index de4c4b4..d44ec93 100644
 +    resolve: Option<&'a wgpu::TextureView>,
 +}
 +
-@@ -2260,0 +2383,3 @@ pub(crate) struct Upload<'a> {
+@@ -2260,0 +2433,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2387 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2437 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2394,8 @@ impl Upload<'_> {
+@@ -2267,0 +2444,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -9247,17 +9353,17 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a2b777e
+index 0000000..19e9d19
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1916 @@
+@@ -0,0 +1,2029 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
-+import { ReplayAudio, withPlantKeypadSounds } from "./replay-audio.js";
++import { ReplayAudio, withPlantKeypadSounds, importHdEffectPack, loadHdEffectPack, saveHdEffectPack } from "./replay-audio.js";
 +import { ReplayRadar, radarActors } from "./replay-radar.js";
 +import {MAX_DEM_BYTES,DEM_INACTIVITY_MS,DEM_LIMIT_LABEL,readableMiB} from "./replay-upload.js";
 +import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails,xrayAimFocusEnabled} from "./replay-overlays.js";
@@ -9299,15 +9405,22 @@ index 0000000..a2b777e
 +  const sourceRates=[...new Set((s.sourceFormats||[]).map(f=>Math.round(f.rate/100)/10))].join(" / ");
 +  label.textContent = s.events
 +    ? (s.effectiveAvailable??s.available).toLocaleString()+" scheduled effects · "+s.loaded+" loaded"+
-+      (s.failed?" · "+s.failed+" missing":"")+(sourceRates?" · original "+sourceRates+" kHz":"")+(rate?" · "+rate:"")
++      (s.failed?" · "+s.failed+" missing":"")+(sourceRates?" · source "+sourceRates+" kHz":"")+(rate?" · "+rate:"")
 +    : "No recorded effects";
-+  label.title=(s.sourceFormats||[]).map(f=>f.count+" samples: "+f.rate+" Hz, "+f.bits+" bit, "+f.channels+" channel(s)").join("\n")+(s.reconstructedKeypad?"\n"+s.reconstructedKeypad+" C4 keypad cues reconstructed from recorded plant animation":"");
++  label.title=(s.sourceFormats||[]).map(f=>f.count+" "+(f.source==="localHD"?"local HD":"stock")+" samples: "+f.rate+" Hz, "+f.bits+" bit, "+f.channels+" channel(s)").join("\n")+(s.reconstructedKeypad?"\n"+s.reconstructedKeypad+" C4 keypad cues reconstructed from recorded plant animation":"");
 +  label.dataset.profile=s.profile||"enhanced";label.dataset.outputRate=String(s.outputSampleRate||0);
 +  label.dataset.events = String(s.events);
 +  label.dataset.reconstructedKeypad = String(s.reconstructedKeypad??0);
 +  label.dataset.available = String(s.available);
 +  label.dataset.started = String(s.started);
 +  label.dataset.active = String(s.active);
++  label.dataset.hdMode=String(s.hdMode);label.dataset.hdPackFiles=String(s.hdPackFiles||0);
++  label.dataset.hdMatching=String(s.hdMatching||0);
++  label.dataset.hdLoaded=String((s.sourceFormats||[]).filter(f=>f.source==="localHD").reduce((n,f)=>n+f.count,0));
++  if(s.hdMode&&s.events){
++    const detail=" · "+(s.hdMatching||0)+" matching HD files"+(s.hdFailed?" · "+s.hdFailed+" fallback":"");
++    label.textContent+=detail;
++  }
 +});
 +const assetRoot =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -9453,7 +9566,68 @@ index 0000000..a2b777e
 +    await instance.importSprayWad(slot,bytes);
 +  }
 +}
++// HD textures are a display-only resource layer. Retain the current renderer,
++ // replay clock, camera and all original GPU materials across the toggle.
++let hdLocalFile=null,hdSession=null;
++function updateHDControls(){
++  $("hdTextures").disabled=!view3d||!matchMapCrc;
++  $("hdTextureClear").disabled=!hdLocalFile;
++}
++function hdText(value,mode){
++  $("hdTexturesStatus").textContent=value;
++  $("view3d").dataset.hdTextures=mode;
++}
++function cancelHD(){
++  hdSession?.abort();hdSession=null;
++}
++async function setHDMode(){
++  const target=view3d;
++  cancelHD();
++  if(!target||!matchMapCrc){hdText("Open a checksum-matching map in 3D.","original");return;}
++  const controller=new AbortController();hdSession=controller;
++  const active=()=>view3d===target&&hdSession===controller&&!controller.signal.aborted;
++  try{
++    // Commands are ordered in both main and worker transports; a preceding
++    // canceled upload cannot survive the restore.
++    await target.restoreHD();
++    if(!active())return;
++    if($("hdTextures").value!=="hd"){hdText(hdLocalFile?"Original · local pack selected.":"Original textures.","original");draw();return;}
++    hdText("Loading HD textures…","loading");draw();
++    const result=await target.loadHD({
++      file:hdLocalFile,signal:controller.signal,active,
++      progress:({phase,loaded,total})=>{
++        if(!active())return;
++        if(phase==="download")hdText("Downloading HD pack · "+Math.round(loaded/total*100)+"%","loading");
++        else {hdText("Applying HD textures · "+loaded+"/"+total,"loading");if(loaded%8===0)draw();}
++      }
++    });
++    if(!active())return;
++    hdText("HD · "+result.textures+" textures"+(result.sky?" + sky":"")+" · "+result.model+(result.local?" (local)":""),
++      "hd");draw();
++  }catch(error){
++    if(!active())return;
++    // A bad or incomplete pack can never leave a mixed replacement layer.
++    try{await target.restoreHD();}catch{}
++    if(!active())return;
++    $("hdTextures").value="original";
++    hdText("Original · "+String(error.message||error),"unavailable");draw();
++  }
++}
++$("hdTextures").onchange=()=>void setHDMode();
++$("hdTextureFile").onchange=e=>{
++  const file=e.target.files[0];e.target.value="";
++  if(!file)return;
++  hdLocalFile=file;updateHDControls();$("hdTextures").value="hd";
++  if(view3d&&matchMapCrc){void setHDMode();}
++  else hdText("Local pack selected. Open a checksum-matching map in 3D.","original");
++};
++$("hdTextureClear").onclick=()=>{
++  hdLocalFile=null;updateHDControls();
++  if(view3d&&matchMapCrc){$("hdTextures").value="hd";void setHDMode();}
++  else hdText("Open a checksum-matching map in 3D.","original");
++};
 +function dispose3d() {
++  cancelHD();
 +  try {
 +    view3d?.free();
 +  } catch {}
@@ -9475,7 +9649,8 @@ index 0000000..a2b777e
 +  delete $("view3d").dataset.renderMs;
 +  $("cameraInfo").textContent = "";
 +  modelLoading = false;
-+  updateSprayControls();
++  updateSprayControls();updateHDControls();
++  hdText("Open a checksum-matching map in 3D.","original");
 +  const old = $("canvas3d");
 +  old.replaceWith(old.cloneNode(false));
 +}
@@ -9509,6 +9684,7 @@ index 0000000..a2b777e
 +  mapManifest = null;
 +  mapAsset = null;
 +  matchMapCrc = false;
++  $("hdTextures").value="original";updateHDControls();
 +}
 +function setMode3d(value) {
 +  mode3d = value;
@@ -9635,7 +9811,8 @@ index 0000000..a2b777e
 +      .catch(e => console.warn("Effect asset loading failed:", e.message))
 +      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
 +    setMode3d(true);
-+    updateSprayControls();
++    updateSprayControls();updateHDControls();
++    if(matchMapCrc)void setHDMode();
 +    status(
 +      "3D ready · " +
 +        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
@@ -10183,7 +10360,7 @@ index 0000000..a2b777e
 +    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
-+    updateSprayControls();
++    updateSprayControls();updateHDControls();
 +    const marks=m.surfaceMarks||{available:false,count:0};
 +    $("bulletMarks").disabled=!marks.available;
 +    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements"+(Number.isFinite(marks.metalImpactCount)?" · "+marks.metalImpactCount.toLocaleString()+" estimated metal impacts":""):"Requires checksum-matching BSP";
@@ -10900,6 +11077,48 @@ index 0000000..a2b777e
 +$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
 +$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
 +$("soundQuality").onchange=e=>audio.setQuality(e.target.value);
++let hdSoundOperation=0,hdSoundPack=new Map(),hdSoundStorage="",hdSoundBusy=false;
++function hdSoundStatus(note=""){
++  const select=$("hdSoundSource");select.options[1].disabled=!hdSoundPack.size;
++  $("hdSoundClear").disabled=hdSoundBusy||!hdSoundPack.size;
++  $("hdSoundFolderButton").disabled=$("hdSoundFilesButton").disabled=hdSoundBusy;
++  select.disabled=hdSoundBusy;
++  const formats=[...new Set([...hdSoundPack.values()].map(({info})=>Math.round(info.rate/100)/10+" kHz/"+info.bits+"-bit"))].sort().join(" · ");
++  $("hdSoundPackStatus").textContent=note||(hdSoundPack.size?hdSoundPack.size+" local effects · "+formats+(hdSoundStorage?" · "+hdSoundStorage:""):"No local pack imported.");
++}
++function setHdSoundSource(enabled){
++  audio.setHdPack(hdSoundPack,enabled,time);$("hdSoundSource").value=enabled&&hdSoundPack.size?"local":"original";
++}
++async function importHdSounds(input){
++  const files=Array.from(input.files||[]);input.value="";if(!files.length)return;
++  const operation=++hdSoundOperation;hdSoundBusy=true;hdSoundStatus("Validating local WAV files…");
++  try{
++    const result=await importHdEffectPack(files);if(operation!==hdSoundOperation)return;
++    if(!result.pack.size){hdSoundStatus("No compatible WAVs found ("+result.invalid+" invalid, "+result.skipped+" unmatched).");return;}
++    hdSoundPack=result.pack;setHdSoundSource(true);hdSoundStorage="session only";
++    try{await saveHdEffectPack(hdSoundPack);if(operation!==hdSoundOperation)return;hdSoundStorage="cached on this device";}catch{}
++    const excluded=result.invalid+result.duplicates+result.overLimit;
++    hdSoundStatus(hdSoundPack.size+" local effects · "+[...new Set([...hdSoundPack.values()].map(({info})=>Math.round(info.rate/100)/10+" kHz/"+info.bits+"-bit"))].join(" · ")+" · "+hdSoundStorage+(excluded?" · "+excluded+" invalid, duplicate, or over limit":""));
++  }catch(e){if(operation===hdSoundOperation)hdSoundStatus(String(e?.message||"Could not import local pack"));}
++  finally{if(operation===hdSoundOperation){hdSoundBusy=false;hdSoundStatus($("hdSoundPackStatus").textContent);}}
++}
++$("hdSoundSource").onchange=e=>setHdSoundSource(e.target.value==="local");
++$("hdSoundFolderButton").onclick=()=>$("hdSoundFolder").click();
++$("hdSoundFilesButton").onclick=()=>$("hdSoundFiles").click();
++$("hdSoundFolder").onchange=e=>void importHdSounds(e.target);
++$("hdSoundFiles").onchange=e=>void importHdSounds(e.target);
++$("hdSoundClear").onclick=async()=>{
++  const operation=++hdSoundOperation;hdSoundBusy=true;hdSoundPack=new Map();hdSoundStorage="";setHdSoundSource(false);hdSoundStatus("Removing local pack…");
++  try{await saveHdEffectPack(hdSoundPack);if(operation===hdSoundOperation)hdSoundStatus("No local pack imported.");}catch{if(operation===hdSoundOperation)hdSoundStatus("Pack removed for this session; persistent storage could not be cleared.");}
++  finally{if(operation===hdSoundOperation){hdSoundBusy=false;hdSoundStatus($("hdSoundPackStatus").textContent);}}
++};
++// Importing is an explicit choice; reopening starts in Original mode while
++// previously imported high-rate assets remain ready locally for one-click use.
++void (async()=>{
++  const operation=hdSoundOperation;
++  try{const pack=await loadHdEffectPack();if(operation!==hdSoundOperation)return;hdSoundPack=pack;hdSoundStorage=pack.size?"cached on this device":"";setHdSoundSource(false);hdSoundStatus();}
++  catch{if(operation===hdSoundOperation)hdSoundStatus("No local pack imported; persistent storage unavailable.");}
++})();
 +$("prev").onclick = () => jump(-1);
 +$("next").onclick = () => jump(1);
 +$("prevRound").onclick = () => jump(-1, true);
@@ -11241,12 +11460,65 @@ index 0000000..057ec83
 +if args.difference:
 +    heat=diff.convert("L").point(lambda x:min(255,x*4))
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
+diff --git a/web/hd-pack-format.md b/web/hd-pack-format.md
+new file mode 100644
+index 0000000..2aa430c
+--- /dev/null
++++ b/web/hd-pack-format.md
+@@ -0,0 +1,47 @@
++# Replay HD texture pack v1
++
++The optional HD texture layer replaces **only uploaded images**, preserving BSP
++geometry, texture UVs, palettes' binary cutout masks, lightmaps, original sky if
++not supplied, the recording's camera/state and the original texture gamma.
++
++Original is the default. The replay verifies the recording's map CRC in its
++normal map loader, and matches the pack to the exact SHA-256 of the loaded BSP
++and resolved merged WAD. Missing or invalid packs fall back to original images.
++No model inference, shader changes, external JavaScript or uploads occur when
++enabling the layer.
++
++## Catalog
++
++A same-origin per-map manifest lives at
++`hd-v1/<map>/manifest.json`, relative to the replay HTML page (not its immutable
++runtime directory). Each manifest is self-contained:
++
++- `version: 1`, lowercase `map`, `bspSha256`, `wadSha256` (null if no WAD),
++  `model: {name, sha256}`, optional provenance/license.
++- `textures` entries: `index`, `name`, original `sourceWidth`/`sourceHeight`,
++  exact 4× `width`/`height`, `path: textures/<index>.png` (or WebP),
++  `bytes` and SHA-256. Texture index is the original BSP texture slot.
++- Optional `skyName` and a complete `sky` array of six entries with indexes
++  0–5 in `rt,bk,lf,ft,up,dn` order, same dimensions/hash fields, path
++  `sky/<index>.png` (or WebP), and source TGA `sourceSha256`. Sky replacements
++  are applied only for the same six original files.
++- If images are not individual files, a `payload` lists the full concatenated
++  image bytes and SHA-256, with `path: textures.bin` or ordered `parts`:
++  `[{path:"part-0.bin",bytes,sha256},...]`. Entries then include
++  `packOffset` relative to the complete payload. Offsets must form contiguous,
++  non-overlapping ranges with no extra bytes. Parts are maximum 2 MiB each.
++
++Manifest, payload, chunks and each image are verified; image headers/dimensions
++are checked before decoding. Texture source name, dimensions, and each binary
++alpha pixel are checked again by the Rust renderer. The original bind groups
++(and original cubemap if replaced) are retained for exact restoration on Off.
++Uploads are paced and bounded (192 MiB decoded RGBA, 128 MiB compressed pack,
++2048 max image dimension). Chunk fetches are at most three concurrent and
++content-addressed for the browser HTTP cache.
++
++## Local file
++
++The same manifest and concatenated payload are accepted in a single
++`.hdpack` file: bytes 0–7 are ASCII `GSHDPK1\n`, bytes 8–11 are the unsigned
++little-endian UTF-8 manifest length, followed by that exact JSON and payload.
++Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f30bd73
+index 0000000..d6b0f32
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,367 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11409,6 +11681,10 @@ index 0000000..f30bd73
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
 +              <div class="settings-popover">
++                <label title="Optional precomputed 4× map textures; never runs AI during playback.">HD Textures <select id="hdTextures" aria-label="HD textures" disabled><option value="original" selected>Original</option><option value="hd">HD (4×)</option></select></label>
++                <small id="hdTexturesStatus" class="muted" role="status">Open a checksum-matching map in 3D.</small>
++                <label class="file secondary" title="Local, optional HD pack. Never uploaded."><span>Choose local texture pack (.hdpack)</span><input id="hdTextureFile" type="file" accept=".hdpack" /></label>
++                <button id="hdTextureClear" type="button" disabled>Use built-in texture pack</button>
 +              <div class="director-controls">
 +                <label title="Follow recorded director target changes or camera cuts; player choice overrides it."><span>Follow director</span><input id="directorFollow" type="checkbox" disabled /></label>
 +                <label title="Apply recorded svc_timescale in addition to the selected playback speed."><span>Recorded slow motion</span><input id="directorTimescale" type="checkbox" disabled /></label>
@@ -11570,7 +11846,14 @@ index 0000000..f30bd73
 +                  aria-label="Sound volume"
 +              /></label>
 +              <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
-+              <small>Original stock effects at the device rate. Enhanced clarity balances the existing footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
++              <small>Effects play at the device rate. Enhanced clarity balances footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
++              <label>HD Sounds <select id="hdSoundSource" aria-label="Sound asset source"><option value="original" selected>Original</option><option value="local" disabled>Local HD pack</option></select></label>
++              <div class="local-resource-buttons"><button type="button" id="hdSoundFolderButton">Import folder</button><button type="button" id="hdSoundFilesButton">Import WAVs</button></div>
++              <input type="file" id="hdSoundFolder" webkitdirectory multiple hidden aria-label="Choose local sound pack folder" />
++              <input type="file" id="hdSoundFiles" accept=".wav,audio/wav" multiple hidden aria-label="Choose local sound effect WAV files" />
++              <small>Use your own compatible stock-named, mono PCM16 WAV effects (32–96 kHz). Missing files fall back to original. Local only, no upload. Music and ambience are not imported.</small>
++              <small id="hdSoundPackStatus" role="status">No local pack imported.</small>
++              <button type="button" id="hdSoundClear" disabled>Remove local pack</button>
 +              <small id="soundStatus" role="status">Open a demo</small>
 +                          </div>
 +            </details>
@@ -11605,7 +11888,7 @@ index 0000000..f30bd73
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..8fec9f3
+index 0000000..1790424
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -11615,7 +11898,7 @@ index 0000000..8fec9f3
 +import {fileURLToPath,pathToFileURL} from 'node:url';
 +
 +const runtime = [
-+  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js',
++  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js',
@@ -11672,10 +11955,10 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/render-worker.js b/web/render-worker.js
 new file mode 100644
-index 0000000..590da97
+index 0000000..3ce20ec
 --- /dev/null
 +++ b/web/render-worker.js
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,59 @@
 +import { createRawRenderer } from "./view3d.js";
 +let renderer;
 +self.onmessage = async ({ data: m }) => {
@@ -11709,6 +11992,12 @@ index 0000000..590da97
 +    } else if (m.kind === "model") {
 +      renderer.add_model(m.name, m.bytes);
 +      reply(true);
++    } else if(m.kind==="hdTexture"){
++      const e=m.entry;renderer.hd_replace_texture(e.index,e.name,e.sourceWidth,e.sourceHeight,e.width,e.height,m.pixels);reply(true);
++    } else if(m.kind==="hdSky"){
++      const e=m.entry;renderer.hd_replace_sky(e.sourceWidth,e.sourceHeight,e.width,e.height,m.faces);reply(true);
++    } else if(m.kind==="hdRestore"){
++      renderer.hd_restore();reply(true);
 +    } else if (m.kind === "sprayArchive") {
 +      reply(JSON.parse(renderer.add_spray_archive(m.bytes,JSON.stringify(m.hashes))));
 +    } else if (m.kind === "sprayWad") {
@@ -11731,10 +12020,10 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..4944f8b
+index 0000000..153d608
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1640 @@
+@@ -0,0 +1,1780 @@
 +// Recorded effects and fixed stock radio cues. No arbitrary demo URLs, music or player voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -12307,6 +12596,99 @@ index 0000000..4944f8b
 +      )))
 +  );
 +}
++// Local one-shot replacements are restricted to the same named stock effects used
++// by the replay; map ambience/loops and arbitrary media stay untouched.
++const HD_PACK_LIMIT=64*1024*1024, HD_PACK_FILES=512;
++const HD_DB="goldsrc-replay-local-hd-effects-v1";
++export const isHdEffectPath=path=>isEffectPath(path)&&/^sound\/(?:weapons|debris|items|player|radio)\//.test(path);
++const HD_PATHS=[...STOCK_EFFECTS,...STOCK_RADIO].filter(isHdEffectPath);
++const HD_BY_BASENAME=new Map();
++for(const path of HD_PATHS){const file=path.split("/").at(-1);HD_BY_BASENAME.set(file,HD_BY_BASENAME.has(file)?null:path);}
++// Folder import accepts cstrike/sound/<category>/<name>.wav (and pack roots
++// containing the category directories). Loose files require a unique basename.
++export function hdEffectPath(file){
++  const name=String(file?.webkitRelativePath||file?.name||"").toLowerCase();
++  if(!name||name.includes("\\")||name.includes(":")||name.startsWith("/")||name.includes("\0"))return null;
++  const parts=name.split("/");
++  if(parts.some(part=>!part||part==="."||part===".."))return null;
++  if(parts.length===1)return HD_BY_BASENAME.get(parts[0])||null;
++  const path="sound/"+parts.slice(-2).join("/");
++  return isHdEffectPath(path)?path:null;
++}
++// Strict, bounded mono PCM16 (32–96kHz) WAV. A high-rate replacement label
++// describes the imported file, not how it was mastered. Never infer bandwidth.
++export function validateHdEffect(bytes){
++  if(!(bytes instanceof ArrayBuffer)||bytes.byteLength>MAX_BYTES)return null;
++  const info=readWavInfo(bytes);if(!info||info.bits!==16||info.rate<32000||info.rate>96000||info.loop)return null;
++  const d=new DataView(bytes);if(d.getUint32(4,true)!==bytes.byteLength-8)return null;
++  let fmt=false,data=null,p=12,chunks=0;
++  while(p+8<=bytes.byteLength){
++    if(++chunks>128)return null;
++    const id=d.getUint32(p,false),size=d.getUint32(p+4,true),at=p+8;
++    if(size>bytes.byteLength-at)return null;
++    if(id===0x666d7420){
++      if(fmt||size<16||d.getUint16(at+12,true)!==2||d.getUint32(at+8,true)!==info.rate*2)return null;fmt=true;
++    }else if(id===0x64617461){
++      if(data!==null||!size||size%2)return null;data=size;
++    }
++    p=at+size+(size&1);
++  }
++  if(p!==bytes.byteLength||!fmt||data===null)return null;
++  const duration=data/(info.rate*2);
++  if(!(duration>0&&duration<=12))return null;
++  return {...info,duration};
++}
++export async function importHdEffectPack(files){
++  const pack=new Map();let total=0,skipped=0,duplicates=0,invalid=0,overLimit=0;
++  if(files.length>50000)throw Error("Choose a sound pack folder, not an entire drive.");
++  for(const file of files){
++    const path=hdEffectPath(file);
++    if(!path){skipped++;continue;}
++    if(pack.has(path)){duplicates++;continue;}
++    if(!(file.size>44&&file.size<=MAX_BYTES)){invalid++;continue;}
++    if(pack.size>=HD_PACK_FILES||total+file.size>HD_PACK_LIMIT){overLimit++;continue;}
++    try{
++      const blob=file.slice(0,file.size,"audio/wav"),info=validateHdEffect(await blob.arrayBuffer());
++      if(!info){invalid++;continue;}
++      pack.set(path,{blob,info});total+=blob.size;
++    }catch{invalid++;}
++  }
++  return {pack,total,skipped,duplicates,invalid,overLimit};
++}
++function hdDatabase(){
++  return new Promise((resolve,reject)=>{
++    const req=indexedDB.open(HD_DB,1);
++    req.onupgradeneeded=()=>req.result.createObjectStore("packs");
++    req.onsuccess=()=>resolve(req.result);
++    req.onerror=()=>reject(req.error||Error("Cannot open local pack storage"));
++    req.onblocked=()=>reject(Error("Local pack storage blocked"));
++  });
++}
++async function hdTransaction(mode,callback){
++  const db=await hdDatabase();
++  try{return await new Promise((resolve,reject)=>{
++    const tx=db.transaction("packs",mode),req=callback(tx.objectStore("packs"));
++    tx.oncomplete=()=>resolve(req.result);
++    tx.onabort=tx.onerror=()=>reject(tx.error||Error("Local pack storage failed"));
++  });}finally{db.close();}
++}
++export async function saveHdEffectPack(pack){
++  return hdTransaction("readwrite",store=>pack.size?store.put([...pack].map(([path,{blob,info}])=>({path,blob,info})),"current"):store.delete("current"));
++}
++export async function loadHdEffectPack(){
++  const records=await hdTransaction("readonly",store=>store.get("current")),pack=new Map();
++  if(!Array.isArray(records)||records.length>HD_PACK_FILES)return pack;
++  let total=0;
++  for(const entry of records){
++    if(!entry||!isHdEffectPath(entry.path)||!(entry.blob instanceof Blob)||entry.blob.size>MAX_BYTES||pack.has(entry.path))continue;
++    total+=entry.blob.size;if(total>HD_PACK_LIMIT)break;
++    // Revalidate persistent local data before reporting it as available.
++    const info=validateHdEffect(await entry.blob.arrayBuffer());if(!info)continue;
++    pack.set(entry.path,{blob:entry.blob,info});
++  }
++  return pack;
++}
++
 +// Match the upstream GoldSrc mixer: linear 1000-unit nominal clipping distance,
 +// source attenuation and left/right separation. Own-camera sounds are centered.
 +export function stereoGain(event, listener, position = event.origin) {
@@ -12736,6 +13118,8 @@ index 0000000..4944f8b
 +    this.counters = this.newCounters();
 +    this.time = 0;
 +    this.manifest = null;
++    this.hdPack=new Map();this.hdMode=false;this.hdFailed=new Set();
++    this.assetGeneration=0;this.assetAbort=new AbortController();
 +    this.enabled = true;
 +    this.context = null;
 +    this.master = null;
@@ -12797,7 +13181,24 @@ index 0000000..4944f8b
 +    this.prefetch(this.time);
 +    this.notify();
 +  }
++  setHdPack(pack,enabled=false,time=this.time){
++    const nextPack=pack instanceof Map?pack:new Map(),nextMode=!!enabled&&nextPack.size>0;
++    const changed=this.hdMode!==nextMode||(nextMode&&nextPack!==this.hdPack);
++    this.hdPack=nextPack;this.hdMode=nextMode;
++    if(changed){
++      // Cancel stale decode/fetch results as well as already scheduled voices.
++      // Seek alone does not invalidate sample bytes; source changes do.
++      this.assetGeneration++;this.assetAbort.abort();this.assetAbort=new AbortController();
++      this.cache.clear();this.cacheBytes=0;this.pending.clear();this.rawCache.clear();this.rawBytes=0;
++      this.rawPending.clear();this.failed.clear();this.hdFailed.clear();this.formats.clear();
++      this.stop(time,false);
++    }
++    this.countAvailable();
++    if(changed)this.prefetch(time);
++    this.notify();
++  }
 +  countAvailable() {
++    this.hdMatching=[...this.effectPaths].filter(path=>this.hdPack.has(path)).length;
 +    this.available = this.recordedEvents.filter(
 +      (e) => e.kind === "sound" && this.has(e.path),
 +    ).length;
@@ -12812,12 +13213,13 @@ index 0000000..4944f8b
 +    const formats = new Map();
 +    for (const [path, format] of this.formats) {
 +      if (!this.effectPaths.has(path)) continue;
-+      const key = format.rate + ":" + format.bits + ":" + format.channels;
++      const key = (format.source||"stock")+":"+format.rate + ":" + format.bits + ":" + format.channels;
 +      if (!formats.has(key))
 +        formats.set(key, {
 +          rate: format.rate,
 +          bits: format.bits,
 +          channels: format.channels,
++          source:format.source||"stock",
 +          count: 0,
 +        });
 +      formats.get(key).count++;
@@ -12827,6 +13229,9 @@ index 0000000..4944f8b
 +    );
 +  }
 +  has(path) {
++    return this.hdMode&&this.hdPack.has(path)&&!this.hdFailed.has(path)||this.hasStock(path);
++  }
++  hasStock(path){
 +    const item = this.manifest?.files?.[path];
 +    return (
 +      isEffectPath(path) &&
@@ -12843,6 +13248,8 @@ index 0000000..4944f8b
 +      effectiveEvents: this.events.length,
 +      effectiveAvailable: this.effectiveAvailable,
 +      reconstructedKeypad: this.reconstructedKeypad,
++      hdPackFiles:this.hdPack.size,hdMode:this.hdMode,hdMatching:this.hdMatching||0,hdFailed:this.hdFailed.size,
++
 +      coalesced: this.coalesced,
 +      invalidPitch: this.invalidPitch,
 +      sourceFormats: this.sourceFormats(),
@@ -12904,7 +13311,8 @@ index 0000000..4944f8b
 +    if(this.listener)this.updateListener(this.listener,this.positions);
 +    this.notify();
 +  }
-+  async getRaw(path){
++  async getRaw(path,generation=this.assetGeneration){
++    if(generation!==this.assetGeneration)return null;
 +    if(this.rawCache.has(path)){const item=this.rawCache.get(path);this.rawCache.delete(path);this.rawCache.set(path,item);return item;}
 +    if(this.rawPending.has(path))return this.rawPending.get(path);
 +    if(this.failed.has(path)||!this.has(path))return null;
@@ -12913,20 +13321,32 @@ index 0000000..4944f8b
 +    // backlog as a missing WAV (especially audible on very short steps).
 +    if(this.rawPending.size>=MAX_PRELOAD){
 +      await Promise.race(this.rawPending.values());
-+      return this.getRaw(path);
++      return this.getRaw(path,generation);
 +    }
-+    const expected=this.manifest.files[path].bytes;
++    const expected=this.manifest?.files?.[path]?.bytes,signal=this.assetAbort.signal;
 +    const promise=(async()=>{
 +      try{
-+        const r=await fetch(ROOT+path);if(!r.ok)throw Error("Unavailable");
-+        const bytes=await r.arrayBuffer();if(bytes.byteLength!==expected)throw Error("Unexpected size");
-+        const info=readWavInfo(bytes);if(!info)throw Error("Unexpected stock PCM format");
++        let bytes,info,local=false;
++        if(this.hdMode&&this.hdPack.has(path)&&!this.hdFailed.has(path)){
++          try{
++            bytes=await this.hdPack.get(path).blob.arrayBuffer();info=validateHdEffect(bytes);
++            if(!info)throw Error("Invalid local effect");local=true;
++          }catch{if(generation!==this.assetGeneration)return null;this.hdFailed.add(path);}
++        }
++        if(generation!==this.assetGeneration)return null;
++        if(!local){
++          if(!this.hasStock(path))throw Error("Unavailable");
++          const r=await fetch(ROOT+path,{signal});if(!r.ok)throw Error("Unavailable");
++          bytes=await r.arrayBuffer();if(bytes.byteLength!==expected)throw Error("Unexpected size");
++          info=readWavInfo(bytes);if(!info)throw Error("Unexpected stock PCM format");
++        }
++        if(generation!==this.assetGeneration)return null;
 +        while(this.rawBytes+bytes.byteLength>MAX_RAW_BYTES&&this.rawCache.size){
 +          const oldest=this.rawCache.keys().next().value;this.rawBytes-=this.rawCache.get(oldest).bytes.byteLength;this.rawCache.delete(oldest);
 +        }
-+        const item={bytes,info};this.rawCache.set(path,item);this.rawBytes+=bytes.byteLength;return item;
-+      }catch{this.failed.add(path);return null;}
-+      finally{this.rawPending.delete(path);this.notify();}
++        const item={bytes,info,local};this.rawCache.set(path,item);this.rawBytes+=bytes.byteLength;return item;
++      }catch{if(generation===this.assetGeneration)this.failed.add(path);return null;}
++      finally{if(generation===this.assetGeneration){this.rawPending.delete(path);this.notify();}}
 +    })();
 +    this.rawPending.set(path,promise);return promise;
 +  }
@@ -12962,7 +13382,7 @@ index 0000000..4944f8b
 +  async warmStart(time){
 +    if(!this.enabled)return;
 +    const ready=(async()=>{
-+      await this.unlock();if(!this.context||!this.manifest)return;
++      await this.unlock();if(!this.context||(!this.manifest&&!this.hdMode))return;
 +      const paths=new Set(ambientAt(this.ambientEvents,time).map(s=>s.event.path).filter(path=>this.has(path)&&!this.failed.has(path)));
 +      for(let i=lowerBound(this.radioEvents,time);i<this.radioEvents.length&&this.radioEvents[i].time<time+1&&paths.size<MAX_PRELOAD;i++){
 +        const path=this.radioEvents[i].path;if(this.has(path)&&!this.failed.has(path))paths.add(path);
@@ -12984,11 +13404,21 @@ index 0000000..4944f8b
 +    }
 +    if (this.pending.has(path)) return this.pending.get(path);
 +    if (this.failed.has(path) || !this.context || !this.has(path)) return null;
++    const generation=this.assetGeneration;
 +    const promise = (async () => {
 +      try {
-+        const raw=await this.getRaw(path);if(!raw)return null;
++        let raw=await this.getRaw(path,generation);if(!raw||generation!==this.assetGeneration)return null;
++        let buffer;
++        try{buffer=await this.convertPcm(raw);}catch(error){
++          if(generation!==this.assetGeneration||!raw.local)throw error;
++          // If the device rejects one local sample, retain the original one.
++          this.hdFailed.add(path);const old=this.rawCache.get(path);
++          if(old){this.rawBytes-=old.bytes.byteLength;this.rawCache.delete(path);}
++          raw=await this.getRaw(path,generation);if(!raw||generation!==this.assetGeneration)return null;
++          buffer=await this.convertPcm(raw);
++        }
++        if(generation!==this.assetGeneration)return null;
 +        const info=raw.info;
-+        const buffer=await this.convertPcm(raw);
 +        if (buffer.duration > 30 || buffer.numberOfChannels > 2)
 +          throw Error("Unexpected effect format");
 +        const cost = buffer.length * buffer.numberOfChannels * 4;
@@ -12998,24 +13428,23 @@ index 0000000..4944f8b
 +          this.cacheBytes -= this.cache.get(oldest).cost;
 +          this.cache.delete(oldest);
 +        }
-+        const sample = { buffer, loop: info.loop, bits: info.bits, cost };
-+        this.formats.set(path, info);
++        const sample = { buffer, loop: info.loop, bits: info.bits, cost, source:raw.local?"localHD":"stock" };
++        this.formats.set(path, {...info,source:sample.source});
 +        this.cache.set(path, sample);
 +        this.cacheBytes += cost;
 +        return sample;
 +      } catch {
-+        this.failed.add(path);
++        if(generation===this.assetGeneration)this.failed.add(path);
 +        return null;
 +      } finally {
-+        this.pending.delete(path);
-+        this.notify();
++        if(generation===this.assetGeneration){this.pending.delete(path);this.notify();}
 +      }
 +    })();
 +    this.pending.set(path, promise);
 +    return promise;
 +  }
 +  prefetch(time) {
-+    if (!this.enabled || !this.manifest) return;
++    if (!this.enabled || (!this.manifest&&!this.hdMode)) return;
 +    const candidates = new Set();
 +    const eligible = path=>this.has(path)&&!this.cache.has(path)&&!this.failed.has(path)&&!this.pending.has(path)&&
 +      (this.context||(!this.rawCache.has(path)&&!this.rawPending.has(path)));
@@ -13114,7 +13543,7 @@ index 0000000..4944f8b
 +      !this.enabled ||
 +      !this.context ||
 +      this.context.state !== "running" ||
-+      !this.manifest ||
++      (!this.manifest&&!this.hdMode) ||
 +      !(speed > 0)
 +    )
 +      return;
@@ -13644,6 +14073,167 @@ index 0000000..02ebdb4
 +  const bytes=new Uint8Array(dataSize+entries.length*32),v=new DataView(bytes.buffer);bytes.set([87,65,68,51]);v.setUint32(4,entries.length,true);v.setUint32(8,dataSize,true);
 +  entries.forEach((e,i)=>{bytes.set(e.data,e.offset);bytes.set(e.dir,dataSize+i*32);v.setUint32(dataSize+i*32,e.offset,true);});
 +  return bytes.buffer;
++}
+diff --git a/web/replay-hd-textures.js b/web/replay-hd-textures.js
+new file mode 100644
+index 0000000..78bbaf1
+--- /dev/null
++++ b/web/replay-hd-textures.js
+@@ -0,0 +1,155 @@
++// Display-only replacements for the exact BSP/WAD already loaded. No inference,
++// arbitrary URLs, or external application code. Local packs never leave device.
++const MiB=1024*1024,MAX_PAYLOAD=128*MiB,MAX_PIXELS=192*MiB,MAX_MANIFEST=1024*1024;
++const hashPattern=/^[0-9a-f]{64}$/;
++function finiteInt(n,min,max){return Number.isSafeInteger(n)&&n>=min&&n<=max;}
++export async function hdSha(bytes){
++  if(!globalThis.crypto?.subtle)throw Error("HD packs require a secure browser context");
++  return [...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))].map(x=>x.toString(16).padStart(2,"0")).join("");
++}
++function assertActive(signal,active){if(signal?.aborted||!active())throw new DOMException("HD loading canceled","AbortError");}
++function checkHash(hash){if(typeof hash!=="string"||!hashPattern.test(hash))throw Error("Invalid HD SHA-256");}
++function checkEntry(entry,kind){
++  if(!entry||!finiteInt(entry.index,0,kind==="sky"?5:4095)||!finiteInt(entry.sourceWidth,1,512)||!finiteInt(entry.sourceHeight,1,512)||
++     entry.width!==entry.sourceWidth*4||entry.height!==entry.sourceHeight*4||!finiteInt(entry.bytes,1,16*MiB)||
++     kind==="textures"&&(typeof entry.name!=="string"||!entry.name.length||entry.name.length>16||/[\u0000-\u001f]/.test(entry.name)))throw Error("Invalid HD entry metadata");
++  checkHash(entry.sha256);
++  if(kind==="sky")checkHash(entry.sourceSha256);
++  if(typeof entry.path!=="string"||!new RegExp("^"+kind+"/"+entry.index+"\\.(png|webp)$").test(entry.path))throw Error("Invalid HD image path");
++  return entry.width*entry.height*4;
++}
++export function validateHDPack(m,map){
++  if(!m||m.version!==1||m.map!==map||!Array.isArray(m.textures)||m.textures.length>1024||!m.textures.length)throw Error("Invalid HD pack manifest/map");
++  checkHash(m.bspSha256);if(m.wadSha256!==null)checkHash(m.wadSha256);
++  if(!m.model||typeof m.model.name!=="string"||!m.model.name.length||m.model.name.length>128)throw Error("Missing HD model attribution");
++  checkHash(m.model.sha256);
++  const textureIndices=new Set();let decoded=0,encoded=0,entries=[];
++  for(const entry of m.textures){decoded+=checkEntry(entry,"textures");encoded+=entry.bytes;if(textureIndices.has(entry.index))throw Error("Duplicate HD texture index");textureIndices.add(entry.index);entries.push(entry);}
++  if(m.sky!==undefined){
++    if(!Array.isArray(m.sky)||m.sky.length!==6||typeof m.skyName!=="string"||!/^[a-z0-9_-]+$/i.test(m.skyName))throw Error("Invalid HD sky pack");
++    const skyIndices=new Set();
++    for(const entry of m.sky){decoded+=checkEntry(entry,"sky");encoded+=entry.bytes;if(skyIndices.has(entry.index)||entry.width!==entry.height||entry.width!==m.sky[0].width)throw Error("Invalid HD sky faces");skyIndices.add(entry.index);entries.push(entry);}
++  }
++  if(decoded>MAX_PIXELS||encoded>MAX_PAYLOAD)throw Error("HD pack exceeds memory budget");
++  if(m.payload!==undefined){
++    const p=m.payload;if(!p||p.bytes!==encoded||!finiteInt(p.bytes,1,MAX_PAYLOAD))throw Error("HD payload size mismatch");
++    checkHash(p.sha256);
++    if(p.parts!==undefined){
++      if(!Array.isArray(p.parts)||!p.parts.length||p.parts.length>256)throw Error("Invalid HD payload parts");
++      let total=0;for(let i=0;i<p.parts.length;i++){const part=p.parts[i];if(!part||part.path!=="part-"+i+".bin"||!finiteInt(part.bytes,1,2*MiB))throw Error("Invalid HD part");checkHash(part.sha256);total+=part.bytes;}
++      if(total!==p.bytes)throw Error("HD part size mismatch");
++    }else if(p.path!=="textures.bin")throw Error("Invalid HD payload path");
++    let offset=0;for(const entry of [...entries].sort((a,b)=>a.packOffset-b.packOffset)){if(!finiteInt(entry.packOffset,0,MAX_PAYLOAD)||entry.packOffset!==offset)throw Error("Invalid HD payload ranges");offset+=entry.bytes;}
++    if(offset!==p.bytes)throw Error("HD payload range mismatch");
++  }
++  return m;
++}
++async function boundedResponse(response,max,expected){
++  if(!response.ok||!response.body)throw Error(response.status===404?"HD pack unavailable for this map":"HD asset unavailable ("+response.status+")");
++  const contentLength=Number(response.headers.get("content-length"));
++  if(contentLength>max||expected!==undefined&&contentLength>0&&contentLength!==expected)throw Error("HD response length mismatch");
++  const reader=response.body.getReader(),chunks=[];let total=0;
++  try{
++    while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>max||expected!==undefined&&total>expected)throw Error("HD response exceeds budget");chunks.push(value);}
++  }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
++  if(expected!==undefined&&total!==expected)throw Error("HD response incomplete");
++  const bytes=new Uint8Array(total);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.byteLength;}return bytes;
++}
++async function readVerified(url,entry,signal){
++  // Content-address the request so HTTP cache can reuse verified bytes on reload.
++  const path=new URL(entry.path,url);path.searchParams.set("sha256",entry.sha256);
++  const data=await boundedResponse(await fetch(path,{signal,cache:"force-cache",redirect:"error",credentials:"omit"}),entry.bytes,entry.bytes);
++  if(await hdSha(data)!==entry.sha256)throw Error("HD asset hash mismatch");
++  return data;
++}
++export async function readLocalHDPack(file,map){
++  if(!file||!finiteInt(file.size,13,MAX_PAYLOAD+MAX_MANIFEST+12))throw Error("Local HD pack exceeds size limit");
++  const prefix=new Uint8Array(await file.slice(0,12).arrayBuffer());
++  if(new TextDecoder().decode(prefix.subarray(0,8))!=="GSHDPK1\n")throw Error("Not a GoldSrc .hdpack file");
++  const len=new DataView(prefix.buffer).getUint32(8,true);if(!finiteInt(len,1,MAX_MANIFEST)||12+len>file.size)throw Error("Invalid local HD manifest");
++  const manifest=validateHDPack(JSON.parse(await file.slice(12,12+len).text()),map);
++  if(!manifest.payload||file.size!==12+len+manifest.payload.bytes)throw Error("Local HD payload size mismatch");
++  const payload=new Uint8Array(await file.slice(12+len).arrayBuffer());
++  if(await hdSha(payload)!==manifest.payload.sha256)throw Error("Local HD payload hash mismatch");
++  return {manifest,payload};
++}
++async function loadPayload(manifest,url,signal,active,progress){
++  const payload=manifest.payload;if(!payload)return null;
++  let bytes;
++  if(payload.parts){
++    bytes=new Uint8Array(payload.bytes);let offset=0;
++    for(let i=0;i<payload.parts.length;i+=3){
++      assertActive(signal,active);
++      const group=payload.parts.slice(i,i+3),pieces=await Promise.all(group.map(p=>readVerified(url,p,signal)));
++      for(const piece of pieces){bytes.set(piece,offset);offset+=piece.length;}
++      progress({phase:"download",loaded:offset,total:payload.bytes});
++    }
++  }else bytes=await readVerified(url,payload,signal);
++  if(await hdSha(bytes)!==payload.sha256)throw Error("HD payload hash mismatch");
++  return bytes;
++}
++function imageDimensions(bytes,path){
++  const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
++  if(path.endsWith(".png")){
++    if(bytes.length<33||d.getUint32(0)!==0x89504e47||d.getUint32(4)!==0x0d0a1a0a||d.getUint32(8)!==13||d.getUint32(12)!==0x49484452)throw Error("Invalid HD PNG");
++    return [d.getUint32(16),d.getUint32(20),"image/png"];
++  }
++  if(bytes.length<30||d.getUint32(0)!==0x52494646||d.getUint32(8)!==0x57454250)throw Error("Invalid HD WebP");
++  const tag=d.getUint32(12);
++  if(tag===0x56503858){return [1+bytes[24]+(bytes[25]<<8)+(bytes[26]<<16),1+bytes[27]+(bytes[28]<<8)+(bytes[29]<<16),"image/webp"];}
++  if(tag===0x56503820&&bytes[23]===0x9d&&bytes[24]===0x01&&bytes[25]===0x2a)return [d.getUint16(26,true)&0x3fff,d.getUint16(28,true)&0x3fff,"image/webp"];
++  if(tag===0x5650384c&&bytes[20]===0x2f){const bits=d.getUint32(21,true);return [1+(bits&0x3fff),1+((bits>>>14)&0x3fff),"image/webp"];}
++  throw Error("Unsupported HD WebP header");
++}
++async function imagePixels(bytes,entry){
++  if(await hdSha(bytes)!==entry.sha256)throw Error("HD image hash mismatch");
++  const [width,height,type]=imageDimensions(bytes,entry.path);
++  if(width!==entry.width||height!==entry.height)throw Error("HD image header dimensions mismatch");
++  const bitmap=await createImageBitmap(new Blob([bytes],{type}),{colorSpaceConversion:"none",premultiplyAlpha:"none"});
++  try{
++    if(bitmap.width!==width||bitmap.height!==height)throw Error("HD image decoded dimensions mismatch");
++    const canvas=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):Object.assign(document.createElement("canvas"),{width,height});
++    const context=canvas.getContext("2d",{willReadFrequently:true});if(!context)throw Error("HD image decoder unavailable");
++    context.drawImage(bitmap,0,0);
++    return new Uint8Array(context.getImageData(0,0,width,height).data.buffer);
++  }finally{bitmap.close();}
++}
++export async function applyHDTextures({map,bsp,wad,sky,skyName,file,transport,signal,active,progress,base=globalThis.document?.baseURI}){
++  if(!/^[a-z0-9_-]+$/.test(map))throw Error("HD textures unavailable for this map");
++  assertActive(signal,active);
++  const bspHash=await hdSha(bsp),wadHash=wad?.byteLength?await hdSha(wad):null;
++  // Exact same-origin static packs only. A local file is read without network.
++  const url=new URL("hd-v1/"+map+"/manifest.json",base);
++  let manifest,payload;
++  if(file)({manifest,payload}=await readLocalHDPack(file,map));
++  else {
++    const bytes=await boundedResponse(await fetch(url,{signal,cache:"no-cache",redirect:"error",credentials:"omit"}),MAX_MANIFEST);
++    manifest=validateHDPack(JSON.parse(new TextDecoder().decode(bytes)),map);
++  }
++  if(manifest.bspSha256!==bspHash||manifest.wadSha256!==wadHash)throw Error("HD pack requires its exact BSP and WAD revision");
++  assertActive(signal,active);
++  if(!file)payload=await loadPayload(manifest,url,signal,active,progress);
++  const pixels=async entry=>imagePixels(payload?payload.subarray(entry.packOffset,entry.packOffset+entry.bytes):await readVerified(url,entry,signal),entry);
++  let loaded=0;const total=manifest.textures.length;
++  for(let i=0;i<total;i+=2){
++    assertActive(signal,active);
++    const group=manifest.textures.slice(i,i+2),images=await Promise.all(group.map(pixels));
++    for(let j=0;j<group.length;j++){
++      assertActive(signal,active);
++      await transport.hdTexture(group[j],images[j]);loaded++;
++    }
++    progress({phase:"upload",loaded,total});
++  }
++  let replacedSky=false;
++  if(manifest.sky&&sky?.length===6&&String(skyName||"").toLowerCase()===manifest.skyName.toLowerCase()){
++    const entries=[...manifest.sky].sort((a,b)=>a.index-b.index),digests=await Promise.all(sky.map(hdSha));
++    if(entries.every(e=>e.sourceSha256===digests[e.index])){
++      assertActive(signal,active);
++      // One shared cubemap is swapped only after all faces validate.
++      const images=[];for(const e of entries){assertActive(signal,active);images.push(await pixels(e));}
++      assertActive(signal,active);await transport.hdSky(entries[0],images);replacedSky=true;
++    }
++  }
++  assertActive(signal,active);
++  return {textures:loaded,sky:replacedSky,model:manifest.model.name,local:!!file};
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
@@ -20833,6 +21423,180 @@ index 0000000..3534948
 +let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
 +assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
 +}finally{await browser.close()}
+diff --git a/web/test-hd-sound-browser.mjs b/web/test-hd-sound-browser.mjs
+new file mode 100644
+index 0000000..dfe0fd1
+--- /dev/null
++++ b/web/test-hd-sound-browser.mjs
+@@ -0,0 +1,35 @@
++import fs from "node:fs/promises";import assert from "node:assert/strict";import path from "node:path";import os from "node:os";import {chromium} from "playwright";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",packRoot=await fs.mkdtemp(path.join(os.tmpdir(),"hd-sound-test-"));
++// Deterministic non-musical synthetic click used ONLY as the replacement test
++// fixture. No game pack or generated audio is shipped by this test.
++const frames=6798,wav=Buffer.alloc(44+frames*2);wav.write("RIFF");wav.writeUInt32LE(wav.length-8,4);wav.write("WAVEfmt ",8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(48000,24);wav.writeUInt32LE(96000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write("data",36);wav.writeUInt32LE(wav.length-44,40);
++let noise=1337;for(let i=0;i<frames;i++){noise=(Math.imul(noise,1664525)+1013904223)|0;wav.writeInt16LE(Math.round(10000*(noise/2147483648)*Math.exp(-i/900)),44+2*i);}
++await fs.mkdir(path.join(packRoot,"sound/weapons"),{recursive:true});await fs.mkdir(path.join(packRoot,"sound/music"),{recursive:true});
++await fs.writeFile(path.join(packRoot,"sound/weapons/c4_click.wav"),wav);await fs.writeFile(path.join(packRoot,"sound/music/unmapped.wav"),wav);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--autoplay-policy=no-user-gesture-required"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));const outbound=[];page.on("request",r=>{if(r.method()!=="GET"&&r.method()!=="HEAD")outbound.push(r.url())});
++ await page.route(root+"**",async route=>{const key=route.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+key).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);
++ await page.evaluate(async()=>{window.hits=[];const {ReplayAudio}=await import("./replay-audio.js"),orig=ReplayAudio.prototype.play;
++ ReplayAudio.prototype.play=function(e,key,sample,due,speed,epoch,resume){const before=new Set(this.voices),out=orig.call(this,e,key,sample,due,speed,epoch,resume);if(/c4_(click|plant)\.wav$/.test(e.path)){const v=[...this.voices].find(v=>!before.has(v));if(v)window.hits.push({path:e.path,time:e.time,source:sample.source,bits:sample.bits,slot:e.entity,listener:this.listener?.slot,pitch:e.pitch,rate:v.source.playbackRate.value,left:v.left.gain.value,right:v.right.gain.value,duration:sample.buffer.duration,sampleRate:sample.buffer.sampleRate,peak:Math.max(...sample.buffer.getChannelData(0).map(Math.abs))});}return out;};});
++ assert.equal(await page.locator("#hdSoundSource").inputValue(),"original");
++ await page.locator("#hdSoundFolder").setInputFiles(packRoot);await page.waitForFunction(()=>document.querySelector("#hdSoundPackStatus").textContent.includes("cached on this device"));
++ assert.equal(await page.locator("#hdSoundSource").inputValue(),"local");assert.equal(await page.locator("#soundStatus").getAttribute("data-hd-pack-files"),"1");
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEMO);
++ await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled&&Number(document.querySelector("#soundStatus").dataset.reconstructedKeypad)>0,null,{timeout:180000});
++ await page.locator("#view2").click();const start=+await page.locator(".timeline-objective-action[data-action=plant]").first().getAttribute("data-time"),slot=Number(process.env.PLANT_SLOT);
++ const seek=async t=>page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++ const prepare=async()=>{await seek(start+.25);await page.waitForFunction(()=>!document.querySelector("#bombAction").hidden&&document.querySelector("#bombAction").dataset.action==="plant");await page.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await page.waitForTimeout(300)};
++ const play=async()=>{await page.evaluate(()=>window.hits=[]);await page.locator("#play").click();await page.waitForFunction(()=>window.hits.filter(h=>h.path.endsWith("c4_click.wav")).length>=7,null,{timeout:30000});await page.waitForTimeout(1000);await page.locator("#play").click();return page.evaluate(()=>window.hits)};
++ await prepare();const hd=await play(),hdClicks=hd.filter(h=>h.path.endsWith("c4_click.wav"));
++ assert.equal(hdClicks.length,7);assert(hdClicks.every(h=>h.source==="localHD"&&h.bits===16&&h.slot===slot&&h.listener===slot&&h.rate===1&&h.left>0&&h.right>0&&h.peak>0));assert.equal(await page.locator("#soundStatus").getAttribute("data-hd-loaded"),"1");
++ const stockPlant=hd.find(h=>h.path.endsWith("c4_plant.wav"));assert(stockPlant&&stockPlant.source==="stock");
++ await page.locator("#audioSettings > summary").click();await page.locator("#hdSoundSource").selectOption("original");await page.locator("#audioSettings > summary").click();
++ await prepare();const orig=(await play()).filter(h=>h.path.endsWith("c4_click.wav"));assert.equal(orig.length,7);assert(orig.every(h=>h.source==="stock"&&h.bits===8));assert.deepEqual(orig.map(h=>h.time),hdClicks.map(h=>h.time));assert(orig.every(h=>h.rate===1&&h.left>0&&h.right>0));assert.notEqual(hdClicks[0].peak,orig[0].peak);assert.equal(await page.locator("#soundStatus").getAttribute("data-hd-loaded"),"0");
++ await page.locator("#audioSettings > summary").click();await page.locator("#hdSoundSource").selectOption("local");await page.locator("#soundToggle").click();await page.locator("#audioSettings > summary").click();
++ await prepare();await page.evaluate(()=>window.hits=[]);await page.locator("#play").click();await page.waitForTimeout(4000);await page.locator("#play").click();assert.equal(await page.evaluate(()=>window.hits.length),0);
++ await page.reload();await page.waitForFunction(()=>document.querySelector("#hdSoundPackStatus").textContent.includes("cached on this device"));assert.equal(await page.locator("#hdSoundSource").inputValue(),"original");assert.equal(await page.locator("#soundStatus").getAttribute("data-hd-pack-files"),"1");
++ await page.locator("#audioSettings > summary").click();await page.locator("#hdSoundClear").click();await page.waitForFunction(()=>document.querySelector("#hdSoundPackStatus").textContent.includes("No local pack imported"));await page.reload();await page.waitForFunction(()=>document.querySelector("#hdSoundClear").disabled);assert.equal(await page.locator("#hdSoundSource").inputValue(),"original");assert.equal(await page.evaluate(async()=>{const {loadHdEffectPack}=await import("./replay-audio.js");return (await loadHdEffectPack()).size;}),0);assert.equal(await page.locator("#hdSoundSource option[value=local]").evaluate(e=>e.disabled),true);
++ assert.deepEqual(errors,[]);assert.deepEqual(outbound,[]);console.log("PASS real DEM browser local 48k/16bit WAV, stock fallback c4_plant, same 7 event times, original rewind, mute, IndexedDB restore and clear, no outbound uploads",JSON.stringify({hd:hdClicks,orig,stockPlant}));
++}finally{await browser.close();await fs.rm(packRoot,{recursive:true,force:true});}
+diff --git a/web/test-hd-sound-pack.mjs b/web/test-hd-sound-pack.mjs
+new file mode 100644
+index 0000000..405ef7d
+--- /dev/null
++++ b/web/test-hd-sound-pack.mjs
+@@ -0,0 +1,39 @@
++import assert from "node:assert/strict";
++import {File} from "node:buffer";
++import {ReplayAudio,hdEffectPath,validateHdEffect,importHdEffectPack} from "./replay-audio.js";
++function wav(rate=48000,bits=16,frames=Math.floor(rate*.15),channels=1){
++  const stride=bits*channels/8,b=Buffer.alloc(44+frames*stride);b.write("RIFF");b.writeUInt32LE(b.length-8,4);b.write("WAVEfmt ",8);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(channels,22);b.writeUInt32LE(rate,24);b.writeUInt32LE(rate*stride,28);b.writeUInt16LE(stride,32);b.writeUInt16LE(bits,34);b.write("data",36);b.writeUInt32LE(b.length-44,40);
++  return b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength);
++}
++const path="sound/weapons/c4_click.wav",stockPath="sound/weapons/c4_plant.wav",bytes=wav();
++const file=(path,buffer=bytes,relative="")=>{const f=new File([buffer],path);Object.defineProperty(f,"webkitRelativePath",{value:relative});return f;};
++assert.equal(hdEffectPath(file("C4_Click.wav")),path);
++assert.equal(hdEffectPath(file("c4_click.wav",bytes,"cstrike/sound/weapons/C4_Click.wav")),path);
++assert.equal(hdEffectPath(file("c4_click.wav",bytes,"pack/../sound/weapons/c4_click.wav")),null);
++assert.equal(hdEffectPath(file("song.wav",bytes,"pack/sound/music/song.wav")),null);
++assert.equal(hdEffectPath(file("flies.wav")),null);
++assert.equal(hdEffectPath(file("unknown.wav")),null);
++assert.equal(validateHdEffect(bytes).rate,48000);assert.equal(validateHdEffect(bytes).bits,16);
++assert.equal(validateHdEffect(wav(22050,8)),null);assert.equal(validateHdEffect(wav(48000,16,4800,2)),null);
++assert.equal(validateHdEffect(bytes.slice(0,-2)),null);assert.equal(validateHdEffect(wav(48000,16,48000*13)),null);
++const corrupt=bytes.slice(0);new DataView(corrupt).setUint32(28,123,true);assert.equal(validateHdEffect(corrupt),null);
++const {pack,invalid,skipped,duplicates}=await importHdEffectPack([file("c4_click.wav"),file("c4_click.wav"),file("c4_plant.wav",wav(22050,8)),file("song.mp3")]);
++assert.equal(pack.size,1);assert.equal(duplicates,1);assert.equal(invalid,1);assert.equal(skipped,1);
++const original=wav(22050,8);const prior=globalThis.fetch;let requests=0;
++globalThis.fetch=async()=>{requests++;return {ok:true,arrayBuffer:async()=>original};};
++try{
++  const a=new ReplayAudio();a.manifest={files:{[path]:{bytes:original.byteLength},[stockPath]:{bytes:original.byteLength}}};
++  a.setHdPack(pack,false);assert.equal(a.hdMode,false);assert.equal((await a.getRaw(path)).local,false);assert.equal(requests,1);
++  a.setHdPack(pack,true);assert.equal(a.hdMode,true);assert.equal((await a.getRaw(path)).local,true);assert.equal(requests,1);
++  assert.equal((await a.getRaw(stockPath)).local,false);assert.equal(requests,2);
++  a.setHdPack(pack,false);assert.equal((await a.getRaw(path)).info.rate,22050);
++  // In-flight raw local data cannot enter Original's cache after toggling.
++  let release;const slowBlob={arrayBuffer:()=>new Promise(resolve=>release=resolve)};
++  a.setHdPack(new Map([[path,{blob:slowBlob,info:validateHdEffect(bytes)}]]),true);
++  const pending=a.getRaw(path);a.setHdPack(pack,false);release(bytes);assert.equal(await pending,null);assert.equal(a.rawCache.has(path),false);
++  assert.equal((await a.getRaw(path)).local,false);
++  // Corrupt local data falls back to original without poisoning stock.
++  const bad=new Map([[path,{blob:new Blob([new Uint8Array(64)]),info:validateHdEffect(bytes)}]]);a.setHdPack(bad,true);
++  assert.equal((await a.getRaw(path)).local,false);assert.equal(a.hdFailed.has(path),true);assert.equal(a.failed.has(path),false);
++}finally{globalThis.fetch=prior;}
++console.log("PASS strict local PCM/allowlist validation, original default, per-path fallback, generation-safe HD toggle and corrupt replacement fallback");
+diff --git a/web/test-hd-textures-browser.mjs b/web/test-hd-textures-browser.mjs
+new file mode 100644
+index 0000000..6a28a4a
+--- /dev/null
++++ b/web/test-hd-textures-browser.mjs
+@@ -0,0 +1,52 @@
++import fs from 'node:fs/promises';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {chromium} from 'playwright';
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const backend=process.env.BACKEND||"webgpu",map=process.env.MAP||"de_dust2",testType=process.env.TEST_TYPE||"synthetic";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++const sleep=ms=>new Promise(r=>setTimeout(r,ms));
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[],requests=[];page.on("pageerror",e=>errors.push(e.message));
++ page.on("request",r=>{if(r.url().includes("/hd-v1/"))requests.push(r.url())});
++ await page.route(root+"**",async route=>{const key=route.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+key).catch(()=>(process.env.HD_SOURCE_ASSETS?fs.readFile(process.env.HD_SOURCE_ASSETS+"/"+key).catch(()=>null):null));return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEMO);
++ await page.waitForFunction(()=>!document.querySelector("#view3").disabled&&document.querySelector("#previewNotice").hidden&&!document.querySelector("#protocolToggle").disabled,null,{timeout:180000});
++ await page.locator('#observerSettings').evaluate(e=>e.open=true);
++ await page.locator("#gpuBackend").selectOption(backend);
++ await page.locator('#renderThread').selectOption(process.env.RENDER_THREAD||"main");
++ await page.locator('#observerSettings').evaluate(e=>e.open=false);
++ await page.locator("#view3").click();
++ await page.waitForFunction(b=>document.querySelector("#view3d").dataset.backend===b&&document.querySelector("#view3d").dataset.replayFrameTime!==undefined,backend,{timeout:120000});
++ if(await page.locator("#directorAuto").getAttribute("aria-pressed")==="true")await page.locator("#directorAuto").click();
++ if(process.env.SEEK){await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},+process.env.SEEK);await page.waitForFunction(t=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-t)<.1,+process.env.SEEK,{timeout:30000});}
++ if(process.env.SLOT)await page.locator(".player[data-slot=\""+process.env.SLOT+"\"]:not([disabled])").click();
++ // Fix the same camera and playback position, avoid sample loading noise.
++ await sleep(1800);
++ assert.equal(requests.length,0,"original mode must never fetch HD");
++ await page.locator('#observerSettings').evaluate(e=>e.open=true);
++ await page.waitForFunction(()=>!document.querySelector("#hdTextures").disabled);
++ await page.locator('#observerSettings').evaluate(e=>e.open=false);
++ async function shot(label){
++   await sleep(500);
++   const p=await page.locator("#canvas3d").screenshot({path:"/tmp/hd-"+testType+"-"+map+"-"+backend+"-"+label+".png"});
++   return crypto.createHash("sha256").update(p).digest("hex");
++ }
++ const pose=await page.locator("#view3d").getAttribute("data-camera-pose"),time=await page.locator("#view3d").getAttribute("data-replay-frame-time");
++ const original=await shot("original");
++ await page.locator('#observerSettings').evaluate(e=>e.open=true);
++ if(process.env.LOCAL_PACK)await page.locator("#hdTextureFile").setInputFiles(process.env.LOCAL_PACK);
++ else await page.locator("#hdTextures").selectOption("hd");
++ await page.waitForFunction(()=>["hd","unavailable"].includes(document.querySelector("#view3d").dataset.hdTextures),null,{timeout:180000});
++ console.log("HD status",await page.locator("#hdTexturesStatus").textContent());
++ assert.equal(await page.locator("#view3d").getAttribute("data-hd-textures"),"hd");
++ await page.locator('#observerSettings').evaluate(e=>e.open=false);
++ const hd=await shot("hd");assert.notEqual(hd,original,"HD must make actual pixels change");
++ await page.locator('#observerSettings').evaluate(e=>e.open=true);await page.locator("#hdTextures").selectOption("original");
++ await page.waitForFunction(()=>document.querySelector("#view3d").dataset.hdTextures==="original");
++ await page.locator('#observerSettings').evaluate(e=>e.open=false);
++ const restored=await shot("restored");console.log("time/pose",time,await page.locator("#view3d").getAttribute("data-replay-frame-time"),pose,await page.locator("#view3d").getAttribute("data-camera-pose"));assert.equal(restored,original,"Off must restore the exact original render");
++ assert.equal(await page.locator("#view3d").getAttribute("data-replay-frame-time"),time);
++ assert.equal(await page.locator("#view3d").getAttribute("data-camera-pose"),pose);
++ assert.deepEqual(errors,[]);
++ if(process.env.LOCAL_PACK)assert.equal(requests.length,0,"local pack must not fetch public HD assets");
++ console.log("PASS",map,backend,testType,{original,hd,restored,requests:requests.length});
++}finally{await browser.close();}
+diff --git a/web/test-hd-textures.mjs b/web/test-hd-textures.mjs
+new file mode 100644
+index 0000000..9324af7
+--- /dev/null
++++ b/web/test-hd-textures.mjs
+@@ -0,0 +1,24 @@
++import assert from "node:assert/strict";
++import {validateHDPack,readLocalHDPack,hdSha} from "./replay-hd-textures.js";
++const hash="a".repeat(64),bytes=new Uint8Array([1,2,3,4]),h=await hdSha(bytes);
++const model={name:"Test model",sha256:hash},entry={index:1,name:"WALL",sourceWidth:16,sourceHeight:16,width:64,height:64,path:"textures/1.png",bytes:4,sha256:h,packOffset:0};
++const m={version:1,map:"de_train",bspSha256:hash,wadSha256:hash,model,textures:[entry],payload:{bytes:4,sha256:h,parts:[{path:"part-0.bin",bytes:4,sha256:h}]}};
++assert.equal(validateHDPack(m,"de_train"),m);
++const invalids=[
++  {...m,map:"../de_train"}, {...m,bspSha256:"wrong"}, {...m,model:null}, {...m,textures:[]},
++  {...m,textures:[{...entry,path:"https://evil.example/1.png"}]},
++  {...m,textures:[{...entry,width:8192}]},
++  {...m,textures:[{...entry,packOffset:1}]},
++  {...m,textures:[entry,entry]},
++  {...m,payload:{...m.payload,sha256:"bad"}},
++  {...m,payload:{...m.payload,parts:[{...m.payload.parts[0],path:"../bad"}]}},
++  {...m,payload:{...m.payload,parts:[{...m.payload.parts[0],bytes:4*1024*1024}]}},
++];
++for(const value of invalids)assert.throws(()=>validateHDPack(value,"de_train"));
++const data=new TextEncoder().encode(JSON.stringify(m)),prefix=new Uint8Array(12);
++prefix.set(new TextEncoder().encode("GSHDPK1\n"));new DataView(prefix.buffer).setUint32(8,data.length,true);
++const local=new Blob([prefix,data,bytes]);
++const loaded=await readLocalHDPack(local,"de_train");assert.deepEqual(loaded.payload,bytes);
++await assert.rejects(readLocalHDPack(local,"de_dust2"));
++await assert.rejects(readLocalHDPack(new Blob([prefix,data,new Uint8Array([1,2,9,4])]),"de_train"));
++console.log("PASS HD manifest hashes, paths, chunk/range/size bounds and local checksum");
 diff --git a/web/test-headshot-icon-browser.mjs b/web/test-headshot-icon-browser.mjs
 new file mode 100644
 index 0000000..ebd3f6c
@@ -26313,12 +27077,313 @@ index 0000000..7a29349
 + assert.deepEqual(errors,[]);
 + console.log('PASS visible spawn actor unchanged',gl?'gl':'gpu',clear);
 +}finally{await browser.close()}
+diff --git a/web/tools/hd-packs/README.md b/web/tools/hd-packs/README.md
+new file mode 100644
+index 0000000..8c53270
+--- /dev/null
++++ b/web/tools/hd-packs/README.md
+@@ -0,0 +1,19 @@
++# Optional neural HD map texture packs
++Production-candidate data only, not a game client, DEM, music, or model weights. Textures are 4× neural enhanced with Kim2091's PBRify SPAN V4 model, not native CS2 assets or the license-restricted UltraSharp. The original GoldSrc maps remain unchanged. AI may synthesize plausible additional surface detail; use Original for strict archival visual fidelity.
++
++Model: [Kim2091/PBRify_Remix](https://github.com/Kim2091/PBRify_Remix/tree/190db5378909749bdbad0f951b5724ba066ea32d) (pinned original model, [weight file](https://raw.githubusercontent.com/Kim2091/PBRify_Remix/190db5378909749bdbad0f951b5724ba066ea32d/Extras/Old_Models/4x-PBRify_UpscalerSPANV4.pth), SHA-256 `d1f1fa1af7a5ab23fcf143e75aac4951e6c52d56bf77d9ccd4d004a4831d0461`). The author's pinned README states CC0 licensing of the models and exclusive CC0 ambientCG training. See also [OpenModelDB listing](https://openmodeldb.info/models/4x-PBRify-UpscalerSPANV4). The pack includes no model weights. Original Counter-Strike textures/sky are derived from approved [HLDS.run stock assets](https://github.com/hlds-run/goldsrc-builds/tree/web-assets-v1/stock-assets/v1); model licensing does not change rights to those source textures.
++
++Generator `generate_hdpack.py` reproduces the pack using Python 3.12, numpy, Pillow, CPU PyTorch 2.7.1 and Spandrel 0.4.2 (or ONNX Runtime for ONNX models). AI runs once offline, using 128px tiles and 16px padded repeated context for tiled map textures and clamped sky; binary masked transparency is exactly nearest-neighbor 4× from the original palette. Transparent RGB is first filled from neighboring opaque texels to avoid blue/black bleed. Opaque textures stored as WebP quality 94; masked textures are RGBA PNG. Original dimensions and 4× output dimensions (16× pixel count) are listed per entry. Utility textures (sky proxy, clip, aaatrigger, uniform black/white etc.) stay original. Six real sky face images in each pack.
++
++Public files needed per map: `manifest.json`, `part-0.bin`, ... ordered ≤1 MiB chunks; all chunk and per-image SHA-256 and exact BSP + WAD SHA-256 verified. Local .hdpack duplicates the same bytes with magic GSHDPK1, little-endian manifest length, manifest and packed payload.
++
++|Map|Map textures|Sky faces|Original binary-alpha textures verified|Payload bytes|Decoded RGBA bytes|CPU generation time|
++|---|---:|---:|---:|---:|---:|---:|
++|de_train|106|6|4|7,681,134|115,408,896|22.08s|
++|de_dust2|39|6|0|9,370,812|93,519,872|16.57s|
++
++Model inference actually completed on the CPU; no runtime in-browser neural inference. Exact local source and all chunk/entry hashes validated by `validate_hdpack.py`; validation reads ordered chunks directly. Browser integration tested by separate renderer agent. The public replay bundle includes only the generated manifest and ordered chunks; no model weights.
++
++Stock snapshot branch commit at retrieval: `7832c56fbd99696e21c7ca53deaf5e541f07a10d`, catalog manifest SHA256 `7eb9e0c4f79c0ef2fc47724bfe997fd0975b497eda22027e302a764afbfe6d5c`. Train BSP/WAD hashes `690fc75d9c29a847aa453448800f5dee22d4c4e1652924923c5f7ab3dc5cfa70`, `6a62ee140daeec4795c64fb9ea373b1618b4c591fa6830bfdeeb86b9a2b4f0e4`. Dust II BSP/WAD hashes `15945389528d113562ede0a2c80647ebfa799079ed1c05a25379bcf84e4e9286`, `bc9fccbcbfdbf3151d97fec55e490bd263a9ce2fb7194517e16ab2a569a98233`.
++
++The cstrike-facelift's pinned original UltraSharpV2 Lite ONNX was evaluated privately on real Train brick texture; source model card licenses it CC BY-NC-SA 4.0, so no weight or generated image from that model is included. PBRify's independently evaluated author model is the shipped candidate. No claim is made of exact equivalence to UltraSharp or native CS2/Steam runtime. The image comparisons are from actual generated product candidate textures, not approximations.
+diff --git a/web/tools/hd-packs/generate_hdpack.py b/web/tools/hd-packs/generate_hdpack.py
+new file mode 100644
+index 0000000..4086690
+--- /dev/null
++++ b/web/tools/hd-packs/generate_hdpack.py
+@@ -0,0 +1,195 @@
++#!/usr/bin/env python3
++"""Offline neural enlargement of approved GoldSrc map textures, leaves original BSP/WAD unchanged.
++
++Schema GSHDPK1. All source assets/model must be explicitly supplied by caller;
++no downloads inside this generator. PNG masked / WebP opaque; hashes bind pack to source map.
++Tiled image wrapping/sky clamping and binary alpha follow MIT cstrike-facelift's
++upsampling design, not engine changes.
++"""
++from pathlib import Path
++import argparse,hashlib,io,json,re,struct,time,os
++import numpy as np
++from PIL import Image
++
++def sha(buf):return hashlib.sha256(buf).hexdigest()
++def cstr(x):return x.split(b"\x00",1)[0].decode("ascii")
++def checked_slice(b,offset,length):
++    if offset < 0 or length < 0 or offset+length>len(b):raise ValueError("Malformed asset offset")
++    return b[offset:offset+length]
++def bsp_tex(bs):
++    if struct.unpack_from("<i",bs)[0]!=30:raise ValueError("BSP30 required")
++    o,n=struct.unpack_from("<ii",bs,20); block=checked_slice(bs,o,n)
++    n=struct.unpack_from("<i",block)[0]
++    if not 0<=n<=8192:raise ValueError("Texture count")
++    for idx,at in enumerate(struct.unpack_from(f"<{n}i",block,4)):
++        if at==-1:continue
++        name,w,h,*mips=struct.unpack_from("<16s6I",block,at)
++        yield idx,cstr(name),w,h,block[at:],mips[0]!=0
++def wad_tex(wad):
++    magic,n,offset=struct.unpack_from("<4sII",wad)
++    if magic!=b"WAD3" or n>10000:raise ValueError("Invalid WAD3")
++    result={}
++    for i in range(n):
++        pos,size,real,typ,comp,_,name=struct.unpack_from("<iiiBBH16s",wad,offset+i*32)
++        if typ!=67 or comp!=0:continue
++        result[cstr(name).casefold()]=checked_slice(wad,pos,size)
++    return result
++def parse_rgba(blob,name,w,h):
++    n,sw,sh,m0,m1,m2,m3=struct.unpack_from("<16s6I",blob)
++    if cstr(n).casefold()!=name.casefold() or (sw,sh)!=(w,h) or not (1<=w<=512 and 1<=h<=512):raise ValueError(f"mip mismatch {name}")
++    pixels=np.frombuffer(checked_slice(blob,m0,w*h),dtype=np.uint8).reshape(h,w)
++    pal_offset=m3+(w*h//64)
++    count=struct.unpack_from("<H",blob,pal_offset)[0]
++    if not 1<=count<=256:raise ValueError("palette size")
++    palette=np.frombuffer(checked_slice(blob,pal_offset+2,count*3),dtype=np.uint8).reshape(count,3)
++    out=np.full((h,w,4),255,dtype=np.uint8); out[...,:3]=palette[np.minimum(pixels,count-1)]
++    if name.startswith("{"):
++        out[pixels==255]=0
++    return out
++
++def edge_indices(n,start,size,repeat):
++    x=np.arange(start,start+size)
++    return x%n if repeat else x.clip(0,n-1)
++def fill_alpha(rgb,opaque,repeat):
++    rgb=rgb.copy(); known=opaque.copy()
++    if known.all() or not known.any():return rgb
++    h,w=opaque.shape
++    while not known.all():
++        sums=np.zeros((h,w,3),dtype=np.uint32);counts=np.zeros((h,w),dtype=np.uint32)
++        for dy in (-1,0,1):
++            yy=edge_indices(h,dy,h,repeat)
++            for dx in (-1,0,1):
++                xx=edge_indices(w,dx,w,repeat); nk=known[yy[:,None],xx]
++                sums+=rgb[yy[:,None],xx].astype(np.uint32)*nk[...,None]
++                counts+=nk
++        newly=~known & (counts>0)
++        if not newly.any():break
++        rgb[newly]=(sums[newly]//counts[newly,None]).astype(np.uint8)
++        known|=newly
++    return rgb
++def upscale_alpha(alpha,scale,repeat):
++    h,w=alpha.shape
++    x=(np.arange(w*scale)+.5)/scale-.5;y=(np.arange(h*scale)+.5)/scale-.5
++    x0=np.floor(x).astype(np.int32);y0=np.floor(y).astype(np.int32)
++    fx=x-x0;fy=y-y0
++    v=lambda z,n:z%n if repeat else z.clip(0,n-1)
++    a=alpha[v(y0,h)[:,None],v(x0,w)].astype(np.float32)/255
++    b=alpha[v(y0,h)[:,None],v(x0+1,w)].astype(np.float32)/255
++    c=alpha[v(y0+1,h)[:,None],v(x0,w)].astype(np.float32)/255
++    d=alpha[v(y0+1,h)[:,None],v(x0+1,w)].astype(np.float32)/255
++    return (((a*(1-fx)+b*fx)*(1-fy[:,None])+(c*(1-fx)+d*fx)*fy[:,None])>=.5).astype(np.uint8)*255
++def upscale(rgba,run,repeat=True,tile=128,pad=16):
++    h,w=rgba.shape[:2];opaque=rgba[...,3]!=0
++    rgb=fill_alpha(rgba[...,:3],opaque,repeat)
++    out=np.full((h*4,w*4,4),255,dtype=np.uint8)
++    for ty in range(0,h,tile):
++        for tx in range(0,w,tile):
++            th,tw=min(tile,h-ty),min(tile,w-tx)
++            yy=edge_indices(h,ty-pad,th+2*pad,repeat);xx=edge_indices(w,tx-pad,tw+2*pad,repeat)
++            x=rgb[yy[:,None],xx].astype(np.float32)/255
++            y=run(np.ascontiguousarray(x.transpose(2,0,1)[None,...]))
++            if y.shape!=(1,3,x.shape[0]*4,x.shape[1]*4):raise ValueError(f"Unexpected neural output shape {y.shape}")
++            z=np.round(y[0,:,pad*4:(pad+th)*4,pad*4:(pad+tw)*4].transpose(1,2,0).clip(0,1)*255).astype(np.uint8)
++            out[ty*4:(ty+th)*4,tx*4:(tx+tw)*4,:3]=z
++    if not opaque.all():
++        out[...,3]=np.repeat(np.repeat(rgba[...,3],4,axis=0),4,axis=1)
++        out[out[...,3]==0]=0
++    return out
++
++def encoded_bytes(array):
++    f=io.BytesIO()
++    alpha=array[...,3]
++    # Preserve the exact binary alpha with PNG for masked textures. Opaque textures
++    # use quality 94 WebP to reduce network traffic (AI output itself remains 4x).
++    if np.any(alpha!=255):
++        Image.fromarray(array).save(f,format="PNG",compress_level=4)
++        return f.getvalue(),"png"
++    Image.fromarray(array[:,:,:3]).save(f,format="WEBP",quality=94,method=4)
++    return f.getvalue(),"webp"
++
++def source_map(assets,mapname):
++    bsp=(assets/"maps"/(mapname+".bsp")).read_bytes();wad=(assets/"maps"/(mapname+".wad")).read_bytes()
++    textures=[]; wads=wad_tex(wad)
++    for idx,name,w,h,body,embedded in bsp_tex(bsp):
++        if name.casefold().startswith("sky") or name.casefold() in {"aaatrigger","clip","origin","null","skip","hint","black","white","nodraw"}:continue
++        source=parse_rgba(body if embedded else wads[name.casefold()],name,w,h)
++        # Uniform opaque images contain no detail; preserve original.
++        if np.all(source==source[0,0]):continue
++        textures.append((idx,name,source))
++    o,l=struct.unpack_from("<ii",bsp,4)
++    s=re.search(rb'"skyname"\s+"([a-zA-Z0-9_-]+)"',checked_slice(bsp,o,l))
++    sky=s.group(1).decode() if s else None
++    faces=[]
++    if sky:
++        for i,suffix in enumerate(("rt","bk","lf","ft","up","dn")):
++            path=assets/"gfx"/"env"/(sky+suffix+".tga")
++            pixels=path.read_bytes()
++            rgba=np.array(Image.open(io.BytesIO(pixels)).convert("RGBA"));rgba[...,3]=255
++            faces.append((i,sky+suffix,rgba,sha(pixels)))
++    return bsp,wad,textures,sky,faces
++
++def make_manifest(args,mapname,run):
++    start=time.monotonic();bsp,wad,textures,sky,faces=source_map(args.assets,mapname)
++    outdir=args.output/mapname;outdir.mkdir(parents=True,exist_ok=True)
++    metadata={"version":1,"map":mapname,"bspSha256":sha(bsp),"wadSha256":sha(wad),"model":{"name":args.name,"sha256":sha(args.model.read_bytes()),"license":args.license,"source":args.source},"textures":[]}
++    if not args.no_sky and faces:metadata.update(skyName=sky,sky=[])
++    total=0; decoded=0
++    cache_dir=args.output/".cache";cache_dir.mkdir(exist_ok=True)
++    # Stream payload to disk, not a bytearray. Concurrent generation is confined to caller.
++    with (outdir/"textures.bin.tmp").open("wb") as file:
++        for group,items in [("textures",textures),("sky",[] if args.no_sky else faces)]:
++            if args.limit>0:items=items[:args.limit] if group=="textures" else []
++            for item in items:
++                idx,name,src,*srcsha=item
++                h,w=src.shape[:2]; key=sha(src.tobytes()+struct.pack("<II",w,h)+metadata["model"]["sha256"].encode()+group.encode()+str(args.tile).encode()+str(args.pad).encode()+b"WEBP94-PNG-NEAREST4")
++                ext="png" if np.any(src[...,3]!=255) else "webp"
++                cached=cache_dir/(key+"."+ext)
++                if cached.exists():
++                    p=cached.read_bytes();is_cached=True
++                else:
++                    arr=upscale(src,run,repeat=group=="textures",tile=args.tile,pad=args.pad)
++                    p,ext=encoded_bytes(arr);cached.write_bytes(p);is_cached=False
++                # Defensive exact image dimensions.
++                with Image.open(io.BytesIO(p)) as im:
++                    assert im.size==(w*4,h*4)
++                entry={"index":idx,"name":name,"width":w*4,"height":h*4,"sourceWidth":w,"sourceHeight":h,"path":f"{group}/{idx}.{ext}","packOffset":total,"bytes":len(p),"sha256":sha(p)}
++                if srcsha:entry["sourceSha256"]=srcsha[0]
++                metadata[group].append(entry)
++                file.write(p);total+=len(p);decoded+=w*h*16*4
++                print(f"{mapname} {group}/{idx} {name} {w}x{h}→{w*4}x{h*4} {len(p)/1024:.0f} KiB total={total/1048576:.1f} MiB elapsed={time.monotonic()-start:.1f}s {'cache' if is_cached else ''}",flush=True)
++    if total>128*1024**2 or decoded>192*1024**2:raise ValueError("HD pack memory limit")
++    payload=outdir/"textures.bin"; (outdir/"textures.bin.tmp").replace(payload)
++    parts=[]
++    with payload.open("rb") as f:
++        for i in range((total+1048575)//1048576):
++            b=f.read(1048576); name=f"part-{i}.bin"; (outdir/name).write_bytes(b)
++            parts.append({"path":name,"bytes":len(b),"sha256":sha(b)})
++    metadata["payload"]={"parts":parts,"bytes":total,"sha256":sha(payload.read_bytes())}
++    manifest=json.dumps(metadata,separators=(",",":"),ensure_ascii=True).encode()+b"\n"
++    (outdir/"manifest.json").write_bytes(manifest)
++    with (args.output/(mapname+".hdpack")).open("wb") as f:
++        f.write(b"GSHDPK1\n"+struct.pack("<I",len(manifest))+manifest)
++        with payload.open("rb") as p:
++            while c:=p.read(1024*1024):f.write(c)
++    print(f"DONE {mapname} count={len(metadata['textures'])} sky={len(metadata.get('sky',[]))} bytes={total} decoded={decoded} seconds={time.monotonic()-start:.2f}",flush=True)
++
++def main():
++    p=argparse.ArgumentParser();p.add_argument("--assets",type=Path,required=True);p.add_argument("--output",type=Path,required=True);p.add_argument("--maps",nargs="+",required=True);p.add_argument("--model",type=Path,required=True);p.add_argument("--name",required=True);p.add_argument("--license",required=True);p.add_argument("--source",required=True);p.add_argument("--threads",type=int,default=3);p.add_argument("--tile",type=int,default=128);p.add_argument("--pad",type=int,default=16);p.add_argument("--no-sky",action="store_true");p.add_argument("--limit",type=int,default=0);p.add_argument("--torch",action="store_true")
++    args=p.parse_args()
++    if args.torch:
++        import torch
++        from spandrel import ModelLoader
++        torch.set_num_threads(args.threads)
++        torch.set_num_interop_threads(1)
++        descriptor=ModelLoader().load_from_file(str(args.model))
++        descriptor=descriptor.eval().to("cpu")
++        @torch.inference_mode()
++        def run(x):return descriptor(torch.from_numpy(x)).detach().cpu().numpy()
++    else:
++        import onnxruntime as rt
++        opts=rt.SessionOptions();opts.intra_op_num_threads=args.threads;opts.inter_op_num_threads=1
++        session=rt.InferenceSession(str(args.model),sess_options=opts,providers=["CPUExecutionProvider"])
++        def run(x):return session.run(None,{session.get_inputs()[0].name:x})[0]
++    for name in args.maps:make_manifest(args,name,run)
++
++if __name__=="__main__":main()
+diff --git a/web/tools/hd-packs/pbrify-rev b/web/tools/hd-packs/pbrify-rev
+new file mode 100644
+index 0000000..f49e5da
+--- /dev/null
++++ b/web/tools/hd-packs/pbrify-rev
+@@ -0,0 +1 @@
++190db5378909749bdbad0f951b5724ba066ea32d
+diff --git a/web/tools/hd-packs/validate_hdpack.py b/web/tools/hd-packs/validate_hdpack.py
+new file mode 100644
+index 0000000..43ee852
+--- /dev/null
++++ b/web/tools/hd-packs/validate_hdpack.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++import argparse,struct,json,hashlib,io
++from pathlib import Path
++import numpy as np
++from PIL import Image,ImageDraw
++from generate_hdpack import source_map,sha
++
++def test_pack(assets, root, name):
++    bs,wad,source,sky,faces=source_map(assets,name)
++    mp=root/name; manifest=(mp/"manifest.json").read_bytes()
++    m=json.loads(manifest); assert m["version"]==1 and m["map"]==name and m["bspSha256"]==sha(bs) and m["wadSha256"]==sha(wad)
++    p=m["payload"]
++    chunks=[]
++    for i,chunk in enumerate(p["parts"]):
++        assert chunk["path"]==f"part-{i}.bin" and chunk["bytes"]<=1048576
++        data=(mp/chunk["path"]).read_bytes();assert len(data)==chunk["bytes"] and sha(data)==chunk["sha256"];chunks.append(data)
++    payload=b"".join(chunks); assert len(payload)==p["bytes"] and sha(payload)==p["sha256"]
++    if (mp/"textures.bin").exists():assert (mp/"textures.bin").read_bytes()==payload
++    local=(root/(name+".hdpack")).read_bytes(); assert local[:8]==b"GSHDPK1\n"; n=struct.unpack_from("<I",local,8)[0];assert local[12:12+n]==manifest and local[12+n:]==payload
++    coverage=0;decoded=0;rp=0;mask=0;max_channel_shift=0;paired=[]
++    for group,items in [("textures",source),("sky",faces)]:
++        expected={i:(n,a,s) for i,n,a,*s in items}
++        assert len(expected)==len(m[group]),(group,len(expected),len(m[group]))
++        for e in m[group]:
++            n,a,s=expected.pop(e["index"]);assert n==e["name"]
++            assert (e["sourceWidth"],e["sourceHeight"])==(a.shape[1],a.shape[0])
++            assert (e["width"],e["height"])==(a.shape[1]*4,a.shape[0]*4)
++            assert e["path"] in [f"{group}/{e['index']}.png",f"{group}/{e['index']}.webp"]
++            assert e["packOffset"]==rp
++            data=payload[rp:rp+e["bytes"]];assert sha(data)==e["sha256"]
++            img=Image.open(io.BytesIO(data)); assert img.size==(e["width"],e["height"])
++            y=np.array(img.convert("RGBA"));assert y.shape[:2]==(a.shape[0]*4,a.shape[1]*4)
++            expected_alpha=np.repeat(np.repeat(a[...,3],4,axis=0),4,axis=1)
++            assert np.array_equal(expected_alpha,y[...,3]),(n,"alpha mismatch")
++            if np.any(expected_alpha!=255):mask+=1;assert img.format=="PNG"
++            else:assert img.format=="WEBP"
++            if s:assert e["sourceSha256"]==s[0]
++            rp+=len(data);decoded+=y.nbytes;coverage+=1
++            near=np.array(Image.fromarray(y).resize((a.shape[1],a.shape[0]),Image.Resampling.BOX))
++            rgb=a[...,3]>0;shift=np.abs(near[...,:3].astype(float)[rgb]-a[...,:3].astype(float)[rgb]).mean()
++            max_channel_shift=max(max_channel_shift,shift)
++            paired.append((n,a,y,float(shift),len(data),group))
++    assert rp==len(payload) and decoded<=192*1024**2
++    print(name,"OK",coverage,"entries,",mask,"masked exact alpha,",len(chunks),"chunks,",len(payload),"bytes,",decoded,"decoded bytes; max average channel delta after downsampling",max_channel_shift)
++    # Representative texture comparison: before nearest enlargement vs real model output.
++    selected=sorted([x for x in paired if x[5]=="textures"],key=lambda x:x[4],reverse=True)[:5]
++    masked=[x for x in paired if np.any(x[1][...,3]==0)]
++    if masked:selected[-1]=masked[0]
++    selected.append(next(x for x in paired if x[5]=="sky"))
++    canvas=Image.new("RGB",(960,len(selected)*228+30),(20,23,29));d=ImageDraw.Draw(canvas);d.text((20,8),f"{name}: stock above original palette 4x nearest (left) vs neural 4x (right)",fill="white")
++    for row,(n,a,y,shift,size,group) in enumerate(selected):
++        yy=row*228+30
++        for col,img in enumerate([Image.fromarray(a).resize((a.shape[1]*4,a.shape[0]*4),Image.Resampling.NEAREST),Image.fromarray(y)]):
++            img.thumbnail((450,200), Image.Resampling.LANCZOS)
++            bg=Image.new("RGBA",img.size,(61,61,61,255));bg.alpha_composite(img.convert("RGBA"));canvas.paste(bg.convert("RGB"),(20+col*470,yy+22))
++        d.text((20,yy),f"{n} {a.shape[1]}×{a.shape[0]} → {y.shape[1]}×{y.shape[0]}  · mean color delta {shift:.1f}",fill="white")
++    canvas.save(root/(name+"-compare.jpg"),quality=96)
++
++if __name__=="__main__":
++    p=argparse.ArgumentParser();p.add_argument("--assets",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("maps",nargs="+");a=p.parse_args()
++    for name in a.maps:test_pack(a.assets,a.root,name)
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..05c03f7
+index 0000000..8c24f3d
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,464 @@
++import {applyHDTextures} from "./replay-hd-textures.js";
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -26569,6 +27634,9 @@ index 0000000..05c03f7
 +      model(name, bytes) {
 +        return call("model", { name, bytes }, [bytes.buffer]);
 +      },
++      hdTexture(entry,pixels){return call("hdTexture",{entry,pixels},[pixels.buffer],30000);},
++      hdSky(entry,faces){return call("hdSky",{entry,faces},faces.map(p=>p.buffer),30000);},
++      hdRestore(){return call("hdRestore",{},[],30000);},
 +      sprayArchive(bytes,hashes) {
 +        return call("sprayArchive", {bytes,hashes}, [bytes.buffer], 30000);
 +      },
@@ -26670,6 +27738,9 @@ index 0000000..05c03f7
 +      model(name, bytes) {
 +        renderer.add_model(name, bytes);
 +      },
++      hdTexture(e,pixels){renderer.hd_replace_texture(e.index,e.name,e.sourceWidth,e.sourceHeight,e.width,e.height,pixels);},
++      hdSky(e,faces){renderer.hd_replace_sky(e.sourceWidth,e.sourceHeight,e.width,e.height,faces);},
++      hdRestore(){renderer.hd_restore();},
 +      sprayArchive(bytes,hashes) {return JSON.parse(renderer.add_spray_archive(bytes,JSON.stringify(hashes)));},
 +      sprayWad(slot,bytes) {return JSON.parse(renderer.add_spray_wad(slot,bytes));},
 +      removeSprayWad(slot) {renderer.remove_spray_wad(slot);},
@@ -26698,6 +27769,10 @@ index 0000000..05c03f7
 +    shadowLift(value) {
 +      transport.settings({ shadowLift: value });
 +    },
++    loadHD({file,signal,active,progress}){
++      return applyHDTextures({map:mapName.toLowerCase(),bsp,wad,sky,skyName,file,transport,signal,active,progress});
++    },
++    restoreHD(){return Promise.resolve(transport.hdRestore());},
 +    importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
 +    importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},
 +    removeSprayWad(slot) {return Promise.resolve(transport.removeSprayWad(slot));},

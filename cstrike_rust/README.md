@@ -524,3 +524,30 @@ onsets therefore inherit the approximate animation start and are marked
 reconstructed. Existing recorded keypad cues take priority; incomplete or
 custom-speed attempts do not receive invented cues. Ordinary world C4 beeps,
 plant/disarm sounds, audio profile, seek/pause and mute behavior are unchanged.
+
+### Optional HD resources (experimental)
+Original remains the default. The separate `HD Textures` control under
+Observer settings lazily loads the checksum-matched 4× neural map textures
+and sky for the stock de_train and de_dust2 map revisions. The authored
+pack uses Kim2091's [PBRify SPAN V4](https://github.com/Kim2091/PBRify_Remix/tree/190db5378909749bdbad0f951b5724ba066ea32d)
+(CC0 model) with approved HLDS.run stock assets; no model weights are
+downloaded by the browser. The Train payload is 7.3 MiB (106 textures + six
+sky faces); Dust II is 8.9 MiB (39 textures + six sky faces). AI generates
+plausible detail, not historically recorded artwork. Original BSP geometry,
+lightmap, texture coordinates, replay state and original GPU materials
+remain unchanged, and disabling HD restores the saved textures. Optional
+local .hdpack import uses the same validated format. Unsupported or
+invalid packs fall back to Original.
+
+The separate `HD Sounds` control under Audio settings supports user-owned
+local WAV replacements: mono PCM16, 32–96 kHz, matching known GoldSrc
+effect names in weapons/debris/items/player/radio directories. Import a
+folder or individually named WAVs; unmatched or invalid files use the
+original stock sound. Samples are cached locally in IndexedDB, never
+uploaded. On reopening, Original stays the default. The control is not
+a claim that the original low-rate source can be restored to true HD.
+No CS2 audio or music is bundled; these assets are absent from
+cstrike-facelift's source repository and the available Steam installation.
+The recorded event times, pitch, spatial position, audio mute and seek
+semantics are preserved. CS2 models/materials and its separate lighting
+renderer are not included in this stage.
