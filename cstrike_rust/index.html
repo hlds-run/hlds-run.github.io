@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/7e7c716abdb0fe80236f6704/style.css" />
+    <link rel="stylesheet" href="./releases/560e83b737ca3c4c68717ab7/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -114,7 +114,7 @@
         </div>
         <div class="controls">
           <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
-          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset." title="Click or drag to seek · Wheel or pinch to zoom · Two fingers or horizontal scroll to pan · Double-click to reset">
+          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset.">
             <div id="timelineContent">
               <div id="timelineRail" data-active="false">
                 <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
@@ -123,6 +123,7 @@
               </div>
             </div>
           </div>
+          <div id="roundPreview" class="round-preview" role="region" aria-label="Round events" hidden></div>
           <div class="toolbar" id="replayToolbar" data-expanded="true">
             <button id="play" disabled>▶ Play</button
             ><button id="prev" disabled aria-label="Previous kill">
@@ -362,6 +363,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/7e7c716abdb0fe80236f6704/app.js"></script>
+    <script type="module" src="./releases/560e83b737ca3c4c68717ab7/app.js"></script>
   </body>
 </html>
