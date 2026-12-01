@@ -551,3 +551,15 @@ cstrike-facelift's source repository and the available Steam installation.
 The recorded event times, pitch, spatial position, audio mute and seek
 semantics are preserved. CS2 models/materials and its separate lighting
 renderer are not included in this stage.
+
+### Round event previews
+Hover over any round on the unified timeline for a compact chronological
+killfeed: recorded attacker/victim names and team colours, weapon/headshot
+icons, elapsed event times, the confirmed bomb plant/defuse events and
+round outcome. The header uses the round start and recorded start score;
+an unavailable score is shown as dashes. A recorded event may be clicked
+to seek exactly to its timestamp. The preview does not move playback on
+hover, does not alter the current roster/state and remains separate from
+wheel/pinch zoom and drag seeks. On touch devices, long-press a round to
+open the same preview without seeking; tap outside or Escape to dismiss.
+No unrecorded hits or fabricated player stats are inferred.
