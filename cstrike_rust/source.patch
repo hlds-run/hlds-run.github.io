@@ -2487,10 +2487,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..80c9117
+index 0000000..91986ff
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2358 @@
+@@ -0,0 +1,2380 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -4153,6 +4153,24 @@ index 0000000..80c9117
 +    let vel=std::array::from_fn(|i|mv[i]+right[i]*-70.+up[i]*125.+f[i]*87.5);
 +    Some((model,pos,vel,spin))
 +}
++// The stock player models share death sequence indices 101–110. A custom
++// model may use a different sequence table; preserve its original number
++// in metadata but choose the stock generic death when incompatible.
++fn corpse_render_model(player:&str,team:u8,sequence:u8,body:u8)->Option<(&str,u8,u8,bool)>{
++    if matches!(player,"arctic"|"gign"|"gsg9"|"guerilla"|"leet"|"sas"|"terror"|"urban"|"vip"){
++        return Some((player,sequence,body,false));
++    }
++    let model=match team{1=>"terror",2=>"urban",_=>return None};
++    Some((model,if (101..=110).contains(&sequence){sequence}else{101},0,true))
++}
++#[cfg(test)]
++#[test]
++fn corpse_model_substitution_is_bounded(){
++    assert_eq!(corpse_render_model("gsg9",2,104,1),Some(("gsg9",104,1,false)));
++    assert_eq!(corpse_render_model("admin_te",1,106,5),Some(("terror",106,0,true)));
++    assert_eq!(corpse_render_model("../../external",2,240,7),Some(("urban",101,0,true)));
++    assert_eq!(corpse_render_model("unknown",0,104,0),None);
++}
 +fn recorded_user_effects(world:&World)->Vec<Value>{
 +    let mut effects=Vec::new();
 +    for id in world.frame_ids(){
@@ -4179,11 +4197,15 @@ index 0000000..80c9117
 +                let sequence=r.read_u8();let body=r.read_u8();let team=r.read_u8();let slot=r.read_u8();
 +                let player=name.strip_prefix("models/player/").and_then(|n|n.split_once('/')).and_then(|(a,b)|(b==format!("{a}.mdl")).then_some(a)).unwrap_or(&name);
 +                if r.bad()||!frame.time.is_finite()||!origin.iter().chain(angles.iter()).all(|v|v.is_finite()&&v.abs()<1e6)||!delay.is_finite()||delay.abs()>600.||!(1..=world.max_clients).contains(&i32::from(slot)){continue;}
-+                // Every stock model is resolved by the existing approved catalog; do
-+                // not fetch untrusted raw model paths embedded in user messages.
-+                if !matches!(player,"arctic"|"gign"|"gsg9"|"guerilla"|"leet"|"sas"|"terror"|"urban"|"vip"|"player"){continue;}
-+                effects.push(json!({"time":frame.time,"kind":"corpse","model":player,"origin":origin,"angles":angles,"animationDelay":delay,
-+                    "sequence":sequence,"body":body,"team":team,"slot":slot,"window":0,"source":"ClCorpse"}));
++                // The native client can use the server's custom player model.
++                // The browser only has approved stock assets. Keep the actual
++                // corpse, origin and orientation; use a clearly tagged stock
++                // team-model substitution (native cl_minmodels equivalent).
++                // Never fetch an untrusted resource path from a DEM.
++                let Some((render_model,render_sequence,render_body,fallback))=corpse_render_model(player,team,sequence,body)else{continue;};
++                effects.push(json!({"time":frame.time,"kind":"corpse","model":render_model,"origin":origin,"angles":angles,"animationDelay":delay,
++                    "sequence":render_sequence,"body":render_body,"team":team,"slot":slot,"window":0,"source":"ClCorpse",
++                    "recordedModel":(name.len()<=96&&name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'|b'/'))).then_some(&name),"recordedSequence":sequence,"recordedBody":body,"modelFallback":fallback}));
 +            }else{
 +                r.read_u8();let mut origin=r.read_coord3();let _=r.read_coord3();let mut velocity=r.read_coord3();
 +                let rotation=r.read_angle();let model_index=i32::from(r.read_i16());let sound=r.read_u8();
@@ -9353,7 +9375,7 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..1445b90
+index 0000000..2f26f7e
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,2036 @@
@@ -9808,8 +9830,8 @@ index 0000000..1445b90
 +    // Short-lived effects may otherwise expire before the next network download.
 +    modelLoading = true;
 +    const instance = view3d;
-+    void instance.loadModels(frame?.players || [], frame?.entities || [],
-+      () => view3d === instance, effectAssets.slice(0, 192))
++    void instance.loadModels([...(frame?.pov?[frame.pov]:[]),...(frame?.players||[])], frame?.entities || [],
++      () => view3d === instance, effectAssets.slice(0, 192),frame?.corpses||[],()=>schedule3d())
 +      .then(async changed => { if (view3d === instance) {await reapplyLocalSprays(instance);if(changed||manualSprays.size||sprayArchiveBytes)schedule3d();} })
 +      .catch(e => console.warn("Effect asset loading failed:", e.message))
 +      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
@@ -10020,7 +10042,7 @@ index 0000000..1445b90
 +      .loadModels(
 +        [...(snapshot.players || []), ...(chosen.pov ? [chosen] : [])],
 +        snapshot.entities || [],
-+        () => view3d === instance, snapshot.effects || [],
++        () => view3d === instance, snapshot.effects || [], snapshot.corpses||[],()=>schedule3d(),
 +      )
 +      .then((changed) => {
 +        if (view3d === instance && changed) schedule3d();
@@ -24106,6 +24128,39 @@ index 0000000..75b7d1a
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2,solid:0,velocity:[250,0,0],angles:[0,0,0],hull:1}).source,"unavailable");
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2}).source,"unavailable");
 +console.log("PASS exact recorded actions and labeled HLTV motion/pose only; no fragile input attribution or fabricated jump/attack");
+diff --git a/web/test-pov-corpses-browser.mjs b/web/test-pov-corpses-browser.mjs
+new file mode 100644
+index 0000000..9af0172
+--- /dev/null
++++ b/web/test-pov-corpses-browser.mjs
+@@ -0,0 +1,9 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/', assets=process.env.REPLAY_ASSETS,backend=process.env.BACKEND||'webgpu';const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);return await fs.readFile(dest)}catch{return null}})());return pending.get(key);};
++const args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++try{const p=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];p.on('pageerror',e=>errors.push(e.message));p.on('console',m=>{if(m.text().includes('Model omitted'))console.log(m.text())});await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(process.env.REPLAY_URL||'http://127.0.0.1:8823/');const file=process.env.REPLAY_DEMO,name=path.basename(file,'.dem');await p.locator('#demo').setInputFiles(file);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);const hits=JSON.parse(await fs.readFile(file.replace(/\.dem$/,'-fixed-hits.json')));const fallback=hits.find(x=>x.fallback),stock=hits.find(x=>!x.fallback);assert(fallback&&stock);const seek=async t=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++await seek(fallback.t);await p.locator('#view3').click();
++const moment=async(h,i)=>{await seek(h.t);await p.waitForFunction(({t,slot,time,model})=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'null');return Math.abs(+v.dataset.replayFrameTime-t)<.04&&c?.recorded&&c.recordedCorpses?.some(x=>x.slot===slot&&x.time===time&&x.model===model)},{t:h.t,slot:h.slot,time:h.time,model:h.model},{timeout:120000});const cam=JSON.parse(await p.locator('#view3d').getAttribute('data-camera-pose'));const row=cam.recordedCorpses.find(x=>x.slot===h.slot&&x.time===h.time);assert.deepEqual(row.origin,h.origin);assert.equal(row.sequence,h.seq);assert.equal(row.positionSource,'ClCorpse');assert(cam.recorded);assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);await p.locator('#canvas3d').screenshot({path:`/tmp/corpse-fixed-${name}-${backend}-${i}.png`});console.log('PASS actual recorded POV corpse',name,backend,h.fallback?'stock replacement':'original model',row);return row;};
++const a=await moment(fallback,0);await moment(stock,1);const b=await moment(fallback,2);assert.deepEqual(a,b);assert.deepEqual(errors,[]);console.log('PASS corpse rewind parity');}
++
++finally{await browser.close()}
+diff --git a/web/test-pov-corpses.mjs b/web/test-pov-corpses.mjs
+new file mode 100644
+index 0000000..9c9ef4a
+--- /dev/null
++++ b/web/test-pov-corpses.mjs
+@@ -0,0 +1,12 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++for(const file of process.argv.slice(2)){
++ const decoder=new Replay(fs.readFileSync(file));while(!decoder.step(1024)){}const meta=JSON.parse(decoder.metadata()),raw=JSON.parse(decoder.protocol_user_metadata()).filter(e=>e.message==='ClCorpse'),effects=JSON.parse(decoder.effect_events()),corpses=effects.filter(e=>e.kind==='corpse'),resets=effects.filter(e=>e.kind==='decalReset');
++ assert.equal(meta.hltv,false);assert(raw.length>0&&corpses.length>0);const substitutions=corpses.filter(e=>e.modelFallback);assert(substitutions.length>0);assert.equal(corpses.length,raw.length,'all valid recorded corpse receipts should survive');
++ for(const c of corpses){const matched=raw.find(r=>r.slot===c.slot&&r.sequence===c.recordedSequence&&r.origin.every((v,i)=>v===c.origin[i]));assert(matched);assert.equal(c.recordedModel,matched.model.toLowerCase());assert.deepEqual(c.angles,matched.angles);assert.equal(c.animationDelay,matched.animationDelay);assert.equal(c.recordedBody,matched.body);if(c.modelFallback)assert.equal(c.model,c.team===1?'terror':'urban');else{assert.equal(c.sequence,c.recordedSequence);assert.equal(c.body,c.recordedBody);}}
++ const eligible=corpses.find(c=>c.modelFallback&&c.time>meta.start+.2&&resets.some(r=>r.time>c.time+1));assert(eligible);const next=resets.find(r=>r.time>eligible.time);const matches=f=>f.corpses.some(e=>e.slot===eligible.slot&&e.time===eligible.time);assert(!matches(JSON.parse(decoder.frame(eligible.time-.05))));assert(matches(JSON.parse(decoder.frame(eligible.time+.05))));assert(!matches(JSON.parse(decoder.frame(next.time+.01))));assert(matches(JSON.parse(decoder.frame(eligible.time+.05))));
++ // Actual POV camera, no synthetic movement. Search for nearby unobscured-by-angle
++ // body candidates; the browser renders the selected original camera frame.
++ const hits=[];for(let t=meta.start;t<meta.end;t+=.4){const f=JSON.parse(decoder.frame(t)),p=f.pov;if(!p?.origin||!p?.angles)continue;const [pitch,yaw]=p.angles.map(x=>x*Math.PI/180),dir=[Math.cos(pitch)*Math.cos(yaw),Math.cos(pitch)*Math.sin(yaw),-Math.sin(pitch)];for(const c of f.corpses||[]){const d=c.origin.map((x,i)=>x-p.origin[i]),len=Math.hypot(...d),dot=d.reduce((s,x,i)=>s+x*dir[i],0)/len;if(len>30&&len<280&&dot>.85)hits.push({t,slot:c.slot,model:c.model,seq:c.sequence,len,dot,score:dot-len/1500,time:c.time,cam:p.origin,origin:c.origin,fallback:c.modelFallback});}}
++ hits.sort((a,b)=>b.score-a.score);const best=hits.find(x=>x.fallback);if(process.env.CORPSE_HITS)fs.writeFileSync(file.replace(/\.dem$/,'-fixed-hits.json'),JSON.stringify(hits.slice(0,200)));console.log('PASS actual POV',file,raw.length,'corpse records',substitutions.length,'stock replacements; reset/rewind, first visible fallback candidate',best);decoder.free();
++}
 diff --git a/web/test-pov-radar.mjs b/web/test-pov-radar.mjs
 new file mode 100644
 index 0000000..63166cd
@@ -27737,10 +27792,10 @@ index 0000000..43ee852
 +    for name in a.maps:test_pack(a.assets,a.root,name)
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..8c24f3d
+index 0000000..7d68155
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,476 @@
 +import {applyHDTextures} from "./replay-hd-textures.js";
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -28107,7 +28162,7 @@ index 0000000..8c24f3d
 +      },
 +    };
 +  }
-+  const added = new Set();
++  const added = new Set(), failedModels=new Map();
 +  return {
 +    backend: transport.backend,
 +    samples: transport.samples,
@@ -28134,26 +28189,23 @@ index 0000000..8c24f3d
 +    importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
 +    importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},
 +    removeSprayWad(slot) {return Promise.resolve(transport.removeSprayWad(slot));},
-+    async loadModels(players, entities, active, effects = []) {
++    async loadModels(players, entities, active, effects = [], corpses = [], onBatch = () => {}) {
 +      if (!manifest) return false;
 +      const paths = new Map();
-+      if (manifest.files["wads/decals.wad"]) paths.set("wads/decals.wad","wads/decals.wad");
++      const addCorpse=effect=>{
++        if(effect.kind==="corpse"&&PLAYER_MODELS.has(effect.model)){
++          const path="models/player/"+effect.model+"/"+effect.model+".mdl";
++          if(manifest.files[path])paths.set(effect.model,path);
++        }
++      };
++      // A corpse is persistent, not in the transient effect window. Seek and
++      // progressive-preview upgrades must load its model from the current frame.
++      // Its priority precedes speculative sprite/fragment preloads.
++      for(const corpse of corpses)addCorpse(corpse);
 +      const addSprite = name => {
 +        if (/^sprites\/[a-z0-9_.-]+\.spr$/i.test(name || "") && !name.includes("..") && manifest.files[name.toLowerCase()])
 +          paths.set(name, name.toLowerCase());
 +      };
-+      for (const effect of effects) {
-+        addSprite(effect.sprite);
-+        addSprite(effect.dropSprite);
-+        if(effect.kind==="corpse" && PLAYER_MODELS.has(effect.model))
-+          paths.set(effect.model,"models/player/"+effect.model+"/"+effect.model+".mdl");
-+        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
-+          paths.set(effect.model,effect.model);
-+        if (effect.kind==="localShellViewModel" && /^models\/v_[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
-+          paths.set(effect.model,effect.model);
-+        if (/^models\/(rshell|rshell_big|pshell|shotgunshell|shell|bm_shell)\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
-+          paths.set(effect.model,effect.model);
-+      }
 +      if (players.some(p => p.weapon || p.viewModel))
 +        for (let i=1;i<=3;i++) addSprite("sprites/muzzleflash" + i + ".spr");
 +      for (const p of players) {
@@ -28183,22 +28235,37 @@ index 0000000..8c24f3d
 +        )
 +          paths.set(name, name.toLowerCase());
 +      }
-+      const names = [...paths].filter(([name]) => !added.has(name));
++      if (manifest.files["wads/decals.wad"]) paths.set("wads/decals.wad","wads/decals.wad");
++      for (const effect of effects) {
++        addSprite(effect.sprite);
++        addSprite(effect.dropSprite);
++        addCorpse(effect);
++        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
++          paths.set(effect.model,effect.model);
++        if (effect.kind==="localShellViewModel" && /^models\/v_[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
++          paths.set(effect.model,effect.model);
++        if (/^models\/(rshell|rshell_big|pshell|shotgunshell|shell|bm_shell)\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
++          paths.set(effect.model,effect.model);
++      }
++      const names = [...paths].filter(([name]) => !added.has(name)&&(failedModels.get(name)?.retryAt??0)<=performance.now()&&(failedModels.get(name)?.tries??0)<3);
 +      if (!names.length) return false;
-+      for (const [name] of names) added.add(name);
 +      // Bound downloads and uploads to six concurrent assets.
-+      for (let i = 0; i < names.length; i += 6)
++      let changed=false;
++      for (let i = 0; i < names.length&&active(); i += 6){
++        let batchChanged=false;
 +        await Promise.all(
 +          names.slice(i, i + 6).map(async ([name, path]) => {
 +            try {
 +              const bytes = await fetchAsset(manifest, path, (path.endsWith(".spr") || path.endsWith(".wad") ? 4 : 16) * 1024 * 1024);
-+              if (active()) await transport.model(name, bytes);
++              if (active()) {await transport.model(name, bytes);added.add(name);failedModels.delete(name);batchChanged=changed=true;}
 +            } catch (e) {
-+              if (active()) console.warn("Model omitted:", name, e.message);
++              if (active()) {const tries=(failedModels.get(name)?.tries??0)+1;failedModels.set(name,{tries,retryAt:performance.now()+5000*tries});console.warn("Model omitted:", name, e.message);}
 +            }
 +          }),
 +        );
-+      return true;
++        if(batchChanged&&active())onBatch();
++      }
++      return changed;
 +    },
 +    free() {
 +      transport.free();

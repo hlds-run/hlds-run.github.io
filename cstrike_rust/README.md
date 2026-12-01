@@ -574,3 +574,16 @@ animation timing from recorded C4 progress. The pose is evaluated from
 replay time, not from camera selection or render time; it does not persist
 into another weapon, a different player, or after the plant. HLTV attempts
 without sufficient recorded evidence remain unconfirmed.
+
+### Persistent POV corpses
+Actual `ClCorpse` messages remain active through the recorded round reset
+and after a seek, including when a player or their model is no longer in
+POV visibility. Persistent corpse assets are loaded from the current
+snapshot before speculative effects, and completed asset batches trigger a
+redraw. Temporary fetch failures are retried on subsequent renders, with a
+bounded backoff. If a custom server model is unavailable in the approved
+catalog, the viewer uses a stock team death model (as with native
+`cl_minmodels`), retaining recorded origin, angles, body/sequence metadata
+and timing. The visual substitution is identified by `modelFallback`;
+nonstandard sequence indices use the stock generic death pose. No custom
+model URL is fetched and no corpse is fabricated from a kill message alone.
