@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..ee224ae
+index 0000000..448b5d3
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1359 @@
+@@ -0,0 +1,1411 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -609,6 +609,51 @@ index 0000000..ee224ae
 +            })
 +        })
 +        .collect()
++}
++
++// A packet entity can be absent merely because of POV visibility. Do not
++// hide all missing brush entities. A recorded BreakModel with unique matching
++// static breakable geometry is evidence of the map object's destruction.
++#[derive(Debug)]
++struct BreakableBrush { model:usize, center:Vec3, extent:Vec3, gib:Option<String> }
++fn breakable_brushes(entities:&[entities::Entity],bsp:&Bsp)->Vec<BreakableBrush>{
++    entities.iter().filter(|e|e.classname()=="func_breakable").filter_map(|e|{
++        let model=e.brush_model().filter(|&m|m>0)?;
++        let m=bsp.models.get(model)?;
++        let origin=Vec3::from(e.vec3("origin").unwrap_or([0.;3]));
++        if e.vec3("angles").is_some_and(|a|a.iter().any(|v|v.abs()>0.01)){return None;}
++        let (min,max)=(Vec3::from(m.mins),Vec3::from(m.maxs));
++        let (center,extent)=((min+max)*0.5+origin,max-min);
++        if !center.is_finite()||!extent.is_finite()||extent.min_element()<=0.{return None;}
++        Some(BreakableBrush{model,center,extent,gib:e.get("gibmodel").map(|s|s.to_ascii_lowercase())})
++    }).collect()
++}
++fn destroyed_brushes(candidates:&[BreakableBrush],frame:&Value)->std::collections::HashSet<usize>{
++    let mut destroyed=std::collections::HashSet::new();
++    if frame["matchMapCrc"]!=true{return destroyed;}
++    let Some(events)=frame["breakEvents"].as_array()else{return destroyed;};
++    for event in events.iter().take(256){
++        if event["kind"]!="breakModel"{continue;}
++        let (Some(center),Some(extent))=(vec3(&event["origin"]).map(Vec3::from),vec3(&event["size"]).map(Vec3::from))else{continue;};
++        if !center.is_finite()||!extent.is_finite()||extent.min_element()<=0.{continue;}
++        let mut matches=candidates.iter().filter(|b|(center-b.center).abs().max_element()<=2.&&
++            // GoldSrc expands the server break bounds by one unit on each side.
++            (extent-b.extent).abs().max_element()<=3.&&b.gib.as_ref().is_none_or(|g|event["model"].as_str().is_some_and(|s|g.eq_ignore_ascii_case(s))));
++        if let Some(b)=matches.next(){if matches.next().is_none(){destroyed.insert(b.model);}}
++    }
++    destroyed
++}
++#[cfg(test)]
++#[test]
++fn breakable_match_requires_unique_geometry_and_verified_map(){
++    let a=BreakableBrush{model:1,center:Vec3::ZERO,extent:Vec3::splat(64.),gib:Some("models/gibs.mdl".into())};
++    let mut frame=serde_json::json!({"matchMapCrc":true,"breakEvents":[{"kind":"breakModel","origin":[0,0,0],"size":[66,66,66],"model":"models/gibs.mdl"}]});
++    assert!(destroyed_brushes(&[a],&frame).contains(&1));
++    let a=BreakableBrush{model:1,center:Vec3::ZERO,extent:Vec3::splat(64.),gib:None};
++    let b=BreakableBrush{model:2,center:Vec3::ZERO,extent:Vec3::splat(64.),gib:None};
++    assert!(destroyed_brushes(&[a,b],&frame).is_empty());
++    let a=BreakableBrush{model:1,center:Vec3::ZERO,extent:Vec3::splat(64.),gib:None};
++    frame["matchMapCrc"]=false.into();assert!(destroyed_brushes(&[a],&frame).is_empty());
 +}
 +
 +fn load_map(name: &str, data: &[u8], wad: Vec<u8>, sky: Array) -> Result<MapAssets, JsValue> {
@@ -841,6 +886,7 @@ index 0000000..ee224ae
 +    renderer: Renderer,
 +    scene: Scene,
 +    initial_brushes: Vec<BrushInstance>,
++    breakables: Vec<BreakableBrush>,
 +    invisible_brush_models: std::collections::HashSet<usize>,
 +    spatial: gs_world::World,
 +    model_visibility: i32,
@@ -962,6 +1008,7 @@ index 0000000..ee224ae
 +        });
 +        let tracer_dot = renderer.upload_tiles("replay_tracer_dot_approximation", &[(1, 1, vec![255; 4])]);
 +        let initial_brushes = brush_instances(&map.entities);
++        let breakables=breakable_brushes(&map.entities,&map.bsp);
 +        let invisible_brush_models=map.entities.iter().filter(|e|invisible_brush(e)).filter_map(|e|e.brush_model()).collect();
 +        let scene = Scene {
 +            brushes: initial_brushes.clone(),
@@ -978,6 +1025,7 @@ index 0000000..ee224ae
 +            renderer,
 +            scene,
 +            initial_brushes,
++            breakables,
 +            invisible_brush_models,
 +            spatial,
 +            model_visibility: 48,
@@ -1294,6 +1342,10 @@ index 0000000..ee224ae
 +        self.scene.particles.clear();
 +        self.scene.dlights.clear();
 +        self.scene.brushes.clone_from(&self.initial_brushes);
++        let destroyed=destroyed_brushes(&self.breakables,&frame);
++        self.scene.brushes.retain(|b|!destroyed.contains(&b.model));
++        let mut destroyed_ids=destroyed.iter().copied().collect::<Vec<_>>();destroyed_ids.sort_unstable();
++        self.camera_pose["destroyedBrushes"]=serde_json::json!(destroyed_ids);
 +        if let Some(entities) = frame["entities"].as_array() {
 +            for p in entities {
 +                let Some(name) = p["model"].as_str() else {
@@ -1322,7 +1374,7 @@ index 0000000..ee224ae
 +                    .and_then(|v| v.parse::<usize>().ok())
 +                    .filter(|&n| n > 0 && n < self.spatial.models.len())
 +                {
-+                    if frame["matchMapCrc"].as_bool() != Some(true) || self.invisible_brush_models.contains(&n) {
++                    if frame["matchMapCrc"].as_bool() != Some(true) || self.invisible_brush_models.contains(&n) || destroyed.contains(&n) {
 +                        continue;
 +                    }
 +                    let color = p["color"]
@@ -2487,10 +2539,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..91986ff
+index 0000000..237d0dc
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2380 @@
+@@ -0,0 +1,2387 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2710,6 +2762,7 @@ index 0000000..91986ff
 +    pov_deploy_transitions: Vec<(f64,i32)>,
 +    replay_effect_index: Option<Vec<Value>>,
 +    replay_decal_index: Vec<Value>,
++    replay_break_index: Vec<Value>,
 +    estimated_decal_index: Vec<Value>,
 +    pov_screen_fades: Vec<(f64, [u8;10])>,
 +}
@@ -2736,6 +2789,7 @@ index 0000000..91986ff
 +            pov_deploy_transitions:Vec::new(),
 +            replay_effect_index: None,
 +            replay_decal_index: Vec::new(),
++            replay_break_index: Vec::new(),
 +            estimated_decal_index: Vec::new(),
 +            pov_screen_fades: Vec::new(),
 +        })
@@ -2788,7 +2842,7 @@ index 0000000..91986ff
 +    /// snapshots, protocol receipts and original event records remain intact.
 +    pub fn finish_preview(&mut self){
 +        self.frame_index.clear();self.pov_animations.clear();self.pov_fovs.clear();self.pov_deploy_transitions.clear();
-+        self.replay_effect_index=None;self.replay_decal_index.clear();self.pov_screen_fades.clear();
++        self.replay_effect_index=None;self.replay_decal_index.clear();self.replay_break_index.clear();self.pov_screen_fades.clear();
 +        self.estimated_decal_index.clear();
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
@@ -3358,6 +3412,7 @@ index 0000000..91986ff
 +            let mut decoded=replay_effects(&self.player.world);
 +            if self.player.world.is_hltv {attach_flash_poses(&mut self.player.world,&mut decoded);}
 +            self.replay_decal_index=decoded.iter().filter(|e|matches!(e["kind"].as_str(),Some("decal"|"decalReset"|"spray"|"sprayReset"))).cloned().collect();
++            self.replay_break_index=decoded.iter().filter(|e|e["kind"]=="breakModel").cloned().collect();
 +            self.replay_effect_index = Some(decoded);
 +            self.pov_screen_fades = recorded_screen_fades(&self.player.world);
 +        }
@@ -3420,6 +3475,10 @@ index 0000000..91986ff
 +        effects.extend(replay_surface_marks::recent_metal_impacts(&self.estimated_decal_index,self.replay_effect_index.as_deref().unwrap_or(&[]),time,room));
 +        let decals = replay_decals(&self.replay_decal_index,time);
 +        let reset=self.replay_decal_index.iter().rev().find(|e|e["kind"]=="decalReset"&&e["time"].as_f64().is_some_and(|t|t<=time)).and_then(|e|e["time"].as_f64()).unwrap_or(f64::NEG_INFINITY);
++        let break_stop=self.replay_break_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=time);
++        let break_start=self.replay_break_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=reset);
++        let break_events=&self.replay_break_index[break_start.min(break_stop)..break_stop];
++        let break_events=break_events.iter().rev().take(256).collect::<Vec<_>>();
 +        let stop=self.estimated_decal_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=time);
 +        let mut estimated_decals=self.estimated_decal_index[..stop].iter().rev().take_while(|e|e["time"].as_f64().unwrap_or_default()>reset)
 +            .filter(|e|!decals.iter().any(|d|d["name"].as_str().is_some_and(|n|n.starts_with("{shot"))&&
@@ -3736,7 +3795,7 @@ index 0000000..91986ff
 +                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
 +                "gravity":f32_at(&l.movevars,mv::FLOATS),"zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
 +        });
-+        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"corpses":corpses,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"corpses":corpses,"breakEvents":break_events,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
 +}
 +
@@ -20398,6 +20457,41 @@ index 0000000..eff5e76
 +const cache=new Map(),seq=t=>({players:[{slot:1,solid:1,model:"leet",weapon:"models/p_c4.mdl",sequence:t>=7&&t<10?63:62,origin}]});
 +const evidence=collectPlantEvidence(events.slice(0,7),seq,cache);assert.equal(evidence.length,1);assert.equal(evidence[0].slot,1);assert(Math.abs(evidence[0].start-7)<.21);
 +console.log("PASS exact BarTime, canceled progress, estimated fuse, delayed explosion, rewind and recorded planting sequence");
+diff --git a/web/test-breakable-brush-browser.mjs b/web/test-breakable-brush-browser.mjs
+new file mode 100644
+index 0000000..f5ca85f
+--- /dev/null
++++ b/web/test-breakable-brush-browser.mjs
+@@ -0,0 +1,17 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/', assets=process.env.REPLAY_ASSETS,backend=process.env.BACKEND||'webgpu';const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
++const args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});const frames=JSON.parse(await fs.readFile(process.env.REPLAY_FRAMES));
++try{const p=await browser.newPage({viewport:{width:830,height:530}}),errors=[];p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.route(new URL("breakable-harness.html",process.env.REPLAY_URL).href,r=>r.fulfill({contentType:"text/html",body:"<!doctype html><html><body></body></html>"}));await p.goto(new URL("breakable-harness.html",process.env.REPLAY_URL).href);const fx=frames[0].after.effects.filter(e=>['breakModel','explosion','smoke'].includes(e.kind));
++ await p.evaluate(async({root,backend,fx})=>{document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());const view=await api.createView(document.querySelector('#testCanvas'),'de_dust2',bsp,wad,'des',manifest,backend,'main');await view.loadModels([],[],()=>true,fx);window.drawCase=async({frame,cam,angles,effects,crc=true})=>{const pov={slot:1,origin:cam,angles,health:100,solid:2,fov:90};const snapshot={...frame,players:[pov],pov,entities:frame.entities.filter(e=>e.model?.startsWith('*')),effects:effects?frame.effects.filter(e=>e.kind==='breakModel'):[],decals:[],estimatedDecals:[],corpses:[],matchMapCrc:crc,replayBob:false};return view.render(snapshot,1,false);};},{root,backend,fx});
++ const ids=[1,2,3,31,36],cam=[-1531,2704,143],angles=[34,-36,0];
++ const draw=async(frame,effects,crc=true)=>p.evaluate(x=>window.drawCase(x),{frame,cam,angles,effects,crc});const shots=()=>p.locator('#testCanvas').screenshot();
++ for(const [i,row] of frames.entries()){
++  const before=await draw(row.before,false);assert.deepEqual(before.camera.destroyedBrushes,[]);const intact=await shots();
++  const after=await draw(row.after,false);assert.deepEqual(after.camera.destroyedBrushes,ids);const destroyed=await shots();assert(!intact.equals(destroyed));
++  const withFx=await draw(row.after,true);assert.deepEqual(withFx.camera.destroyedBrushes,ids);const fragments=withFx.camera.recordedTentEffects.breakFragments;assert(fragments>0);const withParticles=await shots();assert(!destroyed.equals(withParticles),'debris must change visible pixels');const moving=await draw(row.moving,true);assert(moving.camera.recordedTentEffects.breakFragments>0);const moved=await shots();assert(!withParticles.equals(moved),"fragments must animate over replay time");
++  await draw(row.later,false);assert.deepEqual((await draw(row.later,false)).camera.destroyedBrushes,ids);const reset=await draw(row.restored,false);assert.deepEqual(reset.camera.destroyedBrushes,[]);assert.deepEqual((await draw(row.after,false,false)).camera.destroyedBrushes,[]);
++  const rewind=await draw(row.after,true);assert.deepEqual(rewind.camera.recordedTentEffects,withFx.camera.recordedTentEffects);assert.deepEqual(await shots(),withParticles);
++  if(i===0){await fs.writeFile(`/tmp/breakable-${backend}-intact.png`,intact);await fs.writeFile(`/tmp/breakable-${backend}-destroyed.png`,destroyed);await fs.writeFile(`/tmp/breakable-${backend}-fragments.png`,withParticles);}
++  console.log('PASS actual breakable objects',backend,row.t,ids,'visible fragments',fragments,'rewind and reset');
++ }assert.deepEqual(errors,[]);
++}finally{await browser.close()}
+diff --git a/web/test-breakable-brush-replay.mjs b/web/test-breakable-brush-replay.mjs
+new file mode 100644
+index 0000000..0b76b52
+--- /dev/null
++++ b/web/test-breakable-brush-replay.mjs
+@@ -0,0 +1,6 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++const file=process.env.REPLAY_DEMO;assert(file);initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(await fs.readFile(file));while(!r.step(1024)){}const meta=JSON.parse(r.metadata()),effects=JSON.parse(r.effect_events()),events=effects.filter(e=>e.kind==='breakModel'&&e.model==='models/mil_crategibs.mdl'),groups=[...new Set(events.map(e=>e.time))];assert.equal(meta.map,'de_dust2');assert.equal(groups.length,2);const rows=[];
++for(const t of groups){const group=events.filter(e=>e.time===t);assert.equal(group.length,5);const reset=effects.find(e=>e.kind==='decalReset'&&e.time>t);assert(reset&&reset.time>t+2);const before=JSON.parse(r.frame(t-.5)),after=JSON.parse(r.frame(t+.2)),moving=JSON.parse(r.frame(t+.8)),later=JSON.parse(r.frame(Math.min(t+4,reset.time-.05))),restored=JSON.parse(r.frame(reset.time+.3));assert.deepEqual(before.breakEvents,[]);assert.equal(after.breakEvents.length,5);assert.equal(later.breakEvents.length,5);assert.deepEqual(restored.breakEvents,[]);const ids=['*1','*2','*3','*31','*36'];assert(ids.every(m=>before.entities.some(e=>e.model===m)));assert(ids.every(m=>!after.entities.some(e=>e.model===m)));assert(ids.every(m=>restored.entities.some(e=>e.model===m)));assert.deepEqual(JSON.parse(r.frame(t+.2)).breakEvents,after.breakEvents);rows.push({t,before,after,moving,later,restored});console.log('PASS five recorded crate destructions and round reset',t,reset.time);}
++r.free();
++if(process.env.REPLAY_POV){const p=new Replay(await fs.readFile(process.env.REPLAY_POV));while(!p.step(1024)){}const meta=JSON.parse(p.metadata()),fx=JSON.parse(p.effect_events());assert(!meta.hltv&&meta.map==='de_dust2');const t=fx.find(e=>e.kind==='breakModel'&&e.model==='models/mil_crategibs.mdl').time,reset=fx.find(e=>e.kind==='decalReset'&&e.time>t);const before=JSON.parse(p.frame(t-.5)),after=JSON.parse(p.frame(t+.2)),moving=JSON.parse(p.frame(t+.8)),later=JSON.parse(p.frame(reset.time-.05)),restored=JSON.parse(p.frame(reset.time+.3));assert.deepEqual(before.breakEvents,[]);assert.equal(after.breakEvents.length,5);assert.equal(later.breakEvents.length,5);assert.deepEqual(restored.breakEvents,[]);assert.deepEqual(JSON.parse(p.frame(t+.2)).breakEvents,after.breakEvents);rows.push({t,before,after,moving,later,restored});console.log('PASS actual POV crate events, reset and rewind',t,reset.time);p.free();}
++if(process.env.REPLAY_FRAMES)await fs.writeFile(process.env.REPLAY_FRAMES,JSON.stringify(rows));
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
 index 0000000..53d3755
