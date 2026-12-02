@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/37b8e84a9af8a92f6c9e5c74/style.css" />
+    <link rel="stylesheet" href="./releases/5c79c933a6d67553694e03c3/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -36,6 +36,14 @@
       </section>
       <section class="viewer" aria-label="Replay viewer" id="viewer">
         <div class="scoreline">
+          <div id="demoMetaAnchor" class="demo-meta-anchor" hidden>
+            <button type="button" class="demo-type-badge" data-demo-type-badge aria-controls="demoMetaPopup" hidden></button>
+            <button type="button" id="demoMetaInfo" aria-label="Recording details" aria-controls="demoMetaPopup" aria-expanded="false" hidden>i</button>
+            <section id="demoMetaPopup" class="demo-meta-popup" aria-label="Recording details" hidden>
+              <strong>Recording details</strong><dl></dl>
+              <small>Average entity samples on the recorded timeline, not the server tickrate or current rendering FPS.</small>
+            </section>
+          </div>
           <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
           <div class="stage"><strong id="roundClock">—:—</strong><small class="stage-meta"><span id="roundNumber">Round —</span><span id="bombBadgeIcon" hidden></span></small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
           <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
@@ -44,25 +52,32 @@
         </div>
         <div class="replay-stage">
         <div class="field">
-          <button type="button" class="demo-type-badge" data-demo-type-badge hidden></button>
           <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
           <div id="directorIndicator" class="director-indicator" hidden></div>
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
+            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · O to exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
+            <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
+              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
+              <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
+            </div>
             <canvas id="hudAim" aria-hidden="true"></canvas>
             <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
             <div id="classicTarget" hidden></div>
             <div id="radarBox" hidden>
               <canvas
                 id="radarCanvas"
-                aria-label="Live recorded player positions"
+                title="Click a visible player marker to follow"
+                aria-label="Live recorded player positions; click a player to follow"
               ></canvas>
             </div>
             <div id="cameraInfo" class="sr-only" role="status"></div>
             <div id="noFrame" hidden>No recorded player at this time.</div>
           </div>
           <div id="feed" aria-live="off"></div>
+          <div id="recordedChat" class="recorded-chat" aria-label="Recorded chat" hidden></div>
+          <div id="recordedHudText" class="recorded-hud-text" aria-label="Recorded HUD messages" hidden></div>
           <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
@@ -169,6 +184,7 @@
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
             <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <button type="button" id="freeCameraToggle" hidden aria-pressed="false">Free camera</button>
             <button id="directorAuto" type="button" hidden disabled aria-pressed="false" title="Follow recorded camera targets (D). Selecting a player switches to manual.">Auto Director</button>
             <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
             <details id="observerSettings">
@@ -184,6 +200,8 @@
                 <small id="directorStatus">No director data loaded.</small>
               </div>
               <div class="observer-advanced">
+                <label title="Show recorded player chat and radio text">Chat messages <input id="chatMessagesToggle" type="checkbox" checked /></label>
+                <label title="Show recorded center prints and HUD messages">HUD messages <input id="hudMessagesToggle" type="checkbox" checked /></label>
                 <label id="povAnalysisSetting" hidden title="Original POV client input and movement analysis (I)">POV analysis <input id="povAnalysisToggle" type="checkbox" /></label>
                 <label id="gpuLabel"
               >Renderer
@@ -244,13 +262,14 @@
 
               <label
                 >Radar
-                <select id="radarSize" aria-label="Radar size">
+                <select id="radarSize" aria-label="Radar display mode">
                   <option value="auto" selected>Auto</option>
                   <option value="off">Off</option>
-                  <option value="small">Small</option>
-                  <option value="large">Large</option>
+                  <option value="small">Compact</option>
+                  <option value="large">Full</option>
                 </select></label
               >
+                <label title="Estimated horizontal maximum from recorded positional sounds; distance attenuation only, not actual hearing, occlusion or masking.">Sound reach (estimated) <input id="radarSoundRange" type="checkbox" /></label>
                 <label>Overview geometry <select id="radarGeometry" aria-label="Overview geometry"><option value="playable">Playable floors</option><option value="all">All surfaces</option></select></label>
               <label
                 >Roster
@@ -339,6 +358,8 @@
                   id="soundVolume"
                   aria-label="Sound volume"
               /></label>
+              <label title="Player radio calls, including Fire in the hole">Radio calls <input id="radioCallsToggle" type="checkbox" checked /></label>
+              <label title="Round and objective voice announcements">Round announcements <input id="announcementsToggle" type="checkbox" checked /></label>
               <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
               <small>Effects play at the device rate. Enhanced clarity balances footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
               <label>HD Sounds <select id="hdSoundSource" aria-label="Sound asset source"><option value="original" selected>Original</option><option value="local" disabled>Local HD pack</option></select></label>
@@ -377,6 +398,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/37b8e84a9af8a92f6c9e5c74/app.js"></script>
+    <script type="module" src="./releases/5c79c933a6d67553694e03c3/app.js"></script>
   </body>
 </html>
