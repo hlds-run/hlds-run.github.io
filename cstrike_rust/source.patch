@@ -11610,10 +11610,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f6d202c
+index 0000000..ca97e72
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,382 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11653,13 +11653,14 @@ index 0000000..f6d202c
 +      <section class="viewer" aria-label="Replay viewer" id="viewer">
 +        <div class="scoreline">
 +          <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
-+          <div class="stage"><strong id="roundClock">—:—</strong><small class="stage-meta"><span id="roundNumber">Round —</span><span id="bombBadgeIcon" hidden></span><button type="button" class="demo-type-badge" data-demo-type-badge hidden></button></small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
++          <div class="stage"><strong id="roundClock">—:—</strong><small class="stage-meta"><span id="roundNumber">Round —</span><span id="bombBadgeIcon" hidden></span></small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
 +          <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
 +          <div id="bombClockTrack" class="bomb-clock-track" hidden><span id="bombClockFill"></span><span id="bombActionTick" hidden></span></div><div id="bombAction" class="bomb-action" hidden><span id="bombActionIcon"></span><span id="bombActionName"></span><strong id="bombActionTime"></strong><small id="bombActionMargin"></small><span class="bomb-action-track"><span id="bombActionFill"></span></span></div><div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
-+          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><button type="button" class="demo-type-badge pov-badge" data-demo-type-badge hidden>POV</button><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
++          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
 +        </div>
 +        <div class="replay-stage">
 +        <div class="field">
++          <button type="button" class="demo-type-badge" data-demo-type-badge hidden></button>
 +          <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
 +          <div id="directorIndicator" class="director-indicator" hidden></div>
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
@@ -17413,10 +17414,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..60953c6
+index 0000000..be36f97
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2328 @@
+@@ -0,0 +1,2340 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -19033,7 +19034,7 @@ index 0000000..60953c6
 +.pov-header{display:flex;align-items:center;justify-content:space-between;gap:14px;min-width:0;width:min(540px,95%);height:36px;padding:0 12px;color:#e5edf6;background:#17222eea;border-left:3px solid #78b5e7;border-radius:3px;}
 +.pov-header-label,.pov-header-clock{display:flex;align-items:center;min-width:0;gap:8px;white-space:nowrap;}
 +.pov-header-label strong{font-size:15px;overflow:hidden;text-overflow:ellipsis;}
-+.pov-badge{font-size:11px;font-weight:800;letter-spacing:.04em;color:#a6d9fc;}
++
 +.pov-header small{color:#aab8ca;font-size:10px;}
 +.pov-header-clock{font-variant-numeric:tabular-nums;}
 +.pov-header-clock strong{font-size:18px;font-weight:900;}
@@ -19081,7 +19082,7 @@ index 0000000..60953c6
 +  .pov-header-label strong{font-size:12px;}
 +  .pov-header-label small{display:none;}
 +  .pov-header-clock strong{font-size:15px;}
-+  .pov-header small,.pov-badge{font-size:9px;}
++  .pov-header small{font-size:9px;}
 +  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] .roster{display:none!important;}
 +  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer{width:min(72%,270px);max-width:100%;}
 +  #replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats{grid-template-columns:repeat(4,minmax(0,1fr));font-size:11px;gap:4px 3px;padding:5px;}
@@ -19703,14 +19704,26 @@ index 0000000..60953c6
 +   the phone's separate spectator deck. Keep the original stacking otherwise. */
 +#viewer .controls:has(#roundPreview:not([hidden])){z-index:18;}
 +
-+/* The replay type is independent of whether the scoreline is a match or a
-+   solo POV clock. Only the POV badge is interactive. */
++/* Recording-wide metadata lives outside the score and clock, in the
++   upper-left HUD lane. Only the POV badge is interactive. */
 +.stage-meta{display:flex;align-items:center;justify-content:center;gap:4px;line-height:1;white-space:nowrap;}
-+#viewer .demo-type-badge{display:inline-flex;align-items:center;justify-content:center;min-height:0;height:13px;padding:1px 4px;font-size:9px;font-weight:850;line-height:1;letter-spacing:.04em;border:1px solid #89b9e46b;border-radius:3px;color:#c4e5ff;background:#183047;pointer-events:auto;}
++#viewer .demo-type-badge{position:absolute;z-index:5;top:var(--demo-badge-top);left:var(--demo-badge-left);display:inline-flex;align-items:center;justify-content:center;min-height:0;height:18px;padding:1px 6px;font-size:10px;font-weight:750;line-height:1;letter-spacing:.06em;border:1px solid #89b9e46b;border-radius:3px;color:#c4e5ff;background:#162330e0;pointer-events:auto;}
 +#viewer .demo-type-badge[hidden]{display:none!important;}
 +#viewer .demo-type-badge[data-mode="HLTV"]{color:#c3d2e0;background:#263444;border-color:#587086;opacity:1;cursor:default;}
 +#viewer .demo-type-badge[data-mode="POV"]:hover,#viewer .demo-type-badge[aria-pressed="true"]{background:#386b92;color:#fff;border-color:#9bd6ff;}
-+#viewer .pov-header .demo-type-badge{height:20px;font-size:11px;padding-inline:6px;}
++#viewer .field{--demo-badge-top:10px;--demo-badge-left:10px;--demo-badge-lane:23px;}
++#viewer:is(:fullscreen,.immersive) .field{--demo-badge-top:calc(var(--hud-score,60px) + 10px);}
++#viewer[data-hud-mode="clean"]:is(:fullscreen,.immersive) .field{--demo-badge-top:10px;}
++#viewer .field:has(.demo-type-badge:not([hidden])) #radarBox{top:calc(var(--demo-badge-top) + var(--demo-badge-lane));}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .field,#viewer:is(:fullscreen,.immersive) .field{--demo-badge-top:4px;--demo-badge-left:4px;--demo-badge-lane:21px;}
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer .field,#viewer:is(:fullscreen,.immersive) .field{--demo-badge-top:max(5px,env(safe-area-inset-top));--demo-badge-left:var(--mobile-safe-l);--demo-badge-lane:21px;}
++ /* Preserve the space above the player roster even with the radar enabled. */
++ #viewer .field:has(.demo-type-badge:not([hidden])) #radarBox{max-width:max(30px,calc(var(--mobile-field-height) - var(--mobile-roster-height) - var(--demo-badge-lane) - 12px));}
++ #viewer:is(:fullscreen,.immersive) .field:has(.demo-type-badge:not([hidden])) #radarBox{max-width:max(30px,calc(100dvh - var(--mobile-hud-bottom) - var(--mobile-roster-height) - var(--demo-badge-lane) - 12px));}
++}
 +.pov-analysis{position:absolute;left:8px;bottom:8px;z-index:5;pointer-events:none;width:min(45%,430px);max-width:100%;padding:5px 7px;background:#0d1723ed;color:#dfebf6;border:1px solid #4e687e;border-radius:4px;font-size:10px;font-variant-numeric:tabular-nums;}
 +.pov-analysis[hidden]{display:none!important;}
 +.pov-analysis.in-observed-card{position:relative;inset:auto;z-index:auto;width:auto;margin:2px 6px 6px;padding:5px 6px;background:#0b141f;border-color:#33465a;}
@@ -19726,7 +19739,7 @@ index 0000000..60953c6
 +.pov-analysis-grid b{font-size:11px;overflow-wrap:anywhere;}
 +.viewer:is(:fullscreen,.immersive) .pov-analysis:not(.in-observed-card){bottom:calc(var(--hud-controls,70px) + 10px)}
 +.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .pov-analysis:not(.in-observed-card){bottom:max(10px,env(safe-area-inset-bottom))}
-+@media(max-width:700px){#viewer .demo-type-badge{height:10px;font-size:7px;padding:0 2px}.stage-meta{gap:2px}#viewer .pov-header .demo-type-badge{height:18px;font-size:10px}.pov-analysis{font-size:9px;padding:3px 4px}.pov-analysis-grid{gap:3px 5px}.pov-analysis-grid small{font-size:8px}.pov-analysis-grid b{font-size:10px}.pov-analysis.in-observed-card{margin:2px 4px 4px}.pov-analysis:not(.in-observed-card) .pov-analysis-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.pov-analysis:not(.in-observed-card) .pov-analysis-grid>div:nth-child(n+7){display:none;}}
++@media(max-width:700px){#viewer .demo-type-badge{height:16px;font-size:9px;padding:0 4px}.stage-meta{gap:2px}.pov-analysis{font-size:9px;padding:3px 4px}.pov-analysis-grid{gap:3px 5px}.pov-analysis-grid small{font-size:8px}.pov-analysis-grid b{font-size:10px}.pov-analysis.in-observed-card{margin:2px 4px 4px}.pov-analysis:not(.in-observed-card) .pov-analysis-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.pov-analysis:not(.in-observed-card) .pov-analysis-grid>div:nth-child(n+7){display:none;}}
 +@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){.pov-analysis-grid>div:nth-child(n+7){display:none;}.pov-analysis-grid small{font-size:7px;}.pov-analysis-grid b{font-size:9px;}.pov-analysis.in-observed-card{margin:1px 3px 3px;padding:3px 4px;}.pov-analysis-head small,.pov-analysis-head strong{font-size:8px;}.pov-analysis-actions{margin:2px 0;padding:2px 3px;font-size:9px;}}
 +
 +/* Non-fullscreen phone landscape: data is a real row below transport, not a
@@ -19740,8 +19753,8 @@ index 0000000..60953c6
 +}
 +
 +@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){
-+ #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float{left:max(5px,env(safe-area-inset-left));right:auto;top:max(5px,env(safe-area-inset-top));bottom:auto;width:min(23%,190px);margin:0;padding:4px;}
-+ #viewer:is(:fullscreen,.immersive):has(#radarBox:not([hidden])) .pov-analysis.compact-float{top:calc(max(5px,env(safe-area-inset-top)) + 100px);}
++ #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float{left:max(5px,env(safe-area-inset-left));right:auto;top:calc(var(--demo-badge-top) + var(--demo-badge-lane));bottom:auto;width:min(23%,190px);margin:0;padding:4px;}
++ #viewer:is(:fullscreen,.immersive):has(#radarBox:not([hidden])) .pov-analysis.compact-float{top:calc(var(--demo-badge-top) + var(--demo-badge-lane) + 100px);}
 + #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float .pov-analysis-head{display:block;}
 + #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float .pov-analysis-head small{display:none;}
 +}
@@ -24369,18 +24382,26 @@ index 0000000..75b7d1a
 +console.log("PASS exact recorded actions and labeled HLTV motion/pose only; no fragile input attribution or fabricated jump/attack");
 diff --git a/web/test-pov-analysis-browser.mjs b/web/test-pov-analysis-browser.mjs
 new file mode 100644
-index 0000000..a4a9a7a
+index 0000000..fac9cf0
 --- /dev/null
 +++ b/web/test-pov-analysis-browser.mjs
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,27 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
 +const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS;const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});const errors=[];
 +async function open(file){const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(file);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:150000});await p.locator('#view2').click();return p;}
 +const seek=(p,t)=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
 +const badge=p=>p.locator('[data-demo-type-badge]:visible');const panel=p=>p.locator('#povAnalysis');
-+async function layout(p,name){const b=await panel(p).boundingBox(),v=await p.locator('#viewer').boundingBox(),c=await p.locator('#view3d').boundingBox();assert(b&&v&&b.x>=v.x-.5&&b.x+b.width<=v.x+v.width+.5,name+' overflow');if(c){const x=c.x+c.width/2,y=c.y+c.height/2;assert(!(x>=b.x&&x<=b.x+b.width&&y>=b.y&&y<=b.y+b.height),name+' reticle covered '+JSON.stringify({b,c}));}await p.screenshot({path:`/tmp/pov-analysis-${name}.png`});}
-+try{let p=await open(process.env.REPLAY_POV);assert.equal(await badge(p).textContent(),'POV');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'match');assert(await panel(p).isHidden());
++async function badgeLayout(p,name){
++ const b=await badge(p).boundingBox(),f=await p.locator('.field').boundingBox();
++ assert.equal(await p.locator('[data-demo-type-badge]').count(),1);
++ assert.equal(await p.locator('.scoreline [data-demo-type-badge]').count(),0);
++ assert(b&&f&&b.x>=f.x-.5&&b.x-f.x<35&&b.y>=f.y-.5&&b.y-f.y<100&&b.width<65&&b.height<=20,name+' badge outside upper-left lane');
++ const overlap=(a,c)=>a&&c&&a.x<c.x+c.width&&a.x+a.width>c.x&&a.y<c.y+c.height&&a.y+a.height>c.y;
++ for(const selector of ['.scoreline .stage:visible','.pov-header:visible','#radarBox:visible','#povAnalysis:visible']){const el=p.locator(selector);if(await el.count())assert(!overlap(b,await el.boundingBox()),name+' badge overlaps '+selector);}
++}
++async function layout(p,name){await badgeLayout(p,name);const b=await panel(p).boundingBox(),v=await p.locator('#viewer').boundingBox(),c=await p.locator('#view3d').boundingBox();assert(b&&v&&b.x>=v.x-.5&&b.x+b.width<=v.x+v.width+.5,name+' overflow');if(c){const x=c.x+c.width/2,y=c.y+c.height/2;assert(!(x>=b.x&&x<=b.x+b.width&&y>=b.y&&y<=b.y+b.height),name+' reticle covered '+JSON.stringify({b,c}));}await p.screenshot({path:`/tmp/pov-analysis-${name}.png`});}
++try{let p=await open(process.env.REPLAY_POV);assert.equal(await badge(p).textContent(),'POV');await badgeLayout(p,'2D POV');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'match');assert(await panel(p).isHidden());
 + const time=4962.934863281202;await seek(p,time);await badge(p).click();await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded'&&Number(document.querySelector('#povAnalysis').dataset.mask)===8&&Math.abs(Number(document.querySelector('#povAnalysis').dataset.speed)-188.986)<1);assert.match(await panel(p).textContent(),/Forward/);assert.match(await panel(p).textContent(),/27 ms/);
 + await seek(p,4965.334863281199);await p.waitForFunction(()=>JSON.parse(document.querySelector('#canvas').dataset.radarReceipts||'[]').some(p=>p.slot===11&&p.origin[0]===-1670.125),null,{timeout:30000});
 + await seek(p,4984.734863281182);await p.waitForFunction(()=>document.querySelector('[data-pov-value="hit"]').textContent.includes('−32 HP'));
@@ -24388,8 +24409,8 @@ index 0000000..a4a9a7a
 + await p.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:60000});await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:60000});await layout(p,'desktop');
 + await p.setViewportSize({width:390,height:844});await p.waitForTimeout(300);assert.equal(await badge(p).textContent(),'POV');await layout(p,'portrait');
 + await p.setViewportSize({width:844,height:390});await p.waitForTimeout(300);await layout(p,'landscape');assert(await panel(p).evaluate(e=>e.classList.contains('in-controls')));await p.locator('#fullscreen').click();await p.waitForFunction(()=>document.fullscreenElement===document.querySelector('#viewer')||document.querySelector('#viewer').classList.contains('immersive'));await p.waitForTimeout(300);await layout(p,'landscape-fullscreen');assert(await panel(p).evaluate(e=>e.classList.contains('compact-float')));const card=await p.locator('#observedPlayer').boundingBox(),canvas=await p.locator('#view3d').boundingBox();assert(card.y>canvas.y+canvas.height/2,'observed card covers reticle');await p.keyboard.press('Escape');await p.waitForTimeout(200);await p.evaluate(()=>document.activeElement?.blur());await p.keyboard.press('i');assert(await panel(p).isHidden());await badge(p).click();assert(await panel(p).isVisible());await p.locator('#observerSettings > summary').click();await p.locator('#povAnalysisToggle').uncheck();assert(await panel(p).isHidden());await p.locator('#povAnalysisToggle').check();assert(await panel(p).isVisible());await p.close();
-+ p=await open(process.env.REPLAY_HLTV);assert.equal(await badge(p).textContent(),'HLTV');assert(await badge(p).isDisabled());assert(await panel(p).isHidden());await p.keyboard.press('i');assert(await panel(p).isHidden());await p.close();
-+ if(process.env.REPLAY_SOLO){p=await open(process.env.REPLAY_SOLO);assert.equal(await badge(p).textContent(),'POV');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'pov');await seek(p,688.5185668945314);await badge(p).click();await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded'&&Number(document.querySelector('#povAnalysis').dataset.mask)===1032);assert.match(await panel(p).textContent(),/Forward · Move right/);await p.close();}
++ p=await open(process.env.REPLAY_HLTV);assert.equal(await badge(p).textContent(),'HLTV');await badgeLayout(p,'2D HLTV');assert(await badge(p).isDisabled());assert(await panel(p).isHidden());await p.keyboard.press('i');assert(await panel(p).isHidden());await p.close();
++ if(process.env.REPLAY_SOLO){p=await open(process.env.REPLAY_SOLO);assert.equal(await badge(p).textContent(),'POV');await badgeLayout(p,'2D solo');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'pov');await seek(p,688.5185668945314);await badge(p).click();await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded'&&Number(document.querySelector('#povAnalysis').dataset.mask)===1032);assert.match(await panel(p).textContent(),/Forward · Move right/);await p.close();}
 + assert.deepEqual(errors,[]);console.log('PASS actual POV/HLTV type, own input, camera isolation, recorded damage and remote Radar receipt, mobile/desktop and KZ solo badge');
 +}finally{await browser.close()}
 diff --git a/web/test-pov-analysis.mjs b/web/test-pov-analysis.mjs
