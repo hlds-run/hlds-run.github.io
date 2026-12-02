@@ -598,3 +598,24 @@ and native-derived deterministic client simulation (the original client
 RNG is not transmitted). Unmatched/ambiguous objects and mismatched map
 revisions are not removed. Absence from a POV packet alone is not proof
 of destruction. Rewind and the next recorded reset restore the brush.
+
+### Recorded POV analysis and radar receipts
+The header identifies the recording as POV or HLTV even when a POV has
+match scores. Click the POV badge, enable `Observer > POV analysis`, or
+press `I` to inspect the recording client's actual `usercmd` action bits,
+command duration, movement requests, command angles, impulse and weapon
+selection; horizontal/vertical simulation velocity, grounded/water state,
+recorded camera angles (interpolated between compatible adjacent samples),
+FOV, viewmodel sequence and punch. The last received damage shows recorded
+health/armor loss and an optional bearing relative to the current recorded
+camera, not the identity of an attacker. Data is not attributed to a different
+observed player, dead/spectating recorder, chase camera or HLTV participant.
+`K` retains the separate conventional key-layout presentation. HLTV movement
+remains an explicitly labeled estimate, never physical key presses.
+
+POV Radar messages now supply recently received positions of teammates
+outside packet visibility. A hollow marker has no invented view direction;
+visible entity state wins, stale receipts expire after 2.5 seconds, and
+identity/death/team changes and recorded HUD/round resets clear old receipts.
+The map and radar are local to the browser. The optional analysis panel stays
+outside the reticle, including a separate compact landscape presentation.
