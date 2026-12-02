@@ -2539,10 +2539,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..237d0dc
+index 0000000..957db6d
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2387 @@
+@@ -0,0 +1,2391 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -3964,6 +3964,10 @@ index 0000000..237d0dc
 +            json!({"time":time,"kind":"location","slot":payload[0],"location":cstr(&payload[1..1+end])})
 +        },
 +        "Spectator" if len==2&&valid(payload[0])&&payload[1]<=1=>json!({"time":time,"kind":"spectator","slot":payload[0],"spectating":payload[1]!=0}),
++        "Radar" if len==7&&valid(payload[0])&&local.is_some()=>{
++            let coord=|i:usize|f32::from(i16::from_le_bytes([payload[i],payload[i+1]]))/8.;
++            json!({"time":time,"kind":"radarPosition","slot":payload[0],"recipient":local,"origin":[coord(1),coord(3),coord(5)],"source":"Radar"})
++        },
 +        "ShowTimer" if len==0=>json!({"time":time,"kind":"showTimer","slot":local}),
 +        "ResetHUD" if len<=1=>json!({"time":time,"kind":"hudReset","slot":local}),
 +        "Health" if len==1=>json!({"time":time,"kind":"health","slot":local,"health":payload[0]}),
@@ -9434,10 +9438,11 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..2f26f7e
+index 0000000..b3492a0
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2036 @@
+@@ -0,0 +1,2039 @@
++import {createPovAnalysis} from "./replay-pov-analysis.js";
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom,createRoundPreview} from "./replay-ui.js";
@@ -9511,7 +9516,7 @@ index 0000000..2f26f7e
 +let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 +let exampleFetch=null, examplePlan=null, exampleSky=null;
 +let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false,directorTouched=false;
-+const playerActions=createPlayerActions();
++const playerActions=createPlayerActions(),povAnalysis=createPovAnalysis();
 +let recordedSettingsEvidence=null;
 +let worker,
 +  generation = 0,
@@ -10027,6 +10032,7 @@ index 0000000..2f26f7e
 +  const hudState=timeline.at(snapshot.time);
 +  // Timeline maps may advance while awaiting a worker render. Snapshot just
 +  // the overlay data needed by this submitted frame before that await.
++  const radarPlayers=radarActors(snapshot,hudState,chosen.pov&&!third&&chosen.slot===meta?.localSlot?meta:null);
 +  const bomb=hudState.bomb, trailTeams={...hudState.teams},
 +    actionProgress=third?null:progressAt(hudState,chosen.slot,snapshot.time);
 +  const localVisual=localVisualAt(hudState,meta,chosen,third);
@@ -10063,7 +10069,7 @@ index 0000000..2f26f7e
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
-+      radar.draw($("radarCanvas"), radarActors(snapshot), chosen.slot, true, {
++      radar.draw($("radarCanvas"), radarPlayers, chosen.slot, true, {
 +        origin: chosen.pov&&chosen.slot===snapshot.pov?.slot&&recordedCameraPlayer(snapshot.pov)===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
 +        angles: chosen.angles,
 +      },markers,snapshot.entities||[],snapshot.time);
@@ -10173,7 +10179,7 @@ index 0000000..2f26f7e
 +  $("shareLinkClose").onclick=()=>$("shareLinkDialog").close();
 +}
 +function setReplayHeader(meta,events=[]){
-+  const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
++  povAnalysis.setType(meta);const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
 +  if(mode==="pov"){$("povMap").textContent=meta.map;$("povElapsed").textContent="00:00";$("povDuration").textContent="/ "+clock(meta.end-meta.start);}
 +}
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
@@ -10191,7 +10197,7 @@ index 0000000..2f26f7e
 +}
 +function clear() {
 +  resetRosterDamage();
-+  playerActions.update(null,null,null);
++  playerActions.update(null,null,null);povAnalysis.update(null,null,null);
 +  cancelFrameStep();
 +  recordedSettingsEvidence=null;
 +  updateRecordedSettings(null,null,null,null);
@@ -10779,7 +10785,7 @@ index 0000000..2f26f7e
 +  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
 +  const followed = observedTarget(frame, selected, chase);
 +  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
-+  playerActions.update(meta,frame,followed,chase||!!directorView);
++  playerActions.update(meta,frame,followed,chase||!!directorView);povAnalysis.update(meta,frame,followed,chase||!!directorView,state);
 +  const displayedSlot=followed?.slot??0;
 +  updateBombHeader(state,now,displayedSlot,allRows);
 +  const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
@@ -10917,13 +10923,13 @@ index 0000000..2f26f7e
 +  }
 +}
 +function draw() {
-+  playerActions.refreshLayout();
++  playerActions.refreshLayout();povAnalysis.refreshLayout();
 +  if (mode3d) {
 +    schedule3d();
 +    return;
 +  }
 +  const bomb=frame?timeline.at(frame.time).bomb:null;
-+  radar.draw(canvas, radarActors(frame), observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
++  radar.draw(canvas, radarActors(frame,frame?timeline.at(frame.time):null,meta), observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
 +}
 +function updateAudioListener() {
 +  const p = observedTarget(frame, selected, chase);
@@ -11392,7 +11398,7 @@ index 0000000..2f26f7e
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame (hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame (hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -11445,6 +11451,7 @@ index 0000000..2f26f7e
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
 +  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
 +  if(key==="b"){e.preventDefault();$("radarSize").value=effectiveRadarSize()==="off"?(compactRadarLayout.matches?"large":"small"):"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",effectiveRadarSize()!=="off");return;}
++  if(key==="i"){e.preventDefault();if(!meta.hltv)shortcutToggle("POV analysis",povAnalysis.toggle());else shortcutNotice("No original HLTV input");return;}
 +  if(key==="k"){e.preventDefault();shortcutToggle("Player actions",playerActions.toggle());return;}
 +  if(key==="p"){e.preventDefault();const hidden=$("viewer").classList.toggle("hide-player-keys");shortcutToggle("Player keys",!hidden);return;}
 +  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));shortcutToggle("HUD",hudMode!=="clean");return;}
@@ -11603,10 +11610,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..ab8e7c3
+index 0000000..f6d202c
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,381 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11646,10 +11653,10 @@ index 0000000..ab8e7c3
 +      <section class="viewer" aria-label="Replay viewer" id="viewer">
 +        <div class="scoreline">
 +          <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
-+          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="bombBadgeIcon" hidden></span><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
++          <div class="stage"><strong id="roundClock">—:—</strong><small class="stage-meta"><span id="roundNumber">Round —</span><span id="bombBadgeIcon" hidden></span><button type="button" class="demo-type-badge" data-demo-type-badge hidden></button></small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
 +          <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
 +          <div id="bombClockTrack" class="bomb-clock-track" hidden><span id="bombClockFill"></span><span id="bombActionTick" hidden></span></div><div id="bombAction" class="bomb-action" hidden><span id="bombActionIcon"></span><span id="bombActionName"></span><strong id="bombActionTime"></strong><small id="bombActionMargin"></small><span class="bomb-action-track"><span id="bombActionFill"></span></span></div><div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
-+          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
++          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><button type="button" class="demo-type-badge pov-badge" data-demo-type-badge hidden>POV</button><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
 +        </div>
 +        <div class="replay-stage">
 +        <div class="field">
@@ -11677,6 +11684,18 @@ index 0000000..ab8e7c3
 +        <div class="spectator-deck" aria-label="Observer player panels">
 +            <div id="observedPlayer" hidden>
 +              <div id="observedStats"><div id="observedName"></div></div>
++              <section id="povAnalysis" class="pov-analysis" aria-label="POV analysis" hidden>
++                <div class="pov-analysis-head"><strong>POV analysis</strong><small data-pov-value="status"></small></div>
++                <div class="pov-analysis-content">
++                  <div class="pov-analysis-actions"><span data-pov-value="actions"></span><code data-pov-value="mask"></code></div>
++                  <div class="pov-analysis-grid">
++                    <div><small title="Horizontal recorded simulation velocity, interpolated between adjacent compatible samples.">Speed</small><b data-pov-value="speed">—</b></div><div><small>Vertical</small><b data-pov-value="vertical">—</b></div><div><small>Movement</small><b data-pov-value="ground">—</b></div>
++                    <div><small>Forward / side / up</small><b data-pov-value="movement">—</b></div><div><small>Command</small><b data-pov-value="command">—</b></div><div><small>FOV</small><b data-pov-value="fov">—</b></div>
++                    <div><small>Input pitch / yaw</small><b data-pov-value="inputAngles">—</b></div><div><small title="Recorded view angles, interpolated between adjacent compatible samples.">Camera pitch / yaw</small><b data-pov-value="camera">—</b></div><div><small>Punch pitch / yaw</small><b data-pov-value="punch">—</b></div>
++                    <div><small>Viewmodel</small><b data-pov-value="weapon">—</b></div><div><small>Impulse / select</small><b data-pov-value="selection">—</b></div><div><small>Last received damage</small><b data-pov-value="hit" title="Recorded health / armor loss. Bearing is relative to the current camera and does not identify an attacker.">—</b></div>
++                  </div>
++                </div>
++              </section>
 +            </div>
 +          <div class="roster left" id="rosterCT"></div>
 +          <div class="roster right" id="rosterT"></div>
@@ -11780,6 +11799,7 @@ index 0000000..ab8e7c3
 +                <small id="directorStatus">No director data loaded.</small>
 +              </div>
 +              <div class="observer-advanced">
++                <label id="povAnalysisSetting" hidden title="Original POV client input and movement analysis (I)">POV analysis <input id="povAnalysisToggle" type="checkbox" /></label>
 +                <label id="gpuLabel"
 +              >Renderer
 +              <select id="gpuBackend" aria-label="3D renderer">
@@ -11977,7 +11997,7 @@ index 0000000..ab8e7c3
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..1790424
+index 0000000..13b9f5f
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -11990,7 +12010,7 @@ index 0000000..1790424
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js',
++  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js',
 +  'replay-ui.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -14326,10 +14346,10 @@ index 0000000..78bbaf1
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..57cb031
+index 0000000..8f34a58
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,897 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -14350,7 +14370,7 @@ index 0000000..57cb031
 +  ammo: {},
 +  weaponList: {},
 +  progress: {},
-+  locations:{},spectating:{},statusIcons:{},damageReceived:{},observedHealthLoss:{},healthLossBaseline:{},localVisuals:{},
++  locations:{},spectating:{},statusIcons:{},radarPositions:{},damageReceived:{},lastDamage:{},observedHealthLoss:{},healthLossBaseline:{},localVisuals:{},
 +  timerShown:true,
 +  bomb: null,
 +  lastPlant:null,bombRoundEnd:-Infinity,
@@ -14375,7 +14395,7 @@ index 0000000..57cb031
 +  ammo: { ...s.ammo },
 +  weaponList: { ...s.weaponList },
 +  progress: { ...s.progress },
-+  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},observedHealthLoss:{...s.observedHealthLoss},healthLossBaseline:{...s.healthLossBaseline},localVisuals:{...s.localVisuals},
++  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},radarPositions:{...s.radarPositions},damageReceived:{...s.damageReceived},lastDamage:{...s.lastDamage},observedHealthLoss:{...s.observedHealthLoss},healthLossBaseline:{...s.healthLossBaseline},localVisuals:{...s.localVisuals},
 +  timerShown:s.timerShown,
 +  bomb:s.bomb,lastPlant:s.lastPlant,bombRoundEnd:s.bombRoundEnd,
 +  roundEnd: s.roundEnd,
@@ -14400,11 +14420,12 @@ index 0000000..57cb031
 +  if(e.kind==="identity"){
 +    const old=s.identities[e.slot];
 +    if(old!==undefined&&old!==e.userId||!e.connected) {
-+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived","observedHealthLoss","healthLossBaseline","localVisuals"])delete s[field][e.slot];
++      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","radarPositions","damageReceived","lastDamage","observedHealthLoss","healthLossBaseline","localVisuals"])delete s[field][e.slot];
 +    }
 +    s.identities[e.slot]=e.connected?e.userId:0;
 +  }
-+  else if (e.kind === "team") s.teams[e.slot] = e.team;
++  else if (e.kind === "team") {if(s.teams[e.slot]!==e.team)delete s.radarPositions[e.slot];s.teams[e.slot] = e.team;}
++  else if(e.kind==="radarPosition"&&Number.isInteger(e.slot)&&e.slot>0&&e.slot<=32&&Number.isInteger(e.recipient)&&e.origin?.length===3&&e.origin.every(Number.isFinite))s.radarPositions[e.slot]={time:e.time,origin:e.origin,recipient:e.recipient};
 +  else if (e.kind === "score") s.scores[e.team] = e.score;
 +  else if (e.kind === "playerScore") s.stats[e.slot] = e;
 +  else if(e.kind==="ping")s.network[e.slot]={ping:e.ping,loss:e.loss};
@@ -14468,7 +14489,7 @@ index 0000000..57cb031
 +  else if(e.kind==="hudReset"){
 +    s.timerShown=true;
 +    if(e.slot!=null){
-+      delete s.statusIcons[e.slot];
++      delete s.statusIcons[e.slot];s.radarPositions={};delete s.lastDamage[e.slot];
 +      const prior=s.localVisuals[e.slot]||{};
 +      // CHud::ResetHUD resets night vision and flashlight, not train position.
 +      // CHudAmmo::Reset preserves only the crosshair-hide bit.
@@ -14489,6 +14510,7 @@ index 0000000..57cb031
 +  }
 +  else if(e.kind==="damageReceived"&&e.slot!=null){
 +    const d=s.damageReceived[e.slot]||{health:0,armor:0};s.damageReceived[e.slot]={health:d.health+e.healthTaken,armor:d.armor+e.armorTaken};
++    if(e.healthTaken>0||e.armorTaken>0)s.lastDamage[e.slot]=e;
 +  }
 +  else if(e.kind==="bombDrop"){
 +    if(e.planted){
@@ -14501,9 +14523,9 @@ index 0000000..57cb031
 +    }else s.bomb=e;
 +  }
 +  else if(e.kind==="bombPickup") s.bomb=null;
-+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.bombRoundEnd=e.time;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.observedHealthLoss={};s.healthLossBaseline={};s.statusIcons={};s.armor={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
++  else if(e.kind==="roundOutcome"){s.radarPositions={};s.lastDamage={};s.progress={};s.bomb=null;s.bombRoundEnd=e.time;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.observedHealthLoss={};s.healthLossBaseline={};s.statusIcons={};s.armor={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
 +  else if(e.kind==="death"){
-+    delete s.progress[e.victim];delete s.statusIcons[e.victim];clearEquipment(s,e.victim);
++    delete s.progress[e.victim];delete s.statusIcons[e.victim];delete s.radarPositions[e.victim];clearEquipment(s,e.victim);
 +    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
 +    if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
 +    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
@@ -15573,10 +15595,11 @@ index 0000000..b8e5c91
 +}
 diff --git a/web/replay-player-actions.js b/web/replay-player-actions.js
 new file mode 100644
-index 0000000..104c1d7
+index 0000000..8749974
 --- /dev/null
 +++ b/web/replay-player-actions.js
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
++import {recordedCameraPlayer} from "./replay-hud.js";
 +// Display conventional game-action names, not the recorder's physical binds.
 +// HLTV provides movement poses, not the client's command buttons.
 +const BUTTONS={W:3,A:9,S:4,D:10,Space:1,Ctrl:2,M1:0,M2:11,E:5,R:13};
@@ -15584,7 +15607,7 @@ index 0000000..104c1d7
 + const unavailable={source:"unavailable",label:"No recorded input",keys:{},fire:false};
 + if(!meta||!frame||!player||!player.slot)return unavailable;
 + const local=frame.pov;
-+ if(!meta.hltv&&!third&&player.pov&&player.slot===meta.localSlot&&local?.slot===meta.localSlot&&Number.isInteger(local.usercmd?.buttons)){
++ if(!meta.hltv&&!third&&player.pov&&player.slot===meta.localSlot&&local?.slot===meta.localSlot&&recordedCameraPlayer(local)===meta.localSlot&&!local.spectator&&!local.intermission&&!(Number.isFinite(local.health)&&local.health<=0)&&Number.isInteger(local.usercmd?.buttons)){
 +  const mask=local.usercmd.buttons;
 +  return {source:"recorded",label:"Recorded actions",keys:Object.fromEntries(Object.entries(BUTTONS).map(([k,b])=>[k,!!(mask&(1<<b))])),fire:false};
 + }
@@ -15655,6 +15678,70 @@ index 0000000..104c1d7
 +  toggle(){enabled=!enabled;ensure();if(checkbox)checkbox.checked=enabled;draw();return enabled;},
 +  get enabled(){return enabled;},
 + };
++}
+diff --git a/web/replay-pov-analysis.js b/web/replay-pov-analysis.js
+new file mode 100644
+index 0000000..08179bf
+--- /dev/null
++++ b/web/replay-pov-analysis.js
+@@ -0,0 +1,58 @@
++import {recordedCameraPlayer} from './replay-hud.js';
++// These are game action bits, not physical keys or a recorder's binds.
++const ACTIONS=['Attack','Jump','Duck','Forward','Back','Use','Cancel','Turn left','Turn right','Move left','Move right','Attack 2','Run','Reload','Alt 1','Score'];
++const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite)?v:null;
++const number=v=>Number.isFinite(v)?v:null;
++export function povAnalysisState(meta,frame,chosen,third=false,state=null){
++ const p=frame?.pov,recorder=meta?.localSlot;
++ const own=meta?.hltv===false&&Number.isInteger(recorder)&&chosen?.slot===recorder&&chosen.pov&&p?.slot===recorder&&recordedCameraPlayer(p)===recorder&&!third&&!p.spectator&&!p.intermission&&p.health>0&&(p.observerMode==null||p.observerMode===0);
++ if(!own)return {source:'unavailable',reason:'Input belongs to the POV author; it is unavailable for this camera.'};
++ const cmd=p.usercmd,mask=Number.isInteger(cmd?.buttons)&&cmd.buttons>=0&&cmd.buttons<=65535?cmd.buttons:null;
++ const velocity=vector(p.simulationVelocity),origin=vector(p.simulationOrigin),angles=vector(p.angles),cmdAngles=vector(cmd?.angles),punch=vector(p.refdefPunch);
++ const hit=state?.lastDamage?.[recorder],age=frame.time-hit?.time;
++ let lastHit=null;
++ if(Number.isFinite(age)&&age>=0&&age<4&&hit&&(hit.healthTaken>0||hit.armorTaken>0)){
++  const source=vector(hit.origin);let bearing=null;
++  if(source&&origin&&angles&&source.some(v=>v!==0)){
++   const dx=source[0]-origin[0],dy=source[1]-origin[1];if(Math.hypot(dx,dy)>1)bearing=((Math.atan2(dy,dx)*180/Math.PI-angles[1]+540)%360+360)%360-180;
++  }
++  lastHit={health:hit.healthTaken,armor:hit.armorTaken,bearing,origin:source,age};
++ }
++ return {source:'recorded',sampleTime:number(frame.sampleTime),mask,actions:mask===null?null:ACTIONS.filter((_,i)=>mask&(1<<i)),movement:vector(cmd?.movement),commandMs:number(cmd?.msec),impulse:number(cmd?.impulse),weaponSelect:number(cmd?.weaponSelect),
++  speed:velocity?Math.hypot(velocity[0],velocity[1]):null,vertical:velocity?velocity[2]:null,ground:p.onGround===1?'Ground':p.onGround===0?'Air':null,water:number(p.waterlevel),angles,cmdAngles,fov:number(p.fov),punch,weapon:p.viewModel?.match(/^models\/v_([a-z0-9_]+)\.mdl$/i)?.[1]?.toUpperCase()??null,sequence:Number.isInteger(p.weaponAnimation)&&p.weaponAnimation>=0?p.weaponAnimation:null,lastHit};
++}
++const fmt=(n,d=0)=>Number.isFinite(n)?n.toFixed(d):'—';
++const signed=(n,d=0)=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(d):'—';
++const pair=a=>a?`${fmt(a[0],1)}° / ${fmt(a[1],1)}°`:'—';
++export function createPovAnalysis(){
++ const badges=[...document.querySelectorAll('[data-demo-type-badge]')],viewer=document.querySelector('#viewer'),panel=document.querySelector('#povAnalysis'),rows=Object.fromEntries([...panel.querySelectorAll('[data-pov-value]')].map(e=>[e.dataset.povValue,e]));
++ const setting=document.querySelector('#povAnalysisSetting'),checkbox=document.querySelector('#povAnalysisToggle');
++ const compactLandscape=matchMedia("(orientation:landscape) and (max-width:1000px) and (max-height:480px)");
++ let enabled=false,latest=null;
++ const put=(key,value)=>{const e=rows[key];if(e&&e.textContent!==value)e.textContent=value;};
++ function setType(meta){
++  setting.hidden=meta?.hltv!==false;checkbox.checked=enabled&&meta?.hltv===false;
++  for(const badge of badges){const mode=meta?(meta.hltv?'HLTV':'POV'):'';badge.hidden=!mode;badge.disabled=meta?.hltv!==false;badge.dataset.mode=mode;badge.textContent=mode;badge.title=mode==='POV'?'Recorded point of view · toggle POV analysis (I)':mode==='HLTV'?'HLTV recording · per-player client input not recorded':'';badge.setAttribute('aria-label',badge.title);badge.setAttribute('aria-pressed',String(enabled&&mode==='POV'));}
++ }
++ function draw(){
++  if(!latest?.[0]||latest[0].hltv||!enabled||viewer.dataset.hudMode==='clean'){panel.hidden=true;return;}
++  panel.hidden=false;const card=document.querySelector('#observedPlayer'),field=viewer.querySelector('.field'),compactFloat=compactLandscape.matches&&viewer.matches(':fullscreen,.immersive'),dock=compactLandscape.matches&&!compactFloat,inside=!dock&&!compactFloat&&card&&!card.hidden&&viewer.dataset.hudMode!=='classic';const parent=dock?viewer.querySelector('.controls'):inside?card:field;if(parent&&panel.parentElement!==parent)parent.append(panel);panel.classList.toggle('in-observed-card',!!inside);panel.classList.toggle('in-controls',dock);panel.classList.toggle('compact-float',compactFloat);
++  const v=povAnalysisState(...latest);panel.dataset.source=v.source;
++  if(v.source!=='recorded'){put('status',v.reason);delete panel.dataset.mask;delete panel.dataset.speed;delete panel.dataset.commandMs;return;}
++  put('status','Recorded client input');
++  put('actions',v.actions===null?'Not recorded':(v.actions.join(' · ')||'None'));
++  put('mask',v.mask===null?'—':'0x'+v.mask.toString(16).padStart(4,'0').toUpperCase());
++  put('speed',`${fmt(v.speed)} u/s`);put('vertical',`${signed(v.vertical)} u/s`);put('ground',`${v.ground??'—'}${v.water>0?' · Water '+v.water:''}`);
++  put('movement',v.movement?v.movement.map(x=>signed(x)).join(' / '):'—');put('command',`${fmt(v.commandMs)} ms`);
++  put('inputAngles',pair(v.cmdAngles));put('camera',pair(v.angles));put('fov',Number.isFinite(v.fov)?`${fmt(v.fov,1)}°`:'—');
++  put('punch',v.punch?`${signed(v.punch[0],1)}° / ${signed(v.punch[1],1)}°`:'—');
++  put('weapon',v.weapon?`${v.weapon} · Seq ${v.sequence??'—'}`:'—');put('selection',`${v.impulse??'—'} / ${v.weaponSelect??'—'}`);
++  put('hit',v.lastHit?`−${v.lastHit.health} HP · −${v.lastHit.armor} AP${v.lastHit.bearing===null?'':` · ${signed(v.lastHit.bearing)}°`} · ${fmt(v.lastHit.age,1)}s ago`:'—');
++  panel.dataset.mask=v.mask??'';panel.dataset.speed=v.speed??'';panel.dataset.commandMs=v.commandMs??'';
++ }
++ function toggle(){if(!latest?.[0]||latest[0].hltv)return false;enabled=!enabled;setType(latest[0]);draw();return enabled;}
++ for(const badge of badges)badge.addEventListener('click',toggle);
++ checkbox.addEventListener('change',()=>{if(checkbox.checked!==enabled)toggle();});
++ compactLandscape.addEventListener('change',draw);
++ return {toggle,update(meta,frame,chosen,third=false,state=null){if(!meta||meta.hltv)enabled=false;const changed=latest?.[0]?.hltv!==meta?.hltv||Boolean(latest?.[0])!==Boolean(meta);latest=[meta,frame,chosen,third,state];if(changed)setType(meta);draw();},refreshLayout:draw,setType};
 +}
 diff --git a/web/replay-protocol-fields.js b/web/replay-protocol-fields.js
 new file mode 100644
@@ -15757,22 +15844,35 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..ed90d83
+index 0000000..5838030
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,497 @@
 +import {recordedCameraPlayer} from "./replay-hud.js";
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
 + // In the recorded player's own view, use the same predicted position for
 + // both overview modes; the camera cone must not point from another location.
-+export function radarActors(snapshot){
++export function radarActors(snapshot,state=null,meta=null){
 +  const players=snapshot?.players||[],pov=snapshot?.pov;
 +  if(!pov||pov.intermission||recordedCameraPlayer(pov)!==pov.slot||
 +     !pov.simulationOrigin?.every(Number.isFinite)||pov.simulationOrigin.length!==3)return players;
 +  const actor=players.find(p=>p.slot===pov.slot),identity=snapshot.roster?.find(p=>p.slot===pov.slot);
 +  const local={...actor,slot:pov.slot,name:actor?.name||identity?.name||"Recorded POV",origin:pov.simulationOrigin,angles:pov.angles,
 +    health:pov.health??actor?.health,solid:pov.health>0?2:actor?.solid};
-+  return actor?players.map(p=>p===actor?local:p):[local,...players];
++  const actual=actor?players.map(p=>p===actor?local:p):[local,...players];
++  // Radar packets carry the recorder's own last received teammate position,
++  // including actors outside packet visibility. Never fabricate an angle,
++  // overwrite a visible entity, or show old positions after a camera switch.
++  const team=state?.teams?.[pov.slot];
++  if(meta?.hltv!==false||pov.slot!==meta.localSlot||pov.spectator||pov.health<=0||!["CT","TERRORIST"].includes(team))return actual;
++  const now=snapshot.time,seen=new Set(actual.map(p=>p.slot));
++  for(const [key,r] of Object.entries(state.radarPositions||{})){
++    const slot=+key,age=now-r.time,flags=state.attrs?.[slot]??null,health=state.health?.[slot]??null;
++    if(seen.has(slot)||r.recipient!==pov.slot||state.teams[slot]!==team||state.spectating?.[slot]||flags&1||health===0||!(age>=0&&age<=2.5))continue;
++    const identity=snapshot.roster?.find(p=>p.slot===slot);if(!identity)continue;
++    actual.push({slot,name:identity.name,team,origin:r.origin,health,flags,radarPositionOnly:true,radarTime:r.time});
++  }
++  return actual;
 +}
 +// A compact vector C4 pictogram stays legible at radar size. The planted
 +// pulse follows replay time (including seeks and playback speed), not a second
@@ -16181,7 +16281,7 @@ index 0000000..ed90d83
 +      const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
 +      c.globalAlpha = dead ? 0.36 : chosen ? 1 : compact ? 0.88 : 1;
 +      const radius = compact ? (chosen ? 5 : 3.5) : chosen ? 7 : 4.5;
-+      if (!dead) {
++      if (!dead&&!p.radarPositionOnly) {
 +        c.strokeStyle = color;
 +        c.lineWidth = compact ? 1.5 : 2;
 +        c.beginPath();
@@ -16195,6 +16295,7 @@ index 0000000..ed90d83
 +      c.fillStyle = color;
 +      c.beginPath();
 +      c.arc(x, y, radius, 0, Math.PI * 2);
++      if(p.radarPositionOnly){c.strokeStyle=color;c.lineWidth=1.5;c.stroke();c.globalAlpha*=.48;}
 +      c.fill();
 +      if (chosen) {
 +        c.strokeStyle = "#fff";
@@ -16236,6 +16337,7 @@ index 0000000..ed90d83
 +    }
 +    canvas.dataset.staticRasters = String(this.rasters);
 +    canvas.dataset.players = String(players.length);
++    canvas.dataset.radarReceipts=JSON.stringify(players.filter(p=>p.radarPositionOnly).map(p=>({slot:p.slot,time:p.radarTime,origin:p.origin})));
 +    canvas.dataset.sites = String(this.sites.length);
 +    canvas.dataset.reliefFaces=String(this.relief.length);
 +    canvas.dataset.geometry=this.filtered?"playable":"all";
@@ -17311,10 +17413,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..9b2d72a
+index 0000000..60953c6
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2285 @@
+@@ -0,0 +1,2328 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -19600,6 +19702,49 @@ index 0000000..9b2d72a
 +/* The card must sit above the field's director/killfeed overlays, including
 +   the phone's separate spectator deck. Keep the original stacking otherwise. */
 +#viewer .controls:has(#roundPreview:not([hidden])){z-index:18;}
++
++/* The replay type is independent of whether the scoreline is a match or a
++   solo POV clock. Only the POV badge is interactive. */
++.stage-meta{display:flex;align-items:center;justify-content:center;gap:4px;line-height:1;white-space:nowrap;}
++#viewer .demo-type-badge{display:inline-flex;align-items:center;justify-content:center;min-height:0;height:13px;padding:1px 4px;font-size:9px;font-weight:850;line-height:1;letter-spacing:.04em;border:1px solid #89b9e46b;border-radius:3px;color:#c4e5ff;background:#183047;pointer-events:auto;}
++#viewer .demo-type-badge[hidden]{display:none!important;}
++#viewer .demo-type-badge[data-mode="HLTV"]{color:#c3d2e0;background:#263444;border-color:#587086;opacity:1;cursor:default;}
++#viewer .demo-type-badge[data-mode="POV"]:hover,#viewer .demo-type-badge[aria-pressed="true"]{background:#386b92;color:#fff;border-color:#9bd6ff;}
++#viewer .pov-header .demo-type-badge{height:20px;font-size:11px;padding-inline:6px;}
++.pov-analysis{position:absolute;left:8px;bottom:8px;z-index:5;pointer-events:none;width:min(45%,430px);max-width:100%;padding:5px 7px;background:#0d1723ed;color:#dfebf6;border:1px solid #4e687e;border-radius:4px;font-size:10px;font-variant-numeric:tabular-nums;}
++.pov-analysis[hidden]{display:none!important;}
++.pov-analysis.in-observed-card{position:relative;inset:auto;z-index:auto;width:auto;margin:2px 6px 6px;padding:5px 6px;background:#0b141f;border-color:#33465a;}
++.pov-analysis-head{display:flex;justify-content:space-between;align-items:center;gap:5px;line-height:1.2;color:#8fbfe4;}
++.pov-analysis-head strong{font-size:10px;letter-spacing:.035em;text-transform:uppercase;flex:none;}
++.pov-analysis-head small{font-size:9px;color:#aab8ca;text-align:right;}
++.pov-analysis[data-source="unavailable"] .pov-analysis-content{display:none;}
++.pov-analysis-actions{display:flex;justify-content:space-between;gap:5px;align-items:center;min-width:0;margin:4px 0;padding:3px 4px;border-radius:3px;background:#173229;color:#a3e6ba;font-weight:750;line-height:1.2;}
++.pov-analysis-actions code{flex:none;font-size:9px;color:#9eb0c4;}
++.pov-analysis-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 8px;}
++.pov-analysis-grid>div{min-width:0;display:grid;gap:1px;line-height:1.15;}
++.pov-analysis-grid small{font-size:9px;color:#91a5b8;white-space:nowrap;}
++.pov-analysis-grid b{font-size:11px;overflow-wrap:anywhere;}
++.viewer:is(:fullscreen,.immersive) .pov-analysis:not(.in-observed-card){bottom:calc(var(--hud-controls,70px) + 10px)}
++.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .pov-analysis:not(.in-observed-card){bottom:max(10px,env(safe-area-inset-bottom))}
++@media(max-width:700px){#viewer .demo-type-badge{height:10px;font-size:7px;padding:0 2px}.stage-meta{gap:2px}#viewer .pov-header .demo-type-badge{height:18px;font-size:10px}.pov-analysis{font-size:9px;padding:3px 4px}.pov-analysis-grid{gap:3px 5px}.pov-analysis-grid small{font-size:8px}.pov-analysis-grid b{font-size:10px}.pov-analysis.in-observed-card{margin:2px 4px 4px}.pov-analysis:not(.in-observed-card) .pov-analysis-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.pov-analysis:not(.in-observed-card) .pov-analysis-grid>div:nth-child(n+7){display:none;}}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){.pov-analysis-grid>div:nth-child(n+7){display:none;}.pov-analysis-grid small{font-size:7px;}.pov-analysis-grid b{font-size:9px;}.pov-analysis.in-observed-card{margin:1px 3px 3px;padding:3px 4px;}.pov-analysis-head small,.pov-analysis-head strong{font-size:8px;}.pov-analysis-actions{margin:2px 0;padding:2px 3px;font-size:9px;}}
++
++/* Non-fullscreen phone landscape: data is a real row below transport, not a
++   giant screen overlay. Fullscreen keeps only the three fast metrics. */
++#viewer .pov-analysis{text-align:left;}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer .pov-analysis.in-controls{position:relative;inset:auto;width:100%;max-width:none;margin:4px 0 0;padding:4px 6px;z-index:auto;}
++ #viewer .pov-analysis.in-controls .pov-analysis-grid{grid-template-columns:repeat(6,minmax(0,1fr));}
++ #viewer .pov-analysis.in-controls .pov-analysis-grid>div{display:grid;}
++ #viewer:is(:fullscreen,.immersive) .pov-analysis .pov-analysis-grid>div:nth-child(n+4){display:none;}
++}
++
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float{left:max(5px,env(safe-area-inset-left));right:auto;top:max(5px,env(safe-area-inset-top));bottom:auto;width:min(23%,190px);margin:0;padding:4px;}
++ #viewer:is(:fullscreen,.immersive):has(#radarBox:not([hidden])) .pov-analysis.compact-float{top:calc(max(5px,env(safe-area-inset-top)) + 100px);}
++ #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float .pov-analysis-head{display:block;}
++ #viewer:is(:fullscreen,.immersive) .pov-analysis.compact-float .pov-analysis-head small{display:none;}
++}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -24222,6 +24367,46 @@ index 0000000..75b7d1a
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2,solid:0,velocity:[250,0,0],angles:[0,0,0],hull:1}).source,"unavailable");
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2}).source,"unavailable");
 +console.log("PASS exact recorded actions and labeled HLTV motion/pose only; no fragile input attribution or fabricated jump/attack");
+diff --git a/web/test-pov-analysis-browser.mjs b/web/test-pov-analysis-browser.mjs
+new file mode 100644
+index 0000000..a4a9a7a
+--- /dev/null
++++ b/web/test-pov-analysis-browser.mjs
+@@ -0,0 +1,19 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS;const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});const errors=[];
++async function open(file){const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(file);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:150000});await p.locator('#view2').click();return p;}
++const seek=(p,t)=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++const badge=p=>p.locator('[data-demo-type-badge]:visible');const panel=p=>p.locator('#povAnalysis');
++async function layout(p,name){const b=await panel(p).boundingBox(),v=await p.locator('#viewer').boundingBox(),c=await p.locator('#view3d').boundingBox();assert(b&&v&&b.x>=v.x-.5&&b.x+b.width<=v.x+v.width+.5,name+' overflow');if(c){const x=c.x+c.width/2,y=c.y+c.height/2;assert(!(x>=b.x&&x<=b.x+b.width&&y>=b.y&&y<=b.y+b.height),name+' reticle covered '+JSON.stringify({b,c}));}await p.screenshot({path:`/tmp/pov-analysis-${name}.png`});}
++try{let p=await open(process.env.REPLAY_POV);assert.equal(await badge(p).textContent(),'POV');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'match');assert(await panel(p).isHidden());
++ const time=4962.934863281202;await seek(p,time);await badge(p).click();await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded'&&Number(document.querySelector('#povAnalysis').dataset.mask)===8&&Math.abs(Number(document.querySelector('#povAnalysis').dataset.speed)-188.986)<1);assert.match(await panel(p).textContent(),/Forward/);assert.match(await panel(p).textContent(),/27 ms/);
++ await seek(p,4965.334863281199);await p.waitForFunction(()=>JSON.parse(document.querySelector('#canvas').dataset.radarReceipts||'[]').some(p=>p.slot===11&&p.origin[0]===-1670.125),null,{timeout:30000});
++ await seek(p,4984.734863281182);await p.waitForFunction(()=>document.querySelector('[data-pov-value="hit"]').textContent.includes('−32 HP'));
++ await seek(p,4949.134863281214);await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='unavailable');assert.equal(await panel(p).getAttribute('data-mask'),null);await seek(p,time);await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded');
++ await p.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:60000});await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:60000});await layout(p,'desktop');
++ await p.setViewportSize({width:390,height:844});await p.waitForTimeout(300);assert.equal(await badge(p).textContent(),'POV');await layout(p,'portrait');
++ await p.setViewportSize({width:844,height:390});await p.waitForTimeout(300);await layout(p,'landscape');assert(await panel(p).evaluate(e=>e.classList.contains('in-controls')));await p.locator('#fullscreen').click();await p.waitForFunction(()=>document.fullscreenElement===document.querySelector('#viewer')||document.querySelector('#viewer').classList.contains('immersive'));await p.waitForTimeout(300);await layout(p,'landscape-fullscreen');assert(await panel(p).evaluate(e=>e.classList.contains('compact-float')));const card=await p.locator('#observedPlayer').boundingBox(),canvas=await p.locator('#view3d').boundingBox();assert(card.y>canvas.y+canvas.height/2,'observed card covers reticle');await p.keyboard.press('Escape');await p.waitForTimeout(200);await p.evaluate(()=>document.activeElement?.blur());await p.keyboard.press('i');assert(await panel(p).isHidden());await badge(p).click();assert(await panel(p).isVisible());await p.locator('#observerSettings > summary').click();await p.locator('#povAnalysisToggle').uncheck();assert(await panel(p).isHidden());await p.locator('#povAnalysisToggle').check();assert(await panel(p).isVisible());await p.close();
++ p=await open(process.env.REPLAY_HLTV);assert.equal(await badge(p).textContent(),'HLTV');assert(await badge(p).isDisabled());assert(await panel(p).isHidden());await p.keyboard.press('i');assert(await panel(p).isHidden());await p.close();
++ if(process.env.REPLAY_SOLO){p=await open(process.env.REPLAY_SOLO);assert.equal(await badge(p).textContent(),'POV');assert.equal(await p.locator('#viewer').getAttribute('data-header-mode'),'pov');await seek(p,688.5185668945314);await badge(p).click();await p.waitForFunction(()=>document.querySelector('#povAnalysis').dataset.source==='recorded'&&Number(document.querySelector('#povAnalysis').dataset.mask)===1032);assert.match(await panel(p).textContent(),/Forward · Move right/);await p.close();}
++ assert.deepEqual(errors,[]);console.log('PASS actual POV/HLTV type, own input, camera isolation, recorded damage and remote Radar receipt, mobile/desktop and KZ solo badge');
++}finally{await browser.close()}
+diff --git a/web/test-pov-analysis.mjs b/web/test-pov-analysis.mjs
+new file mode 100644
+index 0000000..5ea9d78
+--- /dev/null
++++ b/web/test-pov-analysis.mjs
+@@ -0,0 +1,9 @@
++import assert from 'node:assert/strict';import fs from 'node:fs';import {povAnalysisState} from './replay-pov-analysis.js';import {HudTimeline} from './replay-hud.js';import {radarActors} from './replay-radar.js';import {initSync,Replay} from './pkg/cstrike_web.js';
++const meta={hltv:false,localSlot:1},chosen={slot:1,pov:true};
++const frame={time:2,sampleTime:1.99,players:[],roster:[{slot:1,name:'P1'},{slot:2,name:'P2'}],pov:{slot:1,cameraPlayer:1,health:100,observerMode:0,onGround:1,simulationOrigin:[0,0,20],simulationVelocity:[3,4,0],angles:[0,0,0],refdefPunch:[-2,1,0],fov:90,waterlevel:0,viewModel:'models/v_ak47.mdl',weaponAnimation:4,usercmd:{buttons:9,msec:10,movement:[250,0,0],angles:[0,0,0],impulse:0,weaponSelect:4}}};
++const state={teams:{1:'CT',2:'CT'},attrs:{},health:{},radarPositions:{2:{time:1.9,origin:[7,8,9],recipient:1}},lastDamage:{1:{time:1.8,healthTaken:20,armorTaken:5,origin:[10,10,20]}}};
++const v=povAnalysisState(meta,frame,chosen,false,state);assert.deepEqual(v.actions,['Attack','Forward']);assert.equal(v.speed,5);assert.equal(v.commandMs,10);assert.equal(v.ground,'Ground');assert.equal(v.lastHit.bearing,45);assert.equal(v.weapon,'AK47');assert.equal(v.weaponSelect,4);assert.equal(povAnalysisState(meta,{...frame,pov:{...frame.pov,cameraPlayer:2}},chosen,false,state).source,'unavailable');assert.equal(povAnalysisState(meta,frame,chosen,true,state).source,'unavailable');assert.equal(povAnalysisState({...meta,hltv:true},frame,chosen,false,state).source,'unavailable');assert.equal(povAnalysisState(meta,{...frame,pov:{...frame.pov,usercmd:null}},chosen,false,state).mask,null);
++const remote=radarActors(frame,state,meta).find(p=>p.slot===2);assert(remote.radarPositionOnly);assert.deepEqual(remote.origin,[7,8,9]);assert(!remote.angles);assert.equal(radarActors({...frame,time:5},state,meta).length,1);assert.equal(radarActors(frame,{...state,attrs:{2:1}},meta).length,1);assert.equal(radarActors(frame,{...state,teams:{1:'CT',2:'TERRORIST'}},meta).length,1);assert.equal(radarActors({...frame,players:[{slot:2,origin:[100,100,100]}]},state,meta).find(p=>p.slot===2).radarPositionOnly,undefined);
++const tl=new HudTimeline([{time:1,kind:'team',slot:1,team:'CT'},{time:1,kind:'team',slot:2,team:'CT'},{time:2,kind:'radarPosition',slot:2,recipient:1,origin:[7,8,9]},{time:3,kind:'death',victim:2,killer:1}]);assert(tl.at(2.1).radarPositions[2]);assert.equal(tl.at(3.1).radarPositions[2],undefined);assert(tl.at(2.1).radarPositions[2]);
++if(process.env.REPLAY_DEMO){initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(process.env.REPLAY_DEMO));while(!r.step(1024)){}const m=JSON.parse(r.metadata()),e=JSON.parse(r.events()),raw=JSON.parse(r.protocol_user_metadata()).filter(x=>x.message==='Radar'),t=new HudTimeline(e),rad=e.filter(x=>x.kind==='radarPosition');assert.equal(rad.length,raw.length);assert(rad.length>0&&rad.every(x=>x.recipient===m.localSlot));const f=JSON.parse(r.frame(4965.334863281199)),people=radarActors(f,t.at(f.time),m),extra=people.find(p=>p.radarPositionOnly);assert(extra&&rad.some(x=>x.slot===extra.slot&&x.time===extra.radarTime&&x.origin.every((v,i)=>v===extra.origin[i])));const d=JSON.parse(r.frame(4984.734863281182)),analysis=povAnalysisState(m,d,{slot:m.localSlot,pov:true},false,t.at(d.time));assert.equal(analysis.lastHit.health,32);assert(analysis.mask!==null);assert.equal(povAnalysisState(m,d,{slot:2,pov:true},false,t.at(d.time)).source,'unavailable');r.free();console.log('PASS actual POV Radar',rad.length,'receipts and recorded 32 HP damage');}
++console.log('PASS input/pose, no remote attribution, radar receipt isolation and deterministic rewind');
 diff --git a/web/test-pov-corpses-browser.mjs b/web/test-pov-corpses-browser.mjs
 new file mode 100644
 index 0000000..9af0172
