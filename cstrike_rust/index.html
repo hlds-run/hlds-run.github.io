@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/19baf37b42e2d4b37eecfe55/style.css" />
+    <link rel="stylesheet" href="./releases/89d9b39d0f3039313882c99d/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -149,6 +149,7 @@
                 <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
                 <input id="seek" type="range" min="0" max="0" step=".1" value="0" aria-label="Replay timeline" disabled />
                 <div id="timelinePlayhead" aria-hidden="true"></div>
+                <span id="timelineCursorTime" aria-hidden="true" hidden></span>
               </div>
             </div>
           </div>
@@ -171,14 +172,15 @@
             ><label
                class="speed-label">Speed
               <select id="speed" aria-label="Playback speed">
-                <option>.25</option>
-                <option>.5</option>
-                <option>.75</option>
-                <option selected>1</option>
-                <option>1.5</option>
-                <option>2</option>
-                <option>4</option></select
-              >×</label
+                <option value=".125">1/8</option>
+                <option value=".25">1/4</option>
+                <option value=".5">1/2</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+                <option value="8">8×</option></select
+              ></label
             >
             <div class="view-switch" role="group" aria-label="Replay view">
               <button id="view2" aria-pressed="true">2D</button>
@@ -399,6 +401,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/19baf37b42e2d4b37eecfe55/app.js"></script>
+    <script type="module" src="./releases/89d9b39d0f3039313882c99d/app.js"></script>
   </body>
 </html>

@@ -9577,10 +9577,11 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a6ff4f2
+index 0000000..21c6829
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2115 @@
+@@ -0,0 +1,2120 @@
++import {preciseClock,speedLabel} from "./replay-time.js";
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
 +import {createDemoMetadata} from "./replay-demo-metadata.js";
 +import {createFreeCamera} from "./replay-free-camera.js";
@@ -9738,7 +9739,7 @@ index 0000000..a6ff4f2
 +  timer;
 +// Intentional taps are distinct; held-key repeats are generated only when
 +// the previous stored snapshot has actually been presented.
-+let stepKey=null,stepDirection=0,stepAfter=0,stepRaf=null,stepEpoch=0;
++let stepKey=null,stepDirection=0,stepAfter=0,stepHoldAt=0,stepRaf=null,stepEpoch=0;
 +const stepTaps=[];
 +function releaseFrameStep(key=null){
 +  if(key!==null&&key!==stepKey)return;
@@ -9753,11 +9754,14 @@ index 0000000..a6ff4f2
 +  if(!meta||playing||(!stepTaps.length&&!stepDirection))return;
 +  // Never enqueue OS autorepeats, parallel decodes or unpresented snapshots.
 +  if(!pending&&!drawing3d&&(!mode3d||!drawScheduled)){
-+    const direction=stepTaps.shift()||(now>=stepAfter?stepDirection:0);
++    const tap=stepTaps.shift();
++    const direction=tap?.direction||(now>=stepAfter?stepDirection:0);
 +    if(direction){
++      const heldDelta=tap?null:Math.max(.001,(now-stepHoldAt)/1000);
++      if(!tap)stepHoldAt=now;
 +      pending=true;
 +      urgentFrame=false;
-+      worker.postMessage({kind:"step",time,direction,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end});
++      worker.postMessage({kind:"step",time,direction,rate:tap?.rate??speed,heldDelta,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end});
 +    }
 +  }
 +  scheduleFrameStep();
@@ -9768,10 +9772,10 @@ index 0000000..a6ff4f2
 +function startFrameStep(key,direction){
 +  if(!meta||stepKey===key)return;
 +  if(playing||previewBuffering)stop();
-+  stepKey=key;stepDirection=direction;stepAfter=performance.now()+200;
++  stepKey=key;stepDirection=direction;stepHoldAt=stepAfter=performance.now()+200;
 +  // A real press is retained even if the decoder or GPU is currently busy.
-+  stepTaps.push(direction);
-+  shortcutNotice(direction<0?"Previous frame":"Next frame");
++  stepTaps.push({direction,rate:speed});
++  shortcutNotice((direction<0?"Backward":"Forward")+" · "+speedLabel(speed));
 +  scheduleFrameStep();
 +}
 +let mapBytes,
@@ -10766,8 +10770,8 @@ index 0000000..a6ff4f2
 +  showRecordedMessages();
 +  if(Number($("seek").value)!==time)$("seek").value = time;
 +  timelineZoom.playhead(time,continuous);
-+  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start);
-+  if($("seek").getAttribute("aria-valuetext")!==label)$("seek").setAttribute("aria-valuetext",label);
++  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start), precise=preciseClock(time-meta.start)+" / "+preciseClock(meta.end-meta.start);
++  if($("seek").getAttribute("aria-valuetext")!==precise)$("seek").setAttribute("aria-valuetext",precise);
 +  if($("time").textContent!==label)$("time").textContent=label;
 +  if($("clock").textContent!==elapsed)$("clock").textContent=elapsed;
 +}
@@ -11610,7 +11614,7 @@ index 0000000..a6ff4f2
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame (hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -11628,7 +11632,8 @@ index 0000000..a6ff4f2
 +function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 +function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
-+  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
++  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
++  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl)return;
 +  const key=e.key.toLowerCase();
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
 +  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);shortcutNotice("Help closed");}return;}
@@ -11651,7 +11656,7 @@ index 0000000..a6ff4f2
 +    // Shift+comma/period still selects playback speed on English layouts.
 +    e.preventDefault();if(!e.repeat)startFrameStep(e.code||key,e.code==="Comma"||key===","?-1:1);return;
 +  }
-+  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);shortcutNotice("Speed "+speed+"×");return;}
++  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);shortcutNotice("Speed "+speedLabel(speed));return;}
 +  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);playerNotice();return;}
 +  if(key==="[") {e.preventDefault();jump(-1,true);shortcutNotice("Previous round");return;}
 +  if(key==="]") {e.preventDefault();jump(1,true);shortcutNotice("Next round");return;}
@@ -11825,10 +11830,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..5faea75
+index 0000000..cff2fec
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,406 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11980,6 +11985,7 @@ index 0000000..5faea75
 +                <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
 +                <input id="seek" type="range" min="0" max="0" step=".1" value="0" aria-label="Replay timeline" disabled />
 +                <div id="timelinePlayhead" aria-hidden="true"></div>
++                <span id="timelineCursorTime" aria-hidden="true" hidden></span>
 +              </div>
 +            </div>
 +          </div>
@@ -12002,14 +12008,15 @@ index 0000000..5faea75
 +            ><label
 +               class="speed-label">Speed
 +              <select id="speed" aria-label="Playback speed">
-+                <option>.25</option>
-+                <option>.5</option>
-+                <option>.75</option>
-+                <option selected>1</option>
-+                <option>1.5</option>
-+                <option>2</option>
-+                <option>4</option></select
-+              >×</label
++                <option value=".125">1/8</option>
++                <option value=".25">1/4</option>
++                <option value=".5">1/2</option>
++                <option value="1" selected>1×</option>
++                <option value="1.5">1.5×</option>
++                <option value="2">2×</option>
++                <option value="4">4×</option>
++                <option value="8">8×</option></select
++              ></label
 +            >
 +            <div class="view-switch" role="group" aria-label="Replay view">
 +              <button id="view2" aria-pressed="true">2D</button>
@@ -12235,7 +12242,7 @@ index 0000000..5faea75
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..462a6d8
+index 0000000..ea010b9
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12249,7 +12256,7 @@ index 0000000..462a6d8
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -16457,7 +16464,7 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..3ca91cf
+index 0000000..838961c
 --- /dev/null
 +++ b/web/replay-radar.js
 @@ -0,0 +1,770 @@
@@ -16861,8 +16868,7 @@ index 0000000..3ca91cf
 +        : Object.assign(document.createElement("canvas"), { width, height });
 +    const c = image.getContext("2d");
 +    c.setTransform(ratio, 0, 0, ratio, 0, 0);
-+    c.fillStyle = compact ? "#111721" : "#0c111a";
-+    c.fillRect(0, 0, w, h);
++    // Keep the cached map itself transparent outside its playable geometry.
 +    // Rasterize once at device resolution, encoding elevation in grayscale.
 +    // Neighbouring pixel height differences form a stable directional relief,
 +    // a thin silhouette border, and dark ledges instead of triangle seams.
@@ -16917,7 +16923,7 @@ index 0000000..3ca91cf
 +      if(alpha===0){
 +        if(!this.filtered&&near>15){
 +          const a=near/255*.5;
-+          pixels[i]=Math.round(13+57*a);pixels[i+1]=Math.round(19+68*a);pixels[i+2]=Math.round(29+80*a);
++          pixels[i]=70;pixels[i+1]=87;pixels[i+2]=109;pixels[i+3]=Math.round(255*a);
 +        }
 +        continue;
 +      }
@@ -16938,15 +16944,15 @@ index 0000000..3ca91cf
 +        const a=v<.5?[27,52,84]:[38,105,116],b=v<.5?[38,105,116]:[169,132,72];
 +        const shade=directional-ledge*12+edge;
 +        const rgb=a.map((n,j)=>clamp(n+(b[j]-n)*t+shade,0,255));
-+        pixels[i]=Math.round(13*(1-alpha)+rgb[0]*alpha);
-+        pixels[i+1]=Math.round(19*(1-alpha)+rgb[1]*alpha);
-+        pixels[i+2]=Math.round(29*(1-alpha)+rgb[2]*alpha);
++        pixels[i]=Math.round(rgb[0]);
++        pixels[i+1]=Math.round(rgb[1]);
++        pixels[i+2]=Math.round(rgb[2]);
 +      }else{
-+        pixels[i]=Math.round(13*(1-alpha)+(base+edge)*alpha);
-+        pixels[i+1]=Math.round(19*(1-alpha)+(base+11+edge)*alpha);
-+        pixels[i+2]=Math.round(29*(1-alpha)+(base+25+edge)*alpha);
++        pixels[i]=Math.round(base+edge);
++        pixels[i+1]=Math.round(base+11+edge);
++        pixels[i+2]=Math.round(base+25+edge);
 +      }
-+      pixels[i+3]=255;
++      pixels[i+3]=Math.round(alpha*255);
 +    }
 +    c.putImageData(output,0,0);
 +    if(solo&&this.routeSamples.length){
@@ -17062,8 +17068,9 @@ index 0000000..3ca91cf
 +    }else{
 +      this.focus=null;delete canvas.dataset.focusZoom;delete canvas.dataset.focusCenter;
 +    }
-+    c.fillStyle = compact ? "#111721" : "#0c111a";
-+    c.fillRect(0, 0, w, h);
++    c.clearRect(0,0,w,h);
++    // The standalone 2D view retains its neutral backdrop, the 3D radar doesn't.
++    if(!compact){c.fillStyle="#0c111a";c.fillRect(0,0,w,h);}
 +    delete canvas.dataset.sectorFov;delete canvas.dataset.recordedFov;
 +    delete canvas.dataset.sectorSource;delete canvas.dataset.displayFov;
 +    canvas.dataset.soundRangeCount="0";
@@ -17191,16 +17198,16 @@ index 0000000..3ca91cf
 +    if(solo&&selectedPlayer&&Number.isFinite(selectedPlayer.origin?.[2])){
 +      const z=Math.round(selectedPlayer.origin[2]),font=compact?10:13;
 +      c.save();c.font=`600 ${font}px system-ui`;c.textAlign="left";c.textBaseline="bottom";
-+      const text=`Z ${z}`,tw=c.measureText(text).width;
-+      c.fillStyle="#0c1423c9";c.fillRect(4,h-font-7,tw+8,font+4);
++      const text=`Z ${z}`;
++      c.strokeStyle="#0c1423";c.lineWidth=2;c.strokeText(text,8,h-4);
 +      c.fillStyle="#e1edf9";c.fillText(text,8,h-4);
 +      if(detail&&w>=136){
 +        const gw=Math.min(62,w*.25),gx=w-gw-7,gy=h-15;
 +        const g=c.createLinearGradient(gx,0,gx+gw,0);
 +        g.addColorStop(0,"#2780b3");g.addColorStop(.5,"#5abcc4");g.addColorStop(1,"#e8c486");
-+        c.font="8px system-ui";c.fillStyle="#0c1423c9";c.fillRect(gx-4,gy-6,gw+8,18);
-+        c.fillStyle=g;c.fillRect(gx,gy,gw,3);c.fillStyle="#c9d6e5";c.fillText("LOW",gx,gy+11);
-+        c.textAlign="right";c.fillText("HIGH",gx+gw,gy+11);
++        c.font="8px system-ui";c.strokeStyle="#0c1423";c.lineWidth=2;
++        c.fillStyle=g;c.fillRect(gx,gy,gw,3);c.fillStyle="#c9d6e5";c.strokeText("LOW",gx,gy+11);c.fillText("LOW",gx,gy+11);
++        c.textAlign="right";c.strokeText("HIGH",gx+gw,gy+11);c.fillText("HIGH",gx+gw,gy+11);
 +      }
 +      c.restore();canvas.dataset.soloElevation=String(z);
 +    }else delete canvas.dataset.soloElevation;
@@ -17557,12 +17564,52 @@ index 0000000..53d6981
 +  }
 +  c.restore();
 +}
+diff --git a/web/replay-time.js b/web/replay-time.js
+new file mode 100644
+index 0000000..9502343
+--- /dev/null
++++ b/web/replay-time.js
+@@ -0,0 +1,33 @@
++// Display millisecond precision without inventing original recorded samples.
++export const speedLabel=rate=>({0.125:"1/8",0.25:"1/4",0.5:"1/2",1:"1×",1.5:"1.5×",2:"2×",4:"4×",8:"8×"})[rate]??"1×";
++export function preciseClock(seconds){
++  const ms=Math.max(0,Math.round((Number.isFinite(seconds)?seconds:0)*1000));
++  return String(Math.floor(ms/60000)).padStart(2,"0")+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
++}
++// 1× taps retain exact original frame navigation. Slower taps subdivide
++// actual neighboring timestamps; there is no assumed global demo frame rate.
++// Long discontinuities are not turned into invented movement.
++export function stepTime(time,direction,rate,adjacent,start,end,heldDelta=null){
++  const dir=direction<0?-1:1,clamp=t=>Math.max(start,Math.min(end,t));
++  if(!Number.isFinite(rate)||rate<=0)rate=1;
++  if(Number.isFinite(heldDelta)&&heldDelta>0)return clamp(time+dir*Math.min(.05,heldDelta)*rate);
++  const fraction=(t,s)=>{
++    const edge=adjacent(t,dir);
++    if(!Number.isFinite(edge)||dir*(edge-t)<=1e-5)return edge;
++    // The Rust index ignores ±10µs to skip identical timestamps. Probe
++    // slightly beyond the current time to identify an exact stored boundary.
++    const exact=adjacent(t-dir*.000021,dir);
++    const opposite=Math.abs(exact-t)<=.00001?t:adjacent(t,-dir);
++    const span=Math.abs(edge-opposite);
++    if(!Number.isFinite(span)||span<=.00001||span>.25)return edge;
++    const target=t+dir*span*s;
++    return dir*(edge-target)<=.00001?edge:target;
++  };
++  let target=time;
++  for(let i=0;i<Math.floor(Math.min(8,rate));i++){
++    const next=adjacent(target,dir);if(!Number.isFinite(next)||dir*(next-target)<=0)break;target=next;
++  }
++  const remainder=Math.min(8,rate)%1;
++  if(remainder>0){const next=fraction(target,remainder);if(Number.isFinite(next)&&dir*(next-target)>0)target=next;}
++  return clamp(target);
++}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..3c5257a
+index 0000000..4001aa6
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,705 @@
++import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -17976,7 +18023,7 @@ index 0000000..3c5257a
 +export class TimelineZoom {
 +  constructor(viewport,content,info,label,resetButton,rail,input){
 +    Object.assign(this,{viewport,content,info,label,resetButton,rail,input,start:0,end:0,scale:1,lastTime:null,gesture:null});
-+    this.pointers=new Map();this.drag=null;this.touchPinch=null;this.touchGesture=false;this.suppressClickUntil=0;
++    this.cursorTime=rail?.querySelector("#timelineCursorTime");this.hoverX=null;this.pointers=new Map();this.drag=null;this.touchPinch=null;this.touchGesture=false;this.suppressClickUntil=0;
 +    this.width=viewport.clientWidth||1;
 +    viewport.addEventListener("wheel",e=>this.wheel(e),{passive:false});
 +    // Safari on macOS exposes trackpad pinch as GestureEvent; Chromium
@@ -17997,7 +18044,9 @@ index 0000000..3c5257a
 +    // The range remains keyboard/screen-reader accessible, but pointer
 +    // geometry uses the full rail rather than a browser-specific thumb offset.
 +    rail?.addEventListener("pointerdown",e=>this.pointerDown(e));
-+    rail?.addEventListener("pointermove",e=>this.pointerMove(e));
++    rail?.addEventListener("pointermove",e=>{if(e.pointerType!=="touch"){this.hoverX=e.clientX;this.updateCursor();}this.pointerMove(e);});
++    rail?.addEventListener("pointerleave",()=>{this.hoverX=null;this.updateCursor();});
++    viewport.addEventListener("scroll",()=>this.updateCursor(),{passive:true});
 +    rail?.addEventListener("pointerup",e=>this.pointerEnd(e,false));
 +    rail?.addEventListener("pointercancel",e=>this.pointerEnd(e,true));
 +    rail?.addEventListener("lostpointercapture",e=>this.pointerEnd(e,true));
@@ -18008,7 +18057,7 @@ index 0000000..3c5257a
 +    this.resizeObserver=new ResizeObserver(()=>{
 +      const w=viewport.clientWidth;if(!w||w===this.width)return;
 +      const fraction=(viewport.scrollLeft+this.width/2)/(this.width*this.scale);
-+      this.width=w;viewport.scrollLeft=fraction*w*this.scale-w/2;
++      this.width=w;viewport.scrollLeft=fraction*w*this.scale-w/2;this.updateCursor();
 +    });
 +    this.resizeObserver.observe(viewport);
 +    this.update();
@@ -18016,6 +18065,20 @@ index 0000000..3c5257a
 +  get active(){return this.end>this.start;}
 +  get maximum(){return Math.max(1,Math.min(256,(this.end-this.start)/5));}
 +  pointer(e){const r=this.viewport.getBoundingClientRect();return Math.max(0,Math.min(r.width,Number.isFinite(e.clientX)?e.clientX-r.left:r.width/2));}
++  updateCursor(){
++    const label=this.cursorTime;if(!label||!this.active||!this.rail){if(label)label.hidden=true;return;}
++    const rail=this.rail.getBoundingClientRect(),view=this.viewport.getBoundingClientRect();
++    if(!rail.width||!view.width){label.hidden=true;return;}
++    const hover=this.hoverX!==null&&this.hoverX>=view.left&&this.hoverX<=view.right;
++    const x=hover?Math.max(0,Math.min(rail.width,this.hoverX-rail.left)):Math.max(0,Math.min(rail.width,((this.lastTime??this.start)-this.start)/(this.end-this.start)*rail.width));
++    if(!hover&&(x+rail.left<view.left-1||x+rail.left>view.right+1)){label.hidden=true;return;}
++    const t=hover?this.start+(this.end-this.start)*x/rail.width:(this.lastTime??this.start);
++    const text=preciseClock(t-this.start);
++    if(label.textContent!==text)label.textContent=text;
++    label.hidden=false;
++    const half=label.offsetWidth/2+2,lo=Math.max(half,view.left-rail.left+half),hi=Math.min(rail.width-half,view.right-rail.left-half);
++    label.style.left=Math.max(lo,Math.min(hi,x))+"px";
++  }
 +  seekAt(clientX){
 +    if(!this.active||!this.rail||!this.input||this.input.disabled)return;
 +    const rect=this.rail.getBoundingClientRect();if(!rect.width)return;
@@ -18100,11 +18163,11 @@ index 0000000..3c5257a
 +  setBounds(start,end,preserve=false){
 +    const w=this.viewport.clientWidth||this.width||1,oldDuration=this.end-this.start;
 +    const centre=this.start+oldDuration*(this.viewport.scrollLeft+w/2)/(w*this.scale),visible=oldDuration/this.scale;
-+    this.start=start;this.end=end;this.lastTime=null;
++    this.start=start;this.end=end;this.lastTime=null;this.hoverX=null;
 +    if(this.rail){this.rail.dataset.active=String(this.active);if(!this.active)this.rail.style.setProperty("--timeline-position","0%");}
 +    this.scale=preserve&&this.scale>1&&visible>0?Math.max(1,Math.min(this.maximum,(end-start)/visible)):1;
 +    this.update();
-+    this.viewport.scrollLeft=this.scale>1&&end>start?(centre-start)/(end-start)*w*this.scale-w/2:0;
++    this.viewport.scrollLeft=this.scale>1&&end>start?(centre-start)/(end-start)*w*this.scale-w/2:0;this.updateCursor();
 +  }
 +  zoomAt(scale,x){
 +    if(!this.active||!Number.isFinite(scale))return;
@@ -18113,7 +18176,7 @@ index 0000000..3c5257a
 +    this.scale=Math.max(1,Math.min(this.maximum,scale));
 +    if(this.scale<1.005)this.scale=1;
 +    this.update();
-+    this.viewport.scrollLeft=anchor*w*this.scale-x;
++    this.viewport.scrollLeft=anchor*w*this.scale-x;this.updateCursor();
 +  }
 +  wheel(e){
 +    if(!this.active)return;
@@ -18128,13 +18191,13 @@ index 0000000..3c5257a
 +    }
 +    this.zoomAt(this.scale*Math.exp(Math.max(-2,Math.min(2,-dy*.0035))),this.pointer(e));
 +  }
-+  reset(){this.scale=1;this.update();this.viewport.scrollLeft=0;}
++  reset(){this.scale=1;this.update();this.viewport.scrollLeft=0;this.updateCursor();}
 +  playhead(time,continuous=false){
 +    if(this.rail&&this.active){
 +      const fraction=Math.max(0,Math.min(1,(time-this.start)/(this.end-this.start)));
 +      this.rail.style.setProperty("--timeline-position",fraction*100+"%");
 +    }
-+    if(!this.active||this.scale<=1){this.lastTime=time;return;}
++    if(!this.active||this.scale<=1){this.lastTime=time;this.updateCursor();return;}
 +    const v=this.viewport,w=v.clientWidth;if(!w)return;
 +    const x=t=>(t-this.start)/(this.end-this.start)*w*this.scale;
 +    const previous=this.lastTime==null?null:x(this.lastTime),pos=x(time),left=v.scrollLeft,right=left+w;
@@ -18143,6 +18206,7 @@ index 0000000..3c5257a
 +    // follow a playhead already in view, allowing users to inspect elsewhere.
 +    if((!continuous||previous!=null&&previous>=left-1&&previous<=right+1)&&(pos<left||pos>right))
 +      v.scrollLeft=pos-w*(continuous?.2:.5);
++    this.updateCursor();
 +  }
 +}
 +
@@ -18391,10 +18455,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..d48eb6e
+index 0000000..9c25a2e
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2426 @@
+@@ -0,0 +1,2429 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -19071,9 +19135,9 @@ index 0000000..d48eb6e
 +  aspect-ratio: 1;
 +  z-index: 3;
 +  overflow: hidden;
-+  border: 1px solid #495568;
-+  border-radius: 6px;
-+  background: #111721d9;
++  border: 0;
++  border-radius: 0;
++  background: transparent;
 +  pointer-events: auto;
 +}
 +#radarBox[data-size="large"] {
@@ -20375,6 +20439,9 @@ index 0000000..d48eb6e
 +   doesn't expand the surrounding player or fullscreen viewport. */
 +#timelineViewport{min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#50687e #172330;}
 +#timelineContent{width:100%;min-width:100%;box-sizing:border-box;}
++#timelineContent:has(#timelineRail[data-active="true"]){padding-top:19px;}
++#timelineCursorTime{position:absolute;z-index:7;top:-19px;transform:translateX(-50%);white-space:nowrap;pointer-events:none;color:#f5f8fb;background:#1a2938;border:1px solid #52687b;border-radius:4px;padding:1px 5px;font:600 10px/13px system-ui;font-variant-numeric:tabular-nums;}
++#timelineCursorTime[hidden]{display:none;}
 +#timelineViewport:focus-visible{outline:2px solid #8ce5ad;outline-offset:1px;}
 +.timeline-zoom-info{display:flex;align-items:center;justify-content:flex-end;gap:8px;font-size:10px;color:#aebed2;line-height:1.3;}
 +.timeline-zoom-info[hidden]{display:none;}
@@ -25900,6 +25967,65 @@ index 0000000..f4f86b0
 + assert(!new URL(page.url()).searchParams.has('clock'));
 + assert.deepEqual(errors,[]);console.log('PASS real file Playback t=0, legacy and normalized links, both radar canvases, local upload');
 +}finally{await browser.close();replay.free();}
+diff --git a/web/test-precise-time-browser.mjs b/web/test-precise-time-browser.mjs
+new file mode 100644
+index 0000000..8a335ce
+--- /dev/null
++++ b/web/test-precise-time-browser.mjs
+@@ -0,0 +1,53 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {preciseClock} from "./replay-time.js";
++const path=process.env.REPLAY_DEM;
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(path));while(!decoder.step(1024)){}
++const meta=JSON.parse(decoder.metadata());
++decoder.frame(100);
++let first,second,interval,moving;
++for(let probe=100;probe<200;probe+=.1){
++ first=decoder.adjacent_frame_time(probe,1);second=decoder.adjacent_frame_time(first,1);interval=second-first;if(interval<=.04||interval>=.2)continue;
++ const midpoint=JSON.parse(decoder.frame(first+interval/8)),a=JSON.parse(decoder.frame(first)),b=JSON.parse(decoder.frame(second));
++ assert.equal(midpoint.sampleTime,first);
++ moving=a.players.find(p=>{const q=b.players.find(q=>q.slot===p.slot),m=midpoint.players.find(q=>q.slot===p.slot);return q&&m&&p.origin.some((x,i)=>Math.abs(q.origin[i]-x)>1&&Math.abs(m.origin[i]-(x+(q.origin[i]-x)/8))<.001);});
++ if(moving)break;
++}
++assert(moving,"actual subframe coordinate must interpolate");decoder.free();
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-webgpu","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route("**/stock-assets/v1/**",async r=>{const p=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];const bytes=await fs.readFile(process.env.REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(bytes?{body:bytes,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.addInitScript(()=>{window.stepTrace=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...args){if(m.kind==="step")stepTrace.push(m);return post.call(this,m,...args)};});
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(path);
++ await page.waitForFunction(()=>Number(document.querySelector("#seek").max)>1000&&!document.querySelector("#view3").disabled,null,{timeout:90000});
++ const slider=page.locator("#seek"),set=t=>slider.evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++ const state=()=>slider.evaluate(e=>Number(e.value));const wait=t=>page.waitForFunction(t=>Math.abs(Number(document.querySelector("#seek").value)-t)<1e-6,t);
++ const options=await page.locator("#speed option").allTextContents();assert.deepEqual(options,["1/8","1/4","1/2","1×","1.5×","2×","4×","8×"]);
++ await set(first);await page.locator("#speed").selectOption(".125");
++ // A focused speed select or timeline range must not absorb Б/Ю.
++ await page.keyboard.press(".");await wait(first+interval/8);
++ assert.equal(await page.locator("#timelineCursorTime").textContent(),preciseClock(first+interval/8-meta.start));
++ await slider.focus();await page.keyboard.press(",");await wait(first);
++ await page.locator("#speed").selectOption("1");await page.keyboard.press(".");await wait(second);
++ await page.locator("#speed").selectOption(".125");await page.keyboard.down(".");
++ await page.waitForTimeout(1000);await page.keyboard.up(".");await page.waitForTimeout(180);const result=await state();
++ assert(result>second+interval/8&&result<second+.23,`held at 1/8: ${result-second}`);
++ assert(await page.evaluate(()=>stepTrace.some(m=>m.heldDelta>0&&m.rate===.125)));
++ await page.waitForTimeout(250);assert.equal(await state(),result);
++ const rail=page.locator("#timelineRail"); await rail.scrollIntoViewIfNeeded();
++ let box=await rail.boundingBox();await page.mouse.move(box.x+box.width*.41,box.y+box.height/2);
++ const hoverText=await page.locator("#timelineCursorTime").textContent();assert(Math.abs(Number(hoverText.split(":")[0])*60+Number(hoverText.split(":")[1])-(meta.end-meta.start)*.41)<.003);
++ await page.mouse.wheel(0,-550);await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>2);
++ // Cursor timestamp must follow the actual zoomed and scrolled rail.
++ const expected=await page.evaluate(({x})=>{const r=document.querySelector("#timelineRail").getBoundingClientRect(),s=document.querySelector("#seek");return (Math.min(1,Math.max(0,(x-r.left)/r.width)))*(+s.max-+s.min);},{x:box.x+box.width*.41});
++ const text=await page.locator("#timelineCursorTime").textContent();assert(Math.abs(Number(text.split(":")[0])*60+Number(text.split(":")[1])-expected)<.003);
++ await page.mouse.move(10,10);await page.locator("#timelineZoomReset").click();await set(100);await page.locator("#view3").click();await page.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>0&&!document.querySelector("#radarBox").hidden,null,{timeout:90000});
++ const radar=await page.locator("#radarCanvas").evaluate(c=>{const bytes=c.getContext("2d").getImageData(0,0,c.width,c.height).data;let transparent=0,painted=0;for(let i=3;i<bytes.length;i+=4){if(bytes[i]===0)transparent++;else if(bytes[i]>200)painted++}const s=getComputedStyle(c.parentElement);return {transparent,painted,bg:s.backgroundColor,border:s.borderTopWidth};});
++ assert(radar.transparent>100&&radar.painted>100);assert.equal(radar.bg,"rgba(0, 0, 0, 0)");assert.equal(radar.border,"0px");
++ await page.locator("#view3d").screenshot({path:"/tmp/transparent-radar.png"});assert.deepEqual(errors,[]);
++ console.log("PASS actual HLTV", {first,second,interval,moving:moving.slot,subframe:first+interval/8,heldDelta:result-second,radar});
++}finally{await browser.close();}
 diff --git a/web/test-progressive-browser.mjs b/web/test-progressive-browser.mjs
 new file mode 100644
 index 0000000..4c90e67
@@ -27509,6 +27635,27 @@ index 0000000..23b8f95
 +assert.deepEqual(displayedAt(idx,1),{chat:[],hud:[]});assert.equal(displayedAt(idx,5.5).hud.at(-1).text,'second');assert.deepEqual(displayedAt(idx,6.1).hud.map(x=>x.text),['center']);assert.deepEqual(displayedAt(idx,8.1),{chat:[],hud:[]});assert.equal(displayedAt(idx,2.1).chat[0].text,'hi');
 +if(process.argv.length>2){initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});for(const file of process.argv.slice(2)){const r=new Replay(fs.readFileSync(file));while(!r.step(256)){}const messages=JSON.parse(r.display_messages()),m=messageIndex(messages);assert(messages.every(e=>Number.isFinite(e.time)&&['chat','hud'].includes(e.kind)));assert(!JSON.parse(r.protocol_user_metadata()).some(e=>e.message==='SayText'&&'format' in e));const counts=Object.groupBy(messages,e=>e.source);console.log(file,JSON.stringify(Object.fromEntries(Object.entries(counts).map(([k,v])=>[k,v.length]))),'displayable',m.chat.length,m.hud.length);if(m.chat.length){const e=m.chat[0];assert(displayedAt(m,e.time).chat.some(x=>x.text===e.text));}if(m.hud.length){assert(m.hud.some(e=>displayedAt(m,e.time).hud.some(x=>x.text===e.text)));}r.free();}}
 +console.log('PASS recorded text formatting, safe literal rendering data, independent timing, rewind and channel replacement');
+diff --git a/web/test-replay-time.mjs b/web/test-replay-time.mjs
+new file mode 100644
+index 0000000..5c701a4
+--- /dev/null
++++ b/web/test-replay-time.mjs
+@@ -0,0 +1,15 @@
++import assert from "node:assert/strict";
++import {stepTime,preciseClock,speedLabel} from "./replay-time.js";
++const times=[0,.1,.2,.29,.45,.8,1];
++const adjacent=(t,d)=>d>0?(times.find(x=>x>t+.00001)??times.at(-1)):(times.findLast(x=>x<t-.00001)??times[0]);
++const step=(t,d,r,hold=null)=>stepTime(t,d,r,adjacent,0,1,hold);
++const close=(a,b)=>assert(Math.abs(a-b)<1e-8,`${a} vs ${b}`);
++assert.equal(preciseClock(59.9998),"01:00.000");assert.equal(preciseClock(123.456),"02:03.456");assert.equal(speedLabel(.125),"1/8");
++let t=.1;for(let i=1;i<=8;i++){t=step(t,1,.125);close(t,.1+i*.0125);}
++for(let i=1;i<=8;i++){t=step(t,-1,.125);close(t,.2-i*.0125);}
++close(step(.1,1,1),.2);close(step(.2,-1,1),.1);close(step(.2,1,.5),.245);close(step(.29,-1,.5),.245);
++close(step(.45,1,.125),.8); // gap too large to interpolate
++close(step(.8,1,8),1);close(step(1,1,.125),1);close(step(0,-1,.125),0);
++close(step(.1,1,1.5),.245);close(step(.1,1,.125,.016),.102);
++close(step(.2,-1,.125,.016),.198);close(step(.2,1,8,1),.6); // stall capped
++console.log("PASS exact samples, variable intervals, reversible eighth-frame steps, bounded held playback and precision labels");
 diff --git a/web/test-replay-upload.mjs b/web/test-replay-upload.mjs
 new file mode 100644
 index 0000000..0b783f6
@@ -30437,10 +30584,11 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..e12e692
+index 0000000..5c67760
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
++import {stepTime} from "./replay-time.js";
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {collectPlantEvidence} from "./replay-hud.js";
 +import {uploadDemo} from "./replay-upload.js";
@@ -30558,7 +30706,7 @@ index 0000000..e12e692
 +    }
 +    if(m.kind==="step"&&decoder){
 +      const end=Math.min(m.end,previewEnd??Infinity);
-+      const time=Math.max(m.start,Math.min(end,decoder.adjacent_frame_time(m.time,m.direction)));
++      const time=stepTime(m.time,m.direction,m.rate,(t,d)=>decoder.adjacent_frame_time(t,d),m.start,end,m.heldDelta);
 +      if(decoding&&previewEnd!==null&&time>=previewEnd-4)wantsMorePreview=true;
 +      self.postMessage({kind:"frame",frame:JSON.parse(decoder.frame(time)),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
 +    }

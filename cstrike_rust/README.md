@@ -666,3 +666,15 @@ The settings control uses a centered symmetrical eight-tooth gear. World HUD
 overlays and player labels render below recorded chat/HUD text, with the
 reticle on its own transparent top canvas. Both canvases share the same
 resolution and clear on unavailable frames.
+
+### Precision scrubbing and transparent mini-map
+
+The timeline shows elapsed MM:SS.mmm at the pointer or current playhead.
+Playback speed offers 1/8, 1/4, 1/2, 1×, 1.5×, 2×, 4× and 8×. At 1×
+comma/period (physical Б/Ю) taps seek adjacent recorded samples; slower taps
+subdivide their actual intervals using the existing interpolated replay pose.
+Holding either key scrubs in replay seconds at the selected speed, bounded
+by decoder/render acknowledgement. Only continuous transforms interpolate;
+recorded events, identities and discontinuities remain authoritative. The 3D
+mini-map has no rectangular backdrop or frame; the standalone 2D view
+retains a neutral background.
