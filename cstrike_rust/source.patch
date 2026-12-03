@@ -9577,10 +9577,10 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..5999487
+index 0000000..a6ff4f2
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2112 @@
+@@ -0,0 +1,2115 @@
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
 +import {createDemoMetadata} from "./replay-demo-metadata.js";
 +import {createFreeCamera} from "./replay-free-camera.js";
@@ -10202,7 +10202,8 @@ index 0000000..5999487
 +    delete $("view3d").dataset.replayFrameTime;
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
-+    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true);
++    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true, scopeStyle, null, false, null, $("hudUnderlay"));
++    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments"])delete $("hudAim").dataset[key];
 +    return;
 +  }
 +  const hudState=timeline.at(snapshot.time);
@@ -10252,18 +10253,20 @@ index 0000000..5999487
 +        origin: chosen.pov&&chosen.slot===snapshot.pov?.slot&&recordedCameraPlayer(snapshot.pov)===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
 +        angles: chosen.angles,fov:radarFieldOfView,
 +      },markers,snapshot.entities||[],snapshot.time,radarFrameOptions);
-+    const hud=$("hudAim");
++    const hud=$("hudAim"),underlay=$("hudUnderlay");
++    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments"];
 +    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic",safeArea=>{
-+      delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
++      for(const key of overlayKeys){delete hud.dataset[key];delete underlay.dataset[key];}
 +      const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
-+      drawFlash(hud,displayedFlash,chosen,third);
++      drawFlash(underlay,displayedFlash,chosen,third);
 +      $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
 +      if(hudMode!=="clean"){
-+        drawGrenadeTrails(hud,camera,trailTeams,grenadeTrailsEnabled);
-+        drawXray(hud,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
-+        if(!third)drawActionProgress(hud,actionProgress);
++        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
++        drawXray(underlay,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
++        if(!third)drawActionProgress(underlay,actionProgress);
 +      }
-+    });
++    },underlay);
++    for(const key of overlayKeys)if(key in underlay.dataset)hud.dataset[key]=underlay.dataset[key];
 +    const cameraLabel=freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
 +    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
 +  } catch (e) {
@@ -11822,10 +11825,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f6e8e88
+index 0000000..5faea75
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,404 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11890,6 +11893,7 @@ index 0000000..f6e8e88
 +              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
 +              <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
 +            </div>
++            <canvas id="hudUnderlay" aria-hidden="true"></canvas>
 +            <canvas id="hudAim" aria-hidden="true"></canvas>
 +            <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
 +            <div id="classicTarget" hidden></div>
@@ -14818,10 +14822,10 @@ index 0000000..78bbaf1
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..cbc8244
+index 0000000..c22f941
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,936 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -15466,19 +15470,27 @@ index 0000000..cbc8244
 +  visual = null,
 +  respectLocalFlags = false,
 +  drawBelowAim = null,
++  underlay = canvas,
 +) {
 +  if (canvas.width !== viewSize.width) canvas.width = viewSize.width;
 +  if (canvas.height !== viewSize.height) canvas.height = viewSize.height;
-+  const c = canvas.getContext("2d"),
-+    w = canvas.width,
-+    h = canvas.height;
-+  c.clearRect(0, 0, w, h);
++  const aim = canvas.getContext("2d"), w = canvas.width, h = canvas.height;
++  aim.clearRect(0, 0, w, h);
++  if (underlay.width !== w) underlay.width = w;
++  if (underlay.height !== h) underlay.height = h;
++  let c = underlay.getContext("2d");
++  if (underlay !== canvas) c.clearRect(0, 0, w, h);
 +  canvas.dataset.aim = "none";
 +  // Compose spectator HUD between the world-colored backdrop (including
 +  // night vision/scope vignette) and the actual aiming marks. No later HUD
 +  // layer can overwrite the reticle. The callback receives its protected
 +  // central rectangle in physical canvas pixels, or null when no aim exists.
-+  const overlays=(safeArea=null)=>drawBelowAim?.(safeArea);
++  const overlays=(safeArea=null)=>{
++    drawBelowAim?.(safeArea);
++    // Keep the aiming marks on a separate transparent canvas. DOM chat/HUD
++    // text sits between this canvas and the world overlays, including labels.
++    c=aim;
++  };
 +  const aimBox=(cx,cy,r)=>({left:cx-r,right:cx+r,top:cy-r,bottom:cy+r});
 +  delete canvas.dataset.scopeSprite;
 +  delete canvas.dataset.nightVision;
@@ -17547,7 +17559,7 @@ index 0000000..53d6981
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..1564a6e
+index 0000000..3c5257a
 --- /dev/null
 +++ b/web/replay-ui.js
 @@ -0,0 +1,687 @@
@@ -17573,7 +17585,7 @@ index 0000000..1564a6e
 +  users: '<circle cx="9" cy="7" r="3"/><path d="M3 20v-3a6 6 0 0 1 12 0v3M16 4a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v2"/>',
 +  fullscreen: '<path d="M9 3H3v6m12-6h6v6m0 6v6h-6M3 15v6h6"/>',
 +  exitFullscreen: '<path d="M3 9h6V3m12 6h-6V3m0 18v-6h6M9 21v-6H3"/>',
-+  settings: '<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.7 2.7 2 .9 2.5-1.4 2.8 2.8-1.4 2.5.9 2L22 15l-2.7.7-.9 2 1.4 2.5-2.8 2.8-2.5-1.4-2 .9L10 22l-.7-2.7-2-.9-2.5 1.4L2 17l1.4-2.5-.9-2L2 9l2.7-.7.9-2L4.2 3.8 7 1l2.5 1.4z" transform="translate(2 2) scale(.83)"/>',
++  settings: '<circle cx="12" cy="12" r="3.25"/><path d="M10.29 4.59 L10.45 2.22 L13.55 2.22 L13.71 4.59 A7.6 7.6 0 0 1 16.03 5.55 L17.82 3.99 L20.01 6.18 L18.45 7.97 A7.6 7.6 0 0 1 19.41 10.29 L21.78 10.45 L21.78 13.55 L19.41 13.71 A7.6 7.6 0 0 1 18.45 16.03 L20.01 17.82 L17.82 20.01 L16.03 18.45 A7.6 7.6 0 0 1 13.71 19.41 L13.55 21.78 L10.45 21.78 L10.29 19.41 A7.6 7.6 0 0 1 7.97 18.45 L6.18 20.01 L3.99 17.82 L5.55 16.03 A7.6 7.6 0 0 1 4.59 13.71 L2.22 13.55 L2.22 10.45 L4.59 10.29 A7.6 7.6 0 0 1 5.55 7.97 L3.99 6.18 L6.18 3.99 L7.97 5.55 A7.6 7.6 0 0 1 10.29 4.59Z"/>',
 +  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
 +  sound: '<path d="M3 9v6h4l5 4V5L7 9zM15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/>',
 +  mute: '<path d="M3 9v6h4l5 4V5L7 9zM16 9l6 6m0-6-6 6"/>',
@@ -18379,10 +18391,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..0187b85
+index 0000000..d48eb6e
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2422 @@
+@@ -0,0 +1,2426 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -18908,14 +18920,18 @@ index 0000000..0187b85
 +  margin-bottom: 5px;
 +}
 +
++#hudUnderlay,
 +#hudAim {
 +  position: absolute;
 +  inset: 0;
 +  width: 100%;
 +  height: 100%;
 +  pointer-events: none;
-+  z-index: 2;
 +}
++/* World overlays < recorded text < aiming marks. Both canvases are transparent. */
++#hudUnderlay { z-index: 1; }
++#hudAim { z-index: 3; }
++#noFrame { z-index: 4; }
 +#classicTarget {
 +  position: absolute;
 +  bottom: 0;
@@ -20726,7 +20742,7 @@ index 0000000..0187b85
 +
 +
 +/* Recorded text is a presentation-only overlay. No markup is interpreted. */
-+.recorded-chat,.recorded-hud-text{pointer-events:none;position:absolute;z-index:1;}
++.recorded-chat,.recorded-hud-text{pointer-events:none;position:absolute;z-index:2;}
 +.recorded-chat[hidden],.recorded-hud-text[hidden]{display:none!important;}
 +.recorded-chat{left:24%;bottom:22%;width:min(35%,440px);display:grid;gap:2px;max-height:22%;overflow:hidden;text-shadow:0 1px 3px #000;}
 +.recorded-chat-line{font-size:clamp(10px,1vw,14px);line-height:1.25;color:#f6dfa5;background:#0b141bbb;padding:1px 4px;overflow-wrap:anywhere;white-space:pre-wrap;}
@@ -24889,7 +24905,7 @@ index 0000000..c26f419
 +}finally{await browser.close()}
 diff --git a/web/test-observer-pro.mjs b/web/test-observer-pro.mjs
 new file mode 100644
-index 0000000..3dccfbb
+index 0000000..6a5ca0e
 --- /dev/null
 +++ b/web/test-observer-pro.mjs
 @@ -0,0 +1,68 @@
@@ -24932,7 +24948,7 @@ index 0000000..3dccfbb
 + await page.keyboard.press('?');await page.waitForFunction(()=>!document.querySelector('#shortcutHelp').hidden);assert.ok((await page.locator('#shortcutGrid').innerText()).includes('Grenade trails'));await page.keyboard.press('Escape');assert.equal(await page.locator('#shortcutHelp').isVisible(),false);const prior=Number(await page.locator('#view3d').getAttribute('data-replay-frame-time'));await page.keyboard.press('.');await page.waitForFunction(t=>+document.querySelector('#view3d').dataset.replayFrameTime>t,prior);const exactStep=Number(await page.locator('#view3d').getAttribute('data-replay-frame-time'));assert.ok(exactStep-prior<.25);await page.locator('#seek').fill('1500');await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-1500)<.05);console.log('stored-frame shortcut',prior,exactStep);
 + await page.locator('#observerSettings summary').click();await page.locator('#weaponBob').selectOption('off');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').bob===0);await page.locator('#weaponBob').selectOption('on');await page.waitForFunction(()=>Math.abs(JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').bob)>0.01);await page.locator('#observerSettings summary').click();console.log('actual moving bob',JSON.parse(await page.locator('#view3d').getAttribute('data-camera-pose')).bob);
 + await page.keyboard.down('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),true);assert.equal(await page.locator('#scoreboardRows .scoreboard-player-row').count(),10);assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('k/d ratio'));assert.equal(await page.locator('#scoreboardRounds button').count(),12);assert.ok(await page.locator('.scoreboard-scroll').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'Ten-player score must fit the desktop scoreboard');await page.screenshot({path:out+'/replay-pro-scoreboard-'+(gl?'gl':'gpu')+'.png'});await page.keyboard.up('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),false);await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="combat"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('headshots'));await page.locator('[data-score-tab="duels"]').click();assert.equal(await page.locator('#scoreboardRows .scoreboard-player-row').count(),5);await page.locator('[data-score-tab="weapons"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('recorded kills'));await page.locator('[data-score-tab="economy"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('reserve'));await page.locator('[data-score-tab="match"]').click();await page.locator('#scoreboardToggle').click();assert.equal(await page.locator('#scoreboard').isVisible(),false);assert.equal(await page.locator('#view2').innerText(),'2D');assert.equal(await page.locator('#view3').innerText(),'3D');
-+ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ await page.locator('#hudUnderlay').evaluate(e=>e.style.visibility='hidden');
 + const base=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-off-'+(gl?'gl':'gpu')+'.png'});
 + await page.keyboard.press('x');assert.equal(await page.locator('#xrayToggle').getAttribute('aria-pressed'),'true');
 + await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
@@ -24941,7 +24957,7 @@ index 0000000..3dccfbb
 + console.log('actual outline pixels',mask);
 + assert.ok(mask.matching>15,'No actual team-color outline pixels in the 3D framebuffer');
 + const area=(mask.bounds[2]-mask.bounds[0]+1)*(mask.bounds[3]-mask.bounds[1]+1);assert.ok(mask.matching/area<.60,'Outline should preserve transparent interiors');
-+ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudAim').evaluate(e=>e.style.visibility='');
++ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudUnderlay').evaluate(e=>e.style.visibility='');
 + await page.locator('#seek').fill('179.1');await page.locator('.player[data-slot="5"]').click();await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='scope'&&document.querySelector('#hudAim').dataset.scopeSprite==='vector',null,{timeout:60000});
 + const optic=await page.locator('#hudAim').evaluate(c=>{const x=Math.floor(c.width/2),y=Math.floor(c.height/2),ctx=c.getContext('2d');return {center:[...ctx.getImageData(x,y,1,1).data],gap:[...ctx.getImageData(x+3,y,1,1).data]}});assert.ok(optic.center[0]>100&&optic.center[0]>optic.center[1]*3);assert.equal(optic.gap[3],0);console.log('HD precision reticle',optic);
 + await page.locator('#view3d').screenshot({path:out+'/replay-new-scope-'+(gl?'gl':'gpu')+'.png'});
@@ -25007,7 +25023,7 @@ index 0000000..72f2a0e
 +console.log("PASS observer numeric slots, identity/reconnect, local equipment/progress, deterministic seek, scope asset");
 diff --git a/web/test-outline-browser.mjs b/web/test-outline-browser.mjs
 new file mode 100644
-index 0000000..db1bbcb
+index 0000000..2850377
 --- /dev/null
 +++ b/web/test-outline-browser.mjs
 @@ -0,0 +1,66 @@
@@ -25048,7 +25064,7 @@ index 0000000..db1bbcb
 + assert.equal(await page.locator('#bsp').isVisible(),false);assert.equal(await page.locator('#wad').isVisible(),false);
 + await page.keyboard.press('1');await page.waitForFunction(()=>document.querySelector('#rosterCT .player.selected .slot')?.textContent==='1');
 + await page.keyboard.down('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),true);assert.equal(await page.locator('#scoreboardRows tr').count(),10);assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('k/d ratio'));await page.keyboard.up('Tab');assert.equal(await page.locator('#scoreboard').isVisible(),false);await page.locator('#scoreboardToggle').click();await page.locator('[data-score-tab="combat"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('headshots'));await page.locator('[data-score-tab="economy"]').click();assert.ok((await page.locator('#scoreboardColumns').innerText()).toLowerCase().includes('reserve'));await page.locator('[data-score-tab="match"]').click();await page.locator('#scoreboardToggle').click();assert.equal(await page.locator('#scoreboard').isVisible(),false);assert.equal(await page.locator('#view2').innerText(),'2D');assert.equal(await page.locator('#view3').innerText(),'3D');
-+ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ await page.locator('#hudUnderlay').evaluate(e=>e.style.visibility='hidden');
 + const base=await page.locator('#canvas3d').screenshot({path:out+'/replay-xray-off-'+(gl?'gl':'gpu')+'.png'});
 + await page.keyboard.press('x');assert.equal(await page.locator('#xrayToggle').getAttribute('aria-pressed'),'true');
 + await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length>0);
@@ -25057,7 +25073,7 @@ index 0000000..db1bbcb
 + console.log('actual outline pixels',mask);
 + assert.ok(mask.matching>15,'No actual team-color outline pixels in the 3D framebuffer');
 + const area=(mask.bounds[2]-mask.bounds[0]+1)*(mask.bounds[3]-mask.bounds[1]+1);assert.ok(mask.matching/area<.60,'Outline should preserve transparent interiors');
-+ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudAim').evaluate(e=>e.style.visibility='');
++ await page.keyboard.press('x');await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').xrayModels?.length===0);await page.locator('#hudUnderlay').evaluate(e=>e.style.visibility='');
 + await page.locator('#seek').fill('179.1');await page.locator('.player[data-slot="5"]').click();await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='scope'&&document.querySelector('#hudAim').dataset.scopeSprite==='vector',null,{timeout:60000});
 + const optic=await page.locator('#hudAim').evaluate(c=>{const x=Math.floor(c.width/2),y=Math.floor(c.height/2),ctx=c.getContext('2d');return {center:[...ctx.getImageData(x,y,1,1).data],gap:[...ctx.getImageData(x+3,y,1,1).data]}});assert.ok(optic.center[0]>100&&optic.center[0]>optic.center[1]*3);assert.equal(optic.gap[3],0);console.log('HD precision reticle',optic);
 + await page.locator('#view3d').screenshot({path:out+'/replay-new-scope-'+(gl?'gl':'gpu')+'.png'});
@@ -25077,6 +25093,68 @@ index 0000000..db1bbcb
 + await page.setViewportSize({width:390,height:844});await page.waitForTimeout(500);await page.screenshot({path:out+'/replay-new-mobile-'+(gl?'gl':'gpu')+'.png'});
 + console.log('PASS',gl?'gl':'gpu','10 keys, Tab, Xray, real smoke, scope sprite, MSAA, fullscreen, mobile');assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
+diff --git a/web/test-overlay-order-browser.mjs b/web/test-overlay-order-browser.mjs
+new file mode 100644
+index 0000000..dd391ac
+--- /dev/null
++++ b/web/test-overlay-order-browser.mjs
+@@ -0,0 +1,56 @@
++import assert from "node:assert/strict";
++import {chromium} from "playwright";
++import {PNG} from "pngjs";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-webgpu"]});
++try{
++ for(const [width,height,dpr] of [[1440,900,1],[390,844,3],[844,390,3]]){
++  const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,hasTouch:dpr>1});
++  await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++  await page.goto(process.env.REPLAY_URL);
++  const settings=page.locator("#observerSettings summary");await settings.waitFor();
++  const geometry=await settings.locator("svg path").evaluate(p=>({length:p.getTotalLength(),x:p.getBBox().x,y:p.getBBox().y,w:p.getBBox().width,h:p.getBBox().height,arcs:(p.getAttribute("d").match(/A/g)||[]).length,transform:p.getAttribute("transform")}));
++  assert.equal(geometry.arcs,8);assert.equal(geometry.transform,null);assert(Math.abs(geometry.x+geometry.w/2-12)<.02);assert(Math.abs(geometry.y+geometry.h/2-12)<.02);assert(Math.abs(geometry.w-geometry.h)<.02);
++  await settings.click();assert(await page.locator("#observerSettings").evaluate(e=>e.open));await settings.click();
++  if(dpr===1)await settings.screenshot({path:"/tmp/new-settings-icon.png",scale:"css"});
++  // Use the real three overlay nodes and the real aim/X-ray drawing functions.
++  // Synthetic overlapping content deliberately creates the otherwise rare
++  // same-pixel collision among name, message, and reticle.
++  const result=await page.evaluate(async()=>{
++    const {drawClassicAim}=await import("./replay-hud.js");
++    const {drawXray}=await import("./replay-overlays.js");
++    const field=document.querySelector(".field"),world=document.querySelector("#view3d"),
++      aim=document.querySelector("#hudAim"),underlay=document.querySelector("#hudUnderlay"),
++      text=document.querySelector("#recordedHudText"),chat=document.querySelector("#recordedChat");
++    const viewer=document.querySelector("#viewer");
++    viewer.style.cssText="position:fixed;inset:0;display:block;width:100%;height:100%;max-width:none;z-index:9999;background:#123;";
++    field.style.cssText="position:absolute;inset:0;height:100%;min-height:0;width:100%;";
++    const stage=field.parentElement;stage.style.cssText="position:absolute;inset:0;display:block;";
++    for(const node of [...viewer.children])if(node!==stage)node.style.display="none";
++    for(const node of [...stage.children])if(node!==field)node.style.display="none";
++    for(const node of [...field.children])if(![world,text,chat].includes(node))node.style.display="none";
++    for(const node of [...world.children])if(![aim,underlay].includes(node))node.style.display="none";
++    world.hidden=false;text.hidden=false;chat.hidden=false;
++    const w=field.clientWidth,h=field.clientHeight,scale=devicePixelRatio,css={width:w,height:h},size={width:w*scale,height:h*scale};
++    const labels={xrayModels:[7],actors:[{slot:7,min:[.45,.53],max:[.55,.65]}]},players=[{slot:7,hotkey:"7",name:"JUGGERNAUT",team:"TERRORIST"}];
++    const player={slot:1,solid:3,health:100,fov:20,weapon:"models/p_awp.mdl",velocity:[0,0,0]};
++    drawClassicAim(aim,player,size,0,[],false,"vector",null,false,safe=>{
++      const c=underlay.getContext("2d");c.fillStyle="#0022ff";c.fillRect(0,0,size.width,size.height);
++      drawXray(underlay,labels,players,true,safe,true);
++    },underlay);
++    text.style.cssText="position:absolute;inset:0;pointer-events:none;";
++    const line=document.createElement("div");line.className="recorded-hud-line";line.textContent="Timeout (T): 0:16 (1 / 4)";line.style.cssText="position:absolute;left:25%;right:25%;top:40%;bottom:40%;background:#ffff00;max-width:none;display:grid;place-items:start center;";text.append(line);
++    chat.style.cssText="position:absolute;left:25%;top:68%;width:50%;height:10%;max-height:none;background:#00ffff;";chat.textContent="Recorded chat";
++    const z=[underlay,text,chat,aim].map(e=>Number(getComputedStyle(e).zIndex));
++    const labelPixels=underlay.dataset.xrayActors;
++    const source=aim.getContext("2d").getImageData(Math.floor(size.width/2),Math.floor(size.height/2),1,1).data;
++    return {z,labelPixels,source:[...source],css};
++  });
++  assert.equal(result.labelPixels,"1");assert(result.z[0]<result.z[1]&&result.z[0]<result.z[2]&&result.z[1]<result.z[3]&&result.z[2]<result.z[3]);
++  const screenshot=await page.locator(".field").screenshot({path:`/tmp/overlay-order-${width}.png`});
++  const im=PNG.sync.read(screenshot);const pixel=(x,y)=>[...im.data.subarray(4*(Math.floor(im.height*y)*im.width+Math.floor(im.width*x)),4*(Math.floor(im.height*y)*im.width+Math.floor(im.width*x))+3)];
++  const center=pixel(.5,.5),message=pixel(.36,.52),chat=pixel(.36,.74),background=pixel(.2,.8);
++  assert(center[0]>100&&center[1]<100&&center[2]<100,JSON.stringify(center));
++  assert.deepEqual(message,[255,255,0]);assert.deepEqual(chat,[0,255,255]);assert.deepEqual(background,[0,34,255]);
++  console.log("PASS",width,height,dpr,geometry,result.z,{center,message,chat,background});await page.close();
++ }
++}finally{await browser.close();}
 diff --git a/web/test-parity.mjs b/web/test-parity.mjs
 new file mode 100644
 index 0000000..1b8be21
@@ -26078,7 +26156,7 @@ index 0000000..690b8c4
 +}finally{await browser.close()}
 diff --git a/web/test-radar-bomb-browser.mjs b/web/test-radar-bomb-browser.mjs
 new file mode 100644
-index 0000000..ce630a9
+index 0000000..bf26efd
 --- /dev/null
 +++ b/web/test-radar-bomb-browser.mjs
 @@ -0,0 +1,33 @@
@@ -26108,7 +26186,7 @@ index 0000000..ce630a9
 + await page.locator("#xrayToggle").click();
 + await page.waitForFunction(()=>Number(document.querySelector("#hudAim").dataset.xrayActors)>0,null,{timeout:30000});
 + // Capture real text drawn by the app's overlay, using the assigned roster keys.
-+ await page.evaluate(()=>{window.xrayNames=[];const c=document.querySelector("#hudAim").getContext("2d");const orig=c.fillText.bind(c);c.fillText=(label,...args)=>{if(/^\d · /.test(label))window.xrayNames.push(label);orig(label,...args)};});
++ await page.evaluate(()=>{window.xrayNames=[];const c=document.querySelector("#hudUnderlay").getContext("2d");const orig=c.fillText.bind(c);c.fillText=(label,...args)=>{if(/^\d · /.test(label))window.xrayNames.push(label);orig(label,...args)};});
 + await seek(1200.1,"#radarCanvas","carried");
 + await page.waitForFunction(()=>window.xrayNames.length>0,null,{timeout:30000});
 + const labels=await page.evaluate(()=>window.xrayNames);console.log("Xray numbered labels",labels);
@@ -29494,7 +29572,7 @@ index 0000000..3b39233
 +}finally{await browser.close()}
 diff --git a/web/test-xray-visible-browser.mjs b/web/test-xray-visible-browser.mjs
 new file mode 100644
-index 0000000..7a29349
+index 0000000..cc0b953
 --- /dev/null
 +++ b/web/test-xray-visible-browser.mjs
 @@ -0,0 +1,60 @@
@@ -29525,7 +29603,7 @@ index 0000000..7a29349
 + assert.equal(await page.locator('#gamma3d').inputValue(),'2.7');
 + assert.equal(await page.locator('#brightness3d').inputValue(),'1.5');
 + assert.equal(await page.locator('#shadowLift3d').inputValue(),'0.75');
-+ await page.locator('#hudAim').evaluate(e=>e.style.visibility='hidden');
++ await page.locator('#hudUnderlay').evaluate(e=>e.style.visibility='hidden');
 + let clear=0;
 + for(const slot of [5,6,1,2,3,4,7,8,9,10]){
 +   const btn=page.locator('.player[data-slot="'+slot+'"]:not([disabled])');if(!await btn.count())continue;
