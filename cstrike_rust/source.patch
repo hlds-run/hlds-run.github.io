@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..448b5d3
+index 0000000..e50b0db
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1411 @@
+@@ -0,0 +1,1428 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1496,6 +1496,7 @@ index 0000000..448b5d3
 +        }
 +        let mut xray_slots=Vec::new();
 +        let mut knife_actors=Vec::new();
++        let mut gaze_origins=HashMap::new();
 +        for p in players {
 +            // The corpse is a separate recorded client object. Avoid drawing
 +            // the same dead player entity over its corpse when its packet pose remains.
@@ -1627,6 +1628,21 @@ index 0000000..448b5d3
 +                    },
 +                );
 +                if !bones.is_empty() {
++                    if frame["replayGazeBeams"]==true {
++                        // Only explicitly named muzzle/flash bones, never
++                        // assume arbitrary attachment zero is a gun muzzle.
++                        if let Some(slot)=p["slot"].as_u64() {
++                            if let Some(at)=weapon.attachments.iter().find(|at|{
++                                usize::try_from(at.bone).ok().and_then(|i|weapon.bones.get(i))
++                                    .is_some_and(|b|matches!(b.name.to_ascii_lowercase().as_str(),"flash"|"muzzle"|"muzzleflash"))
++                            }) {
++                                if let Some(b)=usize::try_from(at.bone).ok().and_then(|i|bones.get(i)){
++                                    let p=Vec3::from(gs_studio::anim::transform(b,at.org));
++                                    if p.is_finite()&&p.distance(Vec3::from(pos))<96.{gaze_origins.insert(slot,p);}
++                                }
++                            }
++                        }
++                    }
 +                    self.scene.studios.push(StudioDraw {
 +                        model: *weapon_handle,
 +                        bones,
@@ -1911,6 +1927,7 @@ index 0000000..448b5d3
 +        self.camera_pose["recordedTentEffects"] = replay_effects::recorded_tents(&self.sprites,&self.models,&self.renderer,&mut self.scene,&self.spatial,&frame,&view,w,h,sky_color,sky_vec);
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
++        self.camera_pose["gazeBeams"]=replay_effects::gaze_beams(self.tracer_dot,&mut self.scene,&self.spatial,&frame,&view,target_slot,&gaze_origins);
 +        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
 +        if !recorded_pov&&!third_person&&alive&&frame["replayFlash"]!=false {
 +            if let Some(slot)=target["slot"].as_u64(){
@@ -1949,10 +1966,10 @@ index 0000000..448b5d3
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..03ab6ef
+index 0000000..cc0503c
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,628 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -2299,6 +2316,79 @@ index 0000000..03ab6ef
 +    let alpha=(best*255.)as u8;
 +    if alpha>0{json!({"slot":slot,"alpha":alpha,"time":started,"estimated":true})}else{Value::Null}
 +}
++/// Observer-only visualization of the *recorded pose*, not an actual shot,
++/// impact, target, or client input. Pose pitch is the same model-to-eye
++/// conversion used by the in-eye replay camera. The GPU depth-tests the
++/// translucent world-space ribbons, and the matching BSP stops them at
++/// static walls and currently present opaque brush instances.
++pub fn gaze_beams(dot:SpriteHandle,scene:&mut Scene,world:&gs_world::World,frame:&Value,view:&View,exclude:Option<u64>,origins:&HashMap<u64,Vec3>)->Value {
++    if frame["replayGazeBeams"]!=true||frame["matchMapCrc"]!=true{return json!([]);}
++    let Some(players)=frame["players"].as_array()else{return json!([]);};
++    let Some(hull)=world.hull(0,0)else{return json!([]);};
++    let local=&frame["pov"];
++    let recorded_eye_slot=local["cameraPlayer"].as_u64().filter(|n|(1..=32).contains(n)&&matches!(local["cameraPlayerSource"].as_str(),Some("recordedObserverTarget"|"recordedViewEntity"|"recordedLocalPlayer")));
++    // Reuse transforms and hull bounds once per submitted frame. Reject
++    // disjoint local segment AABBs before the expensive recursive hull trace.
++    let brushes:Vec<_>=scene.brushes.iter().filter(|b|b.rendermode==RenderMode::Normal).filter_map(|b|{
++        let model=world.models.get(b.model)?;
++        Some((b.transform().inverse(),world.hull(b.model,0)?,Vec3::from(model.mins),Vec3::from(model.maxs)))
++    }).collect();
++    let mut vertices=Vec::new();let mut rows=Vec::new();
++    for p in players.iter().take(32) {
++        let Some(slot)=p["slot"].as_u64().filter(|n|(1..=32).contains(n))else{continue;};
++        if Some(slot)==exclude||!matches!(p["solid"].as_i64(),Some(2|3))||p["health"].as_f64().is_some_and(|h|h<=0.)||p["flags"].as_i64().is_some_and(|f|f&1!=0){continue;}
++        let (Some(mut origin),Some(angles))=(vec3(&p["origin"]).map(Vec3::from),vec3(&p["angles"]))else{continue;};
++        origin.z+=if p["hull"].as_i64()==Some(1){12.}else{17.};
++        let pitch=(-3.*((angles[0]+180.).rem_euclid(360.)-180.)).clamp(-89.,89.);
++        let mut eye_angles=Vec3::new(pitch,angles[1],0.);
++        let mut source="recordedModelPose";
++        // When the recorded refdef explicitly identifies this actor's eyes it
++        // is more precise than the model pitch (which is protocol-quantized).
++        if recorded_eye_slot==Some(slot){
++            if let (Some(eye),Some(eye_ang))=(vec3(&local["origin"]),vec3(&local["angles"])){
++                origin=Vec3::from(eye);eye_angles=Vec3::from(eye_ang);source="recordedRefdef";
++            }
++        }
++        let (forward,_,_)=gs_render::camera::angle_vectors(eye_angles);
++        let mut origin_source="estimatedEye";
++        if let Some(muzzle)=origins.get(&slot){
++            let t=hull.trace(origin.to_array(),muzzle.to_array(),muzzle.to_array(),gs_world::Variant::Sv);
++            if !t.startsolid&&t.fraction>=0.999 {
++                origin=*muzzle;origin_source="posedMuzzleAttachment";
++            }
++        }
++        let end=origin+forward*1024.;
++        let tr=hull.trace(origin.to_array(),end.to_array(),end.to_array(),gs_world::Variant::Sv);
++        if tr.startsolid||!tr.fraction.is_finite(){continue;}
++        let mut fraction=tr.fraction.clamp(0.,1.);
++        let mut brush_checks=0;
++        for (t,bh,lo,hi) in &brushes {
++            let a=t.transform_point3(origin);
++            let b=t.transform_point3(origin.lerp(end,fraction));
++            if a.min(b).cmpgt(*hi).any()||a.max(b).cmplt(*lo).any(){continue;}
++            brush_checks+=1;
++            let tr=bh.trace(a.to_array(),b.to_array(),b.to_array(),gs_world::Variant::Sv);
++            if tr.startsolid{fraction=0.;break;}
++            if tr.fraction.is_finite(){fraction*=tr.fraction.clamp(0.,1.);}
++        }
++        let length=1024.*fraction;
++        if length<=12.{continue;} // no ribbon buried in the actor or wall
++        let a=origin+forward*if origin_source=="posedMuzzleAttachment"{1.}else{8.};let b=origin+forward*(length-1.);
++        let side=forward.cross(view.origin-(a+b)*0.5).normalize_or_zero();
++        if side.length_squared()<0.5{continue;}
++        // One slim camera-facing strip, alpha fading toward its finite end.
++        let width=(view.origin.distance((a+b)*0.5)*0.0015).clamp(0.65,2.0);
++        let team=frame["replayGazeTeams"][slot.to_string()].as_str().unwrap_or("");
++        let rgb=match team{"CT"=>[0.35,0.70,0.98],"TERRORIST"=>[1.,0.68,0.30],_=>[0.78,0.82,0.86]};
++        let v=|p:Vec3,alpha|gs_render::studio::StudioVertex{pos:p.to_array(),uv:[0.5,0.5],color:[rgb[0],rgb[1],rgb[2],alpha]};
++        let (al,ar,bl,br)=(v(a+side*width,0.55),v(a-side*width,0.55),v(b+side*width,0.18),v(b-side*width,0.18));
++        vertices.extend([al,ar,bl,ar,br,bl]);
++        rows.push(json!({"slot":slot,"team":team,"origin":origin.to_array(),"end":b.to_array(),"direction":forward.to_array(),"source":source,"originSource":origin_source,"clippedByMap":fraction<1.,"brushHullChecks":brush_checks,"opaqueBrushes":brushes.len()}));
++    }
++    if !vertices.is_empty(){scene.effects.push(gs_render::EffectBatch{sprite:dot,frame:0,blend:gs_render::EffectBlend::Alpha,vertices});}
++    json!(rows)
++}
++
 +/// Project recorded grenade track segments with homogeneous frustum clipping.
 +/// No trajectory is extrapolated; teleports/entity reuse were split in decoder.
 +pub fn grenade_trails(frame:&Value,view:&View,w:u32,h:u32)->Value {
@@ -9133,10 +9223,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..2f45c1e
+index 0000000..1310389
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,510 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9327,7 +9417,7 @@ index 0000000..2f45c1e
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
-+HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose the battery, an active NVG toggle and nonzero train HUD position, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
++HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose an active NVG toggle and nonzero train HUD position; flashlight battery and buy-zone status are retained only in Inspector, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 +
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media. The inspector separates type-level coverage from per-occurrence data. Numeric menu, MOTD and status-message headers are retained while their text is omitted, along with sign-on, resource-request, extra-info flags and original baseline packet summary counts. The original `svc_resourcelist` receipt also exposes the separately indexed precache records, resource types, wire flags, download sizes, validated asset names and original consistency index encoding. Custom checksums/reserved bytes and non-effect audio names are omitted. The resource inspector compares recognized paths with the existing stock catalog without fetching them, and marks catalog presence independently of the recording's historical asset revision. Across the three actual fixtures all 2,500 entries and 62 consistency entries were independently checked against the original wire packet. Expand an available `svc_spawnbaseline` occurrence and choose **Inspect original baseline entities** to view the original zero-state delta masks, selected numeric values, registered schema version and exact source packet reference. Regular entity IDs and their two-bit type headers are distinct from instanced baseline indices, which have neither header field. Absent or string fields are not inferred; receipt storage is bounded and explicitly labeled. The three pinned actual recordings have 305 regular baseline entries and no instanced baselines; an independent bit-level comparison covers all 3,065 numeric fields, and a synthetic native fixture checks instanced framing. HLTV zero-payload clientdata markers are explicitly not player data. Local DEM events include the original typed arguments on their separate file clock. On the three pinned test recordings every discovered message type has typed numeric metadata or an explicit payload exclusion; this does not imply every field is available. The per-occurrence detail still reports exact, same-timestamp, excluded or unavailable records.
 +
@@ -9640,12 +9730,19 @@ index 0000000..2f45c1e
 +are frequently 8-bit at 11,025 Hz (steps and spray) or 22,050 Hz (knife);
 +resampling and EQ cannot recreate absent source bandwidth. Original pitch,
 +duration and recorded paths are preserved.
++
++### Optional view-direction rays
++
++Enable View direction rays in Observer settings to visualize recorded living
++player aim using team-colored, depth-tested world-space ribbons, with a posed
++explicit muzzle attachment when available or an estimated eye origin. They
++are not recorded shots or hits and require a checksum-matching BSP.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..dcf86a2
+index 0000000..559d59f
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2120 @@
+@@ -0,0 +1,2122 @@
 +import {preciseClock,speedLabel} from "./replay-time.js";
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
 +import {createDemoMetadata} from "./replay-demo-metadata.js";
@@ -9775,6 +9872,7 @@ index 0000000..dcf86a2
 +  playerSignature = "",
 +  hudMode = "broadcast",
 +  scopeStyle = "vector",
++  replayGazeBeams = false,
 +  replayBob = true,
 +  replayFlash = true,
 +  replayPunch = true,
@@ -10295,7 +10393,7 @@ index 0000000..dcf86a2
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:freePose||recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -11545,6 +11643,7 @@ index 0000000..dcf86a2
 +$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
 +$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
 +$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
++$("gazeBeams").onchange=(e)=>{replayGazeBeams=e.target.checked;draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 +$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 +$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
@@ -11895,10 +11994,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..cff2fec
+index 0000000..cd20d33
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,407 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -12134,6 +12233,7 @@ index 0000000..cff2fec
 +                <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
 +                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
 +                <label title="Optional HLTV camera recoil from recorded virtual fire events. Recorded POV camera remains unchanged.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
++                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
 +                <label id="classicPlayerLabel" hidden
@@ -17898,10 +17998,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..7bde7ce
+index 0000000..ace154c
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,701 @@
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
@@ -18226,7 +18326,10 @@ index 0000000..7bde7ce
 +    if(container.dataset.followSignature)container.replaceChildren(...(name?[name]:[]));
 +    delete container.dataset.followSignature;delete container.dataset.team;return;
 +  }
-+  const signature=JSON.stringify([p.slot,p.team,p.pov,p.health,p.account,p.weapon,p.weaponId,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons,p.localVisual]);
++  // The spectator card is for combat context, not client-only buy-zone or
++  // flashlight battery indicators. The original packets remain in Inspector.
++  const visual=p.localVisual,visibleStatusIcons=Object.entries(p.statusIcons||{}).filter(([key])=>!["buyzone","flashlight"].includes(key.toLowerCase().replace(/[^a-z]/g,"")));
++  const signature=JSON.stringify([p.slot,p.team,p.pov,p.health,p.account,p.weapon,p.weaponId,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,visibleStatusIcons,visual?.nightVision,visual?.trainPosition]);
 +  if(container.dataset.followSignature===signature)return;
 +  container.dataset.followSignature=signature;
 +  const team=p.team==="CT"?"CT":p.team==="TERRORIST"?"T":"UNKNOWN";
@@ -18278,15 +18381,9 @@ index 0000000..7bde7ce
 +  if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
 +  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
 +  // Original client HUD fields, not guessed from the observed world model.
-+  const visual=p.localVisual;
-+  if(Number.isInteger(visual?.battery)&&visual.battery>=0&&visual.battery<=100){
-+    const battery=metric("Local flashlight battery",`Light ${visual.battery}%`,"follow-status");
-+    battery.title=visual.flashlight===true?"Recorded local flashlight on":visual.flashlight===false?"Recorded local flashlight off":"Recorded battery; on/off not recorded";
-+    battery.dataset.localVisual="flashlight";measured.push(battery);
-+  }
 +  if(visual?.nightVision===true){const nvg=metric("Recorded local night vision","NVG","follow-status");nvg.title="Recorded toggle; default tint and reconstructed light";nvg.dataset.localVisual="nightVision";measured.push(nvg);}
 +  if(Number.isInteger(visual?.trainPosition)&&visual.trainPosition>0){const train=metric("Recorded train HUD position",`Train ${visual.trainPosition}`,"follow-status");train.dataset.localVisual="train";measured.push(train);}
-+  for(const [key,icon] of Object.entries(p.statusIcons||{})){
++  for(const [key,icon] of visibleStatusIcons){
 +    const chip=metric("Recorded status "+key,key.replace(/_/g," "),"follow-status");
 +    if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";
 +    chip.title="Recorded status icon"+(icon.status===2?" (flashing)":"");measured.push(chip);
@@ -22189,6 +22286,26 @@ index 0000000..e9a0b10
 + assert.match(buyZoneLegend(d),/projected 200u spawn radius/);console.log(name,map.mapCrc,d.method,d.areas.length);
 +}
 +console.log('PASS exact map brush/team geometry and documented stock fallback projection');
+diff --git a/web/test-card-cleanup-browser.mjs b/web/test-card-cleanup-browser.mjs
+new file mode 100644
+index 0000000..e768ff8
+--- /dev/null
++++ b/web/test-card-cleanup-browser.mjs
+@@ -0,0 +1,14 @@
++import {chromium} from "playwright";import fs from "node:fs/promises";import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const file=process.env.REPLAY_POV,base="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const replay=new Replay(await fs.readFile(file));while(!replay.step(256)){}const events=[...JSON.parse(replay.events()),...JSON.parse(replay.local_hud_events())],buy=events.find(e=>e.kind==="statusIcon"&&e.name==="buyzone"&&e.status===1),light=events.find(e=>e.kind==="flashlightBattery"&&e.battery===100&&e.time<=buy.time);assert(buy&&light);replay.free();
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-webgpu","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route(base+"**",async r=>{const p=r.request().url().slice(base.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(file);await page.waitForFunction(()=>!document.querySelector("#view3").disabled&&document.querySelector("#mapname").textContent==="de_dust2",null,{timeout:90000});
++ const t=buy.time+.2;await page.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.locator("#view3").click();await page.waitForFunction(t=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-t)<.04,t,{timeout:90000});
++ const text=await page.locator("#observedStats").textContent();assert(!/buy.?zone|Light\s+\d+%|\bADR\b/i.test(text),text);assert.equal(await page.locator("#observedStats [data-local-visual=flashlight]").count(),0);
++ assert.equal(await page.locator("#radarCanvas").getAttribute("data-buy-zones"),"2","keep the new map buy zones");
++ assert.deepEqual(errors,[]);console.log("PASS actual POV status receipts retained in decoder, irrelevant HUD chips omitted, map buy zones retained",buy.time,light.time,text);
++}finally{await browser.close();}
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
 index 0000000..53d3755
@@ -23544,6 +23661,47 @@ index 0000000..d73b8b4
 + }
 + assert.deepEqual(errors,[]);console.log('PASS native fullscreen and touch fallback idle fade, HUD stable, controls return, hover and keyboard accessibility');
 +}finally{await browser.close()}
+diff --git a/web/test-gaze-beams-browser.mjs b/web/test-gaze-beams-browser.mjs
+new file mode 100644
+index 0000000..b325403
+--- /dev/null
++++ b/web/test-gaze-beams-browser.mjs
+@@ -0,0 +1,35 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_URL,REPLAY_ASSETS,REPLAY_FIXTURES,CHROMIUM,REPLAY_SCREENSHOTS='/tmp',BACKEND='webgpu'}=process.env;assert(REPLAY_URL&&REPLAY_ASSETS&&REPLAY_FIXTURES&&CHROMIUM);
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const manifest=await fs.readFile(REPLAY_ASSETS+'/manifest.json');
++async function read(p){try{return await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}if(process.env.EXTRA_ASSETS)try{return await fs.readFile(process.env.EXTRA_ASSETS+'/'+p)}catch{}return null;}
++try{
++ for(const row of [{file:'dust.dem',map:'de_dust2',time:114.82},{file:'nuke.dem',map:'de_nuke',time:170}]){
++  const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1}),errors=[];page.on('pageerror',e=>errors.push(e.message));
++  await page.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?manifest:await read(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++  await page.goto(REPLAY_URL);await page.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}))},BACKEND);
++  await page.locator('#demo').setInputFiles(REPLAY_FIXTURES+'/'+row.file);
++  await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});
++  await page.locator('#seek').fill(String(row.time));await page.locator('#view3').click();
++  const pose=()=>page.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++  const waitPose=async (fn,arg)=>page.waitForFunction(fn,arg,{timeout:120000});
++  await waitPose(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.1,row.time);
++  assert.deepEqual((await pose()).gazeBeams,[],'default off');
++  const firstOff=await page.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-${row.map}-first-off.png`});
++  await page.locator('#observerSettings > summary').click();await page.locator('#gazeBeams').check();
++  await waitPose(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').gazeBeams?.length>0);
++  await page.locator('#observerSettings > summary').click();
++  const actual=await pose();assert(actual.gazeBeams.length<=32);assert(actual.gazeBeams.every(b=>b.slot!==actual.firstPersonPlayer));
++  for (const b of actual.gazeBeams){assert(b.origin.every(Number.isFinite)&&b.end.every(Number.isFinite)&&b.direction.every(Number.isFinite));const v=b.end.map((q,i)=>q-b.origin[i]),len=Math.hypot(...v);assert(len>8&&len<=1024);assert(Math.abs(Math.hypot(...b.direction)-1)<1e-4);assert(v.every((q,i)=>Math.abs(q/len-b.direction[i])<1e-4));assert(['recordedModelPose','recordedRefdef'].includes(b.source));}
++  if(row.map==='de_dust2')assert(actual.gazeBeams.some(b=>b.clippedByMap),'actual BSP clip');
++  const first=await page.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-${row.map}-first.png`});
++  await page.locator('#chase').click();await waitPose(()=>{const p=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return p.firstPersonPlayer===null&&p.gazeBeams?.length>0;});
++  const chase=await pose();const on=await page.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-${row.map}-chase.png`});
++  await page.locator('#observerSettings > summary').click();await page.locator('#gazeBeams').uncheck();await waitPose(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').gazeBeams?.length===0);
++  await page.locator('#observerSettings > summary').click();const off=await page.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-${row.map}-off.png`});
++  if(row.map==='de_dust2')assert.notDeepEqual(on,off,'chase world pixels change with rays');else assert.notDeepEqual(first,firstOff,'POV world pixels change with rays');
++  assert.deepEqual(errors,[]);console.log('PASS',BACKEND,row.file,'first-person',actual.firstPersonPlayer,actual.gazeBeams.length,'chase',chase.gazeBeams.length,'clipped',chase.gazeBeams.filter(b=>b.clippedByMap).length,'teams',[...new Set(chase.gazeBeams.map(b=>b.team))], 'sources',[...new Set(chase.gazeBeams.map(b=>b.source))],"origins",[...new Set(chase.gazeBeams.map(b=>b.originSource))],"brush hull checks",chase.gazeBeams.map(b=>[b.brushHullChecks,b.opaqueBrushes]));await page.close();
++ }
++}finally{await browser.close()}
 diff --git a/web/test-glow-occlusion.mjs b/web/test-glow-occlusion.mjs
 new file mode 100644
 index 0000000..3534948
@@ -24850,7 +25008,7 @@ index 0000000..8274a56
 +hltv.free();oldHltv.free();console.log('PASS actual KZ two time-accurate local projections, seven conservative omissions, rewind and wrong/zero CRC rejection; 80 full HLTV snapshots unchanged');
 diff --git a/web/test-local-visual-browser.mjs b/web/test-local-visual-browser.mjs
 new file mode 100644
-index 0000000..ccb344b
+index 0000000..3c8ffdc
 --- /dev/null
 +++ b/web/test-local-visual-browser.mjs
 @@ -0,0 +1,34 @@
@@ -24869,22 +25027,22 @@ index 0000000..ccb344b
 + async function seek(time){await page.locator('#seek').evaluate((e,t)=>{e.value=String(t);e.dispatchEvent(new Event('input',{bubbles:true}));},time);await page.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.15,time,{timeout:30000});}
 + async function setHud(value){const details=page.locator('#observerSettings');if(!(await details.evaluate(e=>e.open)))await details.locator('summary').click();await page.locator('#hudMode').selectOption(value);if(await details.evaluate(e=>e.open))await details.locator('summary').click();}
 + const battery=page.locator('#observedStats [data-local-visual="flashlight"]'),nvg=page.locator('#observedStats [data-local-visual="nightVision"]'),hud=page.locator('#hudAim');
-+ await open('kz-highblock');await seek(730);assert.equal(await battery.innerText(),'Light 100%');assert.equal(await nvg.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),null);
++ await open('kz-highblock');await seek(730);assert.equal(await battery.count(),0);assert.equal(await nvg.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),null);
 + await page.locator('#protocolToggle').click();await page.locator('#protocolGroup').selectOption('User');await page.locator('#protocolFilter').fill('NVGToggle');assert((await page.locator('#protocolRows').innerText()).includes('Partial'));await page.getByRole('button',{name:/^NVGToggle/}).click();await page.waitForFunction(()=>document.querySelectorAll('.protocol-occurrence').length===2);await page.locator('.protocol-occurrence summary').first().click();const field=JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent());assert.equal(field.slot,1);assert.equal(field.value,0);assert.equal(field.enabled,false);const pending=page.waitForEvent('download');await page.locator('#protocolExport').click();const dl=await pending;assert.deepEqual(JSON.parse(await fs.readFile(await dl.path(),'utf8')).occurrences[0].records[0].fields,field);await page.locator('#protocolClose').click();
 + await page.screenshot({path:'/tmp/replay-local-visual-actual.png'});
 + // The public recording only contains NVG OFF and Train 0. For the enabled
 + // presentation exercise, append clearly synthetic typed events at the decoder
 + // boundary; the original fixture and inspector data are not altered.
 + await page.route('**/worker.js',async route=>{const original=await fs.readFile(new URL('./worker.js',import.meta.url),'utf8');const patch=`const nativePost=self.postMessage.bind(self);self.postMessage=(m,...rest)=>{if(m.kind==='loaded'&&!m.meta.hltv){m.events.push({time:732,kind:'hudFlags',slot:1,flags:0},{time:732,kind:'nightVisionToggle',slot:1,enabled:true},{time:732,kind:'flashlightToggle',slot:1,enabled:true,battery:42},{time:732,kind:'trainPosition',slot:1,position:4},{time:733,kind:'hudFlags',slot:1,flags:64},{time:734,kind:'hudFlags',slot:1,flags:4},{time:735,kind:'hudFlags',slot:1,flags:0},{time:736,kind:'nightVisionToggle',slot:1,enabled:false},{time:736,kind:'flashlightBattery',slot:1,battery:39},{time:736,kind:'trainPosition',slot:1,position:0});}return nativePost(m,...rest);};\n`;await route.fulfill({contentType:'application/javascript',body:patch+original});});
-+ await open('kz-highblock');await seek(732.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.nightVision==='recorded-toggle-default-presentation');assert.equal(await battery.innerText(),'Light 42%');assert(await nvg.isVisible());assert.equal(await page.locator('#observedStats [data-local-visual="train"]').innerText(),'Train 4');
-+ const pixel=await hud.evaluate(e=>Array.from(e.getContext('2d').getImageData(1,1,1,1).data));assert(Math.abs(pixel[0]-50)<=2&&Math.abs(pixel[1]-225)<=2&&Math.abs(pixel[2]-50)<=2&&pixel[3]===110,JSON.stringify(pixel));
++ await open('kz-highblock');await seek(732.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.nightVision==='recorded-toggle-default-presentation');assert.equal(await battery.count(),0);assert(await nvg.isVisible());assert.equal(await page.locator('#observedStats [data-local-visual="train"]').innerText(),'Train 4');
++ const pixel=await page.locator("#hudUnderlay").evaluate(e=>Array.from(e.getContext('2d').getImageData(1,1,1,1).data));assert(Math.abs(pixel[0]-50)<=2&&Math.abs(pixel[1]-225)<=2&&Math.abs(pixel[2]-50)<=2&&pixel[3]===110,JSON.stringify(pixel));
 + const render=await page.evaluate(()=>window.__testLastRender);if(render){const light=render.effects.find(e=>e.source==='localNightVisionPresentation');assert(light);assert.equal(light.radius,775);assert.deepEqual(light.color,[1,20,1]);assert.equal(light.estimated,true);}
 + await page.screenshot({path:'/tmp/replay-local-visual-synthetic.png'});
 + await setHud('classic');await seek(733.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='none');assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');
 + await seek(734.5);assert.equal(await hud.getAttribute('data-night-vision'),null);await seek(735.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.nightVision!==undefined);
 + await setHud('clean');await seek(735.6);assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');await seek(736.5);assert.equal(await hud.getAttribute('data-night-vision'),null);
-+ await setHud('broadcast');await seek(732.5);assert.equal(await battery.innerText(),'Light 42%');assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');
-+ await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/replay-local-visual-mobile.png'});assert(await battery.isVisible());assert(await nvg.isVisible());
++ await setHud('broadcast');await seek(732.5);assert.equal(await battery.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');
++ await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/replay-local-visual-mobile.png'});assert.equal(await battery.count(),0);assert(await nvg.isVisible());
 + await page.setViewportSize({width:1440,height:900});await open('navi-fx-dust2');assert.equal(await battery.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),null);assert.deepEqual(errors,[]);
 + console.log('PASS actual KZ OFF/battery100 and original fields+export; synthetic enabled tint, light, flags, clean, rewind, mobile; HLTV isolation');
 +}finally{await browser.close()}
