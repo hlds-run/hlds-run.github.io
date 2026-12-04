@@ -717,3 +717,13 @@ View-direction rays now use a 1.25 CSS-pixel-wide, depth-tested
 ribbon. Frustum clipping before perspective division prevents a near-camera
 ray from widening into a strip. Reconstructed start/end and BSP occlusion
 remain unchanged. Tested on real Dust II / Train at desktop and mobile DPR.
+
+### Recorded POV camera recoil toggle
+
+Camera recoil defaults to On, which preserves the native recorded
+refdef. Off subtracts the valid additive refdef punchangle only for
+a living, explicitly identified native first-person recorder; other
+angle/position motion and native weapon pose stay unchanged. Remote
+observer/chase/director cameras are not reinterpreted, and HLTV retains
+the separate optional event-based estimate. This is not a reconstruction
+of physical mouse input.
