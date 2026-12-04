@@ -532,7 +532,7 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..e50b0db
+index 0000000..7c71c9d
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
 @@ -0,0 +1,1428 @@
@@ -1927,7 +1927,7 @@ index 0000000..e50b0db
 +        self.camera_pose["recordedTentEffects"] = replay_effects::recorded_tents(&self.sprites,&self.models,&self.renderer,&mut self.scene,&self.spatial,&frame,&view,w,h,sky_color,sky_vec);
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
-+        self.camera_pose["gazeBeams"]=replay_effects::gaze_beams(self.tracer_dot,&mut self.scene,&self.spatial,&frame,&view,target_slot,&gaze_origins);
++        self.camera_pose["gazeBeams"]=replay_effects::gaze_beams(self.tracer_dot,&mut self.scene,&self.spatial,&frame,&view,target_slot,&gaze_origins,w,h);
 +        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
 +        if !recorded_pov&&!third_person&&alive&&frame["replayFlash"]!=false {
 +            if let Some(slot)=target["slot"].as_u64(){
@@ -1966,13 +1966,13 @@ index 0000000..e50b0db
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..cc0503c
+index 0000000..617bfaf
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,693 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
-+use glam::Vec3;
++use glam::{Mat4, Vec2, Vec3, Vec4};
 +use gs_formats::sprite::Sprite;
 +use gs_render::{DynamicLight,RenderMode,Renderer,Scene,SpriteDraw,SpriteHandle,StudioHandle,View};
 +use gs_studio::{StudioModel,anim::Mat3x4};
@@ -2316,15 +2316,79 @@ index 0000000..cc0503c
 +    let alpha=(best*255.)as u8;
 +    if alpha>0{json!({"slot":slot,"alpha":alpha,"time":started,"estimated":true})}else{Value::Null}
 +}
++// A one-pixel-class observer ribbon must be constructed in screen space,
++// not with a fixed world-space radius: a strip looming toward the camera
++// otherwise balloons in perspective. Transform the offset vertices back to
++// world space at the original depth so the ordinary depth test still applies.
++const GAZE_WIDTH_CSS: f32 = 1.25;
++struct GazeRibbon {
++    points: [Vec3; 4],
++    span: [f32; 2],
++    widths: [f32; 2],
++}
++fn thin_gaze_ribbon(vp:Mat4, inverse:Mat4, a:Vec3,b:Vec3, css:Vec2)->Option<GazeRibbon>{
++    if !css.is_finite()||css.min_element()<=0.{return None;}
++    let qa=vp*a.extend(1.);let qb=vp*b.extend(1.);
++    if !qa.is_finite()||!qb.is_finite(){return None;}
++    // Clip the center line to the frustum before division. In particular,
++    // a line crossing the camera/near plane cannot create an enormous wedge.
++    let planes=|p:Vec4|[p.w+p.x,p.w-p.x,p.w+p.y,p.w-p.y,p.z,p.w-p.z,p.w-0.01];
++    let (av,bv)=(planes(qa),planes(qb));let mut t0=0f32;let mut t1=1f32;
++    for i in 0..av.len(){
++        if av[i]<0.&&bv[i]<0.{return None;}
++        if av[i]<0.{t0=t0.max(av[i]/(av[i]-bv[i]));}
++        else if bv[i]<0.{t1=t1.min(av[i]/(av[i]-bv[i]));}
++    }
++    if t0>=t1{return None;}
++    let (a,b)=(qa.lerp(qb,t0),qa.lerp(qb,t1));
++    let to_screen=|p:Vec4|Vec2::new(p.x/p.w,p.y/p.w)*css*0.5;
++    let delta=to_screen(b)-to_screen(a);
++    if !delta.is_finite()||delta.length_squared()<0.01{return None;}
++    let normal=Vec2::new(-delta.y,delta.x).normalize();
++    let offset=normal*GAZE_WIDTH_CSS/css;
++    let world=|p:Vec4,sign:f32|{
++        let p=inverse*Vec4::new(p.x+offset.x*p.w*sign,p.y+offset.y*p.w*sign,p.z,p.w);
++        (p.is_finite()&&p.w.abs()>1e-8).then_some(p.truncate()/p.w)
++    };
++    let points=[world(a,1.)?,world(a,-1.)?,world(b,1.)?,world(b,-1.)?];
++    if !points.iter().all(|p|p.is_finite()){return None;}
++    let widths=std::array::from_fn(|i| {
++        let l=to_screen(vp*points[i*2].extend(1.));let r=to_screen(vp*points[i*2+1].extend(1.));l.distance(r)
++    });
++    if widths.iter().any(|w|!w.is_finite()||*w>1.5){return None;}
++    Some(GazeRibbon{points,span:[t0,t1],widths})
++}
++#[cfg(test)]
++mod gaze_width_tests {
++    use super::*;
++    #[test]fn perspective_and_scope_do_not_widen_a_gaze_ray(){
++        for (fov,w,h,css) in [(90.,1920,1080,Vec2::new(1280.,720.)),(40.,1170,390,Vec2::new(780.,260.)),(10.,600,360,Vec2::new(400.,240.))] {
++            let mut view=View::new(Vec3::ZERO,Vec3::ZERO);view.fov=fov;
++            let vp=gs_render::camera::view_projection(&view,w,h);
++            for (a,b) in [(Vec3::new(5.,0.2,0.),Vec3::new(800.,20.,5.)),(Vec3::new(-20.,0.,0.),Vec3::new(400.,10.,0.))] {
++                let r=thin_gaze_ribbon(vp,vp.inverse(),a,b,css).expect("visible beam");
++                assert!(r.widths.iter().all(|w|(*w-GAZE_WIDTH_CSS).abs()<0.01),"{:?}",r.widths);
++            }
++        }
++        let view=View::new(Vec3::ZERO,Vec3::ZERO);let vp=gs_render::camera::view_projection(&view,800,600);
++        assert!(thin_gaze_ribbon(vp,vp.inverse(),Vec3::new(-20.,0.,0.),Vec3::new(-5.,1.,0.),Vec2::new(800.,600.)).is_none());
++    }
++}
++
 +/// Observer-only visualization of the *recorded pose*, not an actual shot,
 +/// impact, target, or client input. Pose pitch is the same model-to-eye
 +/// conversion used by the in-eye replay camera. The GPU depth-tests the
 +/// translucent world-space ribbons, and the matching BSP stops them at
 +/// static walls and currently present opaque brush instances.
-+pub fn gaze_beams(dot:SpriteHandle,scene:&mut Scene,world:&gs_world::World,frame:&Value,view:&View,exclude:Option<u64>,origins:&HashMap<u64,Vec3>)->Value {
++pub fn gaze_beams(dot:SpriteHandle,scene:&mut Scene,world:&gs_world::World,frame:&Value,view:&View,exclude:Option<u64>,origins:&HashMap<u64,Vec3>,w:u32,h:u32)->Value {
 +    if frame["replayGazeBeams"]!=true||frame["matchMapCrc"]!=true{return json!([]);}
 +    let Some(players)=frame["players"].as_array()else{return json!([]);};
 +    let Some(hull)=world.hull(0,0)else{return json!([]);};
++    let vp=gs_render::camera::view_projection(view,w,h);let inverse=vp.inverse();
++    let css=frame["replayXrayAim"]["css"].as_array().filter(|a|a.len()==2).and_then(|a|{
++        let p=Vec2::new(a[0].as_f64()? as f32,a[1].as_f64()? as f32);
++        (p.is_finite()&&p.min_element()>0.).then_some(p)
++    }).unwrap_or(Vec2::new(w.max(1)as f32,h.max(1)as f32));
 +    let local=&frame["pov"];
 +    let recorded_eye_slot=local["cameraPlayer"].as_u64().filter(|n|(1..=32).contains(n)&&matches!(local["cameraPlayerSource"].as_str(),Some("recordedObserverTarget"|"recordedViewEntity"|"recordedLocalPlayer")));
 +    // Reuse transforms and hull bounds once per submitted frame. Reject
@@ -2374,16 +2438,17 @@ index 0000000..cc0503c
 +        let length=1024.*fraction;
 +        if length<=12.{continue;} // no ribbon buried in the actor or wall
 +        let a=origin+forward*if origin_source=="posedMuzzleAttachment"{1.}else{8.};let b=origin+forward*(length-1.);
-+        let side=forward.cross(view.origin-(a+b)*0.5).normalize_or_zero();
-+        if side.length_squared()<0.5{continue;}
-+        // One slim camera-facing strip, alpha fading toward its finite end.
-+        let width=(view.origin.distance((a+b)*0.5)*0.0015).clamp(0.65,2.0);
++        let ribbon=thin_gaze_ribbon(vp,inverse,a,b,css);
 +        let team=frame["replayGazeTeams"][slot.to_string()].as_str().unwrap_or("");
 +        let rgb=match team{"CT"=>[0.35,0.70,0.98],"TERRORIST"=>[1.,0.68,0.30],_=>[0.78,0.82,0.86]};
 +        let v=|p:Vec3,alpha|gs_render::studio::StudioVertex{pos:p.to_array(),uv:[0.5,0.5],color:[rgb[0],rgb[1],rgb[2],alpha]};
-+        let (al,ar,bl,br)=(v(a+side*width,0.55),v(a-side*width,0.55),v(b+side*width,0.18),v(b-side*width,0.18));
-+        vertices.extend([al,ar,bl,ar,br,bl]);
-+        rows.push(json!({"slot":slot,"team":team,"origin":origin.to_array(),"end":b.to_array(),"direction":forward.to_array(),"source":source,"originSource":origin_source,"clippedByMap":fraction<1.,"brushHullChecks":brush_checks,"opaqueBrushes":brushes.len()}));
++        let widths=ribbon.as_ref().map(|r|r.widths);
++        if let Some(r)=ribbon{
++            let alpha=|s:f32|0.55+(0.18-0.55)*s;
++            let [al,ar,bl,br]=std::array::from_fn(|i|v(r.points[i],alpha(r.span[i/2])));
++            vertices.extend([al,ar,bl,ar,br,bl]);
++        }
++        rows.push(json!({"slot":slot,"team":team,"origin":origin.to_array(),"end":b.to_array(),"direction":forward.to_array(),"source":source,"originSource":origin_source,"clippedByMap":fraction<1.,"brushHullChecks":brush_checks,"opaqueBrushes":brushes.len(),"screenWidthCss":widths}));
 +    }
 +    if !vertices.is_empty(){scene.effects.push(gs_render::EffectBatch{sprite:dot,frame:0,blend:gs_render::EffectBlend::Alpha,vertices});}
 +    json!(rows)
@@ -29196,6 +29261,48 @@ index 0000000..543c9e4
 +}
 +console.log("PASS checksum-gated estimated static surface marks",summary,"active samples",n);
 +replay.free();
+diff --git a/web/test-thin-gaze-width-browser.mjs b/web/test-thin-gaze-width-browser.mjs
+new file mode 100644
+index 0000000..d1711b8
+--- /dev/null
++++ b/web/test-thin-gaze-width-browser.mjs
+@@ -0,0 +1,36 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const {REPLAY_URL,REPLAY_ASSETS,REPLAY_FIXTURES,CHROMIUM,BACKEND="webgpu",REPLAY_SCREENSHOTS="/tmp"}=process.env;
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:CHROMIUM,args:["--no-sandbox","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ for(const [map,file,times,viewport,dpr] of [
++  ["de_dust2","dust.dem",[114.82,179.1,100],{width:1440,height:900},1],
++  ["de_train","train.dem",[1301,1351.76,1640.1,2890],{width:1440,height:900},1],
++  ["de_dust2","dust.dem",[114.82,179.1,100],{width:844,height:390},3]
++ ]){
++  const page=await browser.newPage({viewport,deviceScaleFactor:dpr,hasTouch:dpr>1}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async r=>{const p=r.request().url().slice(root.length),body=await fs.readFile(REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++  await page.goto(REPLAY_URL);await page.locator("#gpuBackend").evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event("change",{bubbles:true}));},BACKEND);
++  await page.locator("#demo").setInputFiles(REPLAY_FIXTURES+"/"+file);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled&&!document.querySelector("#view3").disabled,null,{timeout:240000});
++  const seek=t=>page.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++  const pose=()=>page.locator("#view3d").getAttribute("data-camera-pose").then(JSON.parse);
++  const rendered=t=>page.waitForFunction(t=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-t)<.04,t,{timeout:120000});
++  await seek(times[0]);await page.locator("#view3").click();await rendered(times[0]);assert.deepEqual((await pose()).gazeBeams,[]);
++  await page.locator("#gazeBeams").evaluate(e=>{e.checked=true;e.dispatchEvent(new Event("change",{bubbles:true}));});
++  await page.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").gazeBeams?.length>0,null,{timeout:90000});
++  const measured=[];
++  const validate=(p)=>{for(const r of p.gazeBeams){assert.notEqual(r.slot,p.firstPersonPlayer);if(r.screenWidthCss){assert.equal(r.screenWidthCss.length,2);for(const w of r.screenWidthCss){assert(w>=1.15&&w<=1.35,`unexpected CSS width ${w}`);measured.push(w);}}}};
++  validate(await pose());
++  // Use close chase cameras and several recorded locations; even a ray
++  // extending past the camera must be clipped before computing its width.
++  await page.locator("#chase").evaluate(e=>e.click());await page.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").firstPersonPlayer===null,null,{timeout:90000});
++  for(const time of times){await seek(time);await rendered(time);const p=await pose();validate(p);}
++  assert(measured.length>0,`${map} no visible ribbons`);
++  await page.locator("#canvas3d").screenshot({path:`${REPLAY_SCREENSHOTS}/thin-${BACKEND}-${map}-${dpr}.png`});
++  await page.locator("#gazeBeams").evaluate(e=>{e.checked=false;e.dispatchEvent(new Event("change",{bubbles:true}));});await page.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").gazeBeams?.length===0);
++  assert.deepEqual(errors,[]);console.log("PASS",BACKEND,map,"DPR",dpr,measured.length,"projected endpoint widths CSS px",Math.min(...measured),Math.max(...measured));await page.close();
++ }
++}finally{await browser.close();}
 diff --git a/web/test-timeline-browser.mjs b/web/test-timeline-browser.mjs
 new file mode 100644
 index 0000000..519fa33
