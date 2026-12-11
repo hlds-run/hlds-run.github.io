@@ -2,3 +2,4 @@ User-agent: *
 Disallow:
 
 Sitemap: https://hlds-run.github.io/docs/sitemap-index.xml
+Sitemap: https://hlds-run.github.io/docs/sitemap-discovery.xml
