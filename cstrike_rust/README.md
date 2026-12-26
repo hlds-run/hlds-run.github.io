@@ -22,18 +22,27 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   regression tests for pitch, yaw, roll, translation and desktop/mobile aspect ratios.
 - Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
   round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
-  The classic crosshair and geometric scope follow the native HUD rules for known fields.
-  A cached BSP-derived radar shows recorded players, headings and actual bomb-site
-  locations; size, visibility, roster density, bar scale and presentation FPS are configurable.
+  The classic crosshair follows the native HUD rules for known fields; the approved stock sniper scope sprite is decoded when available, with a geometric fallback.
+  A cached relief-shaded BSP-derived radar shows recorded players, headings, bomb sites,
+  recorded bomb markers and supported effects. The icon-based observer HUD has team-number
+  hotkeys, a Tab scoreboard, configurable X-Ray (replay only), and responsive fullscreen
+  layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
+  not imply a complete loadout. Action progress and flash blindness appear only for
+  an identified recorded recipient.
 - Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
   resolved through the recorded precache and the existing approved catalog. The browser uses
   a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
   speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
-  radio speech or arbitrary demo paths are fetched. No game assets are bundled.
+  radio speech or arbitrary demo paths are fetched. No game audio or model assets are bundled. The observer equipment icons are attributed in `replay-weapon-icons.md`.
 - Older or unavailable WebGPU implementations fall back to the lazy WebGL 2 renderer, then 2D
   if neither GPU backend is usable. Sound effects can play in
-  2D as well. Local POV reference, recorded viewmodel sequence and FOV fields are
-  decoded when present; exact local-camera rendering is not yet exposed. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
+  2D as well. Recorded POV uses the recorded refdef origin, angles and FOV, recorded
+  viewmodel resource, gun origin and animation sequence when present; gun orientation
+  is reconstructed from the recorded camera. Follow view remains an approximation
+  of server-recorded viewpoint, not exact client POV.
+- Four-sample MSAA where supported; recorded temporary-entity sprites and light events,
+  studio muzzle events, and shell models from recorded fire events. Client-only
+  trajectories and random variants are estimates; unsupported events remain unsupported.
   The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
   ambient/static sign-on effects and local client information may be absent from HLTV.
   Client-event sound/animation variants use the original choice table with a deterministic
@@ -49,7 +58,7 @@ OffscreenCanvas worker. Only one frame request is in flight; newer frame request
 replace the pending presentation. Model downloads/uploads are bounded to six at a
 time. Main-thread rendering remains available automatically and in Observer settings. Stock maps
 are fetched from the existing HLDS.run catalog and SHA-256 checked. The stock map version
-may differ from a historical demo; provide the matching map locally. No recorded console
+may differ from a historical demo; matching local BSP/WAD import remains in advanced settings. No recorded console
 commands are executed. Browser audio starts only after a user gesture.
 
 ## Reproduce the build

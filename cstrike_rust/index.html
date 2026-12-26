@@ -24,12 +24,6 @@
         <label class="file"
           ><span>Open demo</span
           ><input id="demo" type="file" accept=".dem" /></label
-        ><label class="file secondary"
-          ><span>Add BSP map</span
-          ><input id="bsp" type="file" accept=".bsp" /></label
-        ><label class="file secondary"
-          ><span>Add WAD</span
-          ><input id="wad" type="file" accept=".wad" /></label
         ><button id="cancel" hidden>Cancel decoding</button
         ><span id="status" role="status"
           >Drop a protocol 5 / 48 DEM to start.</span
@@ -37,16 +31,16 @@
       </section>
       <section class="viewer" aria-label="Replay viewer" id="viewer">
         <div class="scoreline">
-          <div class="team t">
-            <span>TERRORISTS</span><strong id="scoreT">—</strong>
+          <div class="team ct">
+            <span class="team-meta"><span class="team-label">COUNTER-TERRORISTS</span><span id="aliveCT" class="alive-count" title="Alive players" aria-label="Counter-Terrorists alive">—</span></span><strong id="scoreCT">—</strong>
           </div>
           <div class="stage">
-            <strong id="mapname">NO MAP</strong
-            ><span id="roundClock">ROUND —</span
-            ><small>Replay <span id="clock">00:00</span></small>
+            <strong id="mapname">NO MAP</strong>
+            <span id="roundClock">ROUND —</span>
+            <small>Replay <span id="clock">00:00</span></small>
           </div>
-          <div class="team ct">
-            <strong id="scoreCT">—</strong><span>COUNTER-TERRORISTS</span>
+          <div class="team t">
+            <strong id="scoreT">—</strong><span class="team-meta"><span class="team-label">TERRORISTS</span><span id="aliveT" class="alive-count" title="Alive players" aria-label="Terrorists alive">—</span></span>
           </div>
         </div>
         <div class="field">
@@ -66,12 +60,21 @@
               <div id="observedName"></div>
               <div id="observedStats"></div>
             </div>
-            <div id="cameraInfo" role="status"></div>
+            <div id="cameraInfo" class="sr-only" role="status"></div>
             <div id="noFrame" hidden>No recorded player at this time.</div>
           </div>
-          <div class="roster left" id="rosterT"></div>
-          <div class="roster right" id="rosterCT"></div>
+          <div class="roster left" id="rosterCT"></div>
+          <div class="roster right" id="rosterT"></div>
           <div id="feed" aria-live="off"></div>
+          <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
+            <div class="scoreboard-panel">
+              <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
+              <div class="scoreboard-scroll"><table>
+                <thead><tr><th scope="col">Player</th><th scope="col">HP</th><th scope="col">K</th><th scope="col">D</th><th scope="col">ADR</th><th scope="col">Money</th><th scope="col">Equipment</th></tr></thead>
+                <tbody id="scoreboardRows"></tbody>
+              </table></div>
+            </div>
+          </div>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
@@ -102,8 +105,8 @@
               Round ›</button
             ><span id="time">00:00 / 00:00</span
             ><label
-              >Speed
-              <select id="speed">
+               class="speed-label">Speed
+              <select id="speed" aria-label="Playback speed">
                 <option>.25</option>
                 <option>.5</option>
                 <option selected>1</option>
@@ -115,7 +118,13 @@
               <button id="view2" aria-pressed="true">2D</button>
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
-            <label id="gpuLabel"
+            <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
+            <details id="observerSettings">
+              <summary>Observer</summary>
+              <div class="settings-popover">
+              <div class="observer-advanced">
+                <label id="gpuLabel"
               >Renderer
               <select id="gpuBackend" aria-label="3D renderer">
                 <option value="auto">Auto (WebGPU → WebGL 2)</option>
@@ -123,15 +132,14 @@
                 <option value="webgl2">WebGL 2</option>
               </select>
             </label>
-            <button id="chase" hidden aria-pressed="false">Chase camera</button>
-            <label id="handLabel" hidden
+                <label id="handLabel" hidden
               >Hand
               <select id="rightHand" aria-label="View model hand">
                 <option value="right">Right</option>
                 <option value="left">Left</option>
               </select></label
             >
-            <label id="hudModeLabel" hidden
+                <label id="hudModeLabel" hidden
               >HUD
               <select id="hudMode" aria-label="HUD layout">
                 <option value="broadcast">Broadcast</option>
@@ -139,8 +147,18 @@
                 <option value="clean">Clean</option>
               </select>
             </label>
-            <details id="observerSettings">
-              <summary>Observer</summary>
+                <label id="classicPlayerLabel" hidden
+              >Player
+              <select id="classicPlayer" aria-label="Spectator target"></select>
+            </label>
+                <div class="local-resources">
+                  <button id="localResourcesToggle" aria-expanded="false" aria-controls="localMapResources" aria-label="Local map resources">Local map resources</button>
+                  <div class="local-resource-buttons" id="localMapResources" hidden>
+                    <label class="file secondary"><span>Add BSP map</span><input id="bsp" type="file" accept=".bsp" /></label>
+                    <label class="file secondary"><span>Add WAD</span><input id="wad" type="file" accept=".wad" /></label>
+                  </div>
+                </div>
+              </div>
               <label id="renderThreadLabel"
                 >Render thread
                 <select id="renderThread" aria-label="Render thread">
@@ -183,13 +201,12 @@
                   <option value="0">Off</option>
                 </select></label
               >
+                          </div>
             </details>
-            <label id="classicPlayerLabel" hidden
-              >Player
-              <select id="classicPlayer" aria-label="Spectator target"></select>
-            </label>
             <details id="lighting" hidden>
               <summary>Lighting</summary>
+              <div class="settings-popover">
+              <label>Anti-aliasing <select id="antiAlias" aria-label="Anti-aliasing"><option value="auto" selected>4× MSAA (Auto)</option><option value="off">Off</option></select></label>
               <label
                 >Gamma <output id="gammaValue" for="gamma3d">2.2</output>
                 <input
@@ -226,9 +243,11 @@
               >
                 Reset lighting
               </button>
+                          </div>
             </details>
             <details id="audioSettings">
               <summary>Sound effects</summary>
+              <div class="settings-popover">
               <button id="soundToggle" aria-pressed="true" disabled>
                 Sound on
               </button>
@@ -244,7 +263,9 @@
                   aria-label="Sound volume"
               /></label>
               <small id="soundStatus" role="status">Open a demo</small>
+                          </div>
             </details>
+            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
             <button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button>
           </div>
@@ -261,8 +282,7 @@
         differ. Add matching BSP and WAD locally.
       </div>
       <p class="keys">
-        Space play/pause · ←/→ seek 5 seconds · 1–9 select player · R next round
-        outcome · Esc clear selection
+        Space play/pause · ←/→ seek 5s · J/K previous/next kill · R/Shift+R next/previous round · 1–0 select player · F fullscreen · V view · C chase · M mute · Esc clear selection
       </p>
       <footer>
         MIT-licensed upstream by moondev10. No game sound files or executable
