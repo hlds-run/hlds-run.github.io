@@ -12,18 +12,19 @@ export class ProtocolInspector {
     $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
     $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
     $("protocolNext").onclick=()=>this.page(this.offset+100);
+    $("protocolExport").onclick=()=>this.exportPage();
     this.reset();
   }
   get open(){return this.dialog.open;}
   reset(){
     this.request++;
-    this.rows=[];this.meta=null;this.selected=null;this.offset=0;
+    this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
     if(this.open)this.dialog.close();
     $("protocolToggle").disabled=true;
     $("protocolRows").replaceChildren();$("protocolOccurrences").replaceChildren();
     $("protocolSelected").textContent="Select a message";
     $("protocolOccurrenceSummary").textContent="";
-    $("protocolPrev").disabled=$("protocolNext").disabled=true;
+    $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
   }
   load(rows,meta){
     this.reset();this.rows=rows;this.meta=meta;
@@ -47,34 +48,76 @@ export class ProtocolInspector {
     }
     $("protocolRows").replaceChildren(frag);
     if(this.selected&&!rows.includes(this.selected)){
-      this.selected=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
-      $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=true;
+      this.selected=null;this.currentPage=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
+      $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
     }
   }
   page(offset){
     if(!this.selected)return;
-    const r=this.selected;this.offset=offset;
+    const r=this.selected;this.offset=offset;this.currentPage=null;
     $("protocolSelected").textContent=r.name;
     $("protocolOccurrenceSummary").textContent="Reading recorded occurrences…";
     $("protocolOccurrences").replaceChildren();
-    $("protocolPrev").disabled=$("protocolNext").disabled=true;
+    $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
     this.send({kind:"protocolOccurrences",request:++this.request,group:r.group,id:r.id,offset});
   }
   receive(m){
     if(m.request!==this.request||!this.selected)return;
-    this.offset=m.offset||0;
-    const n=m.times?.length||0;
-    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":""):"No indexed timestamps.";
-    const frag=document.createDocumentFragment();
+    const r=this.selected;this.offset=m.offset||0;
+    const n=m.times?.length||0,decoded=(m.details||[]).filter(d=>d.records.length>0).length;
+    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
+    const frag=document.createDocumentFragment(),occurrences=[];
     for(const [i,t] of (m.times||[]).entries()){
-      const button=document.createElement("button");button.type="button";
-      const inRange=Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
-      button.textContent="#"+fmt(this.offset+i+1)+" · "+(inRange?clock(t-this.meta.start):"Sign-on / outside playback");
+      const row=document.createElement("div"),button=document.createElement("button");button.type="button";row.className="protocol-occurrence";
+      const fileClock=r.group==="Demo record";
+      const inRange=!fileClock&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
+      const label=fileClock&&Number.isFinite(t)?"File "+clock(t):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
+      button.textContent="#"+fmt(this.offset+i+1)+" · "+label;
       button.disabled=!inRange;
-      button.onclick=()=>{this.dialog.close();this.seek(t);};frag.append(button);
+      button.onclick=()=>{this.dialog.close();this.seek(t);};
+      row.append(button);
+      const detail=m.details?.[i]||{match:"unavailable",records:[],count:0,indexed:m.sameTimeCounts?.[i]??1};
+      const occurrence={number:this.offset+i+1,time:t,clock:fileClock?"demoFile":"playback",seekable:inRange,...detail};
+      occurrences.push(occurrence);
+      if(detail.records.length){
+        const disclosure=document.createElement("details"),summary=document.createElement("summary");
+        disclosure.className="protocol-fields";
+        const grouped=detail.match==="sameTimestamp";
+        summary.textContent=grouped?"Grouped fields ("+detail.count+")":"Decoded fields";
+        disclosure.append(summary);
+        if(grouped){
+          const info=document.createElement("p");info.className="protocol-field-note";
+          info.textContent="At this timestamp: "+detail.count+" decoded record(s), "+detail.indexed+" indexed occurrence(s). Individual association is not guaranteed.";
+          if(detail.omitted)info.textContent+=" "+detail.omitted+" additional records omitted from this row.";
+          disclosure.append(info);
+        }
+        for(const [j,record] of detail.records.entries()){
+          const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
+          if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
+          pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
+          for(const note of record.notes||[]){const caption=document.createElement("p");caption.className="protocol-field-note";caption.textContent=note;body.append(caption);}
+          disclosure.append(body);
+        }
+        row.append(disclosure);
+      }else{
+        const unavailable=document.createElement("small");unavailable.className="protocol-field-unavailable";
+        unavailable.textContent=r.coverage==="Excluded"?"Payload excluded":fileClock?"Separate file clock":"No decoded fields";
+        row.append(unavailable);
+      }
+      frag.append(row);
     }
     $("protocolOccurrences").replaceChildren(frag);
+    this.currentPage={group:r.group,id:r.id,name:r.name,coverage:r.coverage,count:m.count,indexed:m.indexed,offset:this.offset,occurrences};
     $("protocolPrev").disabled=this.offset===0;
     $("protocolNext").disabled=this.offset+n>=m.indexed;
+    $("protocolExport").disabled=!n;
+  }
+  exportPage(){
+    if(!this.currentPage?.occurrences.length)return;
+    const blob=new Blob([JSON.stringify(this.currentPage,null,2)],{type:"application/json"});
+    const url=URL.createObjectURL(blob),link=document.createElement("a");
+    const safe=s=>String(s).replace(/[^a-zA-Z0-9_-]+/g,"_").slice(0,80);
+    link.href=url;link.download="replay-"+safe(this.currentPage.group)+"-"+safe(this.currentPage.name)+"-"+(this.currentPage.offset+1)+".json";
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
   }
 }
