@@ -1,12 +1,25 @@
 import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
-let decoder,
+import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
+let decoder,fieldsIndex,loadedFields,
   ready = init();
+function fieldsFor(group,id){
+  if(!fieldsIndex)return;
+  const ensure=(key,load,ingest)=>{if(!loadedFields.has(key)){ingest(JSON.parse(load()));loadedFields.add(key);}};
+  if(group==="User")ensure("users",()=>decoder.protocol_user_metadata(),rows=>fieldsIndex.ingestEvents(rows));
+  if(group==="Service"&&String(id)==="17")ensure("pings",()=>decoder.events(),rows=>fieldsIndex.ingestPings(rows));
+  if(group==="Temp entity"||group==="Service"&&String(id)==="23")ensure("effects",()=>decoder.protocol_temp_metadata(),rows=>fieldsIndex.ingestTemps(rows));
+  if(group==="Client event"||group==="Service"&&["3","21"].includes(String(id)))ensure("client",()=>decoder.protocol_client_metadata(),rows=>fieldsIndex.ingestClient(rows));
+  if(group==="Director"||group==="Service"&&["51","55"].includes(String(id)))ensure("director",()=>decoder.director_events(),rows=>fieldsIndex.ingestDirector(rows));
+  if(group==="Service"&&["6","16","29"].includes(String(id)))ensure("sounds",()=>decoder.protocol_sound_metadata(),rows=>fieldsIndex.ingestSounds(rows));
+  if(group==="Service"&&!["3","6","16","17","21","23","29","51","55"].includes(String(id))&&/^\d+$/.test(String(id)))ensure("service:"+id,()=>decoder.protocol_service_metadata(Number(id)),rows=>fieldsIndex.ingestServices(rows));
+}
 self.onmessage = async ({ data: m }) => {
   try {
     await ready;
     if (m.kind === "load") {
       decoder?.free();
       decoder = new Replay(new Uint8Array(m.bytes));
+      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();
       let n = 0;
       while (!decoder.step(64)) {
         if (++n % 8 === 0) {
@@ -38,10 +51,11 @@ self.onmessage = async ({ data: m }) => {
         frame: JSON.parse(decoder.frame(m.time)),
         request: m.request,
       });
-    if(m.kind==="protocolOccurrences"&&decoder) self.postMessage({
-      kind:"protocolOccurrences",request:m.request,
-      ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
-    });
+    if(m.kind==="protocolOccurrences"&&decoder){
+      const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
+      fieldsFor(m.group,m.id);
+      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:fieldsIndex.details(m.group,m.id,page)});
+    }
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
     if (m.kind === "map") {
       const bytes = new Uint8Array(m.bytes);
