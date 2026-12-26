@@ -58,6 +58,7 @@ let worker,
   scopeStyle = "vector",
   replayBob = true,
   replayFlash = true,
+  replayPunch = true,
   replayEstimatedDecals = true,
   radarSize = "small",
   rosterMode = "full",
@@ -371,7 +372,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayEstimatedDecals },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals },
       slot,
       third,
       size,
@@ -1131,6 +1132,7 @@ $("rightHand").onchange = (e) => {
   draw();
 };
 $("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
+$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
 $("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 $("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 $("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
