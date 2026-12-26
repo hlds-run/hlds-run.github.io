@@ -1,4 +1,5 @@
 import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
+import {examples,findExample,fetchPinned} from "./replay-examples.js";
 import { ProtocolInspector } from "./replay-inspector.js";
 import { ReplayAudio } from "./replay-audio.js";
 import { ReplayRadar } from "./replay-radar.js";
@@ -39,6 +40,7 @@ const audio = new ReplayAudio((s) => {
 const assetRoot =
   "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
+let exampleFetch=null, examplePlan=null, exampleSky=null;
 let worker,
   generation = 0,
   meta,
@@ -172,6 +174,7 @@ function reset3d() {
   setControl($("reset"), "users", "All players", "Escape");
   $("noFrame").hidden = true;
   mapBytes = null;
+  exampleSky = null;
   mapWad = null;
   mapSky = null;
   mapManifest = null;
@@ -245,6 +248,7 @@ async function open3d(forcedThread) {
       $("gpuBackend").value,
       forcedThread === "main" ? "main" : $("renderThread").value,
       $("antiAlias").value === "off" ? 1 : 4,
+      exampleSky,
     );
     creating.then(
       (r) => {
@@ -471,6 +475,7 @@ function stop() {
   setControl($("play"), "play", "Play", "Space");
 }
 function clear() {
+  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
   reset3d();
   stop();
   meta = null;
@@ -518,15 +523,19 @@ function restart() {
     $("progress").hidden = $("cancel").hidden = true;
   };
 }
-function decode(file) {
+function decode(file, example=null) {
   if (!file) return;
+  exampleFetch?.abort();exampleFetch=null;
+  if(!example){const url=new URL(location.href);if(url.searchParams.has("example")){url.searchParams.delete("example");history.replaceState(null,"",url);}}
   if (file.size > 128 * 1024 * 1024) {
     status("DEM exceeds the 128 MiB limit.");
     return;
   }
   const gen = ++generation;
   clear();
+  if(example)examplePlan={example,gen,ready:false,started:false,assetController:new AbortController()};
   restart();
+  $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
   $("empty").textContent = "Decoding local demo…";
   $("progress").hidden = $("cancel").hidden = false;
   status("Reading " + file.name);
@@ -578,13 +587,16 @@ function receive(m) {
     rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
     $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
-    time = meta.start;
+    const sample=examplePlan?.example;
+    if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
+    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,sample.startAt??meta.start)):meta.start;
+    if(examplePlan)selected=sample.slot||0;
     audio.setEvents(m.sounds || [], time);
     $("soundToggle").disabled = false;
     for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
     $("seek").min = meta.start;
     $("seek").max = meta.end;
-    $("seek").value = meta.start;
+    $("seek").value = time;
     $("mapname").textContent = meta.map;
     $("empty").hidden = true;
     status(
@@ -609,7 +621,7 @@ function receive(m) {
       f.append(mark);
     }
     $("markers").replaceChildren(f);
-    seek(meta.start);
+    seek(time);
     loadStock(meta.map, generation);
     return;
   }
@@ -622,6 +634,7 @@ function receive(m) {
     const marks=m.surfaceMarks||{available:false,count:0};
     $("bulletMarks").disabled=!marks.available;
     $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements in demo":"Requires matching HLTV BSP";
+    if(examplePlan&&examplePlan.gen===generation)examplePlan.ready=true;
     // The map-dependent visual state changed even when paused at the same time.
     frame=null;request();
     $("view3").disabled = !mapBytes;
@@ -629,7 +642,7 @@ function receive(m) {
     status(
       m.source === "stock"
         ? "Stock map loaded; exact historical revision not guaranteed."
-        : "Local BSP loaded.",
+        : m.source==="example"?"Public example map loaded.":"Local BSP loaded.",
     );
     return;
   }
@@ -645,6 +658,10 @@ function receive(m) {
         updateAudioListener();
         draw();
       }
+      if(examplePlan?.ready&&!examplePlan.started&&frame){
+        const plan=examplePlan;plan.started=true;
+        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen&&plan.autoplay!==false){if(!playing)toggle();if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
+      }
     }
     if (requestedTime !== time) request();
   }
@@ -658,6 +675,18 @@ async function loadStock(name, gen) {
     if (gen !== generation) return;
     audio.setCatalog(manifest);
     mapManifest = manifest;
+    const plan=examplePlan,example=plan?.example;
+    if(example?.bsp&&example.map===name&&plan.gen===gen){
+      status("Loading public example map…");
+      const signal=plan.assetController.signal;
+      const [bytes,sky]=await Promise.all([
+        fetchPinned(example.bsp,{signal}),
+        Promise.all((example.sky||[]).map(file=>fetchPinned(file,{signal}))).catch(()=>null)
+      ]);
+      if(gen!==generation||manualMap||examplePlan!==plan)return;
+      mapBytes=bytes.buffer.slice(0);exampleSky=sky?.length===6?sky:null;
+      worker.postMessage({kind:"map",bytes:bytes.buffer,source:"example"},[bytes.buffer]);return;
+    }
     const map = manifest.maps[name.toLowerCase()];
     if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
       if (gen === generation && !manualMap)
@@ -974,6 +1003,49 @@ function jump(direction, round = false) {
       : kills.findLast((e) => e.time < time - 0.25);
   if (e) seek(e.time);
 }
+async function openExample(example){
+  if(!example)return;
+  exampleFetch?.abort();
+  ++generation;worker?.terminate();clearTimeout(timer);clear();
+  const controller=new AbortController();exampleFetch=controller;
+  stop();$("progress").hidden=$("cancel").hidden=false;
+  $("cancel").textContent="Cancel download";$("progress").max=example.demo.bytes;$("progress").value=0;
+  const link=new URL(location.href);link.searchParams.set("example",example.id);history.replaceState(null,"",link);
+  status("Downloading "+example.label+"…");
+  let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
+  try{
+    const bytes=await fetchPinned(example.demo,{signal:controller.signal,onProgress:(done,total)=>{
+      if(exampleFetch!==controller)return;
+      $("progress").value=done;
+      status("Downloading "+example.label+" · "+Math.round(done/total*100)+"%");
+    }});
+    if(exampleFetch!==controller)return;
+    exampleFetch=null;
+    const url=new URL(location.href);url.searchParams.set("example",example.id);history.replaceState(null,"",url);
+    $("progress").removeAttribute("value");
+    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example);
+  }catch(e){
+    if(exampleFetch!==controller)return;exampleFetch=null;
+    $("progress").hidden=$("cancel").hidden=true;
+    status(timedOut?"Public example download timed out. Try again.":e.name==="AbortError"?"Example download cancelled.":"Public example unavailable: "+e.message+". Use Open demo or try another example.");
+  }finally{clearTimeout(timeout);}
+}
+function installExamples(){
+  const root=$("examplesList");
+  for(const example of examples){
+    const card=document.createElement("div");card.className="example-card";
+    const link=document.createElement("a");link.className="example-open";link.href="?example="+encodeURIComponent(example.id);link.dataset.example=example.id;
+    const icon=document.createElement("span");icon.className="example-play";icon.setAttribute("aria-hidden","true");
+    const title=document.createElement("span");title.className="example-title";
+    const name=document.createElement("strong"),detail=document.createElement("small");name.textContent=example.label;detail.textContent=example.detail+" · "+(example.demo.bytes/1048576).toFixed(1)+" MiB";
+    title.append(name,detail);link.append(icon,title);
+    link.addEventListener("click",e=>{if(e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();void openExample(example);});
+    const source=document.createElement("a");source.className="example-source";source.href=example.source;source.target="_blank";source.rel="noopener noreferrer";source.textContent="Source";source.title="Public source: "+example.label;source.setAttribute("aria-label",source.title);
+    card.append(link,source);root.append(card);
+  }
+  const sample=findExample(new URLSearchParams(location.search).get("example"));
+  if(sample)void openExample(sample);
+}
 $("demo").onchange = (e) => decode(e.target.files[0]);
 $("bsp").onchange = async (e) => {
   const file = e.target.files[0];
@@ -1058,6 +1130,7 @@ $("wad").onchange = async (e) => {
   else status("Local WAD loaded.");
 };
 $("view2").onclick = () => {
+  if(examplePlan){examplePlan.autoplay=false;if(!examplePlan.started)examplePlan.started=true;}
   if (preparing3d) {
     viewRequest++;
     preparing3d = false;
@@ -1084,6 +1157,7 @@ $("chase").onclick = () => {
   schedule3d();
 };
 $("cancel").onclick = () => {
+  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;const url=new URL(location.href);url.searchParams.delete("example");history.replaceState(null,"",url);status("Example download cancelled.");return;}
   ++generation;
   worker?.terminate();
   clearTimeout(timer);
@@ -1272,3 +1346,5 @@ document.addEventListener("visibilitychange", () => {
 });
 restart();
 requestAnimationFrame(tick);
+
+installExamples();
