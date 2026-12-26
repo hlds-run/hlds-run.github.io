@@ -1,0 +1,327 @@
+// One immutable static raster per map/viewport size. Playback updates only an
+// image blit and the recorded actors, not thousands of BSP face paths each frame.
+export class ReplayRadar {
+  constructor() {
+    this.polygons = [];
+    this.sites = [];
+    this.landmarks = [];
+    this.bounds = null;
+    this.relief = [];
+    this.heightRange = [0,1];
+    this.cache = new WeakMap();
+    this.rasters = 0;
+    this.playable = null;
+    this.geometryMode = "playable";
+  }
+  setMap(polygons = [], sites = [], landmarks = [], playable = null) {
+    this.polygons = polygons;
+    this.sites = sites;
+    this.landmarks=landmarks;
+    this.playable=playable;
+    this.rebuildGeometry();
+  }
+  setGeometryMode(mode){this.geometryMode=mode;this.rebuildGeometry();}
+  rebuildGeometry(){
+    const polygons=this.polygons;
+    const playable=this.geometryMode==="playable"&&this.playable?.cells?.length>=30;
+    this.filtered=!!playable;
+    const radius=playable?this.playable.step*.5+12:0;
+    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
+    this.cache = new WeakMap();
+    this.bounds = null;
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    for (const poly of shapes)
+      for (const p of poly) {
+        if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+        minX = Math.min(minX, p[0]);
+        minY = Math.min(minY, p[1]);
+        maxX = Math.max(maxX, p[0]);
+        maxY = Math.max(maxY, p[1]);
+      }
+    if (Number.isFinite(minX) && maxX > minX && maxY > minY)
+      this.bounds = { minX, minY, maxX, maxY };
+    // Draw the higher face last. The height field is derived from the exact
+    // recorded map surfaces, not from invented routes or an external image.
+    this.relief = shapes.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
+      .map(poly=>({poly,z:poly.reduce((sum,p)=>sum+p[2],0)/poly.length}))
+      .sort((a,b)=>a.z-b.z);
+    const elevations=this.relief.map(f=>f.z);
+    const percentile=q=>elevations[Math.floor((elevations.length-1)*q)];
+    this.heightRange=elevations.length?[percentile(.02),percentile(.98)]:[0,1];
+
+  }
+  projection(width, height, players = [], compact = false) {
+    let b = this.bounds;
+    if (!b) {
+      const points = players
+        .map((p) => p.origin)
+        .filter(
+          (p) =>
+            Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]),
+        );
+      if (!points.length) return null;
+      b = {
+        minX: Math.min(...points.map((p) => p[0])),
+        maxX: Math.max(...points.map((p) => p[0])),
+        minY: Math.min(...points.map((p) => p[1])),
+        maxY: Math.max(...points.map((p) => p[1])),
+      };
+    }
+    const scale = Math.min(
+      (width * (compact ? 0.87 : 0.82)) / Math.max(500, b.maxX - b.minX),
+      (height * (compact ? 0.87 : 0.88)) / Math.max(500, b.maxY - b.minY),
+    );
+    const cx = (b.minX + b.maxX) / 2,
+      cy = (b.minY + b.maxY) / 2;
+    return (p) => [
+      width / 2 + (p[0] - cx) * scale,
+      height / 2 - (p[1] - cy) * scale,
+    ];
+  }
+  raster(canvas, w, h, ratio, project, compact) {
+    const width = Math.round(w * ratio),
+      height = Math.round(h * ratio);
+    let cached = this.cache.get(canvas);
+    if (cached?.width === width && cached?.height === height)
+      return cached.image;
+    const image =
+      typeof OffscreenCanvas === "function"
+        ? new OffscreenCanvas(width, height)
+        : Object.assign(document.createElement("canvas"), { width, height });
+    const c = image.getContext("2d");
+    c.setTransform(ratio, 0, 0, ratio, 0, 0);
+    c.fillStyle = compact ? "#111721" : "#0c111a";
+    c.fillRect(0, 0, w, h);
+    // Rasterize once at device resolution, encoding elevation in grayscale.
+    // Neighbouring pixel height differences form a stable directional relief,
+    // a thin silhouette border, and dark ledges instead of triangle seams.
+    const heightCanvas=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):
+      Object.assign(document.createElement("canvas"),{width,height});
+    const depth=heightCanvas.getContext("2d",{willReadFrequently:true});
+    depth.setTransform(ratio,0,0,ratio,0,0);
+    const [low,high]=this.heightRange,span=Math.max(128,high-low);
+    for(const {poly,z} of this.relief){
+      const elevation=Math.round(12+220*Math.max(0,Math.min(1,(z-low)/span)));
+      depth.fillStyle=`rgb(${elevation},${elevation},${elevation})`;
+      if(this.filtered){const a=project(poly[0]),b=project(poly[2]);depth.fillRect(Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.abs(a[0]-b[0]),Math.abs(a[1]-b[1]));}
+      else {depth.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});depth.closePath();depth.fill();depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();}
+    }
+    if(this.filtered){
+      // Preserve actual BSP surface boundaries while removing disconnected
+      // rooftops and technical islands outside the reachable collision sketch.
+      const mask=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):Object.assign(document.createElement("canvas"),{width,height});
+      const mc=mask.getContext("2d");mc.setTransform(ratio,0,0,ratio,0,0);mc.fillStyle="#fff";mc.strokeStyle="#fff";mc.lineWidth=.75;
+      for(const poly of this.polygons){mc.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?mc.lineTo(x,y):mc.moveTo(x,y)});mc.closePath();mc.fill();mc.stroke();}
+      depth.globalCompositeOperation="destination-in";depth.drawImage(mask,0,0,w,h);depth.globalCompositeOperation="source-over";
+    }
+    const heights=depth.getImageData(0,0,width,height).data;
+    const output=c.getImageData(0,0,width,height);
+    const pixels=output.data;
+    const offset=Math.max(1,Math.round(ratio));
+    const at=(x,y)=>4*(Math.max(0,Math.min(height-1,y))*width+Math.max(0,Math.min(width-1,x)));
+    for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+      const i=at(x,y),alpha=heights[i+3]/255;
+      const l=at(x-offset,y),r=at(x+offset,y),u=at(x,y-offset),d=at(x,y+offset);
+      const near=Math.max(heights[l+3],heights[r+3],heights[u+3],heights[d+3]);
+      if(alpha===0){
+        if(near>15){
+          const a=near/255*.5;
+          pixels[i]=Math.round(13+57*a);pixels[i+1]=Math.round(19+68*a);pixels[i+2]=Math.round(29+80*a);
+        }
+        continue;
+      }
+      const z=heights[i]/255;
+      const gx=(heights[r]-heights[l])/255,gy=(heights[d]-heights[u])/255;
+      const outline=1-Math.min(heights[l+3],heights[r+3],heights[u+3],heights[d+3])/255;
+      const ledge=Math.min(1,Math.hypot(gx,gy)*3);
+      const directional=Math.max(-20,Math.min(24,18*(gx+gy)));
+      const base=37+z*48+directional-ledge*6;
+      const edge=outline*48 + ledge*10;
+      pixels[i]=Math.round(13*(1-alpha)+(base+edge)*alpha);
+      pixels[i+1]=Math.round(19*(1-alpha)+(base+11+edge)*alpha);
+      pixels[i+2]=Math.round(29*(1-alpha)+(base+25+edge)*alpha);
+      pixels[i+3]=255;
+    }
+    c.putImageData(output,0,0);
+    for (const site of this.sites) {
+      let x, y;
+      c.strokeStyle = "#ff9072";
+      c.fillStyle = "#b7443b50";
+      c.lineWidth = compact ? 1 : 1.6;
+      if (site.mins && site.maxs) {
+        const [x0, y0] = project(site.mins),
+          [x1, y1] = project(site.maxs);
+        const left = Math.min(x0, x1),
+          top = Math.min(y0, y1),
+          width = Math.max(6, Math.abs(x1 - x0)),
+          height = Math.max(6, Math.abs(y1 - y0));
+        c.fillRect(left, top, width, height);
+        c.strokeRect(left, top, width, height);
+        x = left + width / 2;
+        y = top + height / 2;
+      } else if (site.origin) {
+        [x, y] = project(site.origin);
+        c.beginPath();
+        c.arc(x, y, compact ? 5 : 9, 0, Math.PI * 2);
+        c.fill();
+        c.stroke();
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      c.font = "bold " + (compact ? 10 : 17) + "px system-ui";
+      c.fillStyle = "#ff9e86";
+      c.textAlign = "center";
+      c.textBaseline = "middle";
+      c.fillText(site.label || "Site", x, y);
+    }
+    if(!compact){
+      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
+      for(const point of this.landmarks){
+        const [x,y]=project(point.origin);
+        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
+        c.fillStyle=labels[point.kind]||"#d6e0e9";
+        c.strokeStyle="#131c2c";c.lineWidth=2;
+        c.beginPath();c.arc(x,y,5,0,Math.PI*2);c.stroke();c.fill();
+        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
+        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
+      }
+      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
+      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
+      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
+      c.fillStyle=gradient;c.fillRect(12,45,100,5);
+      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
+    }
+    this.cache.set(canvas, { image, width, height });
+    this.rasters++;
+    return image;
+  }
+  draw(canvas, players, selected, compact = false, camera = null, effects = [], entities = []) {
+    const ratio = Math.min(2, devicePixelRatio || 1),
+      w = canvas.clientWidth,
+      h = canvas.clientHeight;
+    if (!w || !h) return;
+    const width = Math.round(w * ratio),
+      height = Math.round(h * ratio);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const c = canvas.getContext("2d");
+    c.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const project = this.projection(w, h, players, compact);
+    c.fillStyle = compact ? "#111721" : "#0c111a";
+    c.fillRect(0, 0, w, h);
+    if (!project) return;
+    if (this.bounds) {
+      const image = this.raster(canvas, w, h, ratio, project, compact);
+      c.drawImage(image, 0, 0, w, h);
+    }
+    const selectedPlayer =
+      players.find((p) => p.slot === selected) ||
+      (!selected ? players[0] : null);
+    if (camera && selectedPlayer) {
+      const [x, y] = project(camera.origin),
+        yaw = ((camera.angles[1] || 0) * Math.PI) / 180;
+      const r = compact ? 22 : 34;
+      c.beginPath();
+      c.moveTo(x, y);
+      c.arc(x, y, r, -yaw - 0.46, -yaw + 0.46);
+      c.closePath();
+      c.fillStyle = "#d6e5ff29";
+      c.fill();
+    }
+    // Utility markers use only positions/resources present in the recording.
+    const utilityStyle={bomb:"#ffb64a",smokeGrenade:"#aab6c9",smoke:"#aab6c9",flash:"#fff1a0",explosion:"#ff8155",hegrenade:"#ff8155",flashbang:"#fff1a0",smokegrenade:"#aab6c9"};
+    for(const e of entities){
+      const name=/^models\/w_(flashbang|hegrenade|smokegrenade|backpack|c4)\.mdl$/i.exec(e.model||"")?.[1]?.toLowerCase();
+      if(!name||!e.origin?.slice(0,2).every(Number.isFinite))continue;
+      const [x,y]=project(e.origin);
+      c.fillStyle=utilityStyle[name]||"#ffb64a";
+      c.strokeStyle="#0a111b";c.lineWidth=1;
+      c.beginPath();c.arc(x,y,compact?3:5,0,Math.PI*2);c.fill();c.stroke();
+      if(name==="backpack"||name==="c4"){
+        c.font="bold "+(compact?8:11)+"px system-ui";c.fillText("C4",x+5,y-5);
+      }
+    }
+    for(const effect of effects){
+      if(!utilityStyle[effect.kind]||!effect.origin?.slice(0,2).every(Number.isFinite))continue;
+      const [x,y]=project(effect.origin);
+      c.beginPath();c.arc(x,y,(effect.kind==="smoke"||effect.kind==="smokeGrenade")?(compact?13:24):(compact?5:10),0,Math.PI*2);
+      c.fillStyle=utilityStyle[effect.kind]+"55";c.fill();
+      c.strokeStyle=utilityStyle[effect.kind];c.lineWidth=1.5;c.stroke();
+      if(effect.kind==="bomb"){c.fillStyle="#ffb64a";c.font="bold "+(compact?9:13)+"px system-ui";c.fillText(effect.planted?"PLANTED":"C4",x,y-8);}
+    }
+    for (const p of players) {
+      if (!p.origin?.slice(0, 2).every(Number.isFinite)) continue;
+      const [x, y] = project(p.origin),
+        color =
+          p.team === "CT"
+            ? "#78b5e7"
+            : p.team === "TERRORIST"
+              ? "#edb45b"
+              : "#b9c9d6";
+      const chosen = p === selectedPlayer,
+        dead =
+          (p.flags !== null && p.flags & 1) ||
+          (p.health !== null && p.health <= 0) ||
+          p.solid === 0;
+      const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
+      c.globalAlpha = dead ? 0.36 : chosen ? 1 : compact ? 0.88 : 1;
+      const radius = compact ? (chosen ? 5 : 3.5) : chosen ? 7 : 4.5;
+      if (!dead) {
+        c.strokeStyle = color;
+        c.lineWidth = compact ? 1.5 : 2;
+        c.beginPath();
+        c.moveTo(x, y);
+        c.lineTo(
+          x + Math.cos(angle) * (compact ? 9 : 14),
+          y - Math.sin(angle) * (compact ? 9 : 14),
+        );
+        c.stroke();
+      }
+      c.fillStyle = color;
+      c.beginPath();
+      c.arc(x, y, radius, 0, Math.PI * 2);
+      c.fill();
+      if (chosen) {
+        c.strokeStyle = "#fff";
+        c.lineWidth = 1.5;
+        c.beginPath();
+        c.arc(x, y, radius + 2, 0, Math.PI * 2);
+        c.stroke();
+      }
+      if (!compact || chosen) {
+        c.fillStyle = "#0c111a";
+        c.font = "bold " + (compact ? 7 : 8) + "px system-ui";
+        c.textAlign = "center";
+        c.textBaseline = "middle";
+        c.fillText(String(p.hotkey ?? p.slot), x, y);
+      }
+      if(p.flags!==null&&(p.flags&2)){
+        c.fillStyle="#ffb64a";c.strokeStyle="#111923";c.lineWidth=1;
+        const bx=x+radius+2,by=y-radius-3;
+        c.fillRect(bx-4,by-3,8,6);c.strokeRect(bx-4,by-3,8,6);
+        c.font="bold "+(compact?6:8)+"px system-ui";c.fillStyle="#111923";c.fillText("C",bx,by);
+      }
+      if(Number(p.flashAlpha)>10){
+        c.beginPath();c.arc(x,y,radius+4,0,Math.PI*2);
+        c.strokeStyle="#fff";c.lineWidth=2;c.stroke();
+      }
+      if (chosen && !compact) {
+        c.fillStyle = "#fff";
+        c.font = "12px system-ui";
+        c.fillText(p.name, x, y - 14);
+      }
+    }
+    c.globalAlpha = 1;
+    canvas.dataset.staticRasters = String(this.rasters);
+    canvas.dataset.players = String(players.length);
+    canvas.dataset.sites = String(this.sites.length);
+    canvas.dataset.reliefFaces=String(this.relief.length);
+    canvas.dataset.geometry=this.filtered?"playable":"all";
+    canvas.dataset.landmarks=String(this.landmarks.length);
+    canvas.dataset.utility=String(effects.length);
+  }
+}

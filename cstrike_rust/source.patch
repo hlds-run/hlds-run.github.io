@@ -7061,10 +7061,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..4a90008
+index 0000000..4f4d51d
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,186 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7150,6 +7150,20 @@ index 0000000..4a90008
 +```
 +
 +Open the development page in a normal browser. No backend is needed for replays.
++
++### Deploy a coherent static release
++
++After the above build and renderer split, run
++`node web/package-release.mjs /path/to/pages/cstrike_rust`.
++The packager copies the complete runtime (including decoder, renderer, worker modules,
++styles and icons) into one content-addressed `releases/<id>/` directory and updates
++the stable `index.html`. Relative module and asset URLs stay inside that release;
++example and Share links remain at the stable site URL. Publish the entire directory
++and index together. Do not remove older release directories or the legacy flat files
++while cached HTML or open tabs may still need them. Git reuses identical binary blobs;
++the browser downloads only the assets needed by the selected release and renderer.
++The source `web/` directory remains directly servable for development.
++
 +
 +## Verification
 +
@@ -7239,7 +7253,7 @@ index 0000000..4a90008
 +Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..4f5efaa
+index 0000000..a7bca15
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,1488 @@
@@ -7851,7 +7865,7 @@ index 0000000..4f5efaa
 +}
 +function restart() {
 +  worker?.terminate();
-+  worker = new Worker("./worker.js", { type: "module" });
++  worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 +  worker.onmessage = ({ data: m }) => receive(m);
 +  worker.onerror = (e) => {
 +    status("Decoder error: " + e.message);
@@ -9140,6 +9154,64 @@ index 0000000..aa61c84
 +    <script type="module" src="./app.js"></script>
 +  </body>
 +</html>
+diff --git a/web/package-release.mjs b/web/package-release.mjs
+new file mode 100644
+index 0000000..7f07d77
+--- /dev/null
++++ b/web/package-release.mjs
+@@ -0,0 +1,52 @@
++import {createHash} from 'node:crypto';
++import {mkdir,readFile,writeFile} from 'node:fs/promises';
++import {resolve,dirname,join} from 'node:path';
++import {fileURLToPath,pathToFileURL} from 'node:url';
++
++const runtime = [
++  'app.js','style.css','worker.js','render-worker.js','view3d.js',
++  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
++  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
++  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js',
++  'replay-ui.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
++  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
++];
++
++export async function packageRelease(input, output) {
++  input=resolve(input);output=resolve(output);
++  if(input===output) throw Error('Use separate source and deployment directories');
++  const parts=JSON.parse(await readFile(join(input,'render-gl-pkg/parts.json'),'utf8'));
++  if(!Array.isArray(parts)||!parts.length||parts.length>8||new Set(parts).size!==parts.length||
++      parts.some((p,i)=>p!==`renderer-${i}.part`)) throw Error('Invalid WebGL renderer manifest');
++  const paths=[...runtime,...parts.map(p=>'render-gl-pkg/'+p),'index.html'].sort();
++  const files=new Map(await Promise.all(paths.map(async p=>[p,await readFile(join(input,p))])));
++  const hash=createHash('sha256');
++  for(const [path,bytes] of files) {
++    // Length-prefixed content and filename make file boundaries unambiguous.
++    hash.update(JSON.stringify([path,bytes.length])+'\n').update(bytes);
++  }
++  const id=hash.digest('hex').slice(0,24),folder=join(output,'releases',id);
++  const template=files.get('index.html').toString('utf8');
++  if(!template.includes('href="./style.css"')||!template.includes('src="./app.js"'))
++    throw Error('Expected the unversioned application HTML template');
++  const html=template.replace('href="./style.css"',`href="./releases/${id}/style.css"`)
++    .replace('src="./app.js"',`src="./releases/${id}/app.js"`);
++  // Never overwrite an existing content-addressed asset with different bytes.
++  // Leave older releases and legacy flat files intact for cached HTML and tabs.
++  for(const [path,bytes] of files) {
++    if(path==='index.html') continue;
++    const dest=join(folder,path);
++    await mkdir(dirname(dest),{recursive:true});
++    try {await writeFile(dest,bytes,{flag:'wx'});}
++    catch(e){if(e.code!=='EEXIST'||!(await readFile(dest)).equals(bytes))throw e;}
++  }
++  await writeFile(join(output,'index.html'),html);
++  return {id,files:files.size-1};
++}
++
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url) {
++  const output=process.argv[2];if(!output)throw Error('Usage: node package-release.mjs <deploy-directory> [built-web-directory]');
++  const source=process.argv[3]||dirname(fileURLToPath(import.meta.url));
++  console.log(await packageRelease(source,output));
++}
 diff --git a/web/package.json b/web/package.json
 new file mode 100644
 index 0000000..3dbc1ca
@@ -11949,7 +12021,7 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..a5007c5
+index 0000000..8e51fbe
 --- /dev/null
 +++ b/web/replay-ui.js
 @@ -0,0 +1,287 @@
@@ -12140,7 +12212,7 @@ index 0000000..a5007c5
 +  svg.setAttribute("aria-hidden", "true");
 +  svg.setAttribute("focusable", "false");
 +  const use = document.createElementNS(SVG, "use");
-+  use.setAttribute("href", "./replay-weapon-icons.svg#weapon-" + icon);
++  use.setAttribute("href", new URL("./replay-weapon-icons.svg#weapon-" + icon, import.meta.url).href);
 +  svg.append(use);
 +  el.append(svg, textNode(label, "sr-only"));
 +  return el;
@@ -16502,6 +16574,73 @@ index 0000000..4b2a6ab
 +  interpolated,
 +});
 +replay.free();
+diff --git a/web/test-release-browser.mjs b/web/test-release-browser.mjs
+new file mode 100644
+index 0000000..43ee19f
+--- /dev/null
++++ b/web/test-release-browser.mjs
+@@ -0,0 +1,26 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ async function open(query){await page.goto(new URL(query,url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});}
++ const requested=[];page.on('request',r=>{if(r.url().startsWith(url))requested.push(r.url())});
++ const release=process.env.REPLAY_RELEASE,legacy=process.env.REPLAY_LEGACY_HTML;
++ const requireLegacy=legacy?await fs.readFile(legacy):null;
++ if(legacy)await page.route(u=>u.href.startsWith(url)&&u.pathname===new URL(url).pathname,r=>r.fulfill({contentType:'text/html',body:requireLegacy}));
++ if(release)await page.route(u=>u.href.startsWith(url)&&/\.(?:js|css|wasm|gz|svg|part|json)$/.test(u.pathname)&&!u.pathname.includes('/releases/'+release+'/'),r=>r.fulfill({status:418,body:'mixed stale asset'}));
++ await open('?example=kz-highblock&t=753.715&slot=1&paused=1');const view=page.locator('#view3d');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756.3335)<.05);assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');const first=await view.getAttribute('data-replay-frame-time');await page.waitForTimeout(300);assert.equal(await view.getAttribute('data-replay-frame-time'),first);assert.equal(await page.locator('#classicPlayer').inputValue(),'1');assert.equal(await view.getAttribute('data-view-animation-source'),'recordedLocalPrediction');
++ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');assert(Math.abs(Number(link.searchParams.get('t'))-753.715)<.01);await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
++ if(release){
++  const settings=page.locator('#observerSettings');
++  await settings.locator('summary').click();
++  await page.locator('#gpuBackend').selectOption('webgl2');
++  await page.waitForFunction(()=>document.querySelector('#view3d').dataset.backend==='webgl2',null,{timeout:100000});
++  await page.locator('#renderThread').selectOption('main');
++  await page.waitForFunction(()=>document.querySelector('#view3d').dataset.backend==='webgl2'&&document.querySelector('#view3d').dataset.thread==='main',null,{timeout:100000});
++  await settings.locator('summary').click();
++ }
++ await page.setViewportSize({width:390,height:844});await page.locator('#mobileMore').click();assert(await page.locator('#shareMoment').isVisible());await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));await page.screenshot({path:'/tmp/replay-example-position-mobile.png'});await page.locator('#shareLinkClose').click();
++ await page.setViewportSize({width:1440,height:900});await open('?example=navi-fx-dust2&t=89.287&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-179.1)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'5');assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');await open('?example=navi-fx-dust2&t=1410.187&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-1500)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'0');
++ await page.locator('#demo').setInputFiles('/tmp/replay-example-kz.dem');await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock');assert(!(await page.locator('#shareMoment').isVisible()));assert(!new URL(page.url()).searchParams.has('example'));assert(!new URL(page.url()).searchParams.has('t'));if(release){const paths=requested.map(x=>new URL(x).pathname);assert(paths.some(x=>x.endsWith('/worker.js')&&x.includes(release)));assert(paths.some(x=>x.endsWith('/pkg/cstrike_web_bg.wasm')&&x.includes(release)));assert(paths.some(x=>x.endsWith('/view3d.js')&&x.includes(release)));assert(paths.some(x=>x.endsWith('/replay-weapon-icons.svg')&&x.includes(release)));assert(paths.some(x=>x.endsWith('/render-pkg/cstrike_web_render_bg.wasm.gz')&&x.includes(release)));assert(paths.some(x=>x.endsWith('/render-gl-pkg/renderer-4.part')&&x.includes(release)));assert.deepEqual(paths.filter(x=>/\.(?:js|css|wasm|gz|svg|part|json)$/.test(x)&&!x.includes('/releases/'+release+'/')),[]);console.log('PASS runtime asset isolation',paths.length);}
++ if(legacy){const paths=requested.map(x=>new URL(x).pathname);assert(paths.some(x=>x.endsWith('/worker.js')&&!x.includes('/releases/')));assert(paths.some(x=>x.endsWith('/pkg/cstrike_web_bg.wasm')&&!x.includes('/releases/')));assert(paths.every(x=>!x.includes('/releases/')));console.log('PASS cached legacy HTML still loads its original runtime');}
++ assert.deepEqual(errors,[]);console.log('PASS paused public deep link to actual shot with selected POV, share URL, mobile More, HLTV slot link and private DEM isolation');
++}finally{await browser.close()}
+diff --git a/web/test-release-package.mjs b/web/test-release-package.mjs
+new file mode 100644
+index 0000000..c13039f
+--- /dev/null
++++ b/web/test-release-package.mjs
+@@ -0,0 +1,29 @@
++import {packageRelease} from './package-release.mjs';
++import {mkdtemp,readFile,writeFile,cp,rm,readdir} from 'node:fs/promises';
++import {tmpdir} from 'node:os';
++import {join,resolve} from 'node:path';
++import assert from 'node:assert/strict';
++
++const source=resolve(process.argv[2]||'web'),scratch=await mkdtemp(join(tmpdir(),'replay-release-test-'));
++try {
++  const built=join(scratch,'built'),out=join(scratch,'out');
++  await cp(source,built,{recursive:true});
++  // Model an old flat-layout release already deployed.
++  await cp(built,out,{recursive:true});
++  const oldApp=await readFile(join(out,'app.js'));
++  const a=await packageRelease(built,out);
++  const aHtml=await readFile(join(out,'index.html'),'utf8');
++  assert(aHtml.includes(`./releases/${a.id}/app.js`));
++  assert(aHtml.includes(`./releases/${a.id}/style.css`));
++  assert.deepEqual(await packageRelease(built,out),a);
++  const first=await readFile(join(out,'releases',a.id,'app.js'));
++  await writeFile(join(built,'app.js'),Buffer.concat([first,Buffer.from('\n// new release\n')]));
++  const b=await packageRelease(built,out);
++  assert.notEqual(a.id,b.id);
++  assert.deepEqual(await readFile(join(out,'app.js')),oldApp);
++  assert.deepEqual(await readFile(join(out,'releases',a.id,'app.js')),first);
++  assert.deepEqual(await readdir(join(out,'releases')).then(x=>x.sort()),[a.id,b.id].sort());
++  await writeFile(join(out,'releases',b.id,'app.js'),'corrupt');
++  await assert.rejects(packageRelease(built,out));
++  console.log('PASS deterministic release, changed content changes ID, old assets preserved, collision rejected');
++} finally {await rm(scratch,{recursive:true,force:true});}
 diff --git a/web/test-render-worker.mjs b/web/test-render-worker.mjs
 new file mode 100644
 index 0000000..c073e18
@@ -17596,7 +17735,7 @@ index 0000000..86922f5
 +}finally{await browser.close()}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..b92b94c
+index 0000000..67e4315
 --- /dev/null
 +++ b/web/view3d.js
 @@ -0,0 +1,451 @@
@@ -17658,7 +17797,7 @@ index 0000000..b92b94c
 +      : import("./render-pkg/cstrike_web_render.js"));
 +    let compressed;
 +    if (backend === "webgl2") {
-+      const parts = await fetch("./render-gl-pkg/parts.json").then((r) =>
++      const parts = await fetch(new URL("./render-gl-pkg/parts.json", import.meta.url)).then((r) =>
 +        r.ok ? r.json() : null,
 +      );
 +      if (parts !== null) {
@@ -17673,7 +17812,7 @@ index 0000000..b92b94c
 +          parts.map((name) => {
 +            if (!/^renderer-[0-9]+\.part$/.test(name))
 +              throw Error("Invalid renderer part name");
-+            return fetch("./render-gl-pkg/" + name).then((r) => {
++            return fetch(new URL("./render-gl-pkg/" + name, import.meta.url)).then((r) => {
 +              if (!r.ok) throw Error("WebGL renderer part unavailable");
 +              return r.arrayBuffer();
 +            });
@@ -17684,7 +17823,7 @@ index 0000000..b92b94c
 +    }
 +    if (!compressed) {
 +      const response = await fetch(
-+        "./" + pkg + "/cstrike_web_render_bg.wasm.gz",
++        new URL("./" + pkg + "/cstrike_web_render_bg.wasm.gz", import.meta.url),
 +      );
 +      if (!response.ok || !response.body)
 +        throw Error("3D renderer package unavailable.");
