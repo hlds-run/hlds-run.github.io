@@ -16,6 +16,7 @@ import {
   loadScopeSprite,
   localVisualAt,
   localNightVisionLight,
+  localPredictionPose,
 } from "./replay-hud.js";
 const $ = (id) => document.getElementById(id),
   canvas = $("canvas");
@@ -56,6 +57,7 @@ let worker,
 
   timeline = new HudTimeline(),
   clientIndex = new Map(),
+  localPredictionIndex = new Map(),
   rosterSignature = "",
   feedSignature = "",
   playerSignature = "",
@@ -140,6 +142,8 @@ function dispose3d() {
   delete $("view3d").dataset.renderedModels;
   delete $("view3d").dataset.replayFrameTime;
   delete $("view3d").dataset.viewAnimation;
+  delete $("view3d").dataset.viewAnimationSource;
+  delete $("view3d").dataset.viewAnimationEventTime;
   delete $("view3d").dataset.cameraPose;
   delete $("view3d").dataset.samples;
   delete $("view3d").dataset.renderWidth;
@@ -407,17 +411,21 @@ async function render3d() {
   const size = resize3d();
   $("noFrame").hidden = !!chosen;
   if (!chosen) {
+    delete $("view3d").dataset.viewAnimationSource;
+    delete $("view3d").dataset.viewAnimationEventTime;
     drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
     return;
   }
   const hudState=timeline.at(snapshot.time);
   const localVisual=localVisualAt(hudState,meta,chosen,third);
   const nvgLight=localNightVisionLight(localVisual,snapshot);
+  const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot&&!third
+    ?localPredictionPose(snapshot.pov,latestEvent(localPredictionIndex,chosen.slot,snapshot.time),snapshot.time):null;
   drawing3d = instance;
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
+      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
       slot,
       third,
       size,
@@ -427,6 +435,12 @@ async function render3d() {
     $("view3d").dataset.replayFrameTime = String(snapshot.time);
     $("view3d").dataset.renderMs = String(ms);
     $("view3d").dataset.viewAnimation = JSON.stringify(animation);
+    const renderData=$("view3d").dataset;
+    delete renderData.viewAnimationSource;delete renderData.viewAnimationEventTime;
+    if(camera?.recorded&&animation&&prediction&&animation.sequence===prediction.pov?.weaponAnimation){
+      renderData.viewAnimationSource=prediction.source;
+      if(prediction.eventTime!==null)renderData.viewAnimationEventTime=String(prediction.eventTime);
+    }
     $("view3d").dataset.cameraPose = JSON.stringify(camera);
     const bomb=hudState.bomb;
     const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
@@ -549,6 +563,7 @@ function clear() {
   director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
   $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
   clientIndex = new Map();
+  localPredictionIndex = new Map();
   rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
   audio.setEvents([]);
@@ -648,6 +663,7 @@ function receive(m) {
     director=new DirectorTimeline(m.directorEvents||[]);
     $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
     clientIndex = eventIndex(m.clientEvents || []);
+    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
     rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
     $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;

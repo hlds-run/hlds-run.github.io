@@ -369,6 +369,22 @@ export function loadScopeSprite(manifest){
   }catch{return false;}finally{scopeLoading=null;}})();
   return scopeLoading;
 }
+// Local DEM command 6 executes the client weapon event, which itself calls
+// weapon_animation. Some recordings never send a separate command 7 for a
+// shot, so replaying the previous recorded idle forever misses that motion.
+// This is a render-only selection: the original refdef and decoded frame are
+// untouched. A later/equal direct recorded animation is authoritative.
+export function localPredictionPose(pov,event,now){
+  const original={pov,source:Number.isFinite(pov?.weaponAnimationTime)?"recordedWeaponAnimation":"recordedClientData",eventTime:null};
+  if(!pov||pov.intermission||Number.isFinite(pov.health)&&pov.health<=0||
+    Number.isInteger(pov.viewEntity)&&pov.viewEntity>0&&pov.viewEntity!==pov.slot||
+    !event||event.source!=="recordedLocalPrediction"||event.slot!==pov.slot||!Number.isFinite(now)||!Number.isFinite(event.time)||event.time>now||
+    !Number.isInteger(event.sequence)||event.sequence<0||event.sequence>127||!Number.isInteger(event.body)||event.body<0||event.body>255||
+    typeof event.weapon!=="string"||String(pov.viewModel??"").toLowerCase()!==`models/v_${event.weapon}.mdl`)return original;
+  if(Number.isFinite(pov.weaponAnimationTime)?event.time<=pov.weaponAnimationTime:now-event.time>0.8)return original;
+  return {pov:{...pov,weaponAnimation:event.sequence,weaponAnimationTime:event.time,weaponBody:event.body},source:"recordedLocalPrediction",eventTime:event.time};
+}
+
 // A client-only HUD message has no general player recipient on HLTV. Even
 // on a POV DEM it can only describe the original camera, never an observer's
 // newly selected target or a chase camera.
