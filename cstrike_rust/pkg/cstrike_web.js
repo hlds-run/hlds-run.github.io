@@ -39,6 +39,23 @@ export class Replay {
         }
     }
     /**
+     * Protocol inventory includes valid framed records independent of entity snapshots.
+     * Recorded director metadata only; never execute commands or expose raw text/audio.
+     * @returns {string}
+     */
+    director_events() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_director_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Asset names only, bounded and deduplicated. The browser independently
      * allowlists against the approved catalog before fetching any file.
      * @returns {string}
@@ -176,7 +193,6 @@ export class Replay {
         }
     }
     /**
-     * Protocol inventory includes valid framed records independent of entity snapshots.
      * @returns {string}
      */
     protocol_inventory() {

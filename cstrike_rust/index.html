@@ -41,6 +41,7 @@
           <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
         </div>
         <div class="field">
+          <div id="directorIndicator" class="director-indicator" hidden></div>
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
@@ -81,7 +82,7 @@
           <dialog id="protocolDialog" aria-labelledby="protocolTitle">
             <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
             <p class="protocol-note">Counts reflect framed records in this DEM. Partial = at least one path used by playback, not exact reproduction. Counted = not yet presented. Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock; their timestamps are not seekable.</p>
-            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
+            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
             <div class="protocol-body">
               <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
               <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button></div></section>
@@ -137,6 +138,11 @@
             <details id="observerSettings">
               <summary>Observer</summary>
               <div class="settings-popover">
+              <div class="director-controls">
+                <label title="Follow recorded director target changes or camera cuts; player choice overrides it."><span>Follow director</span><input id="directorFollow" type="checkbox" disabled /></label>
+                <label title="Apply recorded svc_timescale in addition to the selected playback speed."><span>Recorded slow motion</span><input id="directorTimescale" type="checkbox" disabled /></label>
+                <small id="directorStatus">No director data loaded.</small>
+              </div>
               <div class="observer-advanced">
                 <label id="gpuLabel"
               >Renderer
