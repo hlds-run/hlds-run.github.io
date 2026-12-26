@@ -106,6 +106,7 @@
               <div class="protocol-pagination"><button id="resourcePrevious" type="button">‹ Resources</button><button id="resourceNext" type="button">Resources ›</button><button id="resourceExport" type="button">Export JSON</button></div>
             </section>
           </dialog>
+          <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
@@ -319,6 +320,7 @@
                           </div>
             </details>
             <button id="protocolToggle" disabled>Events</button>
+            <button id="shareMoment" type="button" hidden disabled aria-label="Share moment">Share</button>
             <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
             <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
