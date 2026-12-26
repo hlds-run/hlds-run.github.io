@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..856abd6
+index 0000000..1d320e6
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1884 @@
+@@ -0,0 +1,1889 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2378,6 +2378,11 @@ index 0000000..856abd6
 +    pub fn snapshot_entities(&mut self,seq:u32,offset:usize,filter:&str)->String{
 +        replay_snapshots::entities(&mut self.player.world,seq,offset,filter).to_string()
 +    }
++    /// Incoming packet entries and field masks recorded before stored recompression.
++    pub fn snapshot_wire(&mut self,seq:u32,offset:usize,filter:&str)->String{
++        replay_snapshots::wire(&mut self.player.world,seq,offset,filter).to_string()
++    }
++    pub fn wire_summary(&self)->String{replay_snapshots::wire_summary(&self.player.world).to_string()}
 +    pub fn snapshot_at(&mut self,time:f64,offset:usize,filter:&str)->String{
 +        let Some(seq)=replay_snapshots::at_time(&self.player.world,time)else{return json!({"available":false,"reason":"No stored frame at or before this time"}).to_string()};
 +        replay_snapshots::entities(&mut self.player.world,seq,offset,filter).to_string()
@@ -4365,10 +4370,10 @@ index 0000000..36ac7d2
 +}
 diff --git a/crates/cstrike-web/src/replay_protocol_service.rs b/crates/cstrike-web/src/replay_protocol_service.rs
 new file mode 100644
-index 0000000..cf30511
+index 0000000..f983c8f
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_protocol_service.rs
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,76 @@
 +//! Numeric and simple identifier fields from safe, bounded recorded services.
 +//! No raw bytes, userinfo, server names, commands, voices or audio contents.
 +use gs_common::layout::clientdata as cd;
@@ -4382,7 +4387,7 @@ index 0000000..cf30511
 +fn scalar(b:&[u8],i:usize)->i32{i32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 +fn float(b:&[u8],i:usize)->f32{f32::from_bits(scalar(b,i)as u32)}
 +fn xyz(b:&[u8],i:usize)->[f32;3]{[float(b,i),float(b,i+4),float(b,i+8)]}
-+fn fields(record:&ReplayServiceRecord)->Option<Value>{
++fn fields(world:&World,record:&ReplayServiceRecord)->Option<Value>{
 +    let p=&record.fields;let len=p.len();let mut r=MsgReader::new(p);
 +    let mut row=match record.id{
 +        1|19|20|27|28|30|42=>json!({"signal":true}),
@@ -4398,7 +4403,12 @@ index 0000000..cf30511
 +        },
 +        12 if len>=2=>{let index=r.read_u8();let style=r.read_string();json!({"styleIndex":index,"pattern":ident(style.as_bytes())})},
 +        13 if len==5=>json!({"playerIndex":r.read_u8(),"userId":r.read_i32(),"privateFieldsOmitted":true}),
-+        14 if len>0=>json!({"deltaName":ident(p),"descriptorDetailsUnavailable":true}),
++        14 if len>0=>{
++            let end=p.iter().position(|&b|b==0)?;
++            let version=p.get(end+1..end+3).and_then(|v|v.try_into().ok()).map(u16::from_le_bytes);
++            let schema=version.and_then(|v|world.replay_delta_schemas.get(v as usize));
++            json!({"deltaName":ident(p),"schemaVersion":version,"descriptorDetailsUnavailable":schema.is_none(),"fieldCount":schema.map(|s|s.field_count),"schemaFields":schema.map(|s|super::replay_snapshots::schema_fields(&s.delta))})
++        },
 +        15 if len==140=>json!({"origin":xyz(p,cd::ORIGIN),"velocity":xyz(p,cd::VELOCITY),"viewModelIndex":scalar(p,cd::VIEWMODEL),
 +            "punchAngle":xyz(p,cd::PUNCHANGLE),"flags":scalar(p,cd::FLAGS),"waterLevel":scalar(p,cd::WATERLEVEL),"waterType":scalar(p,cd::WATERTYPE),
 +            "viewOffset":xyz(p,cd::VIEW_OFS),"health":float(p,cd::HEALTH),"ducking":scalar(p,cd::IN_DUCK),"weaponInventoryBits":scalar(p,cd::WEAPONS)as u32,
@@ -4438,14 +4448,14 @@ index 0000000..cf30511
 +    Some(row)
 +}
 +pub fn records(world:&World,id:u8)->Value{
-+    json!(world.replay_protocol_services.iter().filter(|r|r.id==id).filter_map(fields).collect::<Vec<_>>())
++    json!(world.replay_protocol_services.iter().filter(|r|r.id==id).filter_map(|r|fields(world,r)).collect::<Vec<_>>())
 +}
 diff --git a/crates/cstrike-web/src/replay_snapshots.rs b/crates/cstrike-web/src/replay_snapshots.rs
 new file mode 100644
-index 0000000..1f672f3
+index 0000000..64ca799
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_snapshots.rs
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,158 @@
 +//! Lazy inspection of Core's retained decoded entity state, independently of
 +//! interpolated render frames. Registered numeric fields only; no raw payloads,
 +//! private strings or fabricated unavailable fields are returned.
@@ -4482,7 +4492,7 @@ index 0000000..1f672f3
 + })
 +}
 +fn field_label(f:&Field)->Option<&str>{numeric_name(&f.raw[dd::FIELD_NAME..dd::FIELD_NAME+dd::FIELD_NAME_LEN])}
-+fn schema_fields(d:&Delta)->Vec<Value>{
++pub(crate) fn schema_fields(d:&Delta)->Vec<Value>{
 + d.fields.iter().take(SCHEMA_LIMIT).enumerate().map(|(i,f)|json!({"index":i,"name":field_label(f),"type":kind_name(f),"typeFlags":f.kind,"signed":f.kind&dt::SIGNED!=0,
 +    "byteOffset":f.offset,"declaredSize":raw_i32(&f.raw,dd::FIELD_SIZE),"significantBits":f.bits,"premultiply":f.pre,
 +    "postmultiply":f32::from_le_bytes(f.raw[dd::POSTMULTIPLY..dd::POSTMULTIPLY+4].try_into().unwrap()),"valueExcluded":base_kind(f)==dt::STRING})).collect()
@@ -4496,7 +4506,7 @@ index 0000000..1f672f3
 + json!({"frameSequence":frame.seqnr,"storedTime":frame.time,"sourcePacketSequence":source.packet_sequence,
 +   "ingestTime":source.ingest_time,"recordedPacketTime":source.has_svc_time.then_some(source.ingest_time),"hasRecordedPacketTime":source.has_svc_time,
 +   "entityCount":frame.entitynum,"entityService":packet.map(|p|p.service),"deltaSequenceByte":packet.and_then(|p|p.delta_sequence_byte),
-+   "deltaBaseFrame":packet.and_then(|p|p.delta_base_frame),"sourceDecodeValid":packet.is_some_and(|p|p.decoded_valid),"stateKind":"storedDecodedSnapshot"})
++   "deltaBaseFrame":packet.and_then(|p|p.delta_base_frame),"entityPayloadOffset":packet.and_then(|p|p.packet_payload_offset),"entityPayloadBytes":packet.and_then(|p|p.packet_payload_bytes),"hasInstancedBaselines":packet.map(|p|p.has_instanced_baselines),"sourceDecodeValid":packet.is_some_and(|p|p.decoded_valid),"stateKind":"storedDecodedSnapshot"})
 +}
 +pub fn inventory(world:&World)->Option<Value>{
 + let mut n=0usize;let mut indexed=0usize;let mut first=None::<f32>;let mut last=None::<f32>;
@@ -4515,15 +4525,66 @@ index 0000000..1f672f3
 + world.frame_ids().iter().filter_map(|&id|world.frame(id)).filter(|f|f.time.is_finite()&&f64::from(f.time)<=time)
 +   .max_by(|a,b|a.time.total_cmp(&b.time).then(a.seqnr.cmp(&b.seqnr))).map(|f|f.seqnr)
 +}
++fn decoded_wire_value(f:&Field,bits:u32)->Option<Value>{
++ let signed=f.kind&dt::SIGNED!=0;
++ Some(match base_kind(f){
++  dt::BYTE=>if signed{json!(bits as i8)}else{json!(bits as u8)},
++  dt::SHORT=>if signed{json!(bits as i16)}else{json!(bits as u16)},
++  dt::INTEGER=>if signed{json!(bits as i32)}else{json!(bits)},
++  dt::FLOAT|dt::ANGLE|dt::TIMEWINDOW_8|dt::TIMEWINDOW_BIG=>{let v=f32::from_bits(bits);if !v.is_finite(){return None}json!(v)},_=>return None
++ })
++}
++fn frame_header_with_navigation(world:&World,seq:u32)->Option<(usize,Value)>{
++ let (id,i,count,previous,next)=world.replay_frame_location(seq)?;let mut result=header(world.frame(id)?);
++ result["previousFrame"]=json!(previous);result["nextFrame"]=json!(next);
++ result["frameNumber"]=json!(i+1);result["frameCount"]=json!(count);Some((id,result))
++}
++pub fn wire_summary(world:&World)->Value{
++ let mut seen=0usize;let mut retained=0usize;let mut values=0usize;let mut capped=0usize;let mut invalid=0usize;
++ for f in world.frame_ids().iter().filter_map(|&id|world.frame(id)){
++  let t=&f.replay_wire_trace;seen+=t.seen;retained+=t.records.len();values+=t.values.len();if t.capped{capped+=1;}if !f.replay_source.entity_packet.is_some_and(|p|p.decoded_valid){invalid+=1;}
++ }
++ json!({"entryCount":seen,"retainedEntries":retained,"retainedNumericValues":values,"cappedFrames":capped,"invalidSourceFrames":invalid,"schemaVersions":world.replay_delta_schemas.len()})
++}
++pub fn wire(world:&mut World,seq:u32,offset:usize,filter:&str)->Value{
++ let Some((id,mut result))=frame_header_with_navigation(world,seq)else{return json!({"available":false,"reason":"Stored frame not found"})};
++ let f=world.frame(id).unwrap();let t=&f.replay_wire_trace;
++ result["stateKind"]=json!("originalEntityPacketDelta");result["packetEntryCount"]=json!(t.seen);result["retainedPacketEntries"]=json!(t.records.len());result["packetTraceCapped"]=json!(t.capped);
++ if !f.replay_source.entity_packet.is_some_and(|p|p.decoded_valid){result["available"]=json!(false);result["reason"]=json!("Original entity packet was not fully decoded; field receipts are unavailable");return result}
++ if t.capped&&t.records.is_empty(){result["available"]=json!(false);result["reason"]=json!("Recorded packet fields exceeded the bounded trace storage budget");return result}
++ let filter=filter.chars().take(128).collect::<String>().trim().to_ascii_lowercase();let num=filter.parse::<i32>().ok();let mut selected=Vec::new();
++ for (ordinal,entry) in t.records.iter().enumerate(){
++  let version=entry.schema_version.and_then(|i|world.replay_delta_schemas.get(i as usize));
++  let kind=if version.is_some_and(|v|v.name=="custom_entity_state_t"){"custom"}else if world.is_player_index(entry.entity){"player"}else{"entity"};
++  let action=match entry.action{0=>"full",1=>"added",2=>"updated",3=>"removed",_=>"unknown"};
++  let mut idx=None;
++  if let Some(v)=version{if let Some((i,field))=v.delta.fields.iter().enumerate().take(64).find(|(_,f)|f.offset==es::MODELINDEX){
++    if entry.numeric_mask&(1u64<<i)!=0{let pos=entry.value_start as usize+(entry.numeric_mask&((1u64<<i)-1)).count_ones()as usize;idx=t.values.get(pos).and_then(|&bits|decoded_wire_value(field,bits)).and_then(|v|v.as_i64().and_then(|v|i32::try_from(v).ok()));}
++  }}
++  let model=idx.and_then(|idx|model_name(world,idx));
++  if !filter.is_empty()&&!num.map_or_else(||match filter.as_str(){"player"|"entity"|"custom"=>kind==filter,"full"|"added"|"updated"|"removed"=>action==filter,_=>kind.contains(&filter)||action.contains(&filter)||version.is_some_and(|v|v.name.contains(&filter))||model.as_ref().is_some_and(|m|m.to_ascii_lowercase().contains(&filter))},|n|n==entry.entity){continue;}
++  selected.push((ordinal,entry,version,kind,action,idx,model));
++ }
++ let total=selected.len();let start=offset.min(total);let mut schemas=BTreeMap::new();
++ let rows=selected[start..(start+ENTITY_PAGE).min(total)].iter().map(|(ordinal,e,version,kind,action,idx,model)|{
++  let key=version.map(|v|format!("{}@{}",v.name,e.schema_version.unwrap()));
++  if let (Some(k),Some(v))=(&key,version){schemas.entry(k.clone()).or_insert_with(||json!({"name":v.name,"version":e.schema_version,"fieldCount":v.field_count,"indexedFields":v.delta.fields.len().min(SCHEMA_LIMIT),"fields":schema_fields(&v.delta)}));}
++  let mut fields=Vec::new();let mut pos=e.value_start as usize;
++  for i in 0..64{if e.mask&(1u64<<i)==0{continue;}
++   let field=version.and_then(|v|v.delta.fields.get(i));let numeric=e.numeric_mask&(1u64<<i)!=0;
++   let value=if numeric{let bits=t.values.get(pos).copied();pos+=1;field.zip(bits).and_then(|(f,b)|decoded_wire_value(f,b))}else{None};
++   fields.push(json!({"index":i,"name":field.and_then(field_label),"value":value,"available":value.is_some(),"excluded":field.is_some_and(|f|base_kind(f)==dt::STRING)}));
++  }
++  let baseline=match e.base_kind{0=>"entity baseline",1=>"instanced baseline",2=>"previous entry in full packet",3=>"previous decoded frame",_=>"none"};
++  json!({"entryNumber":ordinal+1,"entityId":e.entity,"kind":kind,"schema":key,"schemaAvailable":version.is_some(),"modelIndex":idx,"model":model,"fields":fields,
++    "wireAction":action,"baselineSource":baseline,"baselineReference":e.base_ref,"baselineReferenceKind":match e.base_kind{1=>"instancedIndex",0|2|3=>"entityId",_=>"none"},"headerInstancedIndex":e.instanced_index,"headerBaselineOffset":e.baseline_offset,
++    "fieldMask":e.mask_bytes.map(|_|format!("0x{:014x}",e.mask)),"fieldMaskBytes":e.mask_bytes,"presentFields":e.mask.count_ones(),"numericFields":e.numeric_mask.count_ones()})
++ }).collect::<Vec<_>>();
++ result["available"]=json!(true);result["filter"]=json!(filter);result["totalEntities"]=json!(t.seen);result["filteredEntities"]=json!(total);result["offset"]=json!(start);result["pageSize"]=json!(ENTITY_PAGE);result["entities"]=json!(rows);result["schemas"]=json!(schemas);
++ result["note"]=json!("Original entity packet entries and exact on-wire field masks. Numeric values are captured at incoming decode before stored-state recompression. Entities/fields carried from the baseline without transmission are not listed; remove entries have no field mask. String values are excluded.");result
++}
 +pub fn entities(world:&mut World,seq:u32,offset:usize,filter:&str)->Value{
-+ let Some(id)=world.frame_by_seq(seq).filter(|&id|world.frame(id).is_some_and(|f|f.seqnr==seq)) else{return json!({"available":false,"reason":"Stored frame not found"})};
-+ let frame=world.frame(id).unwrap();let mut result=header(frame);
-+ // Sequence numbers belong to stored frames, and may have gaps. Use the actual
-+ // index rather than assuming that seq +/- 1 exists.
-+ let ids=world.frame_ids();let Some(i)=ids.iter().position(|&n|n==id)else{return json!({"available":false,"reason":"Stored frame index unavailable"})};
-+ result["previousFrame"]=json!(i.checked_sub(1).and_then(|n|ids.get(n)).and_then(|&id|world.frame(id)).map(|f|f.seqnr));
-+ result["nextFrame"]=json!(ids.get(i+1).and_then(|&id|world.frame(id)).map(|f|f.seqnr));
-+ result["frameNumber"]=json!(i+1);result["frameCount"]=json!(ids.len());
++ let Some((id,mut result))=frame_header_with_navigation(world,seq)else{return json!({"available":false,"reason":"Stored frame not found"})};
 + let Some(snapshot)=world.replay_snapshot(id)else{result["available"]=json!(false);result["reason"]=json!("Source or stored entity framing could not be verified");return result};
 + let filter=filter.chars().take(128).collect::<String>().trim().to_ascii_lowercase();let num=filter.parse::<i32>().ok();
 + let mut selected=Vec::new();
@@ -4531,7 +4592,7 @@ index 0000000..1f672f3
 +  let number=i32_at(ent,es::NUMBER);let (schema,kind)=schema_name(world,ent);let d=world.registry.get(schema);
 +  let idx=d.and_then(|d|d.fields.iter().find(|f|f.offset==es::MODELINDEX)).and_then(|f|field_value(f,ent)).and_then(|v|v.as_i64().and_then(|v|i32::try_from(v).ok()));
 +  let model=idx.and_then(|idx|model_name(world,idx));
-+  if !filter.is_empty()&&!num.map_or_else(||kind.contains(&filter)||schema.contains(&filter)||model.as_ref().is_some_and(|m|m.to_ascii_lowercase().contains(&filter)),|n|n==number){continue;}
++  if !filter.is_empty()&&!num.map_or_else(||match filter.as_str(){"player"|"entity"|"custom"=>kind==filter,_=>kind.contains(&filter)||schema.contains(&filter)||model.as_ref().is_some_and(|m|m.to_ascii_lowercase().contains(&filter))},|n|n==number){continue;}
 +  selected.push((ent,number,schema,kind,idx,model));
 + }
 + let total=selected.len();let start=offset.min(total);let mut schemas=BTreeMap::new();
@@ -4927,14 +4988,81 @@ index 5787796..4f71031 100644
 +
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
+diff --git a/crates/gs-hltv/src/delta.rs b/crates/gs-hltv/src/delta.rs
+index aa49818..b63593f 100644
+--- a/crates/gs-hltv/src/delta.rs
++++ b/crates/gs-hltv/src/delta.rs
+@@ -54,0 +55,14 @@ impl Field {
++/// Numeric receipt captured immediately after decoding each selected field.
++/// Even overlapping schema offsets cannot replace an earlier receipt value.
++pub struct DeltaNumericReceipt {pub mask:u64,pub values:[u32;64],pub len:usize}
++impl Default for DeltaNumericReceipt {fn default()->Self{Self{mask:0,values:[0;64],len:0}}}
++impl DeltaNumericReceipt {
++    fn add(&mut self,index:usize,f:&Field,to:&[u8]){
++        let size=match f.base(){dt::BYTE=>1,dt::SHORT=>2,dt::INTEGER|dt::FLOAT|dt::ANGLE|dt::TIMEWINDOW_8|dt::TIMEWINDOW_BIG=>4,_=>return};
++        if index>=64||self.len>=64{return;}
++        if let Some(b)=f.offset.checked_add(size).and_then(|end|to.get(f.offset..end)){
++            let mut v=[0u8;4];v[..size].copy_from_slice(b);self.mask|=1u64<<index;self.values[self.len]=u32::from_le_bytes(v);self.len+=1;
++        }
++    }
++}
++
+@@ -201,0 +216,8 @@ impl Delta {
++        self.parse_with_mask(s,from,to,t);
++    }
++
++    /// Same decoder, with the original on-wire field mask preserved for inspection.
++    pub fn parse_with_mask(&self, s: &mut BitBuffer, from: &[u8], to: &mut [u8], t: DeltaTime) -> (u8,u64) {
++        self.parse_with_receipt(s,from,to,t,None)
++    }
++    pub fn parse_with_receipt(&self,s:&mut BitBuffer,from:&[u8],to:&mut [u8],t:DeltaTime,mut receipt:Option<&mut DeltaNumericReceipt>)->(u8,u64){
+@@ -225,0 +248 @@ impl Delta {
++            if !s.overflowed{if let Some(receipt)=receipt.as_deref_mut(){receipt.add(i,f,to);}}
+@@ -226,0 +250 @@ impl Delta {
++        (nbytes as u8,u64::from_le_bytes(mask))
+@@ -512,0 +537,18 @@ mod tests {
++    #[test]
++    fn original_mask_and_overlapping_numeric_receipts_are_distinct(){
++        let d=Delta{fields:vec![int_field(0,8),int_field(0,8)]};
++        let mut b=BitBuffer::new(16);b.start_bit_mode();b.write_bits(1,3);b.write_bits(3,8);b.write_bits(7,8);b.write_bits(9,8);b.end_bit_mode();
++        let mut reader=BitBuffer::from_bytes(b.bytes());let mut out=[0u8;4];let mut receipt=DeltaNumericReceipt::default();
++        let (n,mask)=d.parse_with_receipt(&mut reader,&[0;4],&mut out,DeltaTime::default(),Some(&mut receipt));
++        assert_eq!((n,mask),(1,3));assert_eq!(receipt.mask,3);assert_eq!(&receipt.values[..receipt.len],&[7,9]);assert_eq!(u32::from_le_bytes(out),9);
++    }
++
++    #[test]
++    fn original_string_field_mask_has_no_numeric_receipt(){
++        let mut f=int_field(0,8);f.kind=dt::STRING;let d=Delta{fields:vec![f]};
++        let mut b=BitBuffer::new(16);b.start_bit_mode();b.write_bits(1,3);b.write_bits(1,8);b.write_bits(b'X' as u32,8);b.write_bits(0,8);b.end_bit_mode();
++        let mut reader=BitBuffer::from_bytes(b.bytes());let mut out=[0u8;4];let mut receipt=DeltaNumericReceipt::default();
++        let (n,mask)=d.parse_with_receipt(&mut reader,&[0;4],&mut out,DeltaTime::default(),Some(&mut receipt));
++        assert_eq!((n,mask),(1,1));assert_eq!(out[0],b'X');assert_eq!(receipt.mask,0);assert_eq!(receipt.len,0);
++    }
++
+diff --git a/crates/gs-hltv/src/dict.rs b/crates/gs-hltv/src/dict.rs
+index f63e182..ce229f2 100644
+--- a/crates/gs-hltv/src/dict.rs
++++ b/crates/gs-hltv/src/dict.rs
+@@ -142,0 +143,7 @@ impl<T: Copy + PartialEq> Dict<T> {
++    /// Read an exact key's rank and adjacent objects without changing the cursor.
++    pub fn exact_neighbors(&self,key:f32)->Option<(T,usize,usize,Option<T>,Option<T>)>{
++        let i=usize::try_from(self.closest_index(key)).ok()?;
++        let &(obj,k)=self.entries.get(i)?;if k!=key{return None;}
++        Some((obj,i,self.entries.len(),i.checked_sub(1).and_then(|j|self.entries.get(j)).map(|e|e.0),self.entries.get(i+1).map(|e|e.0)))
++    }
++
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..692ccab 100644
+index 2cef6ec..4154f84 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -464,0 +465,2 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            let payload_start=s.byte_pos();
-@@ -465,0 +468,29 @@ impl Server {
+@@ -465,0 +468,37 @@ impl Server {
++            #[cfg(feature="browser-replay")]
++            if matches!(cmd,40|41)&&!s.overflowed {
++                if let Some(packet)=self.frame.replay_entity_packet.as_mut().filter(|p|i32::from(p.service)==cmd){packet.packet_payload_offset=u32::try_from(payload_start).ok();packet.packet_payload_bytes=u32::try_from(s.byte_pos().saturating_sub(payload_start)).ok();}
++            }
 +            #[cfg(feature = "browser-replay")]
 +            if !s.overflowed {
 +                world.replay_service_counts.entry(cmd as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -4947,7 +5075,11 @@ index 2cef6ec..692ccab 100644
 +                        1|19|20|27|28|30|42=>Some(Vec::new()),
 +                        4|5|7|10|18|24|25|35|37|38|45|47|48 if bytes.len()<=16=>Some(bytes.to_vec()),
 +                        12|36|39 if bytes.len()<=96=>Some(bytes.to_vec()),
-+                        14=>bytes.iter().position(|&b|b==0).filter(|n|*n<64).map(|n|bytes[..=n].to_vec()),
++                        14=>bytes.iter().position(|&b|b==0).filter(|n|*n<64).map(|n|{
++                            let mut v=bytes[..=n].to_vec();
++                            if let Some(version)=std::str::from_utf8(&bytes[..n]).ok().and_then(|name|world.replay_schema_index(name)){v.extend_from_slice(&version.to_le_bytes());}
++                            v
++                        }),
 +                        13 if bytes.len()>=5=>Some(bytes[..5].to_vec()),
 +                        15 if !self.is_hltv&&!bytes.is_empty()=>Some(self.client_data_struct[..140].to_vec()),
 +                        40|43 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
@@ -4964,7 +5096,7 @@ index 2cef6ec..692ccab 100644
 +                    if let Some(fields)=safe{world.replay_protocol_services.push(crate::world::ReplayServiceRecord{time:self.time,id:cmd as u8,fields,payload_bytes:bytes.len()});}
 +                }
 +            }
-@@ -494,0 +526,7 @@ impl Server {
+@@ -494,0 +534,7 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if keep && self.time.is_finite() {
 +                let space = 32_768usize.saturating_sub(world.replay_unframed_sounds.len());
@@ -4972,7 +5104,7 @@ index 2cef6ec..692ccab 100644
 +                    self.frame.replay_sounds.drain(..).take(space)
 +                        .map(|(kind,bytes)| (self.time,kind,bytes)));
 +            }
-@@ -520,0 +559,11 @@ impl Server {
+@@ -520,0 +567,11 @@ impl Server {
 +    /// Keep a bounded, typed packet sidecar, rather than rescanning mixed opcode streams.
 +    #[cfg(feature = "browser-replay")]
 +    fn capture_sound(&mut self,world:&mut World, kind: u8, payload: &[u8],playback:bool) {
@@ -4984,10 +5116,10 @@ index 2cef6ec..692ccab 100644
 +        }
 +    }
 +
-@@ -542,0 +592,2 @@ impl Server {
+@@ -542,0 +600,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                let (mut last_args,mut last_delay)=([0u8;72],0f32);
-@@ -544,9 +595,20 @@ impl Server {
+@@ -544,9 +603,20 @@ impl Server {
 -                    s.skip_bits(10);
 -                    if s.read_bit() {
 -                        s.skip_bits(11);
@@ -5017,36 +5149,36 @@ index 2cef6ec..692ccab 100644
 +                                index,packet_index:packet,args:last_args,delay:last_delay
 +                            });
 +                        }
-@@ -553,0 +616,2 @@ impl Server {
+@@ -553,0 +624,2 @@ impl Server {
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(index,packet,args,delay);
-@@ -598,0 +663,2 @@ impl Server {
+@@ -598,0 +671,2 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed { self.capture_sound(world,6,&payload,true); }
-@@ -605,0 +672,2 @@ impl Server {
+@@ -605,0 +680,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                {self.frame.replay_has_svc_time=!s.overflowed;}
-@@ -625,0 +694,2 @@ impl Server {
+@@ -625,0 +702,2 @@ impl Server {
 +                        #[cfg(feature = "browser-replay")]
 +                        world.replay_light_style(i,&style);
-@@ -642,0 +713,6 @@ impl Server {
+@@ -642,0 +721,6 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&(0..32).contains(&slot)&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192
 +                    && world.players.get(slot.max(0)as usize).is_some_and(|p|p.active&&(p.userid!=userid||info.is_empty()||info[0]==0))
 +                    && world.replay_custom_spray_history.iter().rev().find(|(_,id,_)|*id==slot+1).is_some_and(|(_,_,h)|h.is_some()){
 +                    world.replay_custom_spray_history.push((self.time,slot+1,None));
 +                }
-@@ -668,0 +745,2 @@ impl Server {
+@@ -668,0 +753,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(world,16,&(v as u16).to_le_bytes(),true); }
-@@ -674 +752,5 @@ impl Server {
+@@ -674 +760,5 @@ impl Server {
 -                    s.read_bits(24);
 +                    let slot=s.read_bits(5) as u8;let ping=s.read_bits(12) as u16;let loss=s.read_bits(7) as u8;
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +771,15 @@ impl Server {
+@@ -689,4 +779,15 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -5066,47 +5198,53 @@ index 2cef6ec..692ccab 100644
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
 +                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
-@@ -693,0 +787,2 @@ impl Server {
+@@ -693,0 +795,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
-@@ -738,0 +834,2 @@ impl Server {
+@@ -738,0 +842,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(world,29,&p,matches!(self.state,7|8)); }
-@@ -766,0 +864,2 @@ impl Server {
+@@ -766,0 +872,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if (0..256).contains(&i) && !t.is_empty() && t.len()<=16 {world.replay_decal_names.insert(i,t.clone());}
-@@ -798 +897,5 @@ impl Server {
+@@ -798 +905,8 @@ impl Server {
 -                world.uncompress_full(time, n as u32, &mut ents, s);
-+                let decoded=world.uncompress_full(time, n as u32, &mut ents, s);
 +                #[cfg(feature = "browser-replay")]
-+                {self.frame.replay_entity_packet=Some(crate::world::ReplayEntityPacket{service:40,delta_sequence_byte:None,delta_base_frame:None,decoded_valid:decoded&&!s.overflowed});}
++                let decoded={self.frame.replay_wire_trace=Default::default();world.uncompress_full_traced(time,n as u32,&mut ents,s,Some(&mut self.frame.replay_wire_trace))};
++                #[cfg(not(feature = "browser-replay"))]
++                let decoded=world.uncompress_full(time,n as u32,&mut ents,s);
++                #[cfg(feature = "browser-replay")]
++                {self.frame.replay_entity_packet=Some(crate::world::ReplayEntityPacket{service:40,delta_sequence_byte:None,delta_base_frame:None,decoded_valid:decoded&&!s.overflowed,has_instanced_baselines:world.max_instanced!=0,..Default::default()});}
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=decoded;
-@@ -811,3 +914,4 @@ impl Server {
+@@ -811,3 +925,7 @@ impl Server {
 -                if !world.uncompress_delta(time, n.max(0) as u32, &mut ents, s, delta) {
 -                    s.overflowed = true;
 -                }
-+                let decoded=world.uncompress_delta(time, n.max(0) as u32, &mut ents, s, delta);
++                #[cfg(feature = "browser-replay")]
++                let decoded={self.frame.replay_wire_trace=Default::default();world.uncompress_delta_traced(time,n.max(0) as u32,&mut ents,s,delta,Some(&mut self.frame.replay_wire_trace))};
++                #[cfg(not(feature = "browser-replay"))]
++                let decoded=world.uncompress_delta(time,n.max(0) as u32,&mut ents,s,delta);
 +                if !decoded {s.overflowed = true;}
 +                #[cfg(feature = "browser-replay")]
-+                {self.frame.replay_entity_packet=Some(crate::world::ReplayEntityPacket{service:41,delta_sequence_byte:Some(d as u8),delta_base_frame:(delta!=0).then_some(delta),decoded_valid:decoded&&!s.overflowed&&ents.len()==n.max(0) as usize});}
-@@ -841 +945 @@ impl Server {
++                {self.frame.replay_entity_packet=Some(crate::world::ReplayEntityPacket{service:41,delta_sequence_byte:Some(d as u8),delta_base_frame:(delta!=0).then_some(delta),decoded_valid:decoded&&!s.overflowed&&ents.len()==n.max(0) as usize,has_instanced_baselines:world.max_instanced!=0,..Default::default()});}
+@@ -841 +959 @@ impl Server {
 -                s.read_byte();
 +                let kind = s.read_byte();
-@@ -846,2 +950,4 @@ impl Server {
+@@ -846,2 +964,4 @@ impl Server {
 -                if flags & 4 != 0 {
 -                    s.skip_bytes(16);
 +                let digest=if flags&4!=0 {s.read_buf(16).and_then(|b|<[u8;16]>::try_from(b.as_slice()).ok())}else{None};
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&kind==3&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192{
 +                    world.replay_custom_spray_history.push((self.time,idx+1,digest));
-@@ -848,0 +955,2 @@ impl Server {
+@@ -848,0 +969,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(kind,digest);
-@@ -886 +994 @@ impl Server {
+@@ -886 +1008 @@ impl Server {
 -                    c.read_from_stream(s);
 +                    let valid=c.read_from_stream(s);
-@@ -887,0 +996,10 @@ impl Server {
+@@ -887,0 +1010,10 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if valid&&c.time.is_finite()&&c.data.len()+1==len&&world.replay_director_commands.len()<200_000 {
 +                        let mut record=c.clone();
@@ -5117,7 +5255,7 @@ index 2cef6ec..692ccab 100644
 +                    }
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=valid;
-@@ -891,0 +1010,8 @@ impl Server {
+@@ -891,0 +1024,8 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed&&len>0&&payload.len()==len+1&&self.time.is_finite()&&world.replay_director_commands.len()<200_000{
 +                        let kind=i32::from(payload[1]);
@@ -5126,12 +5264,12 @@ index 2cef6ec..692ccab 100644
 +                            world.replay_director_commands.push(DirectorCmd{time:self.time,kind,data,index:0});
 +                        }
 +                    }
-@@ -921,0 +1048,4 @@ impl Server {
+@@ -921,0 +1062,4 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&self.time.is_finite()&&v.is_finite()&&world.replay_timescales.len()<200_000{
 +                    world.replay_timescales.push((self.time,v));
 +                }
-@@ -1084,0 +1215,12 @@ impl Server {
+@@ -1084,0 +1229,12 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -5144,7 +5282,7 @@ index 2cef6ec..692ccab 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1292,33 @@ impl Server {
+@@ -1149,0 +1306,33 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -5179,10 +5317,10 @@ index 2cef6ec..692ccab 100644
 +        }
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..b039a4f 100644
+index bd20619..ab2b4a9 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,84 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,136 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -5249,6 +5387,55 @@ index bd20619..b039a4f 100644
 +    pub movevars: [u8; MOVEVARS_SIZE],
 +}
 +
++/// Compact original entity entry trace. Values are only decoded numeric fields
++/// selected by the original on-wire mask; strings never enter this sidecar.
++#[derive(Debug,Clone,Copy,Default)]
++pub struct ReplayWireRecord {
++    pub entity:i32,
++    pub action:u8, // 0 full, 1 added, 2 updated, 3 removed
++    pub base_kind:u8, // 0 entity baseline, 1 instanced, 2 previous entry, 3 previous frame, 4 none
++    pub base_ref:Option<i32>,
++    pub instanced_index:Option<u8>,
++    pub baseline_offset:Option<u8>,
++    pub schema_version:Option<u16>,
++    pub mask_bytes:Option<u8>,
++    pub mask:u64,
++    pub numeric_mask:u64,
++    pub value_start:u32,
++}
++#[derive(Debug,Clone,Default)]
++pub struct ReplayWireTrace {
++    pub seen:usize,
++    pub records:Vec<ReplayWireRecord>,
++    pub values:Vec<u32>,
++    pub capped:bool,
++}
++#[cfg(feature="browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayDeltaSchema { pub name:String,pub delta:Delta,pub field_count:usize }
++#[cfg(feature="browser-replay")]
++const REPLAY_WIRE_BUDGET:usize=48*1024*1024;
++#[cfg(feature="browser-replay")]
++impl ReplayWireTrace {
++    fn add(&mut self,mut record:ReplayWireRecord,receipt:Option<&crate::delta::DeltaNumericReceipt>){
++        self.seen+=1;
++        if self.records.len()>=MAX_ENTITIES {self.capped=true;return;}
++        record.value_start=self.values.len()as u32;
++        if let Some(receipt)=receipt{record.numeric_mask=receipt.mask;self.values.extend_from_slice(&receipt.values[..receipt.len]);}
++        self.records.push(record);
++    }
++    fn size(&self)->usize {self.records.len()*std::mem::size_of::<ReplayWireRecord>()+self.values.len()*4}
++
++}
++
++#[cfg(all(test,feature="browser-replay"))]
++#[test]
++fn replay_wire_trace_bounds_records_without_inventing_entries(){
++    let mut trace=ReplayWireTrace::default();
++    for i in 0..MAX_ENTITIES+1{trace.add(ReplayWireRecord{entity:i as i32,action:3,..Default::default()},None);}
++    assert_eq!(trace.seen,MAX_ENTITIES+1);assert_eq!(trace.records.len(),MAX_ENTITIES);assert!(trace.capped);assert!(trace.values.is_empty());
++}
++
 +/// Source metadata for the last entity packet used to build a stored replay frame.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Copy, Default)]
@@ -5257,6 +5444,9 @@ index bd20619..b039a4f 100644
 +    pub delta_sequence_byte: Option<u8>,
 +    pub delta_base_frame: Option<u32>,
 +    pub decoded_valid: bool,
++    pub packet_payload_offset:Option<u32>,
++    pub packet_payload_bytes:Option<u32>,
++    pub has_instanced_baselines:bool,
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Copy, Default)]
@@ -5267,7 +5457,7 @@ index bd20619..b039a4f 100644
 +    pub entity_packet: Option<ReplayEntityPacket>,
 +}
 +
-@@ -58,0 +143,8 @@ pub struct Frame {
+@@ -58,0 +195,10 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5276,7 +5466,9 @@ index bd20619..b039a4f 100644
 +    pub replay_gait: Vec<ReplayGaitSample>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_source: ReplayFrameSource,
-@@ -76,0 +169,8 @@ pub struct InFrame {
++    #[cfg(feature = "browser-replay")]
++    pub replay_wire_trace: ReplayWireTrace,
+@@ -76,0 +223,10 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5285,7 +5477,9 @@ index bd20619..b039a4f 100644
 +    pub replay_has_svc_time: bool,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_entity_packet: Option<ReplayEntityPacket>,
-@@ -122,0 +223,24 @@ pub struct Resource {
++    #[cfg(feature = "browser-replay")]
++    pub replay_wire_trace: ReplayWireTrace,
+@@ -122,0 +279,24 @@ pub struct Resource {
 +/// Bounded packet inventory, no payloads or private text retained.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Default)]
@@ -5310,7 +5504,7 @@ index bd20619..b039a4f 100644
 +    }
 +}
 +
-@@ -144,0 +269,48 @@ pub struct World {
+@@ -144,0 +325,54 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5326,6 +5520,12 @@ index bd20619..b039a4f 100644
 +    pub replay_protocol_sounds:Vec<(f32,u8,Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_protocol_services:Vec<ReplayServiceRecord>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_delta_schemas:Vec<ReplayDeltaSchema>,
++    #[cfg(feature = "browser-replay")]
++    replay_schema_current:std::collections::BTreeMap<String,u16>,
++    #[cfg(feature = "browser-replay")]
++    replay_wire_budget:usize,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_service_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
 +    #[cfg(feature = "browser-replay")]
@@ -5359,7 +5559,7 @@ index bd20619..b039a4f 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +374,47 @@ impl World {
+@@ -201,0 +436,53 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -5374,6 +5574,12 @@ index bd20619..b039a4f 100644
 +            replay_protocol_sounds:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_protocol_services:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_delta_schemas:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_schema_current:Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_wire_budget:REPLAY_WIRE_BUDGET,
 +            #[cfg(feature = "browser-replay")]
 +            replay_service_counts: Default::default(),
 +            #[cfg(feature = "browser-replay")]
@@ -5407,13 +5613,13 @@ index bd20619..b039a4f 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +497,20 @@ impl World {
+@@ -277,0 +565,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
-+            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();
++            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();self.replay_delta_schemas.clear();self.replay_schema_current.clear();self.replay_wire_budget=REPLAY_WIRE_BUDGET;
 +            self.replay_service_counts.clear();
 +            self.replay_user_counts.clear();
 +            self.replay_event_counts.clear();
@@ -5428,13 +5634,13 @@ index bd20619..b039a4f 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +674,5 @@ impl World {
+@@ -434,0 +742,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +681,24 @@ impl World {
+@@ -436,0 +749,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -5459,7 +5665,7 @@ index bd20619..b039a4f 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +716,9 @@ impl World {
+@@ -447,0 +784,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -5469,7 +5675,7 @@ index bd20619..b039a4f 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +779,8 @@ impl World {
+@@ -502 +847,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -5479,10 +5685,14 @@ index bd20619..b039a4f 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +892,25 @@ impl World {
+@@ -607,0 +960,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
++            let trace=&nf.replay_wire_trace;
++            if trace.size()<=self.replay_wire_budget {
++                self.replay_wire_budget-=trace.size();f.replay_wire_trace=trace.clone();
++            }else{f.replay_wire_trace=ReplayWireTrace{seen:trace.seen,capped:true,..Default::default()};}
 +            f.replay_sounds = nf.replay_sounds.clone();
 +            f.replay_client_events = nf.replay_client_events.iter().cloned().filter_map(|mut event| {
 +                use gs_common::layout::{entity_state as es,event_args as ea};
@@ -5505,7 +5715,7 @@ index bd20619..b039a4f 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +918,15 @@ impl World {
+@@ -608,0 +990,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -5521,7 +5731,7 @@ index bd20619..b039a4f 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +941,73 @@ impl World {
+@@ -616,0 +1013,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -5595,7 +5805,7 @@ index bd20619..b039a4f 100644
 +        out
 +    }
 +
-@@ -644,0 +1042,20 @@ impl World {
+@@ -644,0 +1114,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -5616,7 +5826,18 @@ index bd20619..b039a4f 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -754,7 +1171,8 @@ impl World {
+@@ -708,0 +1198,2 @@ impl World {
++        #[cfg(feature="browser-replay")]
++        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
+@@ -710,0 +1202,7 @@ impl World {
++        } else {
++            #[cfg(feature="browser-replay")]
++            if let Some((delta,field_count))=recorded{
++                let version=self.replay_delta_schemas.len()as u16;
++                self.replay_schema_current.insert(name.clone(),version);
++                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
++            }else{self.replay_schema_current.remove(&name);}
+@@ -754,7 +1252,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -5632,6 +5853,83 @@ index bd20619..b039a4f 100644
 +        let from = a;
 +        d.parse(s, &from, &mut a, self.dtime);
 +        (!s.overflowed).then_some(a)
+@@ -772,0 +1272,8 @@ impl World {
++    #[cfg(feature="browser-replay")]
++    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
++    #[cfg(feature="browser-replay")]
++    fn replay_schema_version(&self,custom:bool,num:i32)->Option<u16>{
++        let name=if custom{"custom_entity_state_t"}else if self.is_player_index(num){"entity_state_player_t"}else{"entity_state_t"};
++        self.replay_schema_index(name)
++    }
++
+@@ -774,0 +1282,5 @@ impl World {
++        self.uncompress_full_traced(time,entitynum,dst,s,None)
++    }
++    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
++        #[cfg(not(feature="browser-replay"))]
++        let _=&mut trace;
+@@ -811 +1323,14 @@ impl World {
+-            d.parse(s, &from, &mut e, self.dtime);
++            #[cfg(feature="browser-replay")]
++            let mut receipt=crate::delta::DeltaNumericReceipt::default();
++            #[cfg(feature="browser-replay")]
++            let (mask_bytes,mask)=d.parse_with_receipt(s,&from,&mut e,self.dtime,trace.is_some().then_some(&mut receipt));
++            #[cfg(not(feature="browser-replay"))]
++            let (mask_bytes,mask)=d.parse_with_mask(s,&from,&mut e,self.dtime);
++            #[cfg(feature="browser-replay")]
++            if let Some(trace)=trace.as_deref_mut(){
++                let (base_kind,base_ref)=if let Some(i)=inst{(1,Some(i as i32))}else if off!=0{(2,count.checked_sub(off).map(|i|i32_at(&dst[i],es::NUMBER)))}else{(0,Some(num))};
++                let record=ReplayWireRecord{entity:num,action:0,base_kind,base_ref,instanced_index:inst.map(|i|i as u8),baseline_offset:(inst.is_none()).then_some(off as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()};
++                trace.add(record,Some(&receipt));
++            }
++            #[cfg(not(feature="browser-replay"))]
++            let _=(mask_bytes,mask);
+@@ -833,0 +1359,5 @@ impl World {
++        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
++    }
++    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
++        #[cfg(not(feature="browser-replay"))]
++        let _=&mut trace;
+@@ -871,0 +1402,2 @@ impl World {
++                    #[cfg(feature="browser-replay")]
++                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
+@@ -880 +1412,10 @@ impl World {
+-                d.parse(s, &from, &mut e, self.dtime);
++                #[cfg(feature="browser-replay")]
++                let mut receipt=crate::delta::DeltaNumericReceipt::default();
++                #[cfg(feature="browser-replay")]
++                let (mask_bytes,mask)=d.parse_with_receipt(s,&from,&mut e,self.dtime,trace.is_some().then_some(&mut receipt));
++                #[cfg(not(feature="browser-replay"))]
++                let (mask_bytes,mask)=d.parse_with_mask(s,&from,&mut e,self.dtime);
++                #[cfg(feature="browser-replay")]
++                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
++                #[cfg(not(feature="browser-replay"))]
++                let _=(mask_bytes,mask);
+@@ -885,0 +1427,2 @@ impl World {
++                    #[cfg(feature="browser-replay")]
++                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
+@@ -890 +1433,10 @@ impl World {
+-                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
++                    #[cfg(feature="browser-replay")]
++                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
++                    #[cfg(feature="browser-replay")]
++                    let (mask_bytes,mask)=d.parse_with_receipt(s,&old.ents[oldi],&mut e,self.dtime,trace.is_some().then_some(&mut receipt));
++                    #[cfg(not(feature="browser-replay"))]
++                    let (mask_bytes,mask)=d.parse_with_mask(s,&old.ents[oldi],&mut e,self.dtime);
++                    #[cfg(feature="browser-replay")]
++                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
++                    #[cfg(not(feature="browser-replay"))]
++                    let _=(mask_bytes,mask);
+@@ -1266,0 +1819,9 @@ impl World {
++    /// Exact sequence index and neighbors without a full-frame scan or changing
++    /// the decoder dictionary cursor during interactive inspection.
++    #[cfg(feature="browser-replay")]
++    pub fn replay_frame_location(&self,seq:u32)->Option<(usize,usize,usize,Option<u32>,Option<u32>)>{
++        let (id,rank,count,prev,next)=self.by_seq.exact_neighbors(seq as f32)?;
++        if self.frame(id)?.seqnr!=seq{return None;}
++        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
++    }
++
 diff --git a/crates/gs-net/Cargo.toml b/crates/gs-net/Cargo.toml
 index 3b93eee..55b6e02 100644
 --- a/crates/gs-net/Cargo.toml
@@ -6002,10 +6300,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..eba1db1
+index 0000000..2a7ffb1
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,160 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -6137,6 +6435,8 @@ index 0000000..eba1db1
 +
 +Stored frame sequence IDs are distinct from source incoming packet sequence numbers. Where present, the original svc_time and full/delta entity service, delta sequence byte and decoder-resolved base frame are retained alongside the playback-adjusted timestamp. This is a decoded state snapshot after the Core stored representation, not an exact list of the fields transmitted in that network delta. Inherited/baseline values and codec recompression may be present. Invalid source/stored framing is reported rather than displaying zero-filled state. Snapshot pages are decoded lazily, without buffering all entity records or loading any model paths from the inspector.
 +
++**Packet delta:** switch the frame explorer to Packet delta to inspect the actually transmitted entity entries separately from the retained decoded state. Full/add/update/remove entries preserve their true on-wire field mask, byte count, original packet payload offset/length, baseline provenance and original decoded numeric values captured before stored-state recompression. Fields absent from the mask, including inherited values, are not listed. Remove markers have no mask or field values. Schema versions are captured at successful registration and exposed by svc_deltadescription as well as by entity entries. Unknown types, string values, invalid source framing and unavailable schema versions are explicitly omitted or marked. The trace is bounded to 48 MiB of retained record/value storage and 128 schema versions (up to 64 fields per version, with the original field count exposed); a capped packet is labeled. The model filter in Packet delta matches only an actually transmitted model index, not an inherited model.
++
 +### Recorded temporary effects
 +
 +Blood sprites, short particle streams, and destructible-prop fragments use the recorded temporary-entity messages and approved visual assets. The pinned native effect routines are sampled from a deterministic event seed and the map's static collision hull; exact client RNG, frame timing, unrecorded entity collisions and base palette are not recoverable from the DEM. For the observed blood color indices, the viewer uses an explicitly approximate muted red color ramp; other indices are omitted rather than claiming exact color. Rendering is bounded for dense or malformed recordings. The recorded asset names are preloaded when opening 3D.
@@ -6166,7 +6466,7 @@ index 0000000..eba1db1
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a6392b2
+index 0000000..e609d0e
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,1411 @@
@@ -6788,7 +7088,7 @@ index 0000000..a6392b2
 +    clearTimeout(timer);
 +    $("progress").hidden = $("cancel").hidden = true;
 +    meta = m.meta;
-+    inspector.load(m.inventory||[],meta);
++    inspector.load(m.inventory||[],meta,m.wireSummary);
 +    effectAssets = m.effectAssets || [];
 +    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
 +    $("sprayStatus").textContent=spraySummary();
@@ -7636,10 +7936,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..c3c05ac
+index 0000000..1197c1c
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,339 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -7732,7 +8032,8 @@ index 0000000..c3c05ac
 +            <section id="protocolSnapshotView" hidden aria-label="Stored entity snapshot">
 +              <div class="snapshot-toolbar"><button id="snapshotBack" type="button">‹ Events</button><button id="snapshotPreviousFrame" type="button">‹ Frame</button><button id="snapshotNextFrame" type="button">Frame ›</button><button id="snapshotSeek" type="button">Seek here</button></div>
 +              <h3 id="snapshotHeading"></h3><p id="snapshotSource" class="protocol-field-note"></p>
-+              <p class="protocol-field-note">Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.</p>
++              <div class="snapshot-mode" role="group" aria-label="Entity data view"><button id="snapshotStateMode" type="button" aria-pressed="true">Decoded state</button><button id="snapshotWireMode" type="button" aria-pressed="false">Packet delta</button></div>
++              <p id="snapshotNote" class="protocol-field-note">Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.</p>
 +              <div class="snapshot-filter"><label for="snapshotFilter">Entity</label><input id="snapshotFilter" type="search" placeholder="ID, model or type" maxlength="128" autocomplete="off"><span id="snapshotPageSummary" role="status"></span></div>
 +              <div class="snapshot-content"><div id="snapshotRows"></div><details id="snapshotSchemas" class="snapshot-entity" hidden><summary>Registered delta schema fields</summary><pre id="snapshotSchemaFields"></pre></details></div>
 +              <div class="protocol-pagination"><button id="snapshotPreviousPage" type="button">‹ Entities</button><button id="snapshotNextPage" type="button">Entities ›</button><button id="snapshotExport" type="button">Export JSON</button></div>
@@ -9848,7 +10149,7 @@ index 0000000..23d4631
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
-index 0000000..bff0601
+index 0000000..5e716c2
 --- /dev/null
 +++ b/web/replay-inspector.js
 @@ -0,0 +1,136 @@
@@ -9883,14 +10184,14 @@ index 0000000..bff0601
 +    $("protocolOccurrenceSummary").textContent="";
 +    $("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
 +  }
-+  load(rows,meta){
++  load(rows,meta,wireSummary){
 +    this.reset();this.rows=rows;this.meta=meta;this.snapshot.reset(meta);
 +    $("protocolToggle").disabled=!rows.length;
 +    $("protocolGroup").value="";$("protocolFilter").value="";
 +    const events=rows.filter(r=>r.group!=="Entity snapshot"), snapshots=rows.find(r=>r.group==="Entity snapshot")?.count??0;
 +    const indexed=events.reduce((n,r)=>n+r.indexed,0),total=events.reduce((n,r)=>n+r.count,0);
 +    const container=meta.demoContainer;
-+    $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
++    $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(wireSummary?" · "+fmt(wireSummary.retainedEntries)+" packet entries"+(wireSummary.cappedFrames?" (trace limited)":""):"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
 +  }
 +  render(){
 +    const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
@@ -10470,10 +10771,10 @@ index 0000000..5cfb4a2
 +}
 diff --git a/web/replay-snapshot-inspector.js b/web/replay-snapshot-inspector.js
 new file mode 100644
-index 0000000..ea27b61
+index 0000000..ce3dd2d
 --- /dev/null
 +++ b/web/replay-snapshot-inspector.js
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,87 @@
 +const $=id=>document.getElementById(id);
 +const fmt=n=>Number(n||0).toLocaleString();
 +const time=t=>{if(!Number.isFinite(t))return '—';const ms=Math.round(Math.abs(t)*1000);return `${t<0?'−':''}${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`;};
@@ -10484,15 +10785,17 @@ index 0000000..ea27b61
 +}
 +export class SnapshotInspector{
 +  constructor(send,seek,currentTime,setMode){
-+    this.send=send;this.seek=seek;this.currentTime=currentTime;this.setMode=setMode;this.request=0;this.active=false;this.data=null;this.meta=null;
++    this.send=send;this.seek=seek;this.currentTime=currentTime;this.setMode=setMode;this.request=0;this.active=false;this.data=null;this.meta=null;this.mode="state";
 +    $('protocolCurrentSnapshot').onclick=()=>this.open(null);
 +    $('snapshotBack').onclick=()=>this.leave();
++    $('snapshotStateMode').onclick=()=>this.switchMode('state');
++    $('snapshotWireMode').onclick=()=>this.switchMode('wire');
 +    $('snapshotPreviousFrame').onclick=()=>this.show(this.data?.previousFrame,0);
 +    $('snapshotNextFrame').onclick=()=>this.show(this.data?.nextFrame,0);
 +    $('snapshotPreviousPage').onclick=()=>this.show(this.data?.frameSequence,Math.max(0,(this.data?.offset||0)-(this.data?.pageSize||16)));
 +    $('snapshotNextPage').onclick=()=>this.show(this.data?.frameSequence,(this.data?.offset||0)+(this.data?.pageSize||16));
 +    $('snapshotSeek').onclick=()=>{if(this.canSeek()){const t=this.data.storedTime;this.leave();$('protocolDialog').close();this.seek(t);}};
-+    $('snapshotExport').onclick=()=>{if(this.data?.available)exportJson(this.data,`replay-entity-frame-${this.data.frameSequence}-${this.data.offset+1}.json`);};
++    $('snapshotExport').onclick=()=>{if(this.data?.available)exportJson(this.data,`replay-${this.mode==='wire'?'packet-delta':'entity'}-frame-${this.data.frameSequence}-${this.data.offset+1}.json`);};
 +    $('snapshotFilter').oninput=()=>{
 +      clearTimeout(this.timer);const seq=this.data?.frameSequence??this.seq;
 +      if(!Number.isInteger(seq))return;
@@ -10504,35 +10807,53 @@ index 0000000..ea27b61
 +  leave(){clearTimeout(this.timer);this.request++;this.active=false;this.setMode(false);}
 +  open(seq){
 +    if(!this.meta)return;
-+    this.active=true;this.setMode(true);$('snapshotFilter').value='';this.data=null;
++    this.active=true;this.setMode(true);$('snapshotFilter').value='';this.data=null;this.mode='state';this.updateMode();
 +    if(Number.isInteger(seq))this.show(seq,0);else this.show(null,0,this.currentTime());
++  }
++  updateMode(){
++    const wire=this.mode==='wire';$('snapshotStateMode').setAttribute('aria-pressed',String(!wire));$('snapshotWireMode').setAttribute('aria-pressed',String(wire));
++    $('snapshotNote').textContent=wire?'Original packet entries and exact field masks. Numeric values are captured at incoming decode, before stored-state recompression. Inherited fields are not listed.': 'Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.';
++    $('snapshotFilter').placeholder=wire?'ID, action, type or transmitted model':'ID, model or type';
++  }
++  switchMode(mode){
++    const seq=this.data?.frameSequence??this.seq;if(!this.active||mode===this.mode||!Number.isInteger(seq))return;
++    this.mode=mode;if(!/^\d+$/.test($('snapshotFilter').value.trim()))$('snapshotFilter').value='';this.updateMode();this.show(seq,0);
 +  }
 +  disable(){for(const id of ['snapshotPreviousFrame','snapshotNextFrame','snapshotSeek','snapshotPreviousPage','snapshotNextPage','snapshotExport'])$(id).disabled=true;}
 +  show(seq,offset,at=null){
 +    if(!this.active||(!Number.isInteger(seq)&&!Number.isFinite(at)))return;
-+    clearTimeout(this.timer);this.seq=seq;this.data=null;this.disable();$('snapshotFilter').disabled=!Number.isInteger(seq);
++    clearTimeout(this.timer);this.seq=seq;this.data=null;this.disable();$('snapshotFilter').disabled=!Number.isInteger(seq);$('snapshotStateMode').disabled=$('snapshotWireMode').disabled=!Number.isInteger(seq);
 +    $('snapshotHeading').textContent='Reading decoded frame…';$('snapshotSource').textContent='';$('snapshotPageSummary').textContent='';$('snapshotRows').replaceChildren();$('snapshotSchemas').hidden=true;
-+    this.send({kind:'snapshot',request:++this.request,seq,at,offset,filter:$('snapshotFilter').value});
++    this.send({kind:'snapshot',request:++this.request,seq,at,offset,mode:this.mode,filter:$('snapshotFilter').value});
 +  }
 +  canSeek(){const t=this.data?.storedTime;return this.data?.available&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;}
 +  receive(message){
 +    if(!this.active||message.request!==this.request)return;
 +    const {kind,request,...data}=message;this.data=data;this.seq=data.frameSequence;
-+    const sequence=Number.isInteger(data.frameSequence);$('snapshotFilter').disabled=!sequence;
++    const sequence=Number.isInteger(data.frameSequence);$('snapshotFilter').disabled=!sequence;$('snapshotStateMode').disabled=$('snapshotWireMode').disabled=!sequence;
 +    $('snapshotHeading').textContent=sequence?`Frame ${fmt(data.frameNumber)} / ${fmt(data.frameCount)} · playback ${time(data.storedTime-this.meta.start)}`:'No stored entity frame';
 +    const service=data.entityService===40?'full entity packet':data.entityService===41?'delta entity packet':'unknown entity packet';
-+    $('snapshotSource').textContent=sequence?`Stored sequence ${data.frameSequence} · source packet ${data.sourcePacketSequence} · ${service}${data.deltaBaseFrame!==null&&data.deltaBaseFrame!==undefined?` (base stored frame ${data.deltaBaseFrame}, byte ${data.deltaSequenceByte})`:''} · ${data.hasRecordedPacketTime?`recorded svc_time ${Number(data.recordedPacketTime).toFixed(3)}`:'no svc_time in this packet'}`:'';
++    $('snapshotSource').textContent=sequence?`Stored sequence ${data.frameSequence} · source packet ${data.sourcePacketSequence} · ${service}${data.deltaBaseFrame!==null&&data.deltaBaseFrame!==undefined?` (base stored frame ${data.deltaBaseFrame}, byte ${data.deltaSequenceByte})`:''} · ${data.hasRecordedPacketTime?`recorded svc_time ${Number(data.recordedPacketTime).toFixed(3)}`:'no svc_time in this packet'}${this.mode==='wire'&&Number.isInteger(data.entityPayloadOffset)?` · packet payload +${data.entityPayloadOffset} (${data.entityPayloadBytes} bytes)`:''}`:'';
 +    $('snapshotPreviousFrame').disabled=!Number.isInteger(data.previousFrame);$('snapshotNextFrame').disabled=!Number.isInteger(data.nextFrame);$('snapshotSeek').disabled=!this.canSeek();
 +    if(!data.available){$('snapshotPageSummary').textContent=data.reason||'Stored entity fields unavailable.';return;}
-+    const entities=data.entities||[],schemata=data.schemas||{};
-+    $('snapshotPageSummary').textContent=entities.length?`${fmt(data.offset+1)}–${fmt(data.offset+entities.length)} of ${fmt(data.filteredEntities)} matching ${data.filteredEntities===1?"entity":"entities"} · ${fmt(data.totalEntities)} in frame`:`No matching entities · ${fmt(data.totalEntities)} in frame`;
++    const entities=data.entities||[],schemata=data.schemas||{},wire=this.mode==='wire';
++    const unit=wire?'entries':'entities',single=wire?'entry':'entity';
++    $('snapshotPageSummary').textContent=entities.length?`${fmt(data.offset+1)}–${fmt(data.offset+entities.length)} of ${fmt(data.filteredEntities)} matching ${data.filteredEntities===1?single:unit} · ${fmt(data.totalEntities)} ${wire?'transmitted':'in frame'}`:`No matching ${unit} · ${fmt(data.totalEntities)} ${wire?'transmitted':'in frame'}`;
++    if(wire&&data.packetTraceCapped)$('snapshotPageSummary').textContent+=` · storage limit: ${fmt(data.retainedPacketEntries)} retained`;
 +    const frag=document.createDocumentFragment();
 +    for(const entity of entities){
-+      const details=el('details',undefined,'snapshot-entity'),summary=el('summary');summary.append(el('strong',`#${entity.entityId} ${entity.kind}`),el('span',entity.model??(entity.modelIndex===null?'model not in schema':`Model index ${entity.modelIndex}`)));
++      const details=el('details',undefined,'snapshot-entity'),summary=el('summary');summary.append(el('strong',`#${entity.entityId} ${wire?entity.wireAction:entity.kind}`),el('span',wire?`${entity.kind} · ${entity.presentFields} transmitted field(s)${entity.model?' · '+entity.model:''}`:entity.model??(entity.modelIndex===null?'model not in schema':`Model index ${entity.modelIndex}`)));
 +      details.append(summary);details.open=entities.length===1;
-+      const schema=schemata[entity.schema],caption=el('p',`${entity.schema} · ${entity.fields.length} schema fields${schema&&schema.indexedFields<schema.fieldCount?' (limited)':''}`,'protocol-field-note');details.append(caption);
-+      if(!entity.schemaAvailable){details.append(el('p','Schema unavailable; no numeric fields inferred.','protocol-field-note'));frag.append(details);continue;}
-+      const table=el('table',undefined,'snapshot-field-table'),thead=el('thead'),tr=el('tr');for(const h of ['Field','Decoded value','Type'])tr.append(el('th',h));thead.append(tr);table.append(thead);const body=el('tbody');
++      const schema=schemata[entity.schema];
++      if(wire){
++        details.append(el('p',`Packet entry ${entity.entryNumber} · ${entity.baselineSource}${entity.baselineReference!==null?' · '+(entity.baselineReferenceKind==='instancedIndex'?'instance '+entity.baselineReference:'entity #'+entity.baselineReference):''}${entity.fieldMask!==null?' · mask '+entity.fieldMask+' ('+entity.fieldMaskBytes+' byte(s))':' · no field mask'}`,'protocol-field-note'));
++        if(entity.wireAction==='removed'){details.append(el('p','Original remove marker; no entity fields were transmitted.','protocol-field-note'));frag.append(details);continue;}
++        if(entity.headerInstancedIndex!==null||entity.headerBaselineOffset!==null)details.append(el('p',`${entity.headerInstancedIndex!==null?'Header instanced index '+entity.headerInstancedIndex:''}${entity.headerBaselineOffset!==null?' · header baseline offset '+entity.headerBaselineOffset:''}`,'protocol-field-note'));
++      }
++      const caption=el('p',`${entity.schema??'Unknown schema'} · ${entity.fields.length} ${wire?'transmitted':'schema'} fields${schema&&schema.indexedFields<schema.fieldCount?' (schema limited)':''}`,'protocol-field-note');details.append(caption);
++      if(!entity.schemaAvailable&&!wire){details.append(el('p','Schema unavailable; no numeric fields inferred.','protocol-field-note'));frag.append(details);continue;}
++      if(!entity.fields.length){details.append(el('p','No fields selected by the original packet mask.','protocol-field-note'));frag.append(details);continue;}
++      const table=el('table',undefined,'snapshot-field-table'),thead=el('thead'),tr=el('tr');for(const h of ['Field',wire?'Decoded wire value':'Decoded value','Type'])tr.append(el('th',h));thead.append(tr);table.append(thead);const body=el('tbody');
 +      for(const field of entity.fields){const desc=schema?.fields?.[field.index],r=el('tr');const label=field.name??`Field ${field.index}`;r.append(el('td',label),el('td',field.excluded?'Excluded string':field.available?String(field.value):'Unavailable'),el('td',desc?`${desc.type}${desc.signed?' · signed':''}`:'—'));body.append(r);}
 +      table.append(body);details.append(table);frag.append(details);
 +    }
@@ -10918,10 +11239,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..b54c7a1
+index 0000000..e0e5920
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1557 @@
+@@ -0,0 +1,1560 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -12479,6 +12800,9 @@ index 0000000..b54c7a1
 +.snapshot-field-table td:nth-child(3){color:#9aabba;}
 +#snapshotSchemaFields{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.4;margin:6px 0;color:#dfeafa;}
 +@media(max-width:640px){.snapshot-toolbar{gap:4px}.snapshot-toolbar button{min-width:0;font-size:11px;padding:4px 7px}.snapshot-filter input{width:140px}.snapshot-filter{gap:6px}.snapshot-content{padding:5px}.snapshot-entity{padding:4px 6px}.snapshot-field-table{font-size:10px}.snapshot-field-table td,.snapshot-field-table th{padding:4px 3px}#snapshotHeading{font-size:14px}}
++.snapshot-mode{display:flex;gap:4px;align-items:center;}
++.snapshot-mode button{min-height:28px;padding:4px 10px;font-size:12px;}
++.snapshot-mode button[aria-pressed=true]{background:#294f72;color:#e3f2ff;border-color:#5481a5;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -14650,7 +14974,7 @@ index 0000000..cdd8b02
 +}finally{await browser.close()}
 diff --git a/web/test-snapshot-recording.mjs b/web/test-snapshot-recording.mjs
 new file mode 100644
-index 0000000..e6f6688
+index 0000000..6d175d7
 --- /dev/null
 +++ b/web/test-snapshot-recording.mjs
 @@ -0,0 +1,44 @@
@@ -14690,7 +15014,7 @@ index 0000000..e6f6688
 +   assert(source);const a=JSON.parse(r.snapshot_entities(source.frameSequence,0,''));assert(a.available,JSON.stringify(a));assert.equal(a.frameSequence,source.frameSequence);assert.equal(a.sourcePacketSequence,source.sourcePacketSequence);assert.equal(a.totalEntities,source.entityCount);assert.equal(a.filteredEntities,a.totalEntities);assert.equal(a.pageSize,16);
 +   const entities=[];for(let off=0;off<a.totalEntities;off+=a.pageSize){const page=JSON.parse(r.snapshot_entities(source.frameSequence,off,''));assert(page.available);assert.equal(page.offset,off);assert(page.entities.length<=16);for(const e of page.entities){assert(e.schemaAvailable);const schema=page.schemas[e.schema];assert(schema);assert.equal(e.fields.length,schema.indexedFields);assert(e.fields.every((f,i)=>f.index===schema.fields[i].index&&f.name===schema.fields[i].name));entities.push(e);entityChecked++;}}
 +   assert.equal(new Set(entities.map(e=>e.entityId)).size,entities.length);assert.equal(entities.length,a.totalEntities);
-+   const player=entities.find(e=>e.kind==='player');if(player){const one=JSON.parse(r.snapshot_entities(source.frameSequence,0,String(player.entityId)));assert.equal(one.filteredEntities,1);assert.deepEqual(one.entities[0],player);const onlyPlayers=JSON.parse(r.snapshot_entities(source.frameSequence,0,'player'));assert(onlyPlayers.entities.every(e=>e.kind==='player'||e.model?.includes('player')));assert(!('health' in values(player))||one.schemas[player.schema].fields.some(f=>f.name==='health'));}
++   const player=entities.find(e=>e.kind==='player');if(player){const one=JSON.parse(r.snapshot_entities(source.frameSequence,0,String(player.entityId)));assert.equal(one.filteredEntities,1);assert.deepEqual(one.entities[0],player);const onlyPlayers=JSON.parse(r.snapshot_entities(source.frameSequence,0,'player'));assert(onlyPlayers.entities.every(e=>e.kind==='player'));assert(!('health' in values(player))||one.schemas[player.schema].fields.some(f=>f.name==='health'));}
 +   const empty=JSON.parse(r.snapshot_entities(source.frameSequence,0,'999999'));assert.equal(empty.filteredEntities,0);assert.equal(empty.entities.length,0);
 +   const at=JSON.parse(r.snapshot_at(source.storedTime,0,''));assert(at.available);assert(at.storedTime<=source.storedTime);
 +   const render=JSON.parse(r.frame(source.storedTime));if(at.frameSequence===source.frameSequence&&render.sampleTime===source.storedTime){for(const p of render.players||[]){const e=entities.find(e=>e.entityId===p.slot);if(!e)continue;const v=values(e);for(let j=0;j<3;j++){if(v[`origin[${j}]`]!==undefined)assert(Math.abs(v[`origin[${j}]`]-p.origin[j])<0.0001);if(v[`angles[${j}]`]!==undefined)assert(Math.abs(v[`angles[${j}]`]-p.angles[j])<0.0001);}assert.equal(v.sequence,p.sequence);compared++;}}
@@ -15209,6 +15533,106 @@ index 0000000..4736f04
 +  assert.deepEqual(errors, []);
 +} finally {
 +  await browser.close();
++}
+diff --git a/web/test-wire-browser.mjs b/web/test-wire-browser.mjs
+new file mode 100644
+index 0000000..4c44972
+--- /dev/null
++++ b/web/test-wire-browser.mjs
+@@ -0,0 +1,22 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_URL}=process.env;assert(REPLAY_DEM);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:['--no-sandbox']});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true}),errors=[];page.on('pageerror',e=>errors.push(e.message));
++ await page.route('**/stock-assets/v1/**',r=>r.fulfill({status:404}));await page.goto(REPLAY_URL||'http://127.0.0.1:8781/');await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:90000});await page.locator('#protocolToggle').click();assert((await page.locator('#protocolSummary').innerText()).includes('210,977 packet entries'));
++ await page.locator('#protocolGroup').selectOption('Service');await page.locator('#protocolFilter').fill('svc_deltadescription');await page.getByRole('button',{name:/svc_deltadescription/}).click();await page.waitForFunction(()=>document.querySelectorAll('.protocol-occurrence').length===7);
++ await page.locator('.protocol-occurrence summary').first().click();const schema=JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent());assert.equal(schema.deltaName,'event_t');assert.equal(schema.schemaVersion,0);assert.equal(schema.fieldCount,14);assert.equal(schema.schemaFields.length,14);assert(schema.schemaFields.every(f=>typeof f.significantBits==='number'));
++ await page.locator('#protocolFilter').fill('');await page.locator('#protocolGroup').selectOption('Entity snapshot');await page.getByRole('button',{name:/Stored entity frames/}).click();await page.waitForFunction(()=>document.querySelectorAll('.snapshot-open').length===100);
++ await page.locator('.snapshot-open').first().click();await page.waitForFunction(()=>document.querySelector('#snapshotHeading').textContent.startsWith('Frame 1 /'));await page.locator('#snapshotWireMode').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.includes('47 transmitted'));assert.equal(await page.locator('#snapshotWireMode').getAttribute('aria-pressed'),'true');assert((await page.locator('#snapshotSource').innerText()).includes('packet payload +'));
++ await page.locator('#snapshotRows summary').first().click();assert((await page.locator('#snapshotRows .snapshot-entity').first().innerText()).includes('mask 0x000000600403ff'));assert((await page.locator('#snapshotRows .snapshot-field-table').first().innerText()).includes('Decoded wire value'));
++ await page.screenshot({path:'/tmp/replay-wire-desktop.png'});
++ const pending=page.waitForEvent('download');await page.locator('#snapshotExport').click();const d=JSON.parse(await fs.readFile(await (await pending).path(),'utf8'));assert.equal(d.stateKind,'originalEntityPacketDelta');assert.equal(d.packetEntryCount,47);assert.equal(d.entities[0].fieldMask,'0x000000600403ff');assert.equal(d.entities[0].wireAction,'full');assert.equal(d.entities[0].fields.find(f=>f.name==='origin[0]').value,-356.5);assert(d.entityPayloadBytes>0);
++ await page.locator('#snapshotNextPage').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.startsWith('17–'));await page.locator('#snapshotPreviousPage').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.startsWith('1–16'));
++ await page.locator('#snapshotStateMode').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.includes('in frame'));assert.equal(await page.locator('#snapshotStateMode').getAttribute('aria-pressed'),'true');
++ await page.locator('#snapshotBack').click();await page.locator('.snapshot-open').nth(17).click();await page.waitForFunction(()=>document.querySelector('#snapshotHeading').textContent.startsWith('Frame 18 /'));await page.locator('#snapshotWireMode').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.includes('transmitted'));await page.locator('#snapshotFilter').fill('removed');await page.waitForFunction(()=>document.querySelector('#snapshotRows').children.length===1&&document.querySelector('#snapshotRows').innerText.includes('Original remove marker'));
++ assert((await page.locator('#snapshotRows').innerText()).includes('#9 removed'));await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/replay-wire-mobile.png'});assert(await page.locator('#snapshotExport').isVisible());assert(await page.locator('#protocolDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));
++ const pending2=page.waitForEvent('download');await page.locator('#snapshotExport').click();const remove=JSON.parse(await fs.readFile(await (await pending2).path(),'utf8'));assert.equal(remove.entities[0].wireAction,'removed');assert.equal(remove.entities[0].fieldMask,null);assert.deepEqual(remove.entities[0].fields,[]);
++ await page.locator('#snapshotStateMode').click();await page.waitForFunction(()=>document.querySelector('#snapshotPageSummary').textContent.includes('in frame'));assert.equal(await page.locator('#snapshotFilter').inputValue(),'');
++ assert.deepEqual(errors,[]);console.log('PASS wire packet mode, exact field mask, schema registration, original offsets, remove marker, state switch, JSON and mobile');
++}finally{await browser.close()}
+diff --git a/web/test-wire-playback-parity.mjs b/web/test-wire-playback-parity.mjs
+new file mode 100644
+index 0000000..3a16e79
+--- /dev/null
++++ b/web/test-wire-playback-parity.mjs
+@@ -0,0 +1,6 @@
++import fs from 'node:fs';import crypto from 'node:crypto';import assert from 'node:assert/strict';import path from 'node:path';import {pathToFileURL,fileURLToPath} from 'node:url';
++const root=fileURLToPath(new URL('./pkg',import.meta.url)),prev=process.env.REPLAY_BASELINE_PKG;assert(prev,'Provide the previous published decoder package directory');
++const a=await import(pathToFileURL(path.resolve(prev,'cstrike_web.js')).href),b=await import(pathToFileURL(path.resolve(root,'cstrike_web.js')).href);a.initSync({module:fs.readFileSync(prev+'/cstrike_web_bg.wasm')});b.initSync({module:fs.readFileSync(root+'/cstrike_web_bg.wasm')});
++const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
++for(const file of process.argv.slice(2)){const bytes=fs.readFileSync(file),snapshots=[];for(const m of [a,b]){const r=new m.Replay(bytes);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),times=[];for(let i=0;i<80;i++)times.push(meta.start+(meta.end-meta.start)*i/79);times.push(...times.slice().reverse());const methods={};for(const name of ['events','sound_events','client_events','director_events','effect_assets','spray_inventory','overview_seeds'])methods[name]=hash(r[name]());const frames=times.map(t=>hash(r.frame(t)));snapshots.push({meta,methods,frames});r.free();}
++assert.deepEqual(snapshots[0],snapshots[1]);console.log('PASS byte-identical playback data with packet tracing enabled',file,{frames:snapshots[0].frames.length,methods:Object.keys(snapshots[0].methods)});}
+diff --git a/web/test-wire-recording.mjs b/web/test-wire-recording.mjs
+new file mode 100644
+index 0000000..38f24cb
+--- /dev/null
++++ b/web/test-wire-recording.mjs
+@@ -0,0 +1,54 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++function packetBytes(b){const directory=b.readInt32LE(540),n=b.readInt32LE(directory),packets=new Map();
++ for(let section=0;section<n;section++){const entry=directory+4+92*section,start=b.readInt32LE(entry+84),end=start+b.readInt32LE(entry+88);let at=start;
++  while(at<end){const id=b[at],p=at+9,size=id===0||id===1?468+b.readInt32LE(p+464):id===8?24+b.readInt32LE(p+4):id===9?4+b.readInt32LE(p):({2:0,3:64,4:32,5:0,6:84,7:8})[id];assert(Number.isInteger(size)&&size>=0&&p+size<=end);
++   if(id===0||id===1){const seq=b.readUInt32LE(p+436),data=b.subarray(p+468,p+size);let list=packets.get(seq);if(!list)packets.set(seq,list=[]);list.push(data);}
++   at=p+size;if(id===5)break;
++  }
++ }return packets;
++}
++class Bits{constructor(data){this.data=data;this.bit=0;}read(n){assert(n>=0&&n<=32&&this.bit+n<=this.data.length*8,`bit overflow ${this.bit} + ${n} / ${this.data.length*8}`);let v=0;for(let i=0;i<n;i++){v+=((this.data[this.bit>>3]>>(this.bit&7))&1)*2**i;this.bit++;}return v;}peek(n){const p=this.bit,v=this.read(n);this.bit=p;return v;}signed(n){const sign=this.read(1),value=this.read(n-1);return sign?-value:value;}}
++const f32=Math.fround;
++function numericWireValue(reader,field,at){const bits=field.significantBits,pre=field.premultiply,scaled=pre<.9999||pre>1.0001;let v;
++ const signed=field.signed,read=()=>signed?reader.signed(bits):reader.read(bits);
++ if(field.type==='string'){while(reader.read(8)!==0){}return null;}
++ if(field.type==='angle'){return f32(f32(reader.read(bits))*f32(360/f32(2**bits)));}
++ if(field.type==='timewindow8')return f32(f32(at)-f32(reader.signed(8)/100));
++ if(field.type==='timewindowBig'){v=f32(f32(f32(at)*pre)-f32(reader.signed(bits)));return scaled?f32(v/pre):v;}
++ v=read();if(field.type==='float'){v=f32(v);return scaled?f32(v/pre):v;}
++ if(field.type==='byte'){v=signed?(v<<24)>>24:v&255;if(scaled)v=Math.trunc(f32(f32(v)/pre));return signed?(v<<24)>>24:v&255;}
++ if(field.type==='short'){v=signed?(v<<16)>>16:v&65535;if(scaled)v=Math.trunc(f32(f32(v)/pre));return signed?(v<<16)>>16:v&65535;}
++ if(field.type==='integer'){if(scaled)v=Math.trunc(f32(f32(signed?v>>>0:v|0)/pre));return signed?v|0:v>>>0;}
++ throw Error('Unsupported actual schema type '+field.type);
++}
++function readRows(r,seq){let first=JSON.parse(r.snapshot_wire(seq,0,''));if(!first.available)return {first,rows:[],schemas:{}};const rows=[...first.entities],schemas={...first.schemas};for(let at=first.pageSize;at<first.retainedPacketEntries;at+=first.pageSize){const next=JSON.parse(r.snapshot_wire(seq,at,''));assert.equal(next.offset,at);Object.assign(schemas,next.schemas);rows.push(...next.entities);}assert.equal(rows.length,first.retainedPacketEntries);return {first,rows,schemas};}
++function baseIds(r,sequence){if(!sequence)return new Set();const first=JSON.parse(r.snapshot_entities(sequence,0,''));if(!first.available)return null;const ids=new Set(first.entities.map(e=>e.entityId));for(let at=first.pageSize;at<first.totalEntities;at+=first.pageSize)for(const e of JSON.parse(r.snapshot_entities(sequence,at,'')).entities)ids.add(e.entityId);return ids;}
++function packetFor(packets,first){const offset=first.entityPayloadOffset,n=first.entityPayloadBytes;assert(Number.isInteger(offset)&&offset>0);assert(Number.isInteger(n)&&n>=4);const original=(packets.get(first.sourcePacketSequence)||[]).find(p=>p[offset-1]===first.entityService&&p.length>=offset+n&&p.readUInt16LE(offset)===first.entityCount&&(first.entityService!==41||p[offset+2]===first.deltaSequenceByte));assert(original,JSON.stringify(first));return original.subarray(offset,offset+n);}
++function checkPacket(r,packets,seq,actions,states){const {first,rows,schemas}=readRows(r,seq);assert(first.available);assert(!first.packetTraceCapped);const payload=packetFor(packets,first),full=first.entityService===40,base=full?null:states?states.get(first.deltaBaseFrame):baseIds(r,first.deltaBaseFrame);const reconstructed=full?new Set():base?new Set(base):null;const bits=new Bits(payload);assert.equal(bits.read(16),first.entityCount);if(!full)assert.equal(bits.read(8),first.deltaSequenceByte);
++ let num=0,entries=0,values=0;
++ while(bits.peek(16)!==0){const e=rows[entries];assert(e,'missing traced entity');let remove=false,custom=false,inst=null,off=null;
++  if(full){if(bits.read(1))num++;else if(bits.read(1))num=bits.read(11);else num+=bits.read(6);custom=!!bits.read(1);if(first.hasInstancedBaselines&&bits.read(1))inst=bits.read(6);if(inst===null)off=bits.read(1)?bits.read(6):0;}
++  else{remove=!!bits.read(1);if(bits.read(1))num=bits.read(11);else num+=bits.read(6);if(!remove){custom=!!bits.read(1);if(first.hasInstancedBaselines&&bits.read(1))inst=bits.read(6);}}
++  assert.equal(e.entityId,num);assert.equal(e.entryNumber,entries+1);actions[e.wireAction]=(actions[e.wireAction]||0)+1;
++  if(remove){assert.equal(e.wireAction,'removed');assert.equal(e.fieldMask,null);assert.equal(e.fields.length,0);reconstructed?.delete(num);entries++;continue;}
++  assert.equal(e.kind==='custom',custom);assert.equal(e.headerInstancedIndex,inst);assert.equal(e.headerBaselineOffset,off);
++  if(full){assert.equal(e.wireAction,'full');if(inst!==null){assert.equal(e.baselineSource,'instanced baseline');assert.equal(e.baselineReference,inst);}else if(off){assert.equal(e.baselineSource,'previous entry in full packet');assert.equal(e.baselineReference,rows[entries-off].entityId);}else assert.equal(e.baselineSource,'entity baseline');}
++  else if(base){assert.equal(e.wireAction,base.has(num)?'updated':'added');}
++  const n=bits.read(3);let mask=0n;for(let i=0;i<n;i++)mask|=BigInt(bits.read(8))<<BigInt(8*i);assert.equal(e.fieldMaskBytes,n);assert.equal(BigInt(e.fieldMask),mask);
++  const schema=schemas[e.schema];assert(schema);let expectedFields=0;
++  for(let i=0;i<64;i++){if((mask&(1n<<BigInt(i)))===0n)continue;const f=schema.fields[i];assert(f);const slot=e.fields[expectedFields++];assert.equal(slot.index,i);assert.equal(slot.name,f.name);const v=numericWireValue(bits,f,first.ingestTime);
++   if(f.type==='string'){assert.equal(slot.available,false);assert.equal(slot.excluded,true);}else{assert(slot.available);assert(Number.isFinite(slot.value));assert(Math.abs(slot.value-v)<=Math.max(1e-5,Math.abs(v)*1e-7),JSON.stringify({seq,num,name:f.name,actual:slot.value,expected:v}));values++;}
++  }
++  reconstructed?.add(num);assert.equal(e.presentFields,expectedFields);assert.equal(e.fields.length,expectedFields);entries++;
++ }
++ assert.equal(bits.read(16),0);assert.equal(Math.ceil(bits.bit/8),payload.length);assert.equal(entries,rows.length);assert.equal(entries,first.packetEntryCount);if(reconstructed){assert.equal(reconstructed.size,first.entityCount);if(states){states.set(seq,reconstructed);if(states.size>1024)states.delete(states.keys().next().value);}}return {entries,values};
++}
++for(const file of process.argv.slice(2)){
++ const raw=fs.readFileSync(file),packets=packetBytes(raw),r=new Replay(raw);while(!r.step(256)){};const summary=JSON.parse(r.wire_summary()),meta=JSON.parse(r.metadata());assert.equal(summary.cappedFrames,0);assert.equal(summary.invalidSourceFrames,0);assert.equal(summary.entryCount,summary.retainedEntries);assert(summary.retainedNumericValues>0);
++ const descs=JSON.parse(r.protocol_service_metadata(14));assert.equal(descs.length,7);assert(descs.every(d=>!d.descriptorDetailsUnavailable&&d.schemaFields.length===d.fieldCount));const schemas=Object.fromEntries(descs.map(d=>[d.deltaName,d.fieldCount]));assert.equal(schemas.entity_state_t,52);assert.equal(schemas.entity_state_player_t,48);assert.equal(schemas.custom_entity_state_t,19);
++ const seq=new Set([1,meta.frames]);for(let i=1;i<=Math.min(100,meta.frames);i++)seq.add(i);for(let i=1;i<=meta.frames;i+=Math.max(1,Math.floor(meta.frames/500)))seq.add(i);
++ const all=process.env.REPLAY_WIRE_ALL==='1',states=all?new Map():null;const sequences=all?Array.from({length:meta.frames},(_,i)=>i+1):[...seq];
++ const actions={};let checkedEntries=0,checkedValues=0;for(const s of sequences){const out=checkPacket(r,packets,s,actions,states);checkedEntries+=out.entries;checkedValues+=out.values;}
++ assert(actions.full>0);assert(actions.updated>0);if(all){assert.equal(checkedEntries,summary.retainedEntries);assert.equal(checkedValues,summary.retainedNumericValues);}console.log('PASS independent original packet masks, headers and numeric values',file,{...summary,checkedPackets:sequences.length,checkedEntries,checkedValues,actions});r.free();
 +}
 diff --git a/web/test-xray-visible-browser.mjs b/web/test-xray-visible-browser.mjs
 new file mode 100644
@@ -15731,10 +16155,10 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..e4cff6a
+index 0000000..baa0c15
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
 +let decoder,fieldsIndex,loadedFields,
@@ -15777,6 +16201,7 @@ index 0000000..e4cff6a
 +        sounds: JSON.parse(decoder.sound_events()),
 +        clientEvents: JSON.parse(decoder.client_events()),
 +        inventory: JSON.parse(decoder.protocol_inventory()),
++        wireSummary: JSON.parse(decoder.wire_summary()),
 +        effectAssets: JSON.parse(decoder.effect_assets()),
 +        sprayInventory: JSON.parse(decoder.spray_inventory()),
 +        directorEvents: JSON.parse(decoder.director_events()),
@@ -15794,7 +16219,7 @@ index 0000000..e4cff6a
 +      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
 +    }
 +    if(m.kind==="snapshot"&&decoder){
-+      const result=Number.isInteger(m.seq)?decoder.snapshot_entities(m.seq,m.offset,m.filter):decoder.snapshot_at(m.at,m.offset,m.filter);
++      const result=Number.isInteger(m.seq)?(m.mode==="wire"?decoder.snapshot_wire(m.seq,m.offset,m.filter):decoder.snapshot_entities(m.seq,m.offset,m.filter)):decoder.snapshot_at(m.at,m.offset,m.filter);
 +      self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
 +    }
 +    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});

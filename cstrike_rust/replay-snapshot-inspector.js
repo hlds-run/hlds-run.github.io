@@ -8,15 +8,17 @@ export function exportJson(data,name){
 }
 export class SnapshotInspector{
   constructor(send,seek,currentTime,setMode){
-    this.send=send;this.seek=seek;this.currentTime=currentTime;this.setMode=setMode;this.request=0;this.active=false;this.data=null;this.meta=null;
+    this.send=send;this.seek=seek;this.currentTime=currentTime;this.setMode=setMode;this.request=0;this.active=false;this.data=null;this.meta=null;this.mode="state";
     $('protocolCurrentSnapshot').onclick=()=>this.open(null);
     $('snapshotBack').onclick=()=>this.leave();
+    $('snapshotStateMode').onclick=()=>this.switchMode('state');
+    $('snapshotWireMode').onclick=()=>this.switchMode('wire');
     $('snapshotPreviousFrame').onclick=()=>this.show(this.data?.previousFrame,0);
     $('snapshotNextFrame').onclick=()=>this.show(this.data?.nextFrame,0);
     $('snapshotPreviousPage').onclick=()=>this.show(this.data?.frameSequence,Math.max(0,(this.data?.offset||0)-(this.data?.pageSize||16)));
     $('snapshotNextPage').onclick=()=>this.show(this.data?.frameSequence,(this.data?.offset||0)+(this.data?.pageSize||16));
     $('snapshotSeek').onclick=()=>{if(this.canSeek()){const t=this.data.storedTime;this.leave();$('protocolDialog').close();this.seek(t);}};
-    $('snapshotExport').onclick=()=>{if(this.data?.available)exportJson(this.data,`replay-entity-frame-${this.data.frameSequence}-${this.data.offset+1}.json`);};
+    $('snapshotExport').onclick=()=>{if(this.data?.available)exportJson(this.data,`replay-${this.mode==='wire'?'packet-delta':'entity'}-frame-${this.data.frameSequence}-${this.data.offset+1}.json`);};
     $('snapshotFilter').oninput=()=>{
       clearTimeout(this.timer);const seq=this.data?.frameSequence??this.seq;
       if(!Number.isInteger(seq))return;
@@ -28,35 +30,53 @@ export class SnapshotInspector{
   leave(){clearTimeout(this.timer);this.request++;this.active=false;this.setMode(false);}
   open(seq){
     if(!this.meta)return;
-    this.active=true;this.setMode(true);$('snapshotFilter').value='';this.data=null;
+    this.active=true;this.setMode(true);$('snapshotFilter').value='';this.data=null;this.mode='state';this.updateMode();
     if(Number.isInteger(seq))this.show(seq,0);else this.show(null,0,this.currentTime());
+  }
+  updateMode(){
+    const wire=this.mode==='wire';$('snapshotStateMode').setAttribute('aria-pressed',String(!wire));$('snapshotWireMode').setAttribute('aria-pressed',String(wire));
+    $('snapshotNote').textContent=wire?'Original packet entries and exact field masks. Numeric values are captured at incoming decode, before stored-state recompression. Inherited fields are not listed.': 'Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.';
+    $('snapshotFilter').placeholder=wire?'ID, action, type or transmitted model':'ID, model or type';
+  }
+  switchMode(mode){
+    const seq=this.data?.frameSequence??this.seq;if(!this.active||mode===this.mode||!Number.isInteger(seq))return;
+    this.mode=mode;if(!/^\d+$/.test($('snapshotFilter').value.trim()))$('snapshotFilter').value='';this.updateMode();this.show(seq,0);
   }
   disable(){for(const id of ['snapshotPreviousFrame','snapshotNextFrame','snapshotSeek','snapshotPreviousPage','snapshotNextPage','snapshotExport'])$(id).disabled=true;}
   show(seq,offset,at=null){
     if(!this.active||(!Number.isInteger(seq)&&!Number.isFinite(at)))return;
-    clearTimeout(this.timer);this.seq=seq;this.data=null;this.disable();$('snapshotFilter').disabled=!Number.isInteger(seq);
+    clearTimeout(this.timer);this.seq=seq;this.data=null;this.disable();$('snapshotFilter').disabled=!Number.isInteger(seq);$('snapshotStateMode').disabled=$('snapshotWireMode').disabled=!Number.isInteger(seq);
     $('snapshotHeading').textContent='Reading decoded frame…';$('snapshotSource').textContent='';$('snapshotPageSummary').textContent='';$('snapshotRows').replaceChildren();$('snapshotSchemas').hidden=true;
-    this.send({kind:'snapshot',request:++this.request,seq,at,offset,filter:$('snapshotFilter').value});
+    this.send({kind:'snapshot',request:++this.request,seq,at,offset,mode:this.mode,filter:$('snapshotFilter').value});
   }
   canSeek(){const t=this.data?.storedTime;return this.data?.available&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;}
   receive(message){
     if(!this.active||message.request!==this.request)return;
     const {kind,request,...data}=message;this.data=data;this.seq=data.frameSequence;
-    const sequence=Number.isInteger(data.frameSequence);$('snapshotFilter').disabled=!sequence;
+    const sequence=Number.isInteger(data.frameSequence);$('snapshotFilter').disabled=!sequence;$('snapshotStateMode').disabled=$('snapshotWireMode').disabled=!sequence;
     $('snapshotHeading').textContent=sequence?`Frame ${fmt(data.frameNumber)} / ${fmt(data.frameCount)} · playback ${time(data.storedTime-this.meta.start)}`:'No stored entity frame';
     const service=data.entityService===40?'full entity packet':data.entityService===41?'delta entity packet':'unknown entity packet';
-    $('snapshotSource').textContent=sequence?`Stored sequence ${data.frameSequence} · source packet ${data.sourcePacketSequence} · ${service}${data.deltaBaseFrame!==null&&data.deltaBaseFrame!==undefined?` (base stored frame ${data.deltaBaseFrame}, byte ${data.deltaSequenceByte})`:''} · ${data.hasRecordedPacketTime?`recorded svc_time ${Number(data.recordedPacketTime).toFixed(3)}`:'no svc_time in this packet'}`:'';
+    $('snapshotSource').textContent=sequence?`Stored sequence ${data.frameSequence} · source packet ${data.sourcePacketSequence} · ${service}${data.deltaBaseFrame!==null&&data.deltaBaseFrame!==undefined?` (base stored frame ${data.deltaBaseFrame}, byte ${data.deltaSequenceByte})`:''} · ${data.hasRecordedPacketTime?`recorded svc_time ${Number(data.recordedPacketTime).toFixed(3)}`:'no svc_time in this packet'}${this.mode==='wire'&&Number.isInteger(data.entityPayloadOffset)?` · packet payload +${data.entityPayloadOffset} (${data.entityPayloadBytes} bytes)`:''}`:'';
     $('snapshotPreviousFrame').disabled=!Number.isInteger(data.previousFrame);$('snapshotNextFrame').disabled=!Number.isInteger(data.nextFrame);$('snapshotSeek').disabled=!this.canSeek();
     if(!data.available){$('snapshotPageSummary').textContent=data.reason||'Stored entity fields unavailable.';return;}
-    const entities=data.entities||[],schemata=data.schemas||{};
-    $('snapshotPageSummary').textContent=entities.length?`${fmt(data.offset+1)}–${fmt(data.offset+entities.length)} of ${fmt(data.filteredEntities)} matching ${data.filteredEntities===1?"entity":"entities"} · ${fmt(data.totalEntities)} in frame`:`No matching entities · ${fmt(data.totalEntities)} in frame`;
+    const entities=data.entities||[],schemata=data.schemas||{},wire=this.mode==='wire';
+    const unit=wire?'entries':'entities',single=wire?'entry':'entity';
+    $('snapshotPageSummary').textContent=entities.length?`${fmt(data.offset+1)}–${fmt(data.offset+entities.length)} of ${fmt(data.filteredEntities)} matching ${data.filteredEntities===1?single:unit} · ${fmt(data.totalEntities)} ${wire?'transmitted':'in frame'}`:`No matching ${unit} · ${fmt(data.totalEntities)} ${wire?'transmitted':'in frame'}`;
+    if(wire&&data.packetTraceCapped)$('snapshotPageSummary').textContent+=` · storage limit: ${fmt(data.retainedPacketEntries)} retained`;
     const frag=document.createDocumentFragment();
     for(const entity of entities){
-      const details=el('details',undefined,'snapshot-entity'),summary=el('summary');summary.append(el('strong',`#${entity.entityId} ${entity.kind}`),el('span',entity.model??(entity.modelIndex===null?'model not in schema':`Model index ${entity.modelIndex}`)));
+      const details=el('details',undefined,'snapshot-entity'),summary=el('summary');summary.append(el('strong',`#${entity.entityId} ${wire?entity.wireAction:entity.kind}`),el('span',wire?`${entity.kind} · ${entity.presentFields} transmitted field(s)${entity.model?' · '+entity.model:''}`:entity.model??(entity.modelIndex===null?'model not in schema':`Model index ${entity.modelIndex}`)));
       details.append(summary);details.open=entities.length===1;
-      const schema=schemata[entity.schema],caption=el('p',`${entity.schema} · ${entity.fields.length} schema fields${schema&&schema.indexedFields<schema.fieldCount?' (limited)':''}`,'protocol-field-note');details.append(caption);
-      if(!entity.schemaAvailable){details.append(el('p','Schema unavailable; no numeric fields inferred.','protocol-field-note'));frag.append(details);continue;}
-      const table=el('table',undefined,'snapshot-field-table'),thead=el('thead'),tr=el('tr');for(const h of ['Field','Decoded value','Type'])tr.append(el('th',h));thead.append(tr);table.append(thead);const body=el('tbody');
+      const schema=schemata[entity.schema];
+      if(wire){
+        details.append(el('p',`Packet entry ${entity.entryNumber} · ${entity.baselineSource}${entity.baselineReference!==null?' · '+(entity.baselineReferenceKind==='instancedIndex'?'instance '+entity.baselineReference:'entity #'+entity.baselineReference):''}${entity.fieldMask!==null?' · mask '+entity.fieldMask+' ('+entity.fieldMaskBytes+' byte(s))':' · no field mask'}`,'protocol-field-note'));
+        if(entity.wireAction==='removed'){details.append(el('p','Original remove marker; no entity fields were transmitted.','protocol-field-note'));frag.append(details);continue;}
+        if(entity.headerInstancedIndex!==null||entity.headerBaselineOffset!==null)details.append(el('p',`${entity.headerInstancedIndex!==null?'Header instanced index '+entity.headerInstancedIndex:''}${entity.headerBaselineOffset!==null?' · header baseline offset '+entity.headerBaselineOffset:''}`,'protocol-field-note'));
+      }
+      const caption=el('p',`${entity.schema??'Unknown schema'} · ${entity.fields.length} ${wire?'transmitted':'schema'} fields${schema&&schema.indexedFields<schema.fieldCount?' (schema limited)':''}`,'protocol-field-note');details.append(caption);
+      if(!entity.schemaAvailable&&!wire){details.append(el('p','Schema unavailable; no numeric fields inferred.','protocol-field-note'));frag.append(details);continue;}
+      if(!entity.fields.length){details.append(el('p','No fields selected by the original packet mask.','protocol-field-note'));frag.append(details);continue;}
+      const table=el('table',undefined,'snapshot-field-table'),thead=el('thead'),tr=el('tr');for(const h of ['Field',wire?'Decoded wire value':'Decoded value','Type'])tr.append(el('th',h));thead.append(tr);table.append(thead);const body=el('tbody');
       for(const field of entity.fields){const desc=schema?.fields?.[field.index],r=el('tr');const label=field.name??`Field ${field.index}`;r.append(el('td',label),el('td',field.excluded?'Excluded string':field.available?String(field.value):'Unavailable'),el('td',desc?`${desc.type}${desc.signed?' · signed':''}`:'—'));body.append(r);}
       table.append(body);details.append(table);frag.append(details);
     }

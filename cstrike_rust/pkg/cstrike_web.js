@@ -368,6 +368,29 @@ export class Replay {
         }
     }
     /**
+     * Incoming packet entries and field masks recorded before stored recompression.
+     * @param {number} seq
+     * @param {number} offset
+     * @param {string} filter
+     * @returns {string}
+     */
+    snapshot_wire(seq, offset, filter) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +seq;
+            const val3 = +offset;
+            const ptr0 = passStringToWasm0(filter, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.replay_snapshot_wire(this.__wbg_ptr, val2, val3, ptr0, len0);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * @returns {string}
      */
     sound_events() {
@@ -408,6 +431,21 @@ export class Replay {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] !== 0;
+    }
+    /**
+     * @returns {string}
+     */
+    wire_summary() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_wire_summary(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
     }
 }
 if (Symbol.dispose) Replay.prototype[Symbol.dispose] = Replay.prototype.free;

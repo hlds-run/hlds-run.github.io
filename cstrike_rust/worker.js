@@ -40,6 +40,7 @@ self.onmessage = async ({ data: m }) => {
         sounds: JSON.parse(decoder.sound_events()),
         clientEvents: JSON.parse(decoder.client_events()),
         inventory: JSON.parse(decoder.protocol_inventory()),
+        wireSummary: JSON.parse(decoder.wire_summary()),
         effectAssets: JSON.parse(decoder.effect_assets()),
         sprayInventory: JSON.parse(decoder.spray_inventory()),
         directorEvents: JSON.parse(decoder.director_events()),
@@ -57,7 +58,7 @@ self.onmessage = async ({ data: m }) => {
       self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
     if(m.kind==="snapshot"&&decoder){
-      const result=Number.isInteger(m.seq)?decoder.snapshot_entities(m.seq,m.offset,m.filter):decoder.snapshot_at(m.at,m.offset,m.filter);
+      const result=Number.isInteger(m.seq)?(m.mode==="wire"?decoder.snapshot_wire(m.seq,m.offset,m.filter):decoder.snapshot_entities(m.seq,m.offset,m.filter)):decoder.snapshot_at(m.at,m.offset,m.filter);
       self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
     }
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
