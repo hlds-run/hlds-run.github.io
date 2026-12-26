@@ -31,17 +31,10 @@
       </section>
       <section class="viewer" aria-label="Replay viewer" id="viewer">
         <div class="scoreline">
-          <div class="team ct">
-            <span class="team-meta"><span class="team-label">COUNTER-TERRORISTS</span><span id="aliveCT" class="alive-count" title="Alive players" aria-label="Counter-Terrorists alive">—</span></span><strong id="scoreCT">—</strong>
-          </div>
-          <div class="stage">
-            <strong id="mapname">NO MAP</strong>
-            <span id="roundClock">ROUND —</span>
-            <small>Replay <span id="clock">00:00</span></small>
-          </div>
-          <div class="team t">
-            <strong id="scoreT">—</strong><span class="team-meta"><span class="team-label">TERRORISTS</span><span id="aliveT" class="alive-count" title="Alive players" aria-label="Terrorists alive">—</span></span>
-          </div>
+          <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
+          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
+          <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
+          <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
         </div>
         <div class="field">
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
@@ -69,8 +62,10 @@
           <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
             <div class="scoreboard-panel">
               <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
+              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Match</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Combat</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button></div>
+              <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
               <div class="scoreboard-scroll"><table>
-                <thead><tr><th scope="col">Player</th><th scope="col">HP</th><th scope="col">K</th><th scope="col">D</th><th scope="col">ADR</th><th scope="col">Money</th><th scope="col">Equipment</th></tr></thead>
+                <thead><tr id="scoreboardColumns"></tr></thead>
                 <tbody id="scoreboardRows"></tbody>
               </table></div>
             </div>
@@ -147,6 +142,7 @@
                 <option value="clean">Clean</option>
               </select>
             </label>
+                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
                 <label id="classicPlayerLabel" hidden
               >Player
               <select id="classicPlayer" aria-label="Spectator target"></select>
