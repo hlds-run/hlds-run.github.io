@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 02e75d5..d462ee3 100644
+index 02e75d5..fe4d7f7 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -511,0 +512,10 @@ dependencies = [
@@ -13,7 +13,7 @@ index 02e75d5..d462ee3 100644
 + "wasm-bindgen",
 +]
 +
-@@ -815,0 +826,31 @@ dependencies = [
+@@ -815,0 +826,32 @@ dependencies = [
 +[[package]]
 +name = "cstrike-web"
 +version = "0.1.0"
@@ -21,6 +21,7 @@ index 02e75d5..d462ee3 100644
 + "gs-common",
 + "gs-formats",
 + "gs-hltv",
++ "gs-protocol",
 + "serde_json",
 + "wasm-bindgen",
 +]
@@ -45,8 +46,425 @@ index 02e75d5..d462ee3 100644
 + "wgpu",
 +]
 +
-@@ -1456,0 +1498 @@ dependencies = [
+@@ -1408,0 +1451 @@ dependencies = [
++ "gs-studio",
+@@ -1456,0 +1500 @@ dependencies = [
 + "web-time",
+diff --git a/crates/cs-client/src/events.rs b/crates/cs-client/src/events.rs
+index 33c79a4..0414a96 100644
+--- a/crates/cs-client/src/events.rs
++++ b/crates/cs-client/src/events.rs
+@@ -11,0 +12 @@ use gs_protocol::structs::EventArgs;
++use crate::fire_choices::{Anim,Sound,fire_choices};
+@@ -980,13 +980,0 @@ fn gunshot_decal_trace(api: &mut dyn EventApi, tr: &PmTrace, decal: &str, tex: u
+-/// View animation choice of a fire event.
+-#[derive(Debug, Clone, Copy)]
+-enum Anim {
+-    /// `base + RandomLong(0, spread)`.
+-    Random(i32, i32),
+-    /// `bparam1 ? last : base + RandomLong(0, spread)`.
+-    LastShot { last: i32, base: i32, spread: i32 },
+-    Glock18,
+-    P228,
+-    Usp,
+-    M4a1,
+-}
+-
+@@ -995,42 +983 @@ impl Anim {
+-        let empty = args.bparam1() != 0;
+-        let mut rl = |lo: i32, hi: i32| api.efx().0.random_long(lo, hi);
+-        match self {
+-            Anim::Random(base, spread) => base + rl(0, spread),
+-            Anim::LastShot { last, base, spread } => {
+-                if empty {
+-                    last
+-                } else {
+-                    base + rl(0, spread)
+-                }
+-            }
+-            Anim::Glock18 => match (shield, empty) {
+-                (true, true) => 3,
+-                (true, false) => 1,
+-                (false, true) => 6,
+-                (false, false) => 5,
+-            },
+-            Anim::P228 => match (shield, empty) {
+-                (true, true) => 3,
+-                (true, false) => 1 + rl(0, 1),
+-                (false, true) => 4,
+-                (false, false) => 1 + rl(0, 2),
+-            },
+-            Anim::Usp => {
+-                if shield {
+-                    if empty { 3 } else { 1 + rl(0, 1) }
+-                } else if args.bparam2() != 0 {
+-                    if empty { 4 } else { 1 + rl(0, 2) }
+-                } else if empty {
+-                    12
+-                } else {
+-                    9 + rl(0, 2)
+-                }
+-            }
+-            Anim::M4a1 => {
+-                if args.bparam1() != 0 {
+-                    1 + rl(0, 2)
+-                } else {
+-                    8 + rl(0, 2)
+-                }
+-            }
+-        }
++        self.sequence_with(args,shield,|lo,hi|api.efx().0.random_long(lo,hi))
+@@ -1039,12 +985,0 @@ impl Anim {
+-
+-/// Fire sound choice.
+-#[derive(Debug, Clone, Copy)]
+-enum Sound {
+-    /// One sample with attenuation; pitch `94 + RandomLong(0, 15)`.
+-    Fixed(&'static str, f32),
+-    /// `RandomLong(0,1) ? a : b` drawn before the pitch.
+-    Pick(&'static str, &'static str, f32),
+-    Usp,
+-    M4a1,
+-}
+-
+@@ -1052,24 +987,2 @@ impl Sound {
+-    fn choose(self, api: &mut dyn EventApi, args: &EventArgs) -> (String, f32, i32) {
+-        let fx = api.efx().0;
+-        match self {
+-            Sound::Fixed(s, attn) => (s.to_owned(), attn, 94 + fx.random_long(0, 15)),
+-            Sound::Pick(a, b, attn) => {
+-                let s = if fx.random_long(0, 1) != 0 { a } else { b };
+-                (s.to_owned(), attn, 94 + fx.random_long(0, 15))
+-            }
+-            Sound::Usp => {
+-                if args.bparam2() != 0 {
+-                    ("weapons/usp1.wav".to_owned(), 2.0, 94 + fx.random_long(0, 15))
+-                } else {
+-                    ("weapons/usp_unsil-1.wav".to_owned(), 0.8, 87 + fx.random_long(0, 18))
+-                }
+-            }
+-            Sound::M4a1 => {
+-                if args.bparam1() != 0 {
+-                    ("weapons/m4a1-1.wav".to_owned(), 1.4, 94 + fx.random_long(0, 15))
+-                } else {
+-                    let s = if fx.random_long(0, 1) != 0 { "weapons/m4a1_unsil-1.wav" } else { "weapons/m4a1_unsil-2.wav" };
+-                    (s.to_owned(), 0.52, 94 + fx.random_long(0, 15))
+-                }
+-            }
+-        }
++    fn choose(self, api: &mut dyn EventApi,args:&EventArgs)->(String,f32,i32){
++        self.choose_with(args,|lo,hi|api.efx().0.random_long(lo,hi))
+@@ -1091,0 +1005 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
++    let (anim,sound)=fire_choices(name)?;
+@@ -1095,2 +1009,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/ak47-1.wav", 0.4),
++            anim,
++            sound,
+@@ -1100,2 +1014,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/aug-1.wav", 0.48),
++            anim,
++            sound,
+@@ -1105,2 +1019,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 2),
+-            Sound::Fixed("weapons/awp1.wav", 0.28),
++            anim,
++            sound,
+@@ -1110,2 +1024,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::LastShot { last: 3, base: 1, spread: 1 },
+-            Sound::Fixed("weapons/deagle-1.wav", 0.6),
++            anim,
++            sound,
+@@ -1115,2 +1029,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Pick("weapons/famas-1.wav", "weapons/famas-2.wav", 0.48),
++            anim,
++            sound,
+@@ -1120,2 +1034,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::LastShot { last: 3, base: 1, spread: 1 },
+-            Sound::Fixed("weapons/fiveseven-1.wav", 0.8),
++            anim,
++            sound,
+@@ -1125,2 +1039,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/g3sg1-1.wav", 0.4),
++            anim,
++            sound,
+@@ -1130,2 +1044,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Pick("weapons/galil-1.wav", "weapons/galil-2.wav", 0.4),
++            anim,
++            sound,
+@@ -1135,2 +1049,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Glock18,
+-            Sound::Fixed("weapons/glock18-2.wav", 0.8),
++            anim,
++            sound,
+@@ -1140,2 +1054,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/m249-1.wav", 0.52),
++            anim,
++            sound,
+@@ -1150,2 +1064,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/m3-1.wav", 0.48),
++            anim,
++            sound,
+@@ -1155,2 +1069,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::M4a1,
+-            Sound::M4a1,
++            anim,
++            sound,
+@@ -1160,2 +1074,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/mac10-1.wav", 0.72),
++            anim,
++            sound,
+@@ -1165,2 +1079,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/mp5-1.wav", 0.64),
++            anim,
++            sound,
+@@ -1170,2 +1084,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::P228,
+-            Sound::Fixed("weapons/p228-1.wav", 0.8),
++            anim,
++            sound,
+@@ -1175,2 +1089,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/p90-1.wav", 0.64),
++            anim,
++            sound,
+@@ -1180,2 +1094,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/scout_fire-1.wav", 1.6),
++            anim,
++            sound,
+@@ -1185,2 +1099,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/sg550-1.wav", 0.4),
++            anim,
++            sound,
+@@ -1190,2 +1104,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/sg552-1.wav", 0.4),
++            anim,
++            sound,
+@@ -1195,2 +1109,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/tmp-1.wav", 1.6),
++            anim,
++            sound,
+@@ -1200,2 +1114,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(3, 2),
+-            Sound::Fixed("weapons/ump45-1.wav", 0.64),
++            anim,
++            sound,
+@@ -1205,2 +1119,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Usp,
+-            Sound::Usp,
++            anim,
++            sound,
+@@ -1220,2 +1134,2 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
+-            Anim::Random(1, 1),
+-            Sound::Fixed("weapons/xm1014-1.wav", 0.52),
++            anim,
++            sound,
+diff --git a/crates/cs-client/src/fire_choices.rs b/crates/cs-client/src/fire_choices.rs
+new file mode 100644
+index 0000000..7589110
+--- /dev/null
++++ b/crates/cs-client/src/fire_choices.rs
+@@ -0,0 +1,182 @@
++//! Shared view animation and discrete game sound selection for recorded CS client events.
++//! Extracted from the upstream native event-dispatch table; no renderer or audio device dependency.
++use gs_protocol::structs::EventArgs;
++
++/// View animation choice of a fire event.
++#[derive(Debug, Clone, Copy)]
++pub enum Anim {
++    /// `base + RandomLong(0, spread)`.
++    Random(i32, i32),
++    /// `bparam1 ? last : base + RandomLong(0, spread)`.
++    LastShot {
++        last: i32,
++        base: i32,
++        spread: i32,
++    },
++    Glock18,
++    P228,
++    Usp,
++    M4a1,
++}
++
++impl Anim {
++    pub fn sequence_with(
++        self,
++        args: &EventArgs,
++        shield: bool,
++        mut rl: impl FnMut(i32, i32) -> i32,
++    ) -> i32 {
++        let empty = args.bparam1() != 0;
++        match self {
++            Anim::Random(base, spread) => base + rl(0, spread),
++            Anim::LastShot { last, base, spread } => {
++                if empty {
++                    last
++                } else {
++                    base + rl(0, spread)
++                }
++            }
++            Anim::Glock18 => match (shield, empty) {
++                (true, true) => 3,
++                (true, false) => 1,
++                (false, true) => 6,
++                (false, false) => 5,
++            },
++            Anim::P228 => match (shield, empty) {
++                (true, true) => 3,
++                (true, false) => 1 + rl(0, 1),
++                (false, true) => 4,
++                (false, false) => 1 + rl(0, 2),
++            },
++            Anim::Usp => {
++                if shield {
++                    if empty { 3 } else { 1 + rl(0, 1) }
++                } else if args.bparam2() != 0 {
++                    if empty { 4 } else { 1 + rl(0, 2) }
++                } else if empty {
++                    12
++                } else {
++                    9 + rl(0, 2)
++                }
++            }
++            Anim::M4a1 => {
++                if args.bparam1() != 0 {
++                    1 + rl(0, 2)
++                } else {
++                    8 + rl(0, 2)
++                }
++            }
++        }
++    }
++}
++
++/// Fire sound choice.
++#[derive(Debug, Clone, Copy)]
++pub enum Sound {
++    /// One sample with attenuation; pitch `94 + RandomLong(0, 15)`.
++    Fixed(&'static str, f32),
++    /// `RandomLong(0,1) ? a : b` drawn before the pitch.
++    Pick(&'static str, &'static str, f32),
++    Usp,
++    M4a1,
++}
++
++impl Sound {
++    pub fn choose_with(
++        self,
++        args: &EventArgs,
++        mut random: impl FnMut(i32, i32) -> i32,
++    ) -> (String, f32, i32) {
++        match self {
++            Sound::Fixed(s, attn) => (s.to_owned(), attn, 94 + random(0, 15)),
++            Sound::Pick(a, b, attn) => {
++                let s = if random(0, 1) != 0 { a } else { b };
++                (s.to_owned(), attn, 94 + random(0, 15))
++            }
++            Sound::Usp => {
++                if args.bparam2() != 0 {
++                    ("weapons/usp1.wav".to_owned(), 2.0, 94 + random(0, 15))
++                } else {
++                    (
++                        "weapons/usp_unsil-1.wav".to_owned(),
++                        0.8,
++                        87 + random(0, 18),
++                    )
++                }
++            }
++            Sound::M4a1 => {
++                if args.bparam1() != 0 {
++                    ("weapons/m4a1-1.wav".to_owned(), 1.4, 94 + random(0, 15))
++                } else {
++                    let s = if random(0, 1) != 0 {
++                        "weapons/m4a1_unsil-1.wav"
++                    } else {
++                        "weapons/m4a1_unsil-2.wav"
++                    };
++                    (s.to_owned(), 0.52, 94 + random(0, 15))
++                }
++            }
++        }
++    }
++}
++
++pub fn fire_choices(name: &str) -> Option<(Anim, Sound)> {
++    Some(match name {
++        "ak47" => (Anim::Random(3, 2), Sound::Fixed("weapons/ak47-1.wav", 0.4)),
++        "aug" => (Anim::Random(3, 2), Sound::Fixed("weapons/aug-1.wav", 0.48)),
++        "awp" => (Anim::Random(1, 2), Sound::Fixed("weapons/awp1.wav", 0.28)),
++        "deagle" => (
++            Anim::LastShot {
++                last: 3,
++                base: 1,
++                spread: 1,
++            },
++            Sound::Fixed("weapons/deagle-1.wav", 0.6),
++        ),
++        "famas" => (
++            Anim::Random(3, 2),
++            Sound::Pick("weapons/famas-1.wav", "weapons/famas-2.wav", 0.48),
++        ),
++        "fiveseven" => (
++            Anim::LastShot {
++                last: 3,
++                base: 1,
++                spread: 1,
++            },
++            Sound::Fixed("weapons/fiveseven-1.wav", 0.8),
++        ),
++        "g3sg1" => (Anim::Random(1, 1), Sound::Fixed("weapons/g3sg1-1.wav", 0.4)),
++        "galil" => (
++            Anim::Random(3, 2),
++            Sound::Pick("weapons/galil-1.wav", "weapons/galil-2.wav", 0.4),
++        ),
++        "glock18" => (Anim::Glock18, Sound::Fixed("weapons/glock18-2.wav", 0.8)),
++        "m249" => (Anim::Random(1, 1), Sound::Fixed("weapons/m249-1.wav", 0.52)),
++        "m3" => (Anim::Random(1, 1), Sound::Fixed("weapons/m3-1.wav", 0.48)),
++        "m4a1" => (Anim::M4a1, Sound::M4a1),
++        "mac10" => (
++            Anim::Random(3, 2),
++            Sound::Fixed("weapons/mac10-1.wav", 0.72),
++        ),
++        "mp5n" => (Anim::Random(3, 2), Sound::Fixed("weapons/mp5-1.wav", 0.64)),
++        "p228" => (Anim::P228, Sound::Fixed("weapons/p228-1.wav", 0.8)),
++        "p90" => (Anim::Random(3, 2), Sound::Fixed("weapons/p90-1.wav", 0.64)),
++        "scout" => (
++            Anim::Random(1, 1),
++            Sound::Fixed("weapons/scout_fire-1.wav", 1.6),
++        ),
++        "sg550" => (Anim::Random(1, 1), Sound::Fixed("weapons/sg550-1.wav", 0.4)),
++        "sg552" => (Anim::Random(3, 2), Sound::Fixed("weapons/sg552-1.wav", 0.4)),
++        "tmp" => (Anim::Random(3, 2), Sound::Fixed("weapons/tmp-1.wav", 1.6)),
++        "ump45" => (
++            Anim::Random(3, 2),
++            Sound::Fixed("weapons/ump45-1.wav", 0.64),
++        ),
++        "usp" => (Anim::Usp, Sound::Usp),
++        "xm1014" => (
++            Anim::Random(1, 1),
++            Sound::Fixed("weapons/xm1014-1.wav", 0.52),
++        ),
++        _ => return None,
++    })
++}
+diff --git a/crates/cs-client/src/lib.rs b/crates/cs-client/src/lib.rs
+index d162e0e..7c5189b 100644
+--- a/crates/cs-client/src/lib.rs
++++ b/crates/cs-client/src/lib.rs
+@@ -7,0 +8 @@ pub mod events;
++mod fire_choices;
 diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
 new file mode 100644
 index 0000000..3f41130
@@ -84,10 +502,10 @@ index 0000000..3f41130
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..65b2767
+index 0000000..1f2ea64
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,763 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +use glam::Vec3;
 +use gs_assets::{MapAssets, RgbaImage, SkyBox};
@@ -243,6 +661,41 @@ index 0000000..65b2767
 +        .then_some(r)
 +}
 +
++/// Smooth only the recorded animation fraction between matching samples. Do not
++/// cross sequence changes or interpolate through a non-looping restart.
++fn recorded_anim_frame(model: &StudioModel, p: &Value, sequence: i32) -> f32 {
++    let start = p["frame"].as_f64().unwrap_or_default() as f32;
++    let Some(seq) = usize::try_from(sequence)
++        .ok()
++        .and_then(|i| model.sequences.get(i))
++    else {
++        return start;
++    };
++    let Some(end) = p["animationTarget"]["nextFrame"].as_f64().map(|f| f as f32) else {
++        return start;
++    };
++    let fraction = p["animationTarget"]["fraction"]
++        .as_f64()
++        .unwrap_or(0.)
++        .clamp(0., 1.) as f32;
++    if !(0.0..=256.).contains(&start) || !(0.0..=256.).contains(&end) {
++        return start;
++    }
++    let mut delta = end - start;
++    if delta < -128. && seq.flags & gs_studio::model::STUDIO_LOOPING != 0 {
++        delta += 256.;
++    }
++    if !(0.0..=128.).contains(&delta) {
++        return start;
++    }
++    let v = start + delta * fraction;
++    if seq.flags & gs_studio::model::STUDIO_LOOPING != 0 {
++        v.rem_euclid(256.)
++    } else {
++        v.min(255.)
++    }
++}
++
 +#[wasm_bindgen]
 +pub struct BrowserRenderer {
 +    canvas: HtmlCanvasElement,
@@ -254,6 +707,8 @@ index 0000000..65b2767
 +    initial_brushes: Vec<BrushInstance>,
 +    spatial: gs_world::World,
 +    model_visibility: i32,
++    view_animation: Option<(i32, f32, bool)>,
++    right_hand: bool,
 +    models: HashMap<String, (Arc<StudioModel>, StudioHandle)>,
 +}
 +#[wasm_bindgen]
@@ -305,9 +760,21 @@ index 0000000..65b2767
 +            scene,
 +            initial_brushes,
 +            spatial,
-+            model_visibility: 48,
++            model_visibility: 0,
++            view_animation: None,
++            right_hand: true,
 +            models: HashMap::new(),
 +        })
++    }
++    pub fn view_animation(&self) -> String {
++        self.view_animation
++            .map(|(seq, frame, firing)| {
++                serde_json::json!({"sequence":seq,"frame":frame,"event":firing}).to_string()
++            })
++            .unwrap_or("null".into())
++    }
++    pub fn set_right_hand(&mut self, value: bool) {
++        self.right_hand = value;
 +    }
 +    pub fn set_model_visibility(&mut self, value: i32) {
 +        self.model_visibility = value.clamp(0, 128);
@@ -344,6 +811,7 @@ index 0000000..65b2767
 +        slot: u32,
 +        third_person: bool,
 +    ) -> Result<u32, JsValue> {
++        self.view_animation = None;
 +        let frame: Value = serde_json::from_str(frame_json).map_err(err)?;
 +        let players = frame["players"]
 +            .as_array()
@@ -394,6 +862,26 @@ index 0000000..65b2767
 +        }
 +        let mut view = View::new(origin, view_angles);
 +        view.time = frame["time"].as_f64().unwrap_or_default();
++        let lighting = &frame["lighting"];
++        if let Some(patterns) = lighting["patterns"].as_array() {
++            let styles = patterns
++                .iter()
++                .take(64)
++                .map(|p| p.as_str().unwrap_or_default().to_owned())
++                .collect::<Vec<_>>();
++            view.light_styles = gs_render::lightmap::animate_styles(&styles, view.time);
++        }
++        let sky_color = vec3(&lighting["skyColor"]).unwrap_or([0.; 3]);
++        let sky_vec = vec3(&lighting["skyVec"]).unwrap_or([0.; 3]);
++        if let Some(z) = lighting["zmax"]
++            .as_f64()
++            .filter(|z| *z >= 64. && *z <= 65536.)
++        {
++            view.zfar = z as f32;
++        }
++        if let Some(w) = lighting["waveHeight"].as_f64().filter(|w| w.abs() <= 256.) {
++            view.wave_height = w as f32;
++        }
 +        if !third_person {
 +            if let Some(fov) = target["fov"].as_f64().filter(|v| *v >= 1. && *v <= 179.) {
 +                view.fov = fov as f32;
@@ -454,7 +942,7 @@ index 0000000..65b2767
 +                    let rotation = entity_rotation(pos, angles);
 +                    let state = AnimState {
 +                        sequence: int("sequence"),
-+                        frame: float("frame"),
++                        frame: recorded_anim_frame(model, p, int("sequence")),
 +                        controller: [127; 4],
 +                        ..Default::default()
 +                    };
@@ -482,8 +970,8 @@ index 0000000..65b2767
 +                                iuser4: 0,
 +                            },
 +                            &view.light_styles,
-+                            [0.; 3],
-+                            [0.; 3],
++                            sky_color,
++                            sky_vec,
 +                            &[],
 +                        )
 +                        .unwrap_or(StudioLight::FULLBRIGHT);
@@ -523,7 +1011,7 @@ index 0000000..65b2767
 +            let float = |k: &str| p[k].as_f64().unwrap_or_default() as f32;
 +            let mut a = AnimState {
 +                sequence: int("sequence"),
-+                frame: float("frame"),
++                frame: recorded_anim_frame(model, p, int("sequence")),
 +                animtime: float("animtime"),
 +                framerate: float("framerate"),
 +                ..Default::default()
@@ -538,19 +1026,43 @@ index 0000000..65b2767
 +                    }
 +                }
 +            }
-+            // Use decoded yaw and animation frame. A selected player is not rendered inside its own eyes.
-+            let rotation = entity_rotation(pos, [0., angles[1], 0.]);
++            // Reconstruct the native gait phase from the recorded movement history.
 +            let gseq = int("gaitsequence");
-+            let gframes = model
++            let movement = &p["gait"];
++            let yaw = movement["yaw"].as_f64().unwrap_or(f64::from(angles[1])) as f32;
++            if let Some(b) = movement["blending"].as_array() {
++                for (dst, src) in a.blending.iter_mut().zip(b) {
++                    *dst = src.as_u64().unwrap_or(127).min(255) as u8;
++                }
++            }
++            if gseq == 0 {
++                a.controller = [127; 4];
++            }
++            let rotation = entity_rotation(pos, [0., yaw, angles[2]]);
++            let gaitframe = model
 +                .sequences
 +                .get(gseq.max(0) as usize)
-+                .map(|s| s.numframes.max(1))
-+                .unwrap_or(1);
++                .map(|s| {
++                    let count = s.numframes.max(1) as f32;
++                    let travel = movement["distance"].as_f64().unwrap_or(0.) as f32;
++                    let elapsed = movement["elapsed"].as_f64().unwrap_or(0.) as f32;
++                    let phase = if s.linearmovement[0] > 0. {
++                        travel / s.linearmovement[0] * count
++                    } else {
++                        elapsed * s.fps
++                    };
++                    if phase.is_finite() {
++                        phase.rem_euclid(count)
++                    } else {
++                        0.
++                    }
++                })
++                .unwrap_or(0.);
 +            let mut gait = PlayerGait {
 +                gaitsequence: gseq,
 +                last_gaitsequence: gseq,
-+                gaityaw: angles[1],
-+                gaitframe: (a.frame / 256.).clamp(0., 1.) * (gframes - 1) as f32,
++                gaityaw: yaw,
++                gaitframe,
 +                ..Default::default()
 +            };
 +            let pose = setup_player_bones(
@@ -578,8 +1090,8 @@ index 0000000..65b2767
 +                        iuser4: 0,
 +                    },
 +                    &view.light_styles,
-+                    [0.; 3],
-+                    [0.; 3],
++                    sky_color,
++                    sky_vec,
 +                    &[],
 +                )
 +                .unwrap_or(StudioLight::FULLBRIGHT);
@@ -631,21 +1143,58 @@ index 0000000..65b2767
 +                shell: None,
 +            });
 +        }
-+        if !third_person && alive {
-+            if let Some((model, handle)) = target["weapon"]
++        let scoped_weapon = target["weapon"].as_str().is_some_and(|n| {
++            ["p_awp", "p_scout", "p_g3sg1", "p_sg550"]
++                .iter()
++                .any(|w| n.contains(w))
++                && view.fov <= 89.
++        });
++        if !third_person && alive && !scoped_weapon && target["health"].as_f64() != Some(0.) {
++            if let Some((weapon, (model, handle))) = target["weapon"]
 +                .as_str()
 +                .and_then(|n| n.strip_prefix("models/p_"))
-+                .and_then(|n| self.models.get(&format!("models/v_{n}")))
++                .and_then(|n| self.models.get(&format!("models/v_{n}")).map(|m| (n, m)))
 +            {
 +                let idle = model
 +                    .sequences
 +                    .iter()
 +                    .position(|s| s.label.eq_ignore_ascii_case("idle"))
 +                    .unwrap_or(0) as i32;
++                let event = &target["viewEvent"];
++                let event_weapon = event["weapon"].as_str().unwrap_or_default();
++                let event_pose = event["sequence"].as_i64().and_then(|seq| {
++                    if !weapon
++                        .strip_suffix(".mdl")
++                        .is_some_and(|w| w == event_weapon)
++                    {
++                        return None;
++                    }
++                    let desc = model.sequences.get(usize::try_from(seq).ok()?)?;
++                    let elapsed = (view.time - event["time"].as_f64()?) as f32;
++                    let duration = (desc.numframes - 1).max(1) as f32 / desc.fps.max(1.);
++                    if !(0.0..=duration).contains(&elapsed) {
++                        return None;
++                    }
++                    Some((
++                        seq as i32,
++                        (elapsed / duration * 256.).clamp(0., 255.),
++                        event["body"].as_i64().unwrap_or(2) as i32,
++                    ))
++                });
++                let (sequence, anim_frame, body, firing) = event_pose
++                    .map(|(s, f, b)| (s, f, b, true))
++                    .unwrap_or((idle, 0., 0, false));
++                self.view_animation = Some((sequence, anim_frame, firing));
 +                let state = AnimState {
-+                    sequence: idle,
++                    sequence,
++                    frame: anim_frame,
 +                    controller: [127; 4],
 +                    ..Default::default()
++                };
++                let mirror = if weapon.starts_with("knife.") {
++                    !self.right_hand
++                } else {
++                    self.right_hand
 +                };
 +                let rotation = entity_rotation(view.origin.to_array(), view.angles.to_array());
 +                let pose = setup_bones(
@@ -655,7 +1204,7 @@ index 0000000..65b2767
 +                    &PoseParams {
 +                        time: view.time,
 +                        interpolate: false,
-+                        mirror: false,
++                        mirror,
 +                    },
 +                );
 +                if !pose.bones.is_empty() {
@@ -670,8 +1219,8 @@ index 0000000..65b2767
 +                                iuser4: 0,
 +                            },
 +                            &view.light_styles,
-+                            [0.; 3],
-+                            [0.; 3],
++                            sky_color,
++                            sky_vec,
 +                            &[],
 +                        )
 +                        .unwrap_or(StudioLight::FULLBRIGHT);
@@ -682,12 +1231,12 @@ index 0000000..65b2767
 +                        origin: view.origin.to_array(),
 +                        light,
 +                        local_lights: Vec::new(),
-+                        body: 0,
++                        body,
 +                        skin: 0,
 +                        rendermode: RenderMode::from_i32(0),
 +                        blend: 1.,
 +                        view_model: true,
-+                        mirrored: false,
++                        mirrored: mirror,
 +                        shell: None,
 +                    });
 +                }
@@ -722,10 +1271,10 @@ index 0000000..65b2767
 +}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
-index 0000000..509a47c
+index 0000000..e0c91f0
 --- /dev/null
 +++ b/crates/cstrike-web/Cargo.toml
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +[package]
 +name = "cstrike-web"
 +description = "Browser-local GoldSrc demo replay adapter"
@@ -741,6 +1290,7 @@ index 0000000..509a47c
 +gs-common.workspace = true
 +gs-hltv = { workspace = true, features = ["browser-replay"] }
 +gs-formats.workspace = true
++gs-protocol.workspace = true
 +serde_json = "1.0"
 +wasm-bindgen = "=0.2.130"
 +
@@ -748,17 +1298,26 @@ index 0000000..509a47c
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..3181ad6
+index 0000000..d45a9c1
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,732 @@
 +use gs_common::layout::{
 +    demo_entry as d, demo_header as h, demo_info as di, entity_state as e, ref_params as rp,
 +};
 +use gs_hltv::player::DemoPlayer;
++use gs_hltv::world::World;
 +use gs_hltv::{Files, Sys};
++use gs_protocol::{
++    MsgReader,
++    messages::SoundName,
++    state::{parse_sound, parse_static_sound},
++};
 +use serde_json::{Value, json};
 +use std::cell::RefCell;
++#[path = "../../cs-client/src/fire_choices.rs"]
++mod fire_choices;
++use gs_protocol::structs::EventArgs;
 +use wasm_bindgen::prelude::*;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
@@ -797,6 +1356,12 @@ index 0000000..3181ad6
 +        .all(|f| f.is_finite() && f.abs() <= 1e6)
 +        .then_some(v)
 +}
++fn safe_displacement(a: [f32; 3], b: [f32; 3]) -> bool {
++    a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() <= 128.0 * 128.0
++}
++fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
++    a + ((b - a + 180.).rem_euclid(360.) - 180.) * t
++}
 +fn header(bytes: &[u8]) -> Result<String, String> {
 +    if bytes.len() < h::SIZE || bytes.len() > 128 * 1024 * 1024 || &bytes[..6] != b"HLDEMO" {
 +        return Err("Expected a GoldSrc DEM under 128 MiB.".into());
@@ -832,6 +1397,7 @@ index 0000000..3181ad6
 +    map: String,
 +    clock: f64,
 +    steps: usize,
++    frame_index: Vec<(f64, usize)>,
 +}
 +#[wasm_bindgen]
 +impl Replay {
@@ -848,6 +1414,7 @@ index 0000000..3181ad6
 +            map,
 +            clock: 0.,
 +            steps: 0,
++            frame_index: Vec::new(),
 +        })
 +    }
 +    /// Run a bounded slice; call from a worker until complete.
@@ -886,6 +1453,18 @@ index 0000000..3181ad6
 +            let Some(frame) = world.frame(id) else {
 +                continue;
 +            };
++            let history = &world.player_history;
++            let known = history
++                .partition_point(|(seq, _)| *seq <= frame.seqnr)
++                .checked_sub(1)
++                .and_then(|i| history.get(i))
++                .map(|(_, ids)| ids);
++            let player_name = |slot: u8| {
++                known
++                    .and_then(|ids| usize::from(slot).checked_sub(1).and_then(|i| ids.get(i)))
++                    .map(|(name, _)| cstr(name))
++                    .filter(|n| !n.is_empty())
++            };
 +            let mut data = frame.user_messages.as_slice();
 +            while let Some((&cmd, rest)) = data.split_first() {
 +                let Some(msg) = world.user_msg(i32::from(cmd)) else {
@@ -915,7 +1494,7 @@ index 0000000..3181ad6
 +                            if let Some(s)=payload.get(end+1..end+3){events.push(json!({"time":time,"kind":"score","team":cstr(&payload[..end]),"score":i16::from_le_bytes([s[0],s[1]])}));}
 +                        }
 +                    }
-+                    "DeathMsg" if len>=4 => events.push(json!({"time":time,"kind":"death","killer":payload[0],"victim":payload[1],"headshot":payload[2]!=0,"weapon":cstr(&payload[3..])})),
++                    "DeathMsg" if len>=4 => events.push(json!({"time":time,"kind":"death","killer":payload[0],"victim":payload[1],"killerName":player_name(payload[0]),"victimName":player_name(payload[1]),"headshot":payload[2]!=0,"weapon":cstr(&payload[3..])})),
 +                    "ScoreInfo" if len>=9 => events.push(json!({"time":time,"kind":"playerScore","slot":payload[0],"kills":i16::from_le_bytes([payload[1],payload[2]]),"deaths":i16::from_le_bytes([payload[3],payload[4]])})),
 +                    "SpecHealth2" if len==2 => events.push(json!({"time":time,"kind":"health","slot":payload[1],"health":payload[0]})),
 +                    "HLTV" if len==2 && payload[1]&0x80!=0 => events.push(json!({"time":time,"kind":"health","slot":payload[0],"health":payload[1]&0x7f})),
@@ -923,36 +1502,205 @@ index 0000000..3181ad6
 +                    "ScoreAttrib" if len==2 => events.push(json!({"time":time,"kind":"attributes","slot":payload[0],"flags":payload[1]})),
 +                    "Account" if len==5 => events.push(json!({"time":time,"kind":"account","slot":payload[0],"money":i32_at(payload,1)})),
 +                    "RoundTime" if len==2 => events.push(json!({"time":time,"kind":"roundTime","seconds":i16::from_le_bytes([payload[0],payload[1]])})),
++                    "TextMsg" if len>=2 => {
++                        let token=cstr(&payload[1..]);
++                        let result=match token.as_str(){
++                            "#Terrorists_Win"|"#Target_Bombed"|"#VIP_Assassinated"|"#Terrorists_Escaped"|"#Hostages_Not_Rescued"=>Some("TERRORIST"),
++                            "#CTs_Win"|"#Bomb_Defused"|"#Target_Saved"|"#All_Hostages_Rescued"|"#VIP_Escaped"|"#CTs_PreventEscape"|"#Terrorists_Not_Escaped"=>Some("CT"),
++                            "#Round_Draw"=>Some("DRAW"),
++                            "#Game_Commencing"|"#Game_will_restart_in"=>Some("RESTART"),
++                            _=>None,
++                        };
++                        if let Some(result)=result{events.push(json!({"time":time,"kind":"roundOutcome","result":result,"token":token}));}
++                    }
 +                    _=>{}
 +                }
 +            }
 +        }
 +        json!(events).to_string()
 +    }
++    /// Recorded, typed game sound messages. Only allowlisted non-musical WAV effects
++    /// are exported, not sentences, voice, soundtrack, radio or arbitrary URLs.
++    pub fn client_events(&self) -> String {
++        json!(self.client_event_list()).to_string()
++    }
++    fn client_event_list(&self) -> Vec<Value> {
++        let world = &self.player.world;
++        let mut events = Vec::new();
++        for id in world.frame_ids() {
++            if let Some(frame) = world.frame(id) {
++                for (n, event) in frame.replay_client_events.iter().enumerate() {
++                    if events.len() >= 200_000 {
++                        break;
++                    }
++                    if let Some(e) = client_event(world, frame.time, frame.seqnr, n, event) {
++                        events.push(e);
++                    }
++                }
++            }
++        }
++        events.sort_by(|a, b| {
++            a["time"]
++                .as_f64()
++                .unwrap_or_default()
++                .total_cmp(&b["time"].as_f64().unwrap_or_default())
++        });
++        events
++    }
++    pub fn sound_events(&self) -> String {
++        let world = &self.player.world;
++        let mut sounds = Vec::new();
++        const LIMIT: usize = 200_000;
++        for id in world.frame_ids() {
++            if let Some(frame) = world.frame(id) {
++                for (kind, bytes) in &frame.replay_sounds {
++                    if sounds.len() >= LIMIT {
++                        break;
++                    }
++                    if let Some(event) = sound_event(world, frame.time, *kind, bytes) {
++                        sounds.push(event);
++                    }
++                }
++            }
++        }
++        for (time, kind, bytes) in &world.replay_unframed_sounds {
++            if sounds.len() >= LIMIT {
++                break;
++            }
++            if let Some(event) = sound_event(world, *time, *kind, bytes) {
++                sounds.push(event);
++            }
++        }
++        for event in self.client_event_list() {
++            if sounds.len() >= LIMIT {
++                break;
++            }
++            if let Some(sound) = event.get("sound").filter(|v| !v.is_null()) {
++                sounds.push(sound.clone());
++            }
++        }
++        sounds.sort_by(|a, b| {
++            a["time"]
++                .as_f64()
++                .unwrap_or_default()
++                .total_cmp(&b["time"].as_f64().unwrap_or_default())
++        });
++        json!(sounds).to_string()
++    }
 +    pub fn frame(&mut self, time: f64) -> String {
-+        let Some(id) = self.player.world.frame_by_time(time) else {
++        // The native GetFrameByTime selects the next frame when time falls between
++        // samples. Use the preceding sample for discrete state so a kill or spawn
++        // never appears before its timestamp; interpolate only safe transforms.
++        if self.frame_index.is_empty() {
++            self.frame_index = self
++                .player
++                .world
++                .frame_ids()
++                .into_iter()
++                .filter_map(|id| self.player.world.frame(id).map(|f| (f64::from(f.time), id)))
++                .filter(|(t, _)| t.is_finite())
++                .collect();
++            self.frame_index.sort_by(|a, b| a.0.total_cmp(&b.0));
++        }
++        let split = self.frame_index.partition_point(|(t, _)| *t <= time);
++        let Some(&(sample_time, id)) = self.frame_index.get(split.saturating_sub(1)) else {
 +            return "{}".into();
 +        };
 +        let Some(frame) = self.player.world.uncompressed(id) else {
 +            return "{}".into();
 +        };
++        let next = self
++            .frame_index
++            .get(split)
++            .copied()
++            .filter(|(t, _)| *t > sample_time && *t - sample_time <= 0.25 && time > sample_time)
++            .and_then(|(t, next_id)| {
++                self.player.world.uncompressed(next_id).map(|f| {
++                    (
++                        f,
++                        ((time - sample_time) / (t - sample_time)).clamp(0., 1.) as f32,
++                    )
++                })
++            });
++        let next_entities = next.as_ref().map(|(f, alpha)| {
++            (
++                f.ents
++                    .iter()
++                    .map(|other| (i32_at(&other[..], e::NUMBER), other))
++                    .collect::<std::collections::HashMap<_, _>>(),
++                alpha,
++            )
++        });
++        let matching_next = |entity: &[u8]| {
++            let origin = xyz(entity, e::ORIGIN)?;
++            let (entities, alpha) = next_entities.as_ref()?;
++            let slot = i32_at(entity, e::NUMBER);
++            let other = *entities.get(&slot)?;
++            if i32_at(entity, e::MODELINDEX) != i32_at(&other[..], e::MODELINDEX)
++                || i32_at(entity, e::USEHULL) != i32_at(&other[..], e::USEHULL)
++                || entity[e::SOLID..e::SOLID + 2] != other[e::SOLID..e::SOLID + 2]
++            {
++                return None;
++            }
++            safe_displacement(origin, xyz(&other[..], e::ORIGIN)?).then_some((other, **alpha))
++        };
++        let transform = |entity: &[u8]| {
++            let origin = xyz(entity, e::ORIGIN)?;
++            let angles = xyz(entity, e::ANGLES);
++            let Some((other, alpha)) = matching_next(entity) else {
++                return Some((origin, angles));
++            };
++            let target = xyz(&other[..], e::ORIGIN)?;
++            let point = std::array::from_fn(|i| origin[i] + (target[i] - origin[i]) * alpha);
++            let angles = angles
++                .zip(xyz(&other[..], e::ANGLES))
++                .map(|(a, b)| std::array::from_fn(|i| lerp_angle(a[i], b[i], alpha)))
++                .or(angles);
++            Some((point, angles))
++        };
++        let anim_target = |entity: &[u8]| {
++            matching_next(entity)
++            .filter(|(other,_)|i32_at(entity,e::SEQUENCE)==i32_at(&other[..],e::SEQUENCE))
++            .map(|(other,alpha)|json!({"nextFrame":f32_at(&other[..],e::FRAME),"fraction":alpha}))
++        };
 +        let world = &self.player.world;
++        let past_gait = world
++            .frame(id)
++            .map(|f| f.replay_gait.as_slice())
++            .unwrap_or_default();
++        let future_gait = self
++            .frame_index
++            .get(split)
++            .and_then(|(_, id)| world.frame(*id))
++            .map(|f| f.replay_gait.as_slice())
++            .unwrap_or_default();
++        let history = &world.player_history;
++        let identity_index = history.partition_point(|(seq, _)| *seq <= frame.seqnr);
++        let identities = identity_index
++            .checked_sub(1)
++            .and_then(|i| history.get(i))
++            .map(|(_, p)| p);
++        let roster = identities
++            .map(|list| {
++                list.iter()
++                    .enumerate()
++                    .filter_map(|(i, (n, m))| {
++                        let name = cstr(n);
++                        (!name.is_empty()).then(|| json!({"slot":i+1,"name":name,"model":cstr(m)}))
++                    })
++                    .collect::<Vec<_>>()
++            })
++            .unwrap_or_default();
 +        let mut players = Vec::<Value>::new();
 +        for entity in &frame.ents {
 +            let slot = i32_at(entity, e::NUMBER);
 +            if slot < 1 || slot > world.max_clients || i32_at(entity, e::MODELINDEX) <= 0 {
 +                continue;
 +            }
-+            let Some(pos) = xyz(entity, e::ORIGIN) else {
++            let Some((pos, angles)) = transform(&entity[..]) else {
 +                continue;
 +            };
-+            let angles = xyz(entity, e::ANGLES);
-+            let history = &world.player_history;
-+            let index = history.partition_point(|(seq, _)| *seq <= frame.seqnr);
-+            let player = index
-+                .checked_sub(1)
-+                .and_then(|i| history.get(i))
-+                .and_then(|(_, p)| p.get((slot - 1) as usize));
++            let player = identities.and_then(|p| p.get((slot - 1) as usize));
 +            let name = player
 +                .map(|(n, _)| cstr(n))
 +                .filter(|n| !n.is_empty())
@@ -961,33 +1709,237 @@ index 0000000..3181ad6
 +            let weapon = world
 +                .replay_model_name(i32_at(entity, e::WEAPONMODEL))
 +                .map(cstr);
++            let gait = past_gait.iter().find(|g| g.slot == slot).map(|g| {
++                let mut g = g.clone();
++                if let Some((_, alpha)) = matching_next(&entity[..])
++                    && let Some(n) = future_gait
++                        .iter()
++                        .find(|n| n.slot == slot && n.sequence == g.sequence)
++                {
++                    g.distance += (n.distance - g.distance) * alpha;
++                    g.elapsed += (n.elapsed - g.elapsed) * alpha;
++                    g.yaw = lerp_angle(g.yaw, n.yaw, alpha);
++                    g.blending = std::array::from_fn(|i| {
++                        (f32::from(g.blending[i])
++                            + (f32::from(n.blending[i]) - f32::from(g.blending[i])) * alpha)
++                            .round()
++                            .clamp(0., 255.) as u8
++                    });
++                }
++                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending})
++            });
 +            players.push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles,
-+                "weapon":weapon,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),
++                "weapon":weapon,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),"gait":gait,
 +                "animtime":f32_at(entity,e::ANIMTIME),"framerate":f32_at(entity,e::FRAMERATE),
 +                "controller":&entity[e::CONTROLLER..e::CONTROLLER+4],
 +                "blending":&entity[e::BLENDING..e::BLENDING+2],
 +                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]]),
-+                "hull":i32_at(entity,e::USEHULL),"gaitsequence":i32_at(entity,e::GAITSEQUENCE),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]]),"effects":i32_at(entity,e::EFFECTS)}));
++                "hull":i32_at(entity,e::USEHULL),"gaitsequence":i32_at(entity,e::GAITSEQUENCE),"velocity":xyz(entity,e::VELOCITY),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]]),"effects":i32_at(entity,e::EFFECTS)}));
 +        }
 +        let entities:Vec<Value>=frame.ents.iter().filter_map(|entity| {
 +            let slot=i32_at(entity,e::NUMBER);
 +            if slot<=world.max_clients{return None}
 +            let model=world.replay_model_name(i32_at(entity,e::MODELINDEX)).map(cstr)?;
 +            if !(model.starts_with('*')||model.to_ascii_lowercase().ends_with(".mdl")){return None;}
-+            let origin=xyz(entity,e::ORIGIN)?;
-+            let angles=xyz(entity,e::ANGLES)?;
++            let (origin,angles)=transform(&entity[..])?;
++            let angles=angles?;
 +            Some(json!({"slot":slot,"model":model,"origin":origin,"angles":angles,
 +                "mode":i32_at(entity,e::RENDERMODE),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
-+                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),
++                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),
 +                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]])}))
 +        }).collect();
 +        let camera = world
 +            .frame(id)
 +            .and_then(|f| f.demo_info.as_ref())
 +            .and_then(|v| xyz(&v[..], di::REF_PARAMS + rp::VIEWORG));
-+        json!({"time":frame.time,"players":players,"entities":entities,"camera":camera}).to_string()
++        let lighting=world.replay_lighting_history.iter().rev().find(|l|l.seq<=frame.seqnr).map(|l|{
++            use gs_common::layout::movevars as mv;
++            json!({"patterns":l.patterns.iter().map(|p|cstr(p)).collect::<Vec<_>>(),
++                "skyColor":xyz(&l.movevars,mv::ROLLANGLE+8),"skyVec":xyz(&l.movevars,mv::ROLLANGLE+20),
++                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
++                "zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
++        });
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"camera":camera,"lighting":lighting}).to_string()
 +    }
 +}
++
++fn client_event(
++    world: &World,
++    time: f32,
++    seq: u32,
++    n: usize,
++    event: &gs_hltv::world::ReplayClientEvent,
++) -> Option<Value> {
++    let name = cstr(world.replay_event_name(i32::from(event.index))?).to_ascii_lowercase();
++    let short = name.strip_prefix("events/")?.strip_suffix(".sc")?;
++    let args = EventArgs(Box::new(event.args));
++    let entity = args.entindex();
++    if !(1..=world.max_clients).contains(&entity) || !args.origin().iter().all(|v| v.is_finite()) {
++        return None;
++    }
++    let time = time + event.delay;
++    if !time.is_finite() {
++        return None;
++    }
++    // The local client's RNG state is not encoded in HLTV. Pick a stable variant
++    // using the *same* native choice table, not a guessed event or a fake shot.
++    let mut random_state =
++        seq.wrapping_mul(0x9e3779b9) ^ (n as u32).wrapping_mul(0x85ebca6b) ^ u32::from(event.index);
++    if random_state == 0 {
++        random_state = 1;
++    }
++    let mut random = |lo: i32, hi: i32| {
++        random_state ^= random_state << 13;
++        random_state ^= random_state >> 17;
++        random_state ^= random_state << 5;
++        lo + (random_state % ((hi - lo + 1) as u32)) as i32
++    };
++    let (weapon, sequence, sound, muzzle) = if short == "knife" {
++        ("knife", Some(args.iparam1()), None, false)
++    } else if matches!(short, "elite_left" | "elite_right") {
++        let t = args.fparam1();
++        let c = args.iparam2();
++        let base = if short == "elite_right" { 8 } else { 2 };
++        let seq = if c <= 1 {
++            Some(base + 5)
++        } else if t >= 0.5 {
++            Some(base + 4)
++        } else if t >= 0.4 {
++            Some(base + 3)
++        } else if t >= 0.3 {
++            Some(base + 2)
++        } else if t >= 0.2 {
++            Some(base + 1)
++        } else if t >= 0. {
++            Some(base)
++        } else {
++            None
++        };
++        (
++            "elite",
++            seq,
++            Some(("weapons/elite_fire.wav".to_owned(), 0.8, 94 + random(0, 15))),
++            true,
++        )
++    } else {
++        let (anim, sound) = fire_choices::fire_choices(short)?;
++        (
++            if short == "mp5n" { "mp5" } else { short },
++            Some(anim.sequence_with(&args, false, &mut random)),
++            Some(sound.choose_with(&args, &mut random)),
++            !(short == "usp" && args.bparam2() != 0),
++        )
++    };
++    let sound=sound.and_then(|(name,attenuation,pitch)|effect_path(name.as_bytes()).map(|path|json!({
++        "time":time,"kind":"sound","source":"clientEvent","path":path,"entity":entity,"channel":1,
++        "origin":args.origin(),"volume":1.0,"attenuation":attenuation,"pitch":pitch,"flags":0,"static":false
++    })));
++    Some(
++        json!({"time":time,"script":name,"slot":entity,"weapon":weapon,"sequence":sequence,
++        "body":2,"muzzleFlash":muzzle,"sound":sound,"estimatedVariant": short!="knife"}),
++    )
++}
++
++fn effect_path(name: &[u8]) -> Option<String> {
++    let name = cstr(name).replace('\\', "/").to_ascii_lowercase();
++    let name = name.strip_prefix("sound/").unwrap_or(&name);
++    let (dir, file) = name.split_once('/')?;
++    if !file.ends_with(".wav")
++        || !file.bytes().all(|c| {
++            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_')
++        })
++        || file.contains("..")
++    {
++        return None;
++    }
++    // These stock GoldSrc directories contain discrete game effects. Restrict
++    // player samples to physical effects, excluding death/pain speech and voices.
++    let allowed = matches!(
++        dir,
++        "weapons" | "debris" | "items" | "doors" | "plats" | "buttons"
++    ) || dir == "player"
++        && [
++            "pl_dirt",
++            "pl_duct",
++            "pl_grate",
++            "pl_jump",
++            "pl_ladder",
++            "pl_metal",
++            "pl_shell",
++            "pl_shot",
++            "pl_slosh",
++            "pl_snow",
++            "pl_step",
++            "pl_swim",
++            "pl_tile",
++            "pl_wade",
++            "bhit_",
++            "headshot",
++            "sprayer",
++            "geiger",
++        ]
++        .iter()
++        .any(|prefix| file.starts_with(prefix));
++    allowed.then(|| format!("sound/{dir}/{file}"))
++}
++fn sound_event(world: &World, time: f32, kind: u8, payload: &[u8]) -> Option<Value> {
++    if !time.is_finite() {
++        return None;
++    }
++    let mut r = MsgReader::new(payload);
++    if kind == 16 {
++        let v = r.read_u16();
++        return (!r.bad() && r.at_end())
++            .then(|| json!({"time":time,"kind":"stop","entity":v>>3,"channel":v&7}));
++    }
++    let (flags, volume, attenuation, channel, entity, sound, origin, pitch, static_sound) =
++        match kind {
++            6 => {
++                let s = parse_sound(&mut r);
++                (
++                    s.flags,
++                    s.volume,
++                    s.attenuation,
++                    s.channel,
++                    s.entity,
++                    s.sound,
++                    s.origin,
++                    s.pitch,
++                    false,
++                )
++            }
++            29 => {
++                let s = parse_static_sound(&mut r);
++                (
++                    u32::from(s.flags),
++                    s.volume,
++                    s.attenuation,
++                    6,
++                    s.entity as u16,
++                    s.sound,
++                    s.origin,
++                    s.pitch,
++                    true,
++                )
++            }
++            _ => return None,
++        };
++    if r.bad() || !r.at_end() || !origin.iter().all(|v| v.is_finite()) {
++        return None;
++    }
++    if flags & 32 != 0 {
++        return Some(json!({"time":time,"kind":"stop","entity":entity,"channel":channel}));
++    }
++    let SoundName::Precache(index) = sound else {
++        return None;
++    };
++    let path = effect_path(world.replay_sound_name(i32::from(index))?)?;
++    Some(
++        json!({"time":time,"kind":"sound","path":path,"entity":entity,"channel":channel,
++        "origin":origin,"volume":volume,"attenuation":attenuation,"pitch":pitch,"flags":flags,"static":static_sound}),
++    )
++}
++
 +/// Parse original map geometry using the upstream BSP format crate.
 +#[wasm_bindgen]
 +pub fn map_geometry(bytes: &[u8]) -> Result<String, JsValue> {
@@ -1047,46 +1999,342 @@ index 0000000..3181ad6
 +mod tests {
 +    use super::*;
 +    #[test]
++    fn only_discrete_stock_effects_are_allowed() {
++        assert_eq!(
++            effect_path(b"player/pl_step1.wav").as_deref(),
++            Some("sound/player/pl_step1.wav")
++        );
++        assert_eq!(
++            effect_path(b"weapons/AK47-1.wav").as_deref(),
++            Some("sound/weapons/ak47-1.wav")
++        );
++        for bad in [
++            b"media/Half-Life01.mp3".as_slice(),
++            b"radio/ctwin.wav",
++            b"ambience/music.wav",
++            b"weapons/../music.wav",
++            b"player/die1.wav",
++            b"http://test.wav",
++        ] {
++            assert_eq!(effect_path(bad), None);
++        }
++    }
++    #[test]
 +    fn rejects_bad_header() {
 +        assert!(header(&[0; 544]).is_err());
 +    }
++    #[test]
++    fn short_rotation_crosses_wrap_without_full_turn() {
++        assert_eq!(lerp_angle(359., 1., 0.5), 360.);
++        assert_eq!(lerp_angle(1., 359., 0.5), 0.);
++    }
++    #[test]
++    fn teleport_discontinuity_is_not_interpolated() {
++        assert!(safe_displacement([0.; 3], [16., 12., 32.]));
++        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
++    }
 +}
 diff --git a/crates/gs-hltv/Cargo.toml b/crates/gs-hltv/Cargo.toml
-index 5787796..c45db1b 100644
+index 5787796..4f71031 100644
 --- a/crates/gs-hltv/Cargo.toml
 +++ b/crates/gs-hltv/Cargo.toml
 @@ -8,0 +9,3 @@ publish.workspace = true
 +[features]
-+browser-replay = []
++browser-replay = ["dep:gs-studio"]
 +
+@@ -11,0 +15 @@ gs-net.workspace = true
++gs-studio = { workspace = true, optional = true }
+diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
+index 2cef6ec..5f37eb3 100644
+--- a/crates/gs-hltv/src/server.rs
++++ b/crates/gs-hltv/src/server.rs
+@@ -494,0 +495,7 @@ impl Server {
++            #[cfg(feature = "browser-replay")]
++            if keep && self.time.is_finite() {
++                let space = 32_768usize.saturating_sub(world.replay_unframed_sounds.len());
++                world.replay_unframed_sounds.extend(
++                    self.frame.replay_sounds.drain(..).take(space)
++                        .map(|(kind,bytes)| (self.time,kind,bytes)));
++            }
+@@ -520,0 +528,8 @@ impl Server {
++    /// Keep a bounded, typed packet sidecar, rather than rescanning mixed opcode streams.
++    #[cfg(feature = "browser-replay")]
++    fn capture_sound(&mut self, kind: u8, payload: &[u8]) {
++        if self.frame.replay_sounds.len() < 256 && payload.len() <= 64 {
++            self.frame.replay_sounds.push((kind, payload.to_vec()));
++        }
++    }
++
+@@ -542,0 +558,2 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                let (mut last_args,mut last_delay)=([0u8;72],0f32);
+@@ -544,9 +561,13 @@ impl Server {
+-                    s.skip_bits(10);
+-                    if s.read_bit() {
+-                        s.skip_bits(11);
+-                    }
+-                    if s.read_bit() {
+-                        world.parse_event(s);
+-                    }
+-                    if s.read_bit() {
+-                        s.skip_bits(16);
++                    let index = s.read_bits(10) as u16;
++                    let packet = s.read_bit().then(||s.read_bits(11) as u16);
++                    let args = if s.read_bit() {world.parse_event(s)} else {None};
++                    let delay = s.read_bit().then(||s.read_bits(16) as f32/100.0);
++                    #[cfg(feature = "browser-replay")]
++                    {
++                        if let Some(a)=args {last_args=a;}
++                        if let Some(d)=delay {last_delay=d;}
++                        if packet.is_some() && !s.overflowed && self.frame.replay_client_events.len()<256 {
++                            self.frame.replay_client_events.push(crate::world::ReplayClientEvent{
++                                index,packet_index:packet,args:last_args,delay:last_delay
++                            });
++                        }
+@@ -553,0 +575,2 @@ impl Server {
++                    #[cfg(not(feature = "browser-replay"))]
++                    let _=(index,packet,args,delay);
+@@ -598,0 +622,2 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    if !s.overflowed { self.capture_sound(6, &payload); }
+@@ -625,0 +651,2 @@ impl Server {
++                        #[cfg(feature = "browser-replay")]
++                        world.replay_light_style(i,&style);
+@@ -668,0 +696,2 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                if !s.overflowed { self.capture_sound(16, &(v as u16).to_le_bytes()); }
+@@ -689,4 +718,7 @@ impl Server {
+-                s.skip_bits(10);
+-                world.parse_event(s);
+-                if s.read_bit() {
+-                    s.skip_bits(16);
++                let index=s.read_bits(10) as u16;
++                let args=world.parse_event(s);
++                let delay=if s.read_bit(){s.read_bits(16) as f32/100.0}else{0.0};
++                #[cfg(feature = "browser-replay")]
++                if let Some(args)=args
++                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
++                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
+@@ -693,0 +726,2 @@ impl Server {
++                #[cfg(not(feature = "browser-replay"))]
++                let _=(index,args,delay);
+@@ -738,0 +773,2 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                if matches!(self.state,7|8) && !s.overflowed { self.capture_sound(29, &p); }
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..3ddf1ec 100644
+index bd20619..7c01397 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -144,0 +145,2 @@ pub struct World {
+@@ -42,0 +43,38 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
++/// A decoded client event from the recorded demo, before resolving packet entity indices.
++#[cfg(feature = "browser-replay")]
++#[derive(Debug, Clone)]
++pub struct ReplayClientEvent {
++    pub index: u16,
++    pub packet_index: Option<u16>,
++    pub args: [u8; 72],
++    pub delay: f32,
++}
++
++#[cfg(feature = "browser-replay")]
++#[derive(Debug, Clone)]
++pub struct ReplayGaitSample {
++    pub slot: i32,
++    pub sequence: i32,
++    pub distance: f32,
++    pub elapsed: f32,
++    pub yaw: f32,
++    pub blending: [u8;2],
++}
++#[cfg(feature = "browser-replay")]
++#[derive(Debug, Clone)]
++struct ReplayGaitState {
++    time: f32,
++    model: Vec<u8>,
++    solid: i16,
++    gait: gs_studio::pose::PlayerGait,
++    distance: f32,
++    elapsed: f32,
++}
++#[cfg(feature = "browser-replay")]
++#[derive(Debug, Clone)]
++pub struct ReplayLighting {
++    pub seq: u32,
++    pub patterns: Vec<Vec<u8>>,
++    pub movevars: [u8; MOVEVARS_SIZE],
++}
++
+@@ -58,0 +97,6 @@ pub struct Frame {
++    #[cfg(feature = "browser-replay")]
++    pub replay_sounds: Vec<(u8, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_client_events: Vec<ReplayClientEvent>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_gait: Vec<ReplayGaitSample>,
+@@ -76,0 +121,4 @@ pub struct InFrame {
++    #[cfg(feature = "browser-replay")]
++    pub replay_sounds: Vec<(u8, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_client_events: Vec<ReplayClientEvent>,
+@@ -144,0 +193,10 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
-@@ -201,0 +204,2 @@ impl World {
++    #[cfg(feature = "browser-replay")]
++    pub replay_unframed_sounds: Vec<(f32, u8, Vec<u8>)>,
++    #[cfg(feature = "browser-replay")]
++    replay_gait_states: Vec<Option<ReplayGaitState>>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_lighting_history: Vec<ReplayLighting>,
++    #[cfg(feature = "browser-replay")]
++    replay_light_patterns: Vec<Vec<u8>>,
+@@ -201,0 +260,10 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
-@@ -277,0 +282,2 @@ impl World {
++            #[cfg(feature = "browser-replay")]
++            replay_unframed_sounds: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_gait_states: vec![None;32],
++            #[cfg(feature = "browser-replay")]
++            replay_lighting_history: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_light_patterns: vec![Vec::new();64],
+@@ -277,0 +346,8 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
-+        self.player_history.clear();
-@@ -436,0 +443,6 @@ impl World {
++        {
++            self.player_history.clear();
++            self.replay_unframed_sounds.clear();
++            self.replay_gait_states.fill(None);
++            self.replay_lighting_history.clear();
++            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
++        }
+@@ -436,0 +513,18 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 2 && r.index == index).map(|r| r.name.as_slice())
 +    }
 +
-@@ -608,0 +621,7 @@ impl World {
++
++    /// Sound name from recorded sound resource type 0.
++    #[cfg(feature = "browser-replay")]
++    pub fn replay_sound_name(&self, index: i32) -> Option<&[u8]> {
++        self.resources.iter().find(|r| r.kind == 0 && r.index == index).map(|r| r.name.as_slice())
++    }
++
++    /// Event script name from recorded precache resource type 5.
++    #[cfg(feature = "browser-replay")]
++    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
++        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
++    }
+@@ -447,0 +542,9 @@ impl World {
++        #[cfg(feature = "browser-replay")]
++        self.replay_light_style(i,s);
++    }
++    #[cfg(feature = "browser-replay")]
++    pub fn replay_light_style(&mut self, i:i32, pattern:&[u8]) {
++        if let Some(slot)=usize::try_from(i).ok().and_then(|i|self.replay_light_patterns.get_mut(i)){
++            let p=cut(pattern,64);
++            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
++        }
+@@ -607,0 +711,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
++            f.replay_sounds = nf.replay_sounds.clone();
++            f.replay_client_events = nf.replay_client_events.iter().cloned().filter_map(|mut event| {
++                use gs_common::layout::{entity_state as es,event_args as ea};
++                if let Some(packet)=event.packet_index {
++                    let ent=nf.entities.get(usize::from(packet))?;
++                    event.args[ea::ENTINDEX..ea::ENTINDEX+4].copy_from_slice(&ent[es::NUMBER..es::NUMBER+4]);
++                    if event.args[ea::ORIGIN..ea::ORIGIN+12].iter().all(|&b|b==0) {
++                        event.args[ea::ORIGIN..ea::ORIGIN+12].copy_from_slice(&ent[es::ORIGIN..es::ORIGIN+12]);
++                    }
++                    if event.args[ea::ANGLES..ea::ANGLES+12].iter().all(|&b|b==0) {
++                        event.args[ea::ANGLES..ea::ANGLES+12].copy_from_slice(&ent[es::ANGLES..es::ANGLES+12]);
++                    }
++                    let n=i32::from_le_bytes(event.args[ea::ENTINDEX..ea::ENTINDEX+4].try_into().ok()?);
++                    if (1..=self.max_clients).contains(&n) {
++                        let hull=i32::from_le_bytes(ent[es::USEHULL..es::USEHULL+4].try_into().ok()?);
++                        event.args[ea::DUCKING..ea::DUCKING+4].copy_from_slice(&i32::from(hull==1).to_le_bytes());
++                    }
++                }
++                event.packet_index=None;
++                Some(event)
++            }).collect();
++        }
+@@ -608,0 +736,12 @@ impl World {
++        #[cfg(feature = "browser-replay")]
++        {
++            if self.replay_lighting_history.last().is_none_or(|old|
++                old.patterns!=self.replay_light_patterns || old.movevars!=self.movevars) {
++                self.replay_lighting_history.push(ReplayLighting {seq,patterns:self.replay_light_patterns.clone(),movevars:self.movevars});
++            }
++            f.replay_gait = self.replay_gait_frame(&nf.entities, f.time);
 +            let identities: Vec<_> = self.players.iter().map(|p| (p.name.clone(), p.model.clone())).collect();
 +            if self.player_history.last().is_none_or(|(_, old)| *old != identities) {
 +                self.player_history.push((seq, identities));
 +            }
 +        }
+@@ -616,0 +756,44 @@ impl World {
++    /// Accumulate the native gait movement estimate directly at recorded samples.
++    /// The renderer converts distance/time into model-specific gait phase after assets load.
++    #[cfg(feature = "browser-replay")]
++    fn replay_gait_frame(&mut self, entities:&[Ent], time:f32)->Vec<ReplayGaitSample>{
++        use gs_studio::pose::{PlayerGait,player_blend};
++        let mut out=Vec::new();
++        let mut seen=[false;32];
++        for e in entities {
++            let slot=i32_at(e,es::NUMBER);
++            if !(1..=self.max_clients.min(32)).contains(&slot) || i32_at(e,es::MODELINDEX)<=0 {continue;}
++            let i=(slot-1) as usize;
++            seen[i]=true;
++            let xyz=|offset:usize| std::array::from_fn::<_,3,_>(|k|f32_at(e,offset+k*4));
++            let origin=xyz(es::ORIGIN);let mut angles=xyz(es::ANGLES);
++            if !origin.iter().chain(angles.iter()).all(|v|v.is_finite()&&v.abs()<1e6){continue;}
++            angles[0]=(angles[0]+180.).rem_euclid(360.)-180.;
++            let sequence=i32_at(e,es::SEQUENCE);
++            let gaitseq=i32_at(e,es::GAITSEQUENCE);
++            let solid=i16::from_le_bytes([e[es::SOLID],e[es::SOLID+1]]);
++            let model=self.players.get(i).map(|p|p.model.clone()).unwrap_or_default();
++            let state=&mut self.replay_gait_states[i];
++            let fresh=state.as_ref().is_none_or(|prev|{
++                let dt=time-prev.time;
++                let step=origin.iter().zip(prev.gait.prevgaitorigin).map(|(a,b)|(a-b).powi(2)).sum::<f32>();
++                dt<=0.||dt>0.25||step>128.*128.||solid!=prev.solid||model!=prev.model
++            });
++            if fresh {*state=Some(ReplayGaitState{
++                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.
++            });}
++            let prev=state.as_mut().expect("gait state");
++            let dt=f64::from((time-prev.time).clamp(0.,0.25));
++            if prev.gait.gaitsequence!=gaitseq {prev.distance=0.;prev.elapsed=0.;}
++            let blend=player_blend(&mut prev.gait,origin,angles,sequence,dt,true);
++            if gaitseq!=0 {
++                prev.distance+=blend.movement;
++                prev.elapsed+=dt as f32*f32_at(e,es::FRAMERATE).clamp(0.,4.);
++            }
++            prev.gait.gaitsequence=gaitseq;prev.time=time;
++            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending});
++        }
++        for (i,present) in seen.into_iter().enumerate(){if !present{self.replay_gait_states[i]=None;}}
++        out
++    }
++
+@@ -754,7 +937,8 @@ impl World {
+-    /// `ParseEvent`: one event_args delta, discarded.
+-    pub fn parse_event(&mut self, s: &mut BitBuffer) {
+-        if let Some(d) = self.delta("event_t") {
+-            let mut a = [0u8; 72];
+-            let from = a;
+-            d.parse(s, &from, &mut a, self.dtime);
+-        }
++    /// `ParseEvent`: one event_args delta. The live replay may use the decoded
++    /// value; the native path still preserves its original encoded stream.
++    pub fn parse_event(&mut self, s: &mut BitBuffer) -> Option<[u8; 72]> {
++        let d = self.delta("event_t")?;
++        let mut a = [0u8; 72];
++        let from = a;
++        d.parse(s, &from, &mut a, self.dtime);
++        (!s.overflowed).then_some(a)
 diff --git a/crates/gs-net/Cargo.toml b/crates/gs-net/Cargo.toml
 index 3b93eee..55b6e02 100644
 --- a/crates/gs-net/Cargo.toml
@@ -1105,6 +2353,16 @@ index ea76b1a..3b4b597 100644
 +#[cfg(not(target_arch = "wasm32"))]
 @@ -13,0 +15 @@ pub use netchan::{Netchan, NetchanError, PacketHeader, Processed, ReceivedFile};
 +#[cfg(not(target_arch = "wasm32"))]
+diff --git a/crates/gs-protocol/src/state.rs b/crates/gs-protocol/src/state.rs
+index 22d858d..0b4f3fc 100644
+--- a/crates/gs-protocol/src/state.rs
++++ b/crates/gs-protocol/src/state.rs
+@@ -861 +861 @@ fn read_entity_header(r: &mut MsgReader, full: bool, last_num: &mut usize, has_i
+-fn parse_sound(r: &mut MsgReader) -> Sound {
++pub fn parse_sound(r: &mut MsgReader) -> Sound {
+@@ -881 +881 @@ fn parse_sound(r: &mut MsgReader) -> Sound {
+-fn parse_static_sound(r: &mut MsgReader) -> StaticSound {
++pub fn parse_static_sound(r: &mut MsgReader) -> StaticSound {
 diff --git a/crates/gs-render/Cargo.toml b/crates/gs-render/Cargo.toml
 index 47806a9..1b6805d 100644
 --- a/crates/gs-render/Cargo.toml
@@ -1150,10 +2408,10 @@ index de4c4b4..4fa30e0 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..b2313ae
+index 0000000..d2c169c
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,81 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -1162,25 +2420,41 @@ index 0000000..b2313ae
 +## Status
 +
 +- Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
-+- 2D BSP geometry, recorded player origins and angles, team/score/death messages,
-+  seek, speed, kill navigation and mobile controls.
++- 2D BSP geometry, historical roster and identities, recorded team/score/health/death/FOV/attribute
++  messages, round outcomes, seek, speed, kill and round navigation and mobile controls.
 +- Lazy Rust WebGPU 3D rendering (upstream gs-render, gs-formats, gs-studio and gs-world).
-+  Textured BSP, sky, additional WAD import, player models and model poses, recorded world
-+  entities, follow/chase cameras, lighting controls, and brush transforms when the
-+  recorded geometry CRC matches the loaded BSP.
-+- Recorded health, field of view, score attributes and round clock when the demo
-+  supplies those messages. Unknown values are not invented.
-+- Older or unavailable WebGPU implementations fall back to 2D. Follow view is an
-+  approximation of the server-recorded viewpoint, not exact client POV: gait,
-+  viewmodel animation, weapon effects, audio, HUD and unrecorded entities are incomplete.
++  Textured BSP, sky, additional WAD import, player models, recorded world entities, follow/chase
++  cameras, lighting controls, and brush transforms when the recorded geometry CRC matches the BSP.
++- Recorded sky color/direction, light-style patterns, far plane and wave height feed the renderer's
++  native lighting calculations. The default uses the engine reference gamma table without an
++  artificial minimum model-light boost. Controls allow adjustment and reset.
++- Movement and angle interpolation only between safe matching samples; no interpolation across
++  teleports, changed model/solid/hull, or gaps. Gait phase is reconstructed using native player-blend
++  calculations and the model's recorded sequence. Viewmodel animations use recorded client events
++  and the shared native event choice table, with right/left-hand controls and sniper zoom hiding.
++- Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
++  round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
++  The classic crosshair and geometric scope follow the native HUD rules for known fields.
++- Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
++  resolved through the recorded precache and the existing approved catalog. The browser uses
++  a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
++  speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
++  radio speech or arbitrary demo paths are fetched. No game assets are bundled.
++- Older or unavailable WebGPU implementations fall back to 2D. Sound effects can play in
++  2D as well. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
++  The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
++  ambient/static sign-on effects and local client information may be absent from HLTV.
++  Client-event sound/animation variants use the original choice table with a deterministic
++  replacement for unavailable RNG state. This is not a claim of pixel- or sample-identical
++  playback to the original Valve client.
 +- No server connection. GoldSrc UDP cannot run directly in a normal web browser.
 +  Live HLTV requires a separate datagram gateway and browser transport adapter.
 +
 +The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
 +with an input-size limit, decoding budget, cancellation and timeout. Stock maps
-+are fetched from the existing HLDS.run catalog and SHA-256 checked. No game assets
-+are bundled. The stock map version may differ from a historical demo; provide
-+the matching map locally. No recorded console commands are executed; demo audio is not played.
++are fetched from the existing HLDS.run catalog and SHA-256 checked. The stock map version
++may differ from a historical demo; provide the matching map locally. No recorded console
++commands are executed. Browser audio starts only after a user gesture.
 +
 +## Reproduce the build
 +
@@ -1193,6 +2467,7 @@ index 0000000..b2313ae
 +wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
 +wasm-bindgen --target web --out-dir web/render-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
 +gzip -n -9 -c web/render-pkg/cstrike_web_render_bg.wasm > web/render-pkg/cstrike_web_render_bg.wasm.gz
++node web/test-parity.mjs
 +python3 -m http.server 8080 --directory web
 +```
 +
@@ -1202,28 +2477,67 @@ index 0000000..b2313ae
 +
 +The public test fixture `navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem` from
 +[VitalyArt/hltv-demo-parser](https://github.com/VitalyArt/hltv-demo-parser/tree/master/test/phpunit/unit/demos)
-+was decoded locally (not redistributed): 28,175 entity frames and 251 kills.
++was decoded locally (not redistributed): 28,175 entity frames, 251 kills,
++49 recorded round-outcome/restart messages, 41 distinct outcome markers,
++30,366 server sound/stop messages and 4,228 recorded client fire events.
 +The approved stock Dust2 geometry CRC matched the recording (1159425449).
-+Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels, displayed
-+textured 3D geometry, sky, models, health, round clock and scores; camera selection,
-+seek, play/pause, lighting controls and return to 2D were tested. Older Chromium 131
-+retained 2D playback when the WebGPU feature preflight rejected its implementation.
-+Physical Safari, Android GPUs and live servers have not been verified.
++All 69 identified effect files were present in the approved catalog; browsers played
++actual non-silent PCM from those files.
++
++Native tests for the HLTV/protocol/formats/studio/client adapters passed. A real-demo
++timing test sampled 601 points with no future-snapshot state and 2,884 interpolated
++player pairs. Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels,
++verified textured rendering, actual event-driven viewmodel sequence, camera hand,
++recorded zoom scope, health, score/round navigation, seek, playback, mute, audio
++output and 2D return. Desktop reopened the demo. Older Chromium 131 retains the
++2D fallback when the WebGPU feature preflight rejects its implementation.
++Physical Safari, Android GPUs and original Valve client screenshot parity are not
++yet verified.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..1134089
+index 0000000..0ef6ca0
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,989 @@
++import { ReplayAudio } from "./replay-audio.js";
++import {
++  HudTimeline,
++  eventIndex,
++  latestEvent,
++  drawClassicAim,
++} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas"),
 +  ctx = canvas.getContext("2d");
++const audio = new ReplayAudio((s) => {
++  const toggle = $("soundToggle"),
++    label = $("soundStatus");
++  toggle.textContent = s.enabled ? "Sound on" : "Sound off";
++  toggle.setAttribute("aria-pressed", String(s.enabled));
++  label.textContent = s.events
++    ? s.available.toLocaleString() +
++      " catalogued effects · " +
++      s.loaded +
++      " loaded" +
++      (s.failed ? " · " + s.failed + " missing" : "")
++    : "No recorded effects";
++  label.dataset.events = String(s.events);
++  label.dataset.available = String(s.available);
++  label.dataset.started = String(s.started);
++  label.dataset.active = String(s.active);
++});
 +const assetRoot =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +let worker,
 +  generation = 0,
 +  meta,
 +  events = [],
++  timeline = new HudTimeline(),
++  clientIndex = new Map(),
++  rosterSignature = "",
++  feedSignature = "",
++  playerSignature = "",
++  hudMode = "broadcast",
 +  frame,
 +  polys = [],
 +  manualMap = false,
@@ -1258,6 +2572,7 @@ index 0000000..1134089
 +  view3d = null;
 +  delete $("view3d").dataset.renderedModels;
 +  delete $("view3d").dataset.replayFrameTime;
++  delete $("view3d").dataset.viewAnimation;
 +  $("cameraInfo").textContent = "";
 +  modelLoading = false;
 +  const old = $("canvas3d");
@@ -1276,6 +2591,10 @@ index 0000000..1134089
 +  $("view3").disabled = true;
 +  $("chase").hidden = true;
 +  $("lighting").hidden = true;
++  $("hudModeLabel").hidden = true;
++  $("handLabel").hidden = true;
++  $("classicPlayerLabel").hidden = true;
++  $("viewer").dataset.hudMode = "broadcast";
 +  $("reset").textContent = "All players";
 +  $("noFrame").hidden = true;
 +  mapBytes = null;
@@ -1293,6 +2612,9 @@ index 0000000..1134089
 +  $("view3").setAttribute("aria-pressed", String(value));
 +  $("chase").hidden = !value;
 +  $("lighting").hidden = !value;
++  $("hudModeLabel").hidden = !value;
++  $("handLabel").hidden = !value;
++  applyHudMode();
 +  $("reset").textContent = value ? "Auto follow" : "All players";
 +  draw();
 +}
@@ -1335,7 +2657,7 @@ index 0000000..1134089
 +      meta.map,
 +      mapBytes,
 +      mapWad,
-+      mapSky,
++      frame?.lighting?.skyName || mapSky,
 +      mapManifest,
 +    );
 +    creating.then(
@@ -1370,6 +2692,7 @@ index 0000000..1134089
 +    view3d = result;
 +    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
 +    view3d.visibility(Number($("visibility3d").value));
++    view3d.hand($("rightHand").value === "right");
 +    setMode3d(true);
 +    status(
 +      "3D ready · " +
@@ -1399,13 +2722,25 @@ index 0000000..1134089
 +    ? frame.players?.find((p) => p.slot === selected)
 +    : frame.players?.[0];
 +  $("noFrame").hidden = !!chosen;
-+  if (!chosen) return;
++  if (!chosen) {
++    drawClassicAim($("hudAim"), null, $("canvas3d"), frame.time, [], true);
++    return;
++  }
 +  drawing3d = true;
 +  try {
 +    resize3d();
 +    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
 +    $("view3d").dataset.renderedModels = String(count);
 +    $("view3d").dataset.replayFrameTime = String(frame.time);
++    $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
++    drawClassicAim(
++      $("hudAim"),
++      chosen,
++      $("canvas3d"),
++      frame.time,
++      clientIndex.get(chosen.slot) || [],
++      chase || hudMode === "clean",
++    );
 +    $("cameraInfo").textContent =
 +      (chase ? "Chase · " : "Follow · ") +
 +      chosen.name +
@@ -1457,6 +2792,7 @@ index 0000000..1134089
 +  $("status").textContent = s;
 +}
 +function stop() {
++  audio.stop(time);
 +  playing = false;
 +  $("play").textContent = "▶ Play";
 +}
@@ -1466,6 +2802,12 @@ index 0000000..1134089
 +  meta = null;
 +  frame = null;
 +  events = [];
++  timeline = new HudTimeline();
++  clientIndex = new Map();
++  rosterSignature = feedSignature = playerSignature = "";
++  audio.setEvents([]);
++  audio.setCatalog(null);
++  $("soundToggle").disabled = true;
 +  polys = [];
 +  selected = 0;
 +  pending = false;
@@ -1479,7 +2821,8 @@ index 0000000..1134089
 +  $("clock").textContent = "00:00";
 +  $("roundClock").textContent = "ROUND —";
 +  $("empty").hidden = false;
-+  for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = true;
++  for (const id of ["seek", "play", "prev", "next", "prevRound", "nextRound"])
++    $(id).disabled = true;
 +  draw();
 +}
 +function restart() {
@@ -1541,7 +2884,13 @@ index 0000000..1134089
 +    $("progress").hidden = $("cancel").hidden = true;
 +    meta = m.meta;
 +    events = m.events.sort((a, b) => a.time - b.time);
++    timeline = new HudTimeline(events);
++    clientIndex = eventIndex(m.clientEvents || []);
++    rosterSignature = feedSignature = playerSignature = "";
++    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
 +    time = meta.start;
++    audio.setEvents(m.sounds || [], time);
++    $("soundToggle").disabled = false;
 +    for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
 +    $("seek").min = meta.start;
 +    $("seek").max = meta.end;
@@ -1559,6 +2908,14 @@ index 0000000..1134089
 +      mark.className = "marker";
 +      mark.style.left =
 +        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
++      f.append(mark);
++    }
++    for (const e of timeline.rounds) {
++      const mark = document.createElement("span");
++      mark.className = "marker round-marker";
++      mark.style.left =
++        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
++      mark.title = e.result + " · " + clock(e.time - meta.start);
 +      f.append(mark);
 +    }
 +    $("markers").replaceChildren(f);
@@ -1587,6 +2944,7 @@ index 0000000..1134089
 +      frame = changed ? m.frame : frame;
 +      if (changed) {
 +        updateHUD();
++        updateAudioListener();
 +        draw();
 +      }
 +    }
@@ -1599,6 +2957,8 @@ index 0000000..1134089
 +    const manifest = await fetch(assetRoot + "manifest.json").then((r) =>
 +      r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
 +    );
++    if (gen !== generation) return;
++    audio.setCatalog(manifest);
 +    const map = manifest.maps[name.toLowerCase()];
 +    if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
 +      if (gen === generation && !manualMap)
@@ -1630,118 +2990,211 @@ index 0000000..1134089
 +  requestedTime = time;
 +  worker.postMessage({ kind: "frame", time, request: ++req });
 +}
-+function seek(t) {
++function seek(t, continuous = false) {
 +  if (!meta) return;
 +  time = Math.max(meta.start, Math.min(meta.end, t));
++  if (!continuous) audio.stop(time);
 +  $("seek").value = time;
 +  $("time").textContent =
 +    clock(time - meta.start) + " / " + clock(meta.end - meta.start);
 +  $("clock").textContent = clock(time - meta.start);
 +  request();
 +}
++function applyHudMode() {
++  $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
++  $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
++  $("classicTarget").hidden = !mode3d || hudMode !== "classic";
++}
++function choosePlayer(slot) {
++  selected = slot;
++  updateAudioListener();
++  updateHUD();
++  draw();
++}
 +function updateHUD() {
 +  if (!meta || !frame) return;
 +  const now = frame.time ?? time,
-+    players = frame.players || [],
-+    teams = {},
-+    scores = {},
-+    stats = {},
-+    health = {},
-+    accounts = {},
-+    fov = {},
-+    attrs = {},
-+    deaths = [];
-+  let roundEnd = null;
-+  for (const e of events) {
-+    if (e.time > now) break;
-+    if (e.kind === "team") teams[e.slot] = e.team;
-+    else if (e.kind === "score") scores[e.team] = e.score;
-+    else if (e.kind === "playerScore") stats[e.slot] = e;
-+    else if (e.kind === "health") {
-+      if (e.slot === 0) {
-+        for (let i = 1; i <= 32; i++) health[i] = e.health;
-+      } else health[e.slot] = e.health;
-+    } else if (e.kind === "fov") {
-+      if (e.slot === 0) {
-+        for (let i = 1; i <= 32; i++) fov[i] = e.fov;
-+      } else fov[e.slot] = e.fov;
-+    } else if (e.kind === "account") accounts[e.slot] = e.money;
-+    else if (e.kind === "attributes") attrs[e.slot] = e.flags;
-+    else if (e.kind === "roundTime" && e.seconds >= 0)
-+      roundEnd = e.time + e.seconds;
-+    else if (e.kind === "death" && now - e.time < 6) deaths.push(e);
-+  }
-+  $("scoreT").textContent = scores.TERRORIST ?? "—";
-+  $("scoreCT").textContent = scores.CT ?? "—";
-+  $("roundClock").textContent =
-+    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —";
-+  const group = { TERRORIST: [], CT: [] };
++    players = frame.players || [];
++  const {
++    teams,
++    scores,
++    stats,
++    health,
++    accounts,
++    fov,
++    attrs,
++    deaths,
++    roundEnd,
++  } = timeline.at(now);
++  const setText = (id, text) => {
++    text = String(text);
++    if ($(id).textContent !== text) $(id).textContent = text;
++  };
++  setText("scoreT", scores.TERRORIST ?? "—");
++  setText("scoreCT", scores.CT ?? "—");
++  setText(
++    "roundClock",
++    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —",
++  );
++  const visible = new Map();
 +  for (const p of players) {
-+    const team = teams[p.slot];
-+    p.team = team || "UNKNOWN";
++    p.team = teams[p.slot] || "UNKNOWN";
 +    p.health = health[p.slot] ?? null;
 +    p.fov = fov[p.slot] ?? 90;
 +    p.account = accounts[p.slot] ?? null;
 +    p.flags = attrs[p.slot] ?? null;
-+    if (team === "TERRORIST" || team === "CT") group[team].push(p);
++    p.viewEvent = latestEvent(clientIndex, p.slot, now);
++    visible.set(p.slot, p);
 +  }
-+  for (const [team, id] of [
-+    ["TERRORIST", "rosterT"],
-+    ["CT", "rosterCT"],
-+  ]) {
-+    const rows = group[team].map((p) => {
-+      const b = document.createElement("button");
-+      b.className = "player" + (p.slot === selected ? " selected" : "");
-+      b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
-+      b.dataset.slot = p.slot;
-+      const a = document.createElement("span");
-+      a.className = "slot";
-+      a.textContent = p.slot;
-+      const n = document.createElement("span");
-+      n.className = "name";
-+      n.textContent = p.name;
-+      const s = document.createElement("span");
-+      s.className = "stat";
-+      s.textContent = stats[p.slot]
-+        ? stats[p.slot].kills + "/" + stats[p.slot].deaths
-+        : "—";
-+      b.append(a, n, s);
-+      const detail = document.createElement("span");
-+      detail.className = "detail";
-+      detail.textContent =
-+        (p.health === null ? "HP —" : "HP " + p.health) +
-+        (p.account === null ? "" : " · $" + p.account.toLocaleString("en-US")) +
-+        (p.weapon
-+          ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
-+          : "");
-+      if (p.health !== null)
-+        b.style.setProperty("--hp", Math.max(0, Math.min(100, p.health)) + "%");
-+      if (p.flags !== null && p.flags & 1) b.classList.add("absent");
-+      b.append(detail);
-+      b.onclick = () => {
-+        selected = p.slot;
-+        updateHUD();
-+        draw();
++  // An HLTV frame can omit dead/occluded entities, but the historical userinfo
++  // still identifies roster members. Keep their row without fabricating a pose.
++  const roster = new Map((frame.roster || []).map((p) => [p.slot, p]));
++  for (const p of players) roster.set(p.slot, p);
++  const rows = [...roster.values()]
++    .map((p) => {
++      const v = visible.get(p.slot);
++      return {
++        slot: p.slot,
++        name: p.name,
++        team: teams[p.slot] || "UNKNOWN",
++        visible: !!v,
++        health: health[p.slot] ?? null,
++        account: accounts[p.slot] ?? null,
++        flags: attrs[p.slot] ?? null,
++        weapon: v?.weapon ?? null,
++        kills: stats[p.slot]?.kills ?? null,
++        deaths: stats[p.slot]?.deaths ?? null,
 +      };
-+      return b;
-+    });
-+    $(id).replaceChildren(...rows);
++    })
++    .filter((p) => ["TERRORIST", "CT"].includes(p.team))
++    .sort((a, b) => a.slot - b.slot);
++  const signature = JSON.stringify([selected, rows]);
++  if (signature !== rosterSignature) {
++    rosterSignature = signature;
++    for (const [team, id] of [
++      ["TERRORIST", "rosterT"],
++      ["CT", "rosterCT"],
++    ]) {
++      const root = $(id),
++        existing = new Map(
++          [...root.children].map((el) => [Number(el.dataset.slot), el]),
++        );
++      const keep = [];
++      for (const p of rows.filter((p) => p.team === team)) {
++        let b = existing.get(p.slot);
++        if (!b) {
++          b = document.createElement("button");
++          b.dataset.slot = p.slot;
++          for (const name of ["slot", "name", "stat", "detail"]) {
++            const span = document.createElement("span");
++            span.className = name;
++            b.append(span);
++          }
++          b.onclick = () => choosePlayer(Number(b.dataset.slot));
++        }
++        b.className =
++          "player" +
++          (p.slot === selected ? " selected" : "") +
++          (p.flags !== null && p.flags & 1 ? " absent" : "") +
++          (!p.visible ? " not-recorded" : "");
++        b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
++        b.disabled = !p.visible;
++        b.title = p.visible ? p.name : "Not recorded in this frame";
++        const stat = p.kills !== null ? p.kills + "/" + p.deaths : "—";
++        b.children[0].textContent = p.slot;
++        b.children[1].textContent = p.name;
++        b.children[2].textContent = stat;
++        b.children[3].textContent =
++          (p.health === null ? "HP —" : "HP " + p.health) +
++          (p.account === null
++            ? ""
++            : " · $" + p.account.toLocaleString("en-US")) +
++          (p.weapon
++            ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
++            : !p.visible
++              ? " · not recorded"
++              : "");
++        if (p.flags !== null) {
++          const badges = [
++            p.flags & 2 ? "C4" : "",
++            p.flags & 4 ? "VIP" : "",
++            p.flags & 8 ? "KIT" : "",
++            p.flags & 1 ? "DEAD" : "",
++          ].filter(Boolean);
++          if (badges.length)
++            b.children[3].textContent += " · " + badges.join(" ");
++        }
++        b.style.setProperty(
++          "--hp",
++          p.health === null ? "0%" : Math.max(0, Math.min(100, p.health)) + "%",
++        );
++        keep.push(b);
++      }
++      // Move only changed nodes, preserving keyboard focus and the user's scroll.
++      let cursor = root.firstChild;
++      for (const b of keep) {
++        if (b !== cursor) root.insertBefore(b, cursor);
++        cursor = b.nextSibling;
++      }
++      const set = new Set(keep);
++      for (const n of [...root.children]) if (!set.has(n)) n.remove();
++    }
 +  }
-+  $("feed").replaceChildren(
-+    ...deaths.slice(-4).map((e) => {
-+      const el = document.createElement("div");
-+      el.className = "kill";
-+      const name = (slot) =>
-+        players.find((p) => p.slot === slot)?.name || "Player " + slot;
-+      el.textContent =
-+        (e.killer ? name(e.killer) : "World") +
-+        " · " +
-+        e.weapon +
-+        " · " +
-+        name(e.victim);
-+      return el;
-+    }),
++  const options = rows.filter((p) => p.visible),
++    optionSignature = JSON.stringify(options.map((p) => [p.slot, p.name]));
++  if (optionSignature !== playerSignature) {
++    playerSignature = optionSignature;
++    const auto = document.createElement("option");
++    auto.value = "0";
++    auto.textContent = "Auto follow";
++    $("classicPlayer").replaceChildren(
++      auto,
++      ...options.map((p) => {
++        const o = document.createElement("option");
++        o.value = p.slot;
++        o.textContent = p.name;
++        return o;
++      }),
++    );
++  }
++  $("classicPlayer").value = String(selected);
++  const followed = selected ? visible.get(selected) : players[0];
++  setText(
++    "classicTarget",
++    followed
++      ? followed.name +
++          (followed.health !== null ? " (" + followed.health + ")" : "")
++      : "No recorded target",
 +  );
++  const deathSignature = JSON.stringify(deaths);
++  if (deathSignature !== feedSignature) {
++    feedSignature = deathSignature;
++    $("feed").replaceChildren(
++      ...deaths.map((e) => {
++        const el = document.createElement("div");
++        el.className = "kill";
++        const part = (text, team) => {
++          const s = document.createElement("span");
++          s.textContent = text;
++          s.className = team === "CT" ? "ct" : team === "TERRORIST" ? "t" : "";
++          return s;
++        };
++        const name = (slot) => roster.get(slot)?.name || "Player " + slot;
++        el.append(
++          part(
++            e.killer ? e.killerName || name(e.killer) : "World",
++            teams[e.killer],
++          ),
++        );
++        const weapon = document.createElement("span");
++        weapon.className = "death-weapon";
++        weapon.textContent = " " + e.weapon + (e.headshot ? " · HS" : "") + " ";
++        el.append(weapon);
++        el.append(part(e.victimName || name(e.victim), teams[e.victim]));
++        return el;
++      }),
++    );
++  }
 +}
 +function draw() {
 +  if (mode3d) {
@@ -1834,9 +3287,27 @@ index 0000000..1134089
 +  }
 +  ctx.globalAlpha = 1;
 +}
++function updateAudioListener() {
++  const p =
++    (frame?.players || []).find((p) => p.slot === selected) ||
++    (frame?.players || [])[0];
++  const positions = new Map(
++    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
++      e.slot,
++      e.origin,
++    ]),
++  );
++  audio.updateListener(p, positions);
++}
 +function toggle() {
 +  if (!meta) return;
-+  playing = !playing;
++  if (playing) {
++    stop();
++    return;
++  }
++  playing = true;
++  void audio.unlock();
++  updateAudioListener();
 +  if (playing && time >= meta.end) seek(meta.start);
 +  $("play").textContent = playing ? "Ⅱ Pause" : "▶ Play";
 +  last = performance.now();
@@ -1844,15 +3315,17 @@ index 0000000..1134089
 +function tick(t) {
 +  if (playing && meta) {
 +    const dt = Math.min(0.25, (t - last) / 1000);
-+    seek(time + dt * speed);
++    const target = Math.min(meta.end, time + dt * speed);
++    audio.schedule(Math.min(meta.end, target + 0.1 * speed), speed, time);
++    seek(target, true);
 +    if (time >= meta.end) stop();
 +  }
 +  last = t;
 +  requestAnimationFrame(tick);
 +}
-+function jump(direction) {
++function jump(direction, round = false) {
 +  if (!meta) return;
-+  const kills = events.filter((e) => e.kind === "death");
++  const kills = round ? timeline.rounds : timeline.deaths;
 +  const e =
 +    direction > 0
 +      ? kills.find((e) => e.time > time + 0.25)
@@ -1935,11 +3408,35 @@ index 0000000..1134089
 +};
 +$("play").onclick = toggle;
 +$("seek").oninput = (e) => seek(Number(e.target.value));
-+$("speed").onchange = (e) => (speed = Number(e.target.value));
++$("speed").onchange = (e) => {
++  audio.stop(time);
++  speed = Number(e.target.value);
++};
++$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
++$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
 +$("prev").onclick = () => jump(-1);
 +$("next").onclick = () => jump(1);
++$("prevRound").onclick = () => jump(-1, true);
++$("nextRound").onclick = () => jump(1, true);
++$("rightHand").onchange = (e) => {
++  view3d?.hand(e.target.value === "right");
++  draw();
++};
++$("hudMode").onchange = (e) => {
++  hudMode = e.target.value;
++  applyHudMode();
++  draw();
++};
++$("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
++$("lightingReset").onclick = () => {
++  $("gamma3d").value = "2.2";
++  $("brightness3d").value = "0";
++  $("visibility3d").value = "0";
++  $("gamma3d").oninput();
++};
 +$("reset").onclick = () => {
 +  selected = 0;
++  updateAudioListener();
 +  updateHUD();
 +  draw();
 +};
@@ -1957,13 +3454,19 @@ index 0000000..1134089
 +    e.preventDefault();
 +    seek(time + (e.key === "ArrowLeft" ? -5 : 5));
 +  }
++  if (e.key.toLowerCase() === "r") {
++    jump(1, true);
++    return;
++  }
 +  if (/^[1-9]$/.test(e.key)) {
 +    selected = Number(e.key);
++    updateAudioListener();
 +    updateHUD();
 +    draw();
 +  }
 +  if (e.key === "Escape") {
 +    selected = 0;
++    updateAudioListener();
 +    updateHUD();
 +    draw();
 +  }
@@ -1980,14 +3483,17 @@ index 0000000..1134089
 +  const f = e.dataTransfer?.files[0];
 +  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
 +});
++document.addEventListener("visibilitychange", () => {
++  if (document.hidden && playing) stop();
++});
 +restart();
 +requestAnimationFrame(tick);
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..dd1cf61
+index 0000000..f12522b
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,205 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -2043,6 +3549,8 @@ index 0000000..dd1cf61
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
 +          <div id="view3d" hidden>
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
++            <canvas id="hudAim" aria-hidden="true"></canvas>
++            <div id="classicTarget" hidden></div>
 +            <div id="cameraInfo" role="status"></div>
 +            <div id="noFrame" hidden>No recorded player at this time.</div>
 +          </div>
@@ -2068,6 +3576,15 @@ index 0000000..dd1cf61
 +            ><button id="prev" disabled aria-label="Previous kill">
 +              ‹ Kill</button
 +            ><button id="next" disabled aria-label="Next kill">Kill ›</button
++            ><button
++              id="prevRound"
++              disabled
++              aria-label="Previous round outcome"
++            >
++              ‹ Round
++            </button>
++            <button id="nextRound" disabled aria-label="Next round outcome">
++              Round ›</button
 +            ><span id="time">00:00 / 00:00</span
 +            ><label
 +              >Speed
@@ -2084,6 +3601,25 @@ index 0000000..dd1cf61
 +              <button id="view3" disabled aria-pressed="false">3D</button>
 +            </div>
 +            <button id="chase" hidden aria-pressed="false">Chase camera</button>
++            <label id="handLabel" hidden
++              >Hand
++              <select id="rightHand" aria-label="View model hand">
++                <option value="right">Right</option>
++                <option value="left">Left</option>
++              </select></label
++            >
++            <label id="hudModeLabel" hidden
++              >HUD
++              <select id="hudMode" aria-label="HUD layout">
++                <option value="broadcast">Broadcast</option>
++                <option value="classic">Classic spectator</option>
++                <option value="clean">Clean</option>
++              </select>
++            </label>
++            <label id="classicPlayerLabel" hidden
++              >Player
++              <select id="classicPlayer" aria-label="Spectator target"></select>
++            </label>
 +            <details id="lighting" hidden>
 +              <summary>Lighting</summary>
 +              <label
@@ -2112,8 +3648,29 @@ index 0000000..dd1cf61
 +                  min="0"
 +                  max="128"
 +                  step="8"
-+                  value="48"
++                  value="0"
 +              /></label>
++              <button id="lightingReset" title="Engine reference defaults">
++                Reset lighting
++              </button>
++            </details>
++            <details id="audioSettings">
++              <summary>Sound effects</summary>
++              <button id="soundToggle" aria-pressed="true" disabled>
++                Sound on
++              </button>
++              <label
++                >Volume
++                <input
++                  type="range"
++                  min="0"
++                  max="1"
++                  step=".05"
++                  value=".55"
++                  id="soundVolume"
++                  aria-label="Sound volume"
++              /></label>
++              <small id="soundStatus" role="status">Open a demo</small>
 +            </details>
 +            <button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button>
@@ -2121,23 +3678,22 @@ index 0000000..dd1cf61
 +        </div>
 +      </section>
 +      <div class="note">
-+        <strong>Experimental 2D and 3D replay.</strong> Team scores, kills and
-+        player positions are decoded from the demo. 3D uses the original Rust
-+        renderer (WebGPU required), with recorded entity positions and
-+        approximate spectator camera and model poses. Held/view weapon models
-+        use recorded resource IDs where available; in-eye weapon pose is idle,
-+        not precise animation. Game effects, audio, exact gait reconstruction
-+        and live HLTV are not yet supported. Stock BSP/WAD and models load on
-+        demand; older or custom maps may differ. Add matching BSP and WAD
-+        locally if necessary.
++        <strong>Experimental GoldSrc replay.</strong> 3D uses the original Rust
++        renderer with recorded map lighting, model sequences, interpolated
++        transforms, gait reconstruction and recorded client-event weapon
++        animation and effects. Broadcast and classic spectator HUDs show only
++        recorded values; the original client RNG, exact scope graphic,
++        client-only animation and effects, voice/music and live HLTV are not yet
++        reproduced. Stock assets load on demand; older or custom maps may
++        differ. Add matching BSP and WAD locally.
 +      </div>
 +      <p class="keys">
-+        Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc
-+        clear selection
++        Space play/pause · ←/→ seek 5 seconds · 1–9 select player · R next round
++        outcome · Esc clear selection
 +      </p>
 +      <footer>
-+        MIT-licensed upstream by moondev10. No game audio or executable game
-+        assets are bundled.
++        MIT-licensed upstream by moondev10. No game sound files or executable
++        game assets are bundled.
 +      </footer>
 +    </main>
 +    <script type="module" src="./app.js"></script>
@@ -2152,12 +3708,1182 @@ index 0000000..3dbc1ca
 +{
 +  "type": "module"
 +}
+diff --git a/web/replay-audio.js b/web/replay-audio.js
+new file mode 100644
+index 0000000..efe6d62
+--- /dev/null
++++ b/web/replay-audio.js
+@@ -0,0 +1,903 @@
++// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
++const ROOT =
++  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++// Pinned list of identified stock discrete effect filenames; not arbitrary demo paths.
++const STOCK_EFFECTS = new Set([
++  "sound/buttons/bell1.wav",
++  "sound/buttons/blip1.wav",
++  "sound/buttons/blip2.wav",
++  "sound/buttons/button1.wav",
++  "sound/buttons/button10.wav",
++  "sound/buttons/button11.wav",
++  "sound/buttons/button2.wav",
++  "sound/buttons/button3.wav",
++  "sound/buttons/button4.wav",
++  "sound/buttons/button5.wav",
++  "sound/buttons/button6.wav",
++  "sound/buttons/button7.wav",
++  "sound/buttons/button8.wav",
++  "sound/buttons/button9.wav",
++  "sound/buttons/latchlocked1.wav",
++  "sound/buttons/latchlocked2.wav",
++  "sound/buttons/latchunlocked1.wav",
++  "sound/buttons/latchunlocked2.wav",
++  "sound/buttons/lever1.wav",
++  "sound/buttons/lever2.wav",
++  "sound/buttons/lever3.wav",
++  "sound/buttons/lever4.wav",
++  "sound/buttons/lever5.wav",
++  "sound/buttons/lightswitch2.wav",
++  "sound/buttons/spark1.wav",
++  "sound/buttons/spark2.wav",
++  "sound/buttons/spark3.wav",
++  "sound/buttons/spark4.wav",
++  "sound/buttons/spark5.wav",
++  "sound/buttons/spark6.wav",
++  "sound/debris/beamstart1.wav",
++  "sound/debris/beamstart10.wav",
++  "sound/debris/beamstart11.wav",
++  "sound/debris/beamstart14.wav",
++  "sound/debris/beamstart15.wav",
++  "sound/debris/beamstart2.wav",
++  "sound/debris/beamstart3.wav",
++  "sound/debris/beamstart4.wav",
++  "sound/debris/beamstart5.wav",
++  "sound/debris/beamstart6.wav",
++  "sound/debris/beamstart7.wav",
++  "sound/debris/beamstart8.wav",
++  "sound/debris/beamstart9.wav",
++  "sound/debris/bustceiling.wav",
++  "sound/debris/bustconcrete1.wav",
++  "sound/debris/bustconcrete2.wav",
++  "sound/debris/bustcrate1.wav",
++  "sound/debris/bustcrate2.wav",
++  "sound/debris/bustcrate3.wav",
++  "sound/debris/bustflesh1.wav",
++  "sound/debris/bustflesh2.wav",
++  "sound/debris/bustglass1.wav",
++  "sound/debris/bustglass2.wav",
++  "sound/debris/bustglass3.wav",
++  "sound/debris/bustmetal1.wav",
++  "sound/debris/bustmetal2.wav",
++  "sound/debris/concrete1.wav",
++  "sound/debris/concrete2.wav",
++  "sound/debris/concrete3.wav",
++  "sound/debris/flesh1.wav",
++  "sound/debris/flesh2.wav",
++  "sound/debris/flesh3.wav",
++  "sound/debris/flesh5.wav",
++  "sound/debris/flesh6.wav",
++  "sound/debris/flesh7.wav",
++  "sound/debris/glass1.wav",
++  "sound/debris/glass2.wav",
++  "sound/debris/glass3.wav",
++  "sound/debris/glass4.wav",
++  "sound/debris/metal1.wav",
++  "sound/debris/metal2.wav",
++  "sound/debris/metal3.wav",
++  "sound/debris/metal4.wav",
++  "sound/debris/metal5.wav",
++  "sound/debris/metal6.wav",
++  "sound/debris/pushbox1.wav",
++  "sound/debris/pushbox2.wav",
++  "sound/debris/pushbox3.wav",
++  "sound/debris/wood1.wav",
++  "sound/debris/wood2.wav",
++  "sound/debris/wood3.wav",
++  "sound/debris/wood4.wav",
++  "sound/debris/zap1.wav",
++  "sound/debris/zap2.wav",
++  "sound/debris/zap3.wav",
++  "sound/debris/zap4.wav",
++  "sound/debris/zap5.wav",
++  "sound/debris/zap6.wav",
++  "sound/debris/zap7.wav",
++  "sound/debris/zap8.wav",
++  "sound/doors/aliendoor1.wav",
++  "sound/doors/aliendoor2.wav",
++  "sound/doors/aliendoor3.wav",
++  "sound/doors/aliendoor4.wav",
++  "sound/doors/aliendoor5.wav",
++  "sound/doors/doormove1.wav",
++  "sound/doors/doormove10.wav",
++  "sound/doors/doormove2.wav",
++  "sound/doors/doormove3.wav",
++  "sound/doors/doormove4.wav",
++  "sound/doors/doormove5.wav",
++  "sound/doors/doormove6.wav",
++  "sound/doors/doormove7.wav",
++  "sound/doors/doormove8.wav",
++  "sound/doors/doormove9.wav",
++  "sound/doors/doorstop1.wav",
++  "sound/doors/doorstop2.wav",
++  "sound/doors/doorstop3.wav",
++  "sound/doors/doorstop4.wav",
++  "sound/doors/doorstop5.wav",
++  "sound/doors/doorstop6.wav",
++  "sound/doors/doorstop7.wav",
++  "sound/doors/doorstop8.wav",
++  "sound/items/9mmclip1.wav",
++  "sound/items/9mmclip2.wav",
++  "sound/items/airtank1.wav",
++  "sound/items/ammopickup1.wav",
++  "sound/items/ammopickup2.wav",
++  "sound/items/clipinsert1.wav",
++  "sound/items/cliprelease1.wav",
++  "sound/items/equip_nvg.wav",
++  "sound/items/flashlight1.wav",
++  "sound/items/guncock1.wav",
++  "sound/items/gunpickup1.wav",
++  "sound/items/gunpickup2.wav",
++  "sound/items/gunpickup3.wav",
++  "sound/items/gunpickup4.wav",
++  "sound/items/kevlar.wav",
++  "sound/items/medcharge4.wav",
++  "sound/items/medshot4.wav",
++  "sound/items/medshot5.wav",
++  "sound/items/medshotno1.wav",
++  "sound/items/nvg_off.wav",
++  "sound/items/nvg_on.wav",
++  "sound/items/smallmedkit1.wav",
++  "sound/items/smallmedkit2.wav",
++  "sound/items/suitcharge1.wav",
++  "sound/items/suitchargeno1.wav",
++  "sound/items/suitchargeok1.wav",
++  "sound/items/tr_kevlar.wav",
++  "sound/items/weapondrop1.wav",
++  "sound/plats/bigmove1.wav",
++  "sound/plats/bigmove2.wav",
++  "sound/plats/bigstop1.wav",
++  "sound/plats/bigstop2.wav",
++  "sound/plats/elevbell1.wav",
++  "sound/plats/elevmove1.wav",
++  "sound/plats/elevmove2.wav",
++  "sound/plats/elevmove3.wav",
++  "sound/plats/freightmove1.wav",
++  "sound/plats/freightmove2.wav",
++  "sound/plats/freightstop1.wav",
++  "sound/plats/heavymove1.wav",
++  "sound/plats/heavystop1.wav",
++  "sound/plats/heavystop2.wav",
++  "sound/plats/platmove1.wav",
++  "sound/plats/platstop1.wav",
++  "sound/plats/rackmove1.wav",
++  "sound/plats/rackstop1.wav",
++  "sound/plats/railmove1.wav",
++  "sound/plats/railstop1.wav",
++  "sound/plats/squeekmove1.wav",
++  "sound/plats/squeekstop1.wav",
++  "sound/plats/train1.wav",
++  "sound/plats/train2.wav",
++  "sound/plats/train_use1.wav",
++  "sound/plats/ttrain1.wav",
++  "sound/plats/ttrain2.wav",
++  "sound/plats/ttrain3.wav",
++  "sound/plats/ttrain4.wav",
++  "sound/plats/ttrain6.wav",
++  "sound/plats/ttrain7.wav",
++  "sound/plats/ttrain_brake1.wav",
++  "sound/plats/ttrain_start1.wav",
++  "sound/plats/vehicle1.wav",
++  "sound/plats/vehicle2.wav",
++  "sound/plats/vehicle3.wav",
++  "sound/plats/vehicle4.wav",
++  "sound/plats/vehicle6.wav",
++  "sound/plats/vehicle7.wav",
++  "sound/plats/vehicle_brake1.wav",
++  "sound/plats/vehicle_ignition.wav",
++  "sound/plats/vehicle_start1.wav",
++  "sound/player/bhit_flesh-1.wav",
++  "sound/player/bhit_flesh-2.wav",
++  "sound/player/bhit_flesh-3.wav",
++  "sound/player/bhit_helmet-1.wav",
++  "sound/player/bhit_kevlar-1.wav",
++  "sound/player/geiger1.wav",
++  "sound/player/geiger2.wav",
++  "sound/player/geiger3.wav",
++  "sound/player/geiger4.wav",
++  "sound/player/geiger5.wav",
++  "sound/player/geiger6.wav",
++  "sound/player/headshot1.wav",
++  "sound/player/headshot2.wav",
++  "sound/player/headshot3.wav",
++  "sound/player/pl_dirt1.wav",
++  "sound/player/pl_dirt2.wav",
++  "sound/player/pl_dirt3.wav",
++  "sound/player/pl_dirt4.wav",
++  "sound/player/pl_duct1.wav",
++  "sound/player/pl_duct2.wav",
++  "sound/player/pl_duct3.wav",
++  "sound/player/pl_duct4.wav",
++  "sound/player/pl_grate1.wav",
++  "sound/player/pl_grate2.wav",
++  "sound/player/pl_grate3.wav",
++  "sound/player/pl_grate4.wav",
++  "sound/player/pl_jump1.wav",
++  "sound/player/pl_jump2.wav",
++  "sound/player/pl_jumpland2.wav",
++  "sound/player/pl_ladder1.wav",
++  "sound/player/pl_ladder2.wav",
++  "sound/player/pl_ladder3.wav",
++  "sound/player/pl_ladder4.wav",
++  "sound/player/pl_metal1.wav",
++  "sound/player/pl_metal2.wav",
++  "sound/player/pl_metal3.wav",
++  "sound/player/pl_metal4.wav",
++  "sound/player/pl_shell1.wav",
++  "sound/player/pl_shell2.wav",
++  "sound/player/pl_shell3.wav",
++  "sound/player/pl_shot1.wav",
++  "sound/player/pl_slosh1.wav",
++  "sound/player/pl_slosh2.wav",
++  "sound/player/pl_slosh3.wav",
++  "sound/player/pl_slosh4.wav",
++  "sound/player/pl_snow1.wav",
++  "sound/player/pl_snow2.wav",
++  "sound/player/pl_snow3.wav",
++  "sound/player/pl_snow4.wav",
++  "sound/player/pl_snow5.wav",
++  "sound/player/pl_snow6.wav",
++  "sound/player/pl_step1.wav",
++  "sound/player/pl_step2.wav",
++  "sound/player/pl_step3.wav",
++  "sound/player/pl_step4.wav",
++  "sound/player/pl_swim1.wav",
++  "sound/player/pl_swim2.wav",
++  "sound/player/pl_swim3.wav",
++  "sound/player/pl_swim4.wav",
++  "sound/player/pl_tile1.wav",
++  "sound/player/pl_tile2.wav",
++  "sound/player/pl_tile3.wav",
++  "sound/player/pl_tile4.wav",
++  "sound/player/pl_tile5.wav",
++  "sound/player/pl_wade1.wav",
++  "sound/player/pl_wade2.wav",
++  "sound/player/pl_wade3.wav",
++  "sound/player/pl_wade4.wav",
++  "sound/player/sprayer.wav",
++  "sound/weapons/357_cock1.wav",
++  "sound/weapons/357_reload1.wav",
++  "sound/weapons/357_shot1.wav",
++  "sound/weapons/357_shot2.wav",
++  "sound/weapons/ak47-1.wav",
++  "sound/weapons/ak47-2.wav",
++  "sound/weapons/ak47_boltpull.wav",
++  "sound/weapons/ak47_clipin.wav",
++  "sound/weapons/ak47_clipout.wav",
++  "sound/weapons/aug-1.wav",
++  "sound/weapons/aug_boltpull.wav",
++  "sound/weapons/aug_boltslap.wav",
++  "sound/weapons/aug_clipin.wav",
++  "sound/weapons/aug_clipout.wav",
++  "sound/weapons/aug_forearm.wav",
++  "sound/weapons/awp1.wav",
++  "sound/weapons/awp_clipin.wav",
++  "sound/weapons/awp_clipout.wav",
++  "sound/weapons/awp_deploy.wav",
++  "sound/weapons/boltdown.wav",
++  "sound/weapons/boltpull1.wav",
++  "sound/weapons/boltup.wav",
++  "sound/weapons/bullet_hit1.wav",
++  "sound/weapons/bullet_hit2.wav",
++  "sound/weapons/c4_beep1.wav",
++  "sound/weapons/c4_beep2.wav",
++  "sound/weapons/c4_beep3.wav",
++  "sound/weapons/c4_beep4.wav",
++  "sound/weapons/c4_beep5.wav",
++  "sound/weapons/c4_click.wav",
++  "sound/weapons/c4_disarm.wav",
++  "sound/weapons/c4_disarmed.wav",
++  "sound/weapons/c4_explode1.wav",
++  "sound/weapons/c4_plant.wav",
++  "sound/weapons/cbar_hit1.wav",
++  "sound/weapons/cbar_hit2.wav",
++  "sound/weapons/cbar_hitbod1.wav",
++  "sound/weapons/cbar_hitbod2.wav",
++  "sound/weapons/cbar_hitbod3.wav",
++  "sound/weapons/cbar_miss1.wav",
++  "sound/weapons/clipin1.wav",
++  "sound/weapons/clipout1.wav",
++  "sound/weapons/dbarrel1.wav",
++  "sound/weapons/de_clipin.wav",
++  "sound/weapons/de_clipout.wav",
++  "sound/weapons/de_deploy.wav",
++  "sound/weapons/deagle-1.wav",
++  "sound/weapons/deagle-2.wav",
++  "sound/weapons/debris1.wav",
++  "sound/weapons/debris2.wav",
++  "sound/weapons/debris3.wav",
++  "sound/weapons/dryfire1.wav",
++  "sound/weapons/dryfire_pistol.wav",
++  "sound/weapons/dryfire_rifle.wav",
++  "sound/weapons/egon_off1.wav",
++  "sound/weapons/egon_run3.wav",
++  "sound/weapons/egon_windup2.wav",
++  "sound/weapons/electro4.wav",
++  "sound/weapons/electro5.wav",
++  "sound/weapons/electro6.wav",
++  "sound/weapons/elite_clipout.wav",
++  "sound/weapons/elite_deploy.wav",
++  "sound/weapons/elite_fire.wav",
++  "sound/weapons/elite_leftclipin.wav",
++  "sound/weapons/elite_reloadstart.wav",
++  "sound/weapons/elite_rightclipin.wav",
++  "sound/weapons/elite_sliderelease.wav",
++  "sound/weapons/elite_twirl.wav",
++  "sound/weapons/explode3.wav",
++  "sound/weapons/explode4.wav",
++  "sound/weapons/explode5.wav",
++  "sound/weapons/famas-1.wav",
++  "sound/weapons/famas-2.wav",
++  "sound/weapons/famas-burst.wav",
++  "sound/weapons/famas_boltpull.wav",
++  "sound/weapons/famas_boltslap.wav",
++  "sound/weapons/famas_clipin.wav",
++  "sound/weapons/famas_clipout.wav",
++  "sound/weapons/famas_forearm.wav",
++  "sound/weapons/fiveseven-1.wav",
++  "sound/weapons/fiveseven_clipin.wav",
++  "sound/weapons/fiveseven_clipout.wav",
++  "sound/weapons/fiveseven_slidepull.wav",
++  "sound/weapons/fiveseven_sliderelease.wav",
++  "sound/weapons/flashbang-1.wav",
++  "sound/weapons/flashbang-2.wav",
++  "sound/weapons/g3sg1-1.wav",
++  "sound/weapons/g3sg1_clipin.wav",
++  "sound/weapons/g3sg1_clipout.wav",
++  "sound/weapons/g3sg1_slide.wav",
++  "sound/weapons/g_bounce1.wav",
++  "sound/weapons/g_bounce2.wav",
++  "sound/weapons/g_bounce3.wav",
++  "sound/weapons/g_bounce4.wav",
++  "sound/weapons/g_bounce5.wav",
++  "sound/weapons/galil-1.wav",
++  "sound/weapons/galil-2.wav",
++  "sound/weapons/galil_boltpull.wav",
++  "sound/weapons/galil_clipin.wav",
++  "sound/weapons/galil_clipout.wav",
++  "sound/weapons/gauss2.wav",
++  "sound/weapons/generic_reload.wav",
++  "sound/weapons/generic_shot_reload.wav",
++  "sound/weapons/glauncher.wav",
++  "sound/weapons/glauncher2.wav",
++  "sound/weapons/glock18-1.wav",
++  "sound/weapons/glock18-2.wav",
++  "sound/weapons/gren_cock1.wav",
++  "sound/weapons/grenade_hit1.wav",
++  "sound/weapons/grenade_hit2.wav",
++  "sound/weapons/grenade_hit3.wav",
++  "sound/weapons/he_bounce-1.wav",
++  "sound/weapons/headshot2.wav",
++  "sound/weapons/hegrenade-1.wav",
++  "sound/weapons/hegrenade-2.wav",
++  "sound/weapons/hks1.wav",
++  "sound/weapons/hks2.wav",
++  "sound/weapons/hks3.wav",
++  "sound/weapons/knife_deploy1.wav",
++  "sound/weapons/knife_hit1.wav",
++  "sound/weapons/knife_hit2.wav",
++  "sound/weapons/knife_hit3.wav",
++  "sound/weapons/knife_hit4.wav",
++  "sound/weapons/knife_hitwall1.wav",
++  "sound/weapons/knife_slash1.wav",
++  "sound/weapons/knife_slash2.wav",
++  "sound/weapons/knife_stab.wav",
++  "sound/weapons/m249-1.wav",
++  "sound/weapons/m249-2.wav",
++  "sound/weapons/m249_boxin.wav",
++  "sound/weapons/m249_boxout.wav",
++  "sound/weapons/m249_chain.wav",
++  "sound/weapons/m249_coverdown.wav",
++  "sound/weapons/m249_coverup.wav",
++  "sound/weapons/m3-1.wav",
++  "sound/weapons/m3_insertshell.wav",
++  "sound/weapons/m3_pump.wav",
++  "sound/weapons/m4a1-1.wav",
++  "sound/weapons/m4a1_boltpull.wav",
++  "sound/weapons/m4a1_clipin.wav",
++  "sound/weapons/m4a1_clipout.wav",
++  "sound/weapons/m4a1_deploy.wav",
++  "sound/weapons/m4a1_silencer_off.wav",
++  "sound/weapons/m4a1_silencer_on.wav",
++  "sound/weapons/m4a1_unsil-1.wav",
++  "sound/weapons/m4a1_unsil-2.wav",
++  "sound/weapons/mac10-1.wav",
++  "sound/weapons/mac10_boltpull.wav",
++  "sound/weapons/mac10_clipin.wav",
++  "sound/weapons/mac10_clipout.wav",
++  "sound/weapons/mine_activate.wav",
++  "sound/weapons/mine_charge.wav",
++  "sound/weapons/mine_deploy.wav",
++  "sound/weapons/mortar.wav",
++  "sound/weapons/mortarhit.wav",
++  "sound/weapons/mp5-1.wav",
++  "sound/weapons/mp5-2.wav",
++  "sound/weapons/mp5_clipin.wav",
++  "sound/weapons/mp5_clipout.wav",
++  "sound/weapons/mp5_slideback.wav",
++  "sound/weapons/p228-1.wav",
++  "sound/weapons/p228_clipin.wav",
++  "sound/weapons/p228_clipout.wav",
++  "sound/weapons/p228_slidepull.wav",
++  "sound/weapons/p228_sliderelease.wav",
++  "sound/weapons/p90-1.wav",
++  "sound/weapons/p90_boltpull.wav",
++  "sound/weapons/p90_clipin.wav",
++  "sound/weapons/p90_clipout.wav",
++  "sound/weapons/p90_cliprelease.wav",
++  "sound/weapons/pinpull.wav",
++  "sound/weapons/pl_gun1.wav",
++  "sound/weapons/pl_gun2.wav",
++  "sound/weapons/pl_gun3.wav",
++  "sound/weapons/reload1.wav",
++  "sound/weapons/reload2.wav",
++  "sound/weapons/reload3.wav",
++  "sound/weapons/ric1.wav",
++  "sound/weapons/ric2.wav",
++  "sound/weapons/ric3.wav",
++  "sound/weapons/ric4.wav",
++  "sound/weapons/ric5.wav",
++  "sound/weapons/ric_conc-1.wav",
++  "sound/weapons/ric_conc-2.wav",
++  "sound/weapons/ric_metal-1.wav",
++  "sound/weapons/ric_metal-2.wav",
++  "sound/weapons/rocket1.wav",
++  "sound/weapons/rocketfire1.wav",
++  "sound/weapons/sbarrel1.wav",
++  "sound/weapons/scock1.wav",
++  "sound/weapons/scout_bolt.wav",
++  "sound/weapons/scout_clipin.wav",
++  "sound/weapons/scout_clipout.wav",
++  "sound/weapons/scout_fire-1.wav",
++  "sound/weapons/sg550-1.wav",
++  "sound/weapons/sg550_boltpull.wav",
++  "sound/weapons/sg550_clipin.wav",
++  "sound/weapons/sg550_clipout.wav",
++  "sound/weapons/sg552-1.wav",
++  "sound/weapons/sg552-2.wav",
++  "sound/weapons/sg552_boltpull.wav",
++  "sound/weapons/sg552_clipin.wav",
++  "sound/weapons/sg552_clipout.wav",
++  "sound/weapons/sg_explode.wav",
++  "sound/weapons/slideback1.wav",
++  "sound/weapons/sliderelease1.wav",
++  "sound/weapons/sshell1.wav",
++  "sound/weapons/sshell2.wav",
++  "sound/weapons/sshell3.wav",
++  "sound/weapons/tmp-1.wav",
++  "sound/weapons/tmp-2.wav",
++  "sound/weapons/ump45-1.wav",
++  "sound/weapons/ump45_boltslap.wav",
++  "sound/weapons/ump45_clipin.wav",
++  "sound/weapons/ump45_clipout.wav",
++  "sound/weapons/usp1.wav",
++  "sound/weapons/usp2.wav",
++  "sound/weapons/usp_clipin.wav",
++  "sound/weapons/usp_clipout.wav",
++  "sound/weapons/usp_silencer_off.wav",
++  "sound/weapons/usp_silencer_on.wav",
++  "sound/weapons/usp_slideback.wav",
++  "sound/weapons/usp_sliderelease.wav",
++  "sound/weapons/usp_unsil-1.wav",
++  "sound/weapons/xbow_fire1.wav",
++  "sound/weapons/xbow_fly1.wav",
++  "sound/weapons/xbow_hit1.wav",
++  "sound/weapons/xbow_hit2.wav",
++  "sound/weapons/xbow_hitbod1.wav",
++  "sound/weapons/xbow_hitbod2.wav",
++  "sound/weapons/xbow_reload1.wav",
++  "sound/weapons/xm1014-1.wav",
++  "sound/weapons/zoom.wav",
++]);
++const MAX_BYTES = 2 * 1024 * 1024;
++const MAX_VOICES = 64;
++const MAX_CACHE_BYTES = 48 * 1024 * 1024;
++export function isEffectPath(path) {
++  return (
++    typeof path === "string" &&
++    STOCK_EFFECTS.has(path) &&
++    /^sound\/(?:weapons|debris|items|doors|plats|buttons|player)\/[a-z0-9_-]+\.wav$/.test(
++      path,
++    ) &&
++    (!path.startsWith("sound/player/") ||
++      /^sound\/player\/(?:pl_(?:dirt|duct|grate|jump|ladder|metal|shell|shot|slosh|snow|step|swim|tile|wade)|bhit_|headshot|sprayer|geiger)/.test(
++        path,
++      ))
++  );
++}
++// Match the upstream GoldSrc mixer: linear 1000-unit nominal clipping distance,
++// source attenuation and left/right separation. Own-camera sounds are centered.
++export function stereoGain(event, listener, position = event.origin) {
++  const volume = Math.max(0, Math.min(1, event.volume));
++  if (!listener) return [0, 0];
++  if (listener.slot === event.entity) return [volume, volume];
++  const delta = position.map((x, i) => x - listener.origin[i]);
++  const distance = Math.hypot(...delta);
++  const clip = Math.max(
++    0,
++    1 - (distance * Math.max(0, event.attenuation)) / 1000,
++  );
++  const yaw = ((listener.angles?.[1] || 0) * Math.PI) / 180;
++  const side = distance
++    ? (delta[0] * Math.sin(yaw) - delta[1] * Math.cos(yaw)) / distance
++    : 0;
++  return [volume * clip * (1 - side), volume * clip * (1 + side)];
++}
++function lowerBound(events, time) {
++  let lo = 0,
++    hi = events.length;
++  while (lo < hi) {
++    const mid = (lo + hi) >>> 1;
++    if (events[mid].time < time) lo = mid + 1;
++    else hi = mid;
++  }
++  return lo;
++}
++// GoldSrc WAV files can contain a cue point and a loop in a LIST/adtl or smpl chunk.
++// Do not guess looping if the file carries no explicit sample-loop metadata.
++function readLoop(bytes) {
++  const d = new DataView(bytes);
++  if (
++    d.byteLength < 12 ||
++    d.getUint32(0, false) !== 0x52494646 ||
++    d.getUint32(8, false) !== 0x57415645
++  )
++    return null;
++  let rate = 0,
++    cue = null,
++    loop = null,
++    marked = null;
++  for (let p = 12; p + 8 <= d.byteLength;) {
++    const id = d.getUint32(p, false),
++      size = d.getUint32(p + 4, true),
++      at = p + 8;
++    if (size > d.byteLength - at) break;
++    if (id === 0x666d7420 && size >= 16) rate = d.getUint32(at + 4, true); // fmt
++    if (id === 0x63756520 && size >= 28 && d.getUint32(at, true) > 0)
++      cue = d.getUint32(at + 24, true); // cue
++    if (
++      id === 0x4c495354 &&
++      size >= 24 &&
++      d.getUint32(at + 20, false) === 0x6d61726b
++    )
++      marked = d.getUint32(at + 16, true); // LIST mark
++    if (id === 0x736d706c && size >= 60 && d.getUint32(at + 28, true) > 0)
++      loop = [d.getUint32(at + 44, true), d.getUint32(at + 48, true) + 1]; // smpl
++    p = at + size + (size & 1);
++  }
++  if (!rate) return null;
++  if (loop && loop[1] > loop[0]) return [loop[0] / rate, loop[1] / rate];
++  return cue === null
++    ? null
++    : [
++        cue / rate,
++        marked !== null && marked > 0 ? (cue + marked) / rate : null,
++      ];
++}
++export class ReplayAudio {
++  constructor(report = () => {}) {
++    this.report = report;
++    this.events = [];
++    this.manifest = null;
++    this.enabled = true;
++    this.context = null;
++    this.master = null;
++    this.volume = 0.55;
++    this.cursor = 0;
++    this.cache = new Map();
++    this.cacheBytes = 0;
++    this.epoch = 0;
++    this.active = new Map();
++    this.voices = new Set();
++    this.channelVersion = new Map();
++    this.pending = new Map();
++    this.failed = new Set();
++    this.started = 0;
++    this.available = 0;
++    this.listener = null;
++  }
++  setEvents(events, time = 0) {
++    this.stop(time);
++    this.events = events
++      .filter(
++        (e) =>
++          Number.isFinite(e.time) &&
++          (e.kind === "stop" || isEffectPath(e.path)),
++      )
++      .sort((a, b) => a.time - b.time);
++    this.cursor = lowerBound(this.events, time);
++    this.countAvailable();
++    this.notify();
++  }
++  setCatalog(manifest) {
++    this.manifest = manifest;
++    if (manifest) this.failed.clear();
++    this.countAvailable();
++    this.notify();
++  }
++  countAvailable() {
++    this.available = this.events.filter(
++      (e) => e.kind === "sound" && this.has(e.path),
++    ).length;
++  }
++  has(path) {
++    const item = this.manifest?.files?.[path];
++    return (
++      isEffectPath(path) &&
++      Number.isInteger(item?.bytes) &&
++      item.bytes > 0 &&
++      item.bytes <= MAX_BYTES
++    );
++  }
++  notify() {
++    this.report({
++      enabled: this.enabled,
++      events: this.events.length,
++      available: this.available,
++      loaded: this.cache.size,
++      active: this.voices.size,
++      started: this.started,
++      failed: this.failed.size,
++      running: this.context?.state === "running",
++    });
++  }
++  async unlock() {
++    if (!this.enabled) return;
++    if (!this.context) {
++      const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
++      if (!Context) {
++        this.enabled = false;
++        this.notify();
++        return;
++      }
++      this.context = new Context();
++      this.master = this.context.createGain();
++      this.master.gain.value = this.volume;
++      this.master.connect(this.context.destination);
++    }
++    try {
++      await this.context.resume();
++    } catch {}
++    this.notify();
++  }
++  setEnabled(enabled, time) {
++    this.enabled = enabled;
++    this.stop(time);
++    if (enabled) void this.unlock();
++    this.notify();
++  }
++  setVolume(volume) {
++    this.volume = Math.max(0, Math.min(1, volume));
++    if (this.master) this.master.gain.value = this.volume;
++  }
++  async get(path) {
++    if (this.cache.has(path)) {
++      const sample = this.cache.get(path);
++      this.cache.delete(path);
++      this.cache.set(path, sample);
++      return sample;
++    }
++    if (this.pending.has(path)) return this.pending.get(path);
++    if (this.failed.has(path) || !this.context || !this.has(path)) return null;
++    const expected = this.manifest.files[path].bytes;
++    const promise = (async () => {
++      try {
++        const r = await fetch(ROOT + path);
++        if (!r.ok) throw Error("Unavailable");
++        const bytes = await r.arrayBuffer();
++        if (bytes.byteLength !== expected) throw Error("Unexpected size");
++        const loop = readLoop(bytes);
++        const buffer = await this.context.decodeAudioData(bytes);
++        if (buffer.duration > 30 || buffer.numberOfChannels > 2)
++          throw Error("Unexpected effect format");
++        const cost = buffer.length * buffer.numberOfChannels * 4;
++        if (cost > MAX_CACHE_BYTES) return null;
++        while (this.cacheBytes + cost > MAX_CACHE_BYTES && this.cache.size) {
++          const oldest = this.cache.keys().next().value;
++          this.cacheBytes -= this.cache.get(oldest).cost;
++          this.cache.delete(oldest);
++        }
++        const sample = { buffer, loop, cost };
++        this.cache.set(path, sample);
++        this.cacheBytes += cost;
++        return sample;
++      } catch {
++        this.failed.add(path);
++        return null;
++      } finally {
++        this.pending.delete(path);
++        this.notify();
++      }
++    })();
++    this.pending.set(path, promise);
++    return promise;
++  }
++  prefetch(time) {
++    if (!this.enabled || !this.context || !this.manifest) return;
++    const candidates = new Set();
++    for (
++      let i = lowerBound(this.events, time);
++      i < this.events.length &&
++      this.events[i].time < time + 8 &&
++      candidates.size < 32;
++      i++
++    ) {
++      const path = this.events[i].path;
++      if (
++        this.has(path) &&
++        !this.cache.has(path) &&
++        !this.failed.has(path) &&
++        !this.pending.has(path)
++      )
++        candidates.add(path);
++    }
++    // Bound network concurrency. Called on animation ticks, so the queue refills.
++    for (const path of candidates) {
++      if (this.pending.size >= 6) break;
++      void this.get(path);
++    }
++  }
++  stop(time = 0) {
++    this.epoch++;
++    this.cursor = lowerBound(this.events, time);
++    for (const v of this.voices) {
++      try {
++        v.source.stop();
++      } catch {}
++    }
++    this.voices.clear();
++    this.active.clear();
++    this.channelVersion.clear();
++    this.notify();
++  }
++  updateListener(listener, positions) {
++    this.listener = listener;
++    this.positions = positions;
++    if (!this.context) return;
++    for (const v of this.voices) {
++      const [left, right] = stereoGain(
++        v.event,
++        listener,
++        positions?.get(v.event.entity) || v.event.origin,
++      );
++      v.left.gain.setTargetAtTime(left, this.context.currentTime, 0.015);
++      v.right.gain.setTargetAtTime(right, this.context.currentTime, 0.015);
++    }
++  }
++  channelKey(e, index) {
++    return e.channel === 0 ? "auto:" + index : e.entity + ":" + e.channel;
++  }
++  schedule(until, speed, nowTime) {
++    if (
++      !this.enabled ||
++      !this.context ||
++      this.context.state !== "running" ||
++      !this.manifest
++    )
++      return;
++    this.prefetch(nowTime);
++    const epoch = this.epoch,
++      now = this.context.currentTime;
++    while (
++      this.cursor < this.events.length &&
++      this.events[this.cursor].time <= until
++    ) {
++      const index = this.cursor++,
++        e = this.events[index];
++      if (e.time < nowTime - 0.25) continue;
++      const due = now + (e.time - nowTime) / speed;
++      const key = this.channelKey(e, index);
++      if (e.kind === "stop") {
++        this.channelVersion.set(key, index);
++        const v = this.active.get(key);
++        if (v) {
++          try {
++            v.source.stop(Math.max(now, due));
++          } catch {}
++        }
++        continue;
++      }
++      if (e.flags & 192) {
++        const v = this.active.get(key);
++        if (v) {
++          if (e.flags & 64) v.event.volume = e.volume;
++          if (e.flags & 128)
++            v.source.playbackRate.setValueAtTime(
++              Math.max(0.01, e.pitch / 100) * speed,
++              Math.max(now, due),
++            );
++        }
++        continue;
++      }
++      if (!this.has(e.path)) continue;
++      if (e.channel !== 0) this.channelVersion.set(key, index);
++      const p = this.cache.get(e.path);
++      if (p) this.play(e, key, p, due, speed, epoch, index);
++      else if (this.pending.has(e.path) || this.pending.size < 6)
++        void this.get(e.path).then((sample) => {
++          if (sample) this.play(e, key, sample, due, speed, epoch, index);
++        });
++    }
++  }
++  play(e, key, sample, due, speed, epoch, index) {
++    if (
++      (e.channel !== 0 && this.channelVersion.get(key) !== index) ||
++      epoch !== this.epoch ||
++      !this.enabled ||
++      this.context.state !== "running"
++    )
++      return;
++    const now = this.context.currentTime,
++      lag = Math.max(0, now - due);
++    if (lag > 0.25) return; // don't play stale effects when a network load takes too long
++    const pitch = Math.max(0.01, e.pitch / 100),
++      rate = pitch * speed,
++      offset = lag * rate;
++    if (offset >= sample.buffer.duration) return;
++    const old = this.active.get(key);
++    if (old) {
++      // An asynchronously fetched earlier event must not replace a later one.
++      if (old.event.time > e.time) return;
++      try {
++        old.source.stop(Math.max(now, due));
++      } catch {}
++    }
++    if (this.voices.size >= MAX_VOICES) {
++      const first = this.voices.values().next().value;
++      try {
++        first.source.stop();
++      } catch {}
++      this.voices.delete(first);
++      if (this.active.get(first.key) === first) this.active.delete(first.key);
++    }
++    const source = this.context.createBufferSource(),
++      left = this.context.createGain(),
++      right = this.context.createGain(),
++      merge = this.context.createChannelMerger(2);
++    source.buffer = sample.buffer;
++    source.playbackRate.value = rate;
++    if (sample.loop) {
++      const [start, end] = sample.loop,
++        finish = end ?? sample.buffer.duration;
++      if (start >= 0 && start < finish && finish <= sample.buffer.duration) {
++        source.loop = true;
++        source.loopStart = start;
++        source.loopEnd = finish;
++      }
++    }
++    const [l, r] = stereoGain(
++      e,
++      this.listener,
++      this.positions?.get(e.entity) || e.origin,
++    );
++    left.gain.value = l;
++    right.gain.value = r;
++    source.connect(left);
++    source.connect(right);
++    left.connect(merge, 0, 0);
++    right.connect(merge, 0, 1);
++    merge.connect(this.master);
++    const v = { source, left, right, key, event: { ...e } };
++    this.active.set(key, v);
++    this.voices.add(v);
++    source.onended = () => {
++      try {
++        source.disconnect();
++        left.disconnect();
++        right.disconnect();
++        merge.disconnect();
++      } catch {}
++      this.voices.delete(v);
++      if (this.active.get(key) === v) this.active.delete(key);
++      this.notify();
++    };
++    try {
++      source.start(Math.max(now, due), offset);
++      this.started++;
++      this.notify();
++    } catch {
++      this.voices.delete(v);
++      if (this.active.get(key) === v) this.active.delete(key);
++    }
++  }
++}
+diff --git a/web/replay-hud.js b/web/replay-hud.js
+new file mode 100644
+index 0000000..0e522b0
+--- /dev/null
++++ b/web/replay-hud.js
+@@ -0,0 +1,255 @@
++// Timeline state is a function of recorded messages, independent of seek direction.
++const blank = () => ({
++  teams: {},
++  scores: {},
++  stats: {},
++  health: {},
++  accounts: {},
++  fov: {},
++  attrs: {},
++  roundEnd: null,
++});
++const clone = (s) => ({
++  teams: { ...s.teams },
++  scores: { ...s.scores },
++  stats: { ...s.stats },
++  health: { ...s.health },
++  accounts: { ...s.accounts },
++  fov: { ...s.fov },
++  attrs: { ...s.attrs },
++  roundEnd: s.roundEnd,
++});
++const byTime = (a, b) => a.time - b.time;
++function upper(events, t) {
++  let lo = 0,
++    hi = events.length;
++  while (lo < hi) {
++    const mid = (lo + hi) >>> 1;
++    if (events[mid].time <= t) lo = mid + 1;
++    else hi = mid;
++  }
++  return lo;
++}
++function apply(s, e) {
++  if (e.kind === "team") s.teams[e.slot] = e.team;
++  else if (e.kind === "score") s.scores[e.team] = e.score;
++  else if (e.kind === "playerScore") s.stats[e.slot] = e;
++  else if (e.kind === "health" || e.kind === "fov") {
++    const m = e.kind === "health" ? s.health : s.fov,
++      value = e[e.kind];
++    if (e.slot === 0) for (let i = 1; i <= 32; i++) m[i] = value;
++    else m[e.slot] = value;
++  } else if (e.kind === "account") s.accounts[e.slot] = e.money;
++  else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
++  else if (e.kind === "roundTime" && e.seconds >= 0)
++    s.roundEnd = e.time + e.seconds;
++}
++export class HudTimeline {
++  constructor(events = []) {
++    this.events = events.filter((e) => e.kind !== "death").sort(byTime);
++    this.deaths = events.filter((e) => e.kind === "death").sort(byTime);
++    this.checkpoints = [blank()];
++    this.block = 256;
++    // Small bounded checkpoints avoid re-scanning the full recording on rewind.
++    let s = blank();
++    for (let i = 0; i < this.events.length; i++) {
++      apply(s, this.events[i]);
++      if ((i + 1) % this.block === 0) this.checkpoints.push(clone(s));
++    }
++    this.state = blank();
++    this.index = 0;
++    this.rounds = [];
++    const last = {},
++      lastOutcome = {};
++    for (const e of this.events) {
++      if (e.kind === "roundOutcome" && e.result !== "RESTART") {
++        if (
++          lastOutcome[e.result] === undefined ||
++          e.time - lastOutcome[e.result] >= 2
++        )
++          this.rounds.push({
++            time: e.time,
++            result: e.result,
++            source: "message",
++          });
++        lastOutcome[e.result] = e.time;
++      } else if (e.kind === "score") {
++        if (
++          last[e.team] !== undefined &&
++          e.score === last[e.team] + 1 &&
++          ["TERRORIST", "CT"].includes(e.team)
++        )
++          this.rounds.push({
++            time: e.time,
++            result: e.team,
++            source: "team score",
++          });
++        last[e.team] = e.score;
++      }
++    }
++    // Merge duplicate message/score reports within two seconds; retain actual
++    // recorded outcome time rather than inventing a round start.
++    this.rounds.sort(byTime);
++    this.rounds = this.rounds.filter(
++      (r, i, a) =>
++        !a
++          .slice(Math.max(0, i - 3), i)
++          .some((p) => p.result === r.result && r.time - p.time < 2),
++    );
++  }
++  at(now) {
++    const target = upper(this.events, now);
++    if (target < this.index || target - this.index > this.block) {
++      const block = Math.floor(target / this.block);
++      this.index = block * this.block;
++      this.state = clone(this.checkpoints[block]);
++    }
++    while (this.index < target) apply(this.state, this.events[this.index++]);
++    const d = upper(this.deaths, now);
++    return {
++      ...this.state,
++      deaths: this.deaths
++        .slice(Math.max(0, d - 4), d)
++        .filter((e) => now - e.time < 6),
++    };
++  }
++}
++export function eventIndex(events = []) {
++  const m = new Map();
++  for (const e of events) {
++    if (!m.has(e.slot)) m.set(e.slot, []);
++    m.get(e.slot).push(e);
++  }
++  for (const list of m.values()) list.sort(byTime);
++  return m;
++}
++export function latestEvent(index, slot, t) {
++  const list = index.get(slot) || [],
++    i = upper(list, t);
++  return i > 0 ? list[i - 1] : null;
++}
++const IDs = {
++  p228: 1,
++  scout: 3,
++  hegrenade: 4,
++  xm1014: 5,
++  c4: 6,
++  mac10: 7,
++  aug: 8,
++  smokegrenade: 9,
++  elite: 10,
++  fiveseven: 11,
++  ump45: 12,
++  sg550: 13,
++  galil: 14,
++  famas: 15,
++  usp: 16,
++  glock18: 17,
++  awp: 18,
++  mp5: 19,
++  m249: 20,
++  m3: 21,
++  m4a1: 22,
++  tmp: 23,
++  g3sg1: 24,
++  flashbang: 25,
++  deagle: 26,
++  sg552: 27,
++  ak47: 28,
++  knife: 29,
++  p90: 30,
++};
++const GAP = [
++  4, 8, 4, 5, 8, 9, 6, 9, 3, 8, 4, 8, 6, 5, 4, 4, 8, 8, 8, 6, 6, 8, 4, 7, 6, 8,
++  8, 5, 4, 7, 7,
++];
++const DELTA = [
++  3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 6, 3, 3, 4, 3,
++  3, 3, 4, 3, 3,
++];
++// The classic spectator view: native crosshair shape and zoom cutoff, excluding
++// unknown client-only flags and RNG. No made-up clip or armour on HLTV.
++export function drawClassicAim(
++  canvas,
++  player,
++  viewSize,
++  now,
++  eventList = [],
++  clean = false,
++) {
++  if (canvas.width !== viewSize.width) canvas.width = viewSize.width;
++  if (canvas.height !== viewSize.height) canvas.height = viewSize.height;
++  const c = canvas.getContext("2d"),
++    w = canvas.width,
++    h = canvas.height;
++  c.clearRect(0, 0, w, h);
++  canvas.dataset.aim = "none";
++  if (
++    clean ||
++    !player ||
++    player.solid === 0 ||
++    (typeof player.health === "number" && player.health === 0)
++  )
++    return;
++  const fov = player.fov ?? 90,
++    cx = Math.floor(w / 2),
++    cy = Math.floor(h / 2);
++  if (fov <= 44) {
++    // Native scope_arc asset is absent from the stock catalog. Approximate the
++    // original arc by a circular cutout, keeping native cross/opening geometry.
++    c.fillStyle = "black";
++    c.beginPath();
++    c.rect(0, 0, w, h);
++    c.arc(cx, cy, (h * 7) / 16, 0, Math.PI * 2);
++    c.fill("evenodd");
++    const open = Math.floor((10 * h) / 480);
++    c.fillRect(cx, 0, 1, cy - open);
++    c.fillRect(cx, cy + open, 1, h - cy - open);
++    c.fillRect(0, cy + 1, cx - open, 1);
++    c.fillRect(cx + open, cy + 1, w - cx - open, 1);
++    canvas.dataset.aim = "scope";
++    return;
++  }
++  const short = player.weapon?.replace(/^models\/p_/, "").replace(/\.mdl$/, ""),
++    id = IDs[short];
++  if (!id || fov <= 54 || [3, 13, 18, 24].includes(id)) {
++    canvas.dataset.aim = "none";
++    return;
++  }
++  let gap = GAP[id],
++    dist = gap;
++  const vel = player.velocity;
++  // Only movement conditions observable in the demo; don't infer airborne flags.
++  if ([1, 11, 26, 16, 17].includes(id) && player.hull === 1)
++    gap = Math.trunc(gap * 0.5);
++  else if (
++    vel &&
++    [8, 14, 15, 20, 22, 27, 28, 30].includes(id) &&
++    Math.hypot(vel[0], vel[1]) > (id === 30 ? 170 : 140)
++  )
++    gap = Math.trunc(gap * 1.5);
++  dist = gap;
++  let shots = 0,
++    latest = upper(eventList, now);
++  // Deterministic approximation of the native recoil decay at 60 Hz. Only
++  // actual recorded shots of the currently held weapon contribute.
++  for (let i = latest - 1; i >= 0 && now - eventList[i].time < 0.8; i--) {
++    const e = eventList[i];
++    if (e.weapon === short && e.sound) {
++      dist += DELTA[id] * Math.exp(-5 * (now - e.time));
++      shots++;
++    }
++  }
++  dist = Math.min(15, Math.max(gap, dist));
++  let len = Math.floor((dist - gap) * 0.5) + 5;
++  const base = w <= 640 ? 1024 : w <= 1023 ? 800 : 640;
++  dist = Math.max(1, Math.floor((dist * w) / base));
++  len = Math.max(2, Math.floor((len * w) / base));
++  c.fillStyle =
++    "rgba(50,250,50," + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
++  c.fillRect(cx - dist - len + 1, cy, len, 1);
++  c.fillRect(cx + dist, cy, len, 1);
++  c.fillRect(cx, cy - dist - len + 1, 1, len);
++  c.fillRect(cx, cy + dist, 1, len);
++  canvas.dataset.aim = "crosshair";
++}
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..05fde88
+index 0000000..79db0c5
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,585 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -2621,25 +5347,30 @@ index 0000000..05fde88
 +#lighting[hidden] {
 +  display: none;
 +}
-+#lighting {
++#lighting,
++#audioSettings {
 +  position: relative;
 +  color: var(--muted);
 +  font-size: 12px;
 +}
-+#lighting[open] {
++#lighting[open],
++#audioSettings[open] {
 +  background: #263544;
 +  padding: 8px;
 +}
-+#lighting summary {
++#lighting summary,
++#audioSettings summary {
 +  padding: 10px;
 +  cursor: pointer;
 +}
-+#lighting label {
++#lighting label,
++#audioSettings label {
 +  display: flex;
 +  align-items: center;
 +  gap: 4px;
 +}
-+#lighting input {
++#lighting input,
++#audioSettings input {
 +  width: 85px;
 +}
 +@media (max-width: 700px) {
@@ -2665,12 +5396,216 @@ index 0000000..05fde88
 +    font-size: 13px;
 +  }
 +}
++
++#audioSettings small {
++  display: block;
++  max-width: 180px;
++  line-height: 1.4;
++  margin-top: 4px;
++}
++#audioSettings button {
++  min-height: 32px;
++  padding: 5px 8px;
++  margin-bottom: 5px;
++}
++
++#hudAim {
++  position: absolute;
++  inset: 0;
++  width: 100%;
++  height: 100%;
++  pointer-events: none;
++  z-index: 2;
++}
++#classicTarget {
++  position: absolute;
++  bottom: 0;
++  left: 0;
++  right: 0;
++  padding: 7px 12px;
++  text-align: center;
++  background: rgba(0, 0, 0, 0.7);
++  font-size: 13px;
++  font-weight: 600;
++  z-index: 3;
++}
++#classicTarget[hidden],
++#classicPlayerLabel[hidden],
++#hudModeLabel[hidden] {
++  display: none;
++}
++#viewer[data-hud-mode="classic"] .roster,
++#viewer[data-hud-mode="clean"] .roster,
++#viewer[data-hud-mode="clean"] #feed,
++#viewer[data-hud-mode="clean"] #cameraInfo,
++#viewer[data-hud-mode="classic"] #cameraInfo {
++  display: none;
++}
++#viewer[data-hud-mode="classic"] .scoreline {
++  background: #0b0b0b;
++  border-color: #333;
++  min-height: 44px;
++}
++#viewer[data-hud-mode="classic"] .team strong {
++  font-size: 23px;
++}
++#viewer[data-hud-mode="clean"] .scoreline {
++  display: none;
++}
++.marker.round-marker {
++  background: #75d7a5;
++  height: 14px;
++  opacity: 0.85;
++}
++.player.not-recorded {
++  opacity: 0.55;
++}
++.death-weapon {
++  color: #d8e0e9;
++  margin: 0 4px;
++}
++#lightingReset {
++  min-height: 32px;
++  padding: 5px 8px;
++  margin-top: 5px;
++}
+diff --git a/web/test-parity.mjs b/web/test-parity.mjs
+new file mode 100644
+index 0000000..1b8be21
+--- /dev/null
++++ b/web/test-parity.mjs
+@@ -0,0 +1,60 @@
++import { HudTimeline, eventIndex, latestEvent } from "./replay-hud.js";
++import { isEffectPath, stereoGain } from "./replay-audio.js";
++import assert from "node:assert/strict";
++const events = [
++  { time: 0, kind: "team", slot: 1, team: "CT" },
++  { time: 0, kind: "score", team: "CT", score: 0 },
++  { time: 0, kind: "health", slot: 1, health: 100 },
++  { time: 5, kind: "health", slot: 1, health: 40 },
++  { time: 5.1, kind: "death", victim: 1, killer: 2, headshot: true },
++  { time: 6, kind: "roundOutcome", result: "TERRORIST" },
++  { time: 6.1, kind: "score", team: "TERRORIST", score: 1 },
++  ...Array.from({ length: 1000 }, (_, i) => ({
++    time: 10 + i,
++    kind: "health",
++    slot: 1,
++    health: i % 101,
++  })),
++];
++const hud = new HudTimeline(events);
++assert.equal(hud.at(4).health[1], 100);
++assert.equal(hud.at(5).health[1], 40);
++assert.equal(hud.at(5.05).deaths.length, 0);
++assert.equal(hud.at(5.1).deaths.length, 1);
++assert.equal(hud.at(6).roundEnd, null);
++assert.equal(hud.at(800).health[1], 790 % 101);
++assert.equal(hud.at(4).health[1], 100);
++assert.equal(hud.at(5.1).deaths[0].headshot, true);
++assert.equal(hud.rounds.length, 1);
++const index = eventIndex([
++  { slot: 4, time: 9, sequence: 5 },
++  { slot: 4, time: 3, sequence: 2 },
++]);
++assert.equal(latestEvent(index, 4, 2), null);
++assert.equal(latestEvent(index, 4, 3).sequence, 2);
++assert.equal(latestEvent(index, 4, 9).sequence, 5);
++for (const p of [
++  "radio/ctwin.wav",
++  "sound/music/theme.wav",
++  "sound/player/die1.wav",
++  "sound/weapons/../a.wav",
++])
++  assert.equal(isEffectPath(p), false);
++assert(isEffectPath("sound/player/pl_step1.wav"));
++assert(isEffectPath("sound/weapons/ak47-1.wav"));
++const event = { entity: 2, origin: [0, -100, 0], volume: 1, attenuation: 1 };
++assert.deepEqual(
++  stereoGain(event, { slot: 2, origin: [0, 0, 0], angles: [0, 0, 0] }),
++  [1, 1],
++);
++assert.deepEqual(
++  stereoGain(event, { slot: 1, origin: [0, 0, 0], angles: [0, 0, 0] }),
++  [0, 1.8],
++);
++assert.deepEqual(
++  stereoGain(event, { slot: 1, origin: [0, 1000, 0], angles: [0, 0, 0] }),
++  [0, 0],
++);
++console.log(
++  "PASS timeline checkpoints, no early event, rewind, actual round outcome, camera cue lookup, effect allowlist, native stereo curve",
++);
+diff --git a/web/test-recording.mjs b/web/test-recording.mjs
+new file mode 100644
+index 0000000..4b2a6ab
+--- /dev/null
++++ b/web/test-recording.mjs
+@@ -0,0 +1,59 @@
++import { initSync, Replay } from "./pkg/cstrike_web.js";
++import { HudTimeline } from "./replay-hud.js";
++import fs from "node:fs";
++import assert from "node:assert/strict";
++const fixture = process.argv[2];
++if (!fixture)
++  throw Error("Usage: node web/test-recording.mjs /path/to/recording.dem");
++initSync({
++  module: fs.readFileSync(
++    new URL("./pkg/cstrike_web_bg.wasm", import.meta.url),
++  ),
++});
++const replay = new Replay(fs.readFileSync(fixture));
++while (!replay.step(256)) {}
++const meta = JSON.parse(replay.metadata()),
++  events = JSON.parse(replay.events());
++const sounds = JSON.parse(replay.sound_events()),
++  clientEvents = JSON.parse(replay.client_events());
++const hud = new HudTimeline(events);
++assert(meta.frames > 0 && meta.end > meta.start);
++let previous = null,
++  interpolated = 0,
++  samples = 0;
++const start = Math.max(
++  meta.start,
++  Math.min(meta.end - 6, meta.start + (meta.end - meta.start) * 0.5),
++);
++for (let t = start; t < Math.min(start + 6, meta.end); t += 0.01) {
++  const f = JSON.parse(replay.frame(t));
++  assert(f.sampleTime <= t + 1e-8, "discrete sample cannot be from the future");
++  if (previous?.sampleTime === f.sampleTime) {
++    for (const p of f.players) {
++      const old = previous.players.find((p0) => p0.slot === p.slot);
++      if (old && old.origin.some((a, i) => Math.abs(a - p.origin[i]) > 1e-4))
++        interpolated++;
++    }
++  }
++  previous = f;
++  samples++;
++}
++const sample = meta.start + (meta.end - meta.start) * 0.5;
++const expected = JSON.parse(replay.frame(sample));
++replay.frame(meta.end);
++assert.deepEqual(JSON.parse(replay.frame(sample)), expected);
++const first = hud.at(sample);
++const state = JSON.stringify(first);
++hud.at(meta.end);
++assert.equal(JSON.stringify(hud.at(sample)), state);
++console.log({
++  meta,
++  events: events.length,
++  kills: events.filter((e) => e.kind === "death").length,
++  roundMarkers: hud.rounds.length,
++  sounds: sounds.length,
++  clientEvents: clientEvents.length,
++  samples,
++  interpolated,
++});
++replay.free();
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..c2cb047
+index 0000000..77c65b4
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -2768,8 +5703,14 @@ index 0000000..c2cb047
 +    render(frame, slot, chase) {
 +      return renderer.draw(JSON.stringify(frame), slot, chase);
 +    },
++    viewAnimation() {
++      return JSON.parse(renderer.view_animation());
++    },
 +    gamma(g, b) {
 +      renderer.set_gamma(g, b);
++    },
++    hand(right) {
++      renderer.set_right_hand(right);
 +    },
 +    visibility(value) {
 +      renderer.set_model_visibility(value);
@@ -2820,10 +5761,10 @@ index 0000000..c2cb047
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..57c8ea0
+index 0000000..5108b76
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,50 @@
 +import init, { Replay, map_geometry } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
@@ -2850,6 +5791,8 @@ index 0000000..57c8ea0
 +        kind: "loaded",
 +        meta,
 +        events: JSON.parse(decoder.events()),
++        sounds: JSON.parse(decoder.sound_events()),
++        clientEvents: JSON.parse(decoder.client_events()),
 +      });
 +    }
 +    if (m.kind === "frame" && decoder)

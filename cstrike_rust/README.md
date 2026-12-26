@@ -6,25 +6,41 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
 ## Status
 
 - Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
-- 2D BSP geometry, recorded player origins and angles, team/score/death messages,
-  seek, speed, kill navigation and mobile controls.
+- 2D BSP geometry, historical roster and identities, recorded team/score/health/death/FOV/attribute
+  messages, round outcomes, seek, speed, kill and round navigation and mobile controls.
 - Lazy Rust WebGPU 3D rendering (upstream gs-render, gs-formats, gs-studio and gs-world).
-  Textured BSP, sky, additional WAD import, player models and model poses, recorded world
-  entities, follow/chase cameras, lighting controls, and brush transforms when the
-  recorded geometry CRC matches the loaded BSP.
-- Recorded health, field of view, score attributes and round clock when the demo
-  supplies those messages. Unknown values are not invented.
-- Older or unavailable WebGPU implementations fall back to 2D. Follow view is an
-  approximation of the server-recorded viewpoint, not exact client POV: gait,
-  viewmodel animation, weapon effects, audio, HUD and unrecorded entities are incomplete.
+  Textured BSP, sky, additional WAD import, player models, recorded world entities, follow/chase
+  cameras, lighting controls, and brush transforms when the recorded geometry CRC matches the BSP.
+- Recorded sky color/direction, light-style patterns, far plane and wave height feed the renderer's
+  native lighting calculations. The default uses the engine reference gamma table without an
+  artificial minimum model-light boost. Controls allow adjustment and reset.
+- Movement and angle interpolation only between safe matching samples; no interpolation across
+  teleports, changed model/solid/hull, or gaps. Gait phase is reconstructed using native player-blend
+  calculations and the model's recorded sequence. Viewmodel animations use recorded client events
+  and the shared native event choice table, with right/left-hand controls and sniper zoom hiding.
+- Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
+  round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
+  The classic crosshair and geometric scope follow the native HUD rules for known fields.
+- Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
+  resolved through the recorded precache and the existing approved catalog. The browser uses
+  a bounded cache and native linear stereo attenuation, pitch, volume, channels, pause, seek,
+  speed and mute. Only identified stock discrete effects may be loaded; no music, voice,
+  radio speech or arbitrary demo paths are fetched. No game assets are bundled.
+- Older or unavailable WebGPU implementations fall back to 2D. Sound effects can play in
+  2D as well. Follow view is an approximation of server-recorded viewpoint, not exact client POV.
+  The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
+  ambient/static sign-on effects and local client information may be absent from HLTV.
+  Client-event sound/animation variants use the original choice table with a deterministic
+  replacement for unavailable RNG state. This is not a claim of pixel- or sample-identical
+  playback to the original Valve client.
 - No server connection. GoldSrc UDP cannot run directly in a normal web browser.
   Live HLTV requires a separate datagram gateway and browser transport adapter.
 
 The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
 with an input-size limit, decoding budget, cancellation and timeout. Stock maps
-are fetched from the existing HLDS.run catalog and SHA-256 checked. No game assets
-are bundled. The stock map version may differ from a historical demo; provide
-the matching map locally. No recorded console commands are executed; demo audio is not played.
+are fetched from the existing HLDS.run catalog and SHA-256 checked. The stock map version
+may differ from a historical demo; provide the matching map locally. No recorded console
+commands are executed. Browser audio starts only after a user gesture.
 
 ## Reproduce the build
 
@@ -37,6 +53,7 @@ cargo build --locked -p cstrike-web -p cstrike-web-render --release --target was
 wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/cstrike_web.wasm
 wasm-bindgen --target web --out-dir web/render-pkg target/wasm32-unknown-unknown/release/cstrike_web_render.wasm
 gzip -n -9 -c web/render-pkg/cstrike_web_render_bg.wasm > web/render-pkg/cstrike_web_render_bg.wasm.gz
+node web/test-parity.mjs
 python3 -m http.server 8080 --directory web
 ```
 
@@ -46,10 +63,19 @@ Open the development page in a normal browser. No backend is needed for replays.
 
 The public test fixture `navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem` from
 [VitalyArt/hltv-demo-parser](https://github.com/VitalyArt/hltv-demo-parser/tree/master/test/phpunit/unit/demos)
-was decoded locally (not redistributed): 28,175 entity frames and 251 kills.
+was decoded locally (not redistributed): 28,175 entity frames, 251 kills,
+49 recorded round-outcome/restart messages, 41 distinct outcome markers,
+30,366 server sound/stop messages and 4,228 recorded client fire events.
 The approved stock Dust2 geometry CRC matched the recording (1159425449).
-Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels, displayed
-textured 3D geometry, sky, models, health, round clock and scores; camera selection,
-seek, play/pause, lighting controls and return to 2D were tested. Older Chromium 131
-retained 2D playback when the WebGPU feature preflight rejected its implementation.
-Physical Safari, Android GPUs and live servers have not been verified.
+All 69 identified effect files were present in the approved catalog; browsers played
+actual non-silent PCM from those files.
+
+Native tests for the HLTV/protocol/formats/studio/client adapters passed. A real-demo
+timing test sampled 601 points with no future-snapshot state and 2,884 interpolated
+player pairs. Chromium 158 with WebGPU (SwiftShader), at 1440 and 390 CSS pixels,
+verified textured rendering, actual event-driven viewmodel sequence, camera hand,
+recorded zoom scope, health, score/round navigation, seek, playback, mute, audio
+output and 2D return. Desktop reopened the demo. Older Chromium 131 retains the
+2D fallback when the WebGPU feature preflight rejects its implementation.
+Physical Safari, Android GPUs and original Valve client screenshot parity are not
+yet verified.

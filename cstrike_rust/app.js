@@ -1,12 +1,42 @@
+import { ReplayAudio } from "./replay-audio.js";
+import {
+  HudTimeline,
+  eventIndex,
+  latestEvent,
+  drawClassicAim,
+} from "./replay-hud.js";
 const $ = (id) => document.getElementById(id),
   canvas = $("canvas"),
   ctx = canvas.getContext("2d");
+const audio = new ReplayAudio((s) => {
+  const toggle = $("soundToggle"),
+    label = $("soundStatus");
+  toggle.textContent = s.enabled ? "Sound on" : "Sound off";
+  toggle.setAttribute("aria-pressed", String(s.enabled));
+  label.textContent = s.events
+    ? s.available.toLocaleString() +
+      " catalogued effects · " +
+      s.loaded +
+      " loaded" +
+      (s.failed ? " · " + s.failed + " missing" : "")
+    : "No recorded effects";
+  label.dataset.events = String(s.events);
+  label.dataset.available = String(s.available);
+  label.dataset.started = String(s.started);
+  label.dataset.active = String(s.active);
+});
 const assetRoot =
   "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 let worker,
   generation = 0,
   meta,
   events = [],
+  timeline = new HudTimeline(),
+  clientIndex = new Map(),
+  rosterSignature = "",
+  feedSignature = "",
+  playerSignature = "",
+  hudMode = "broadcast",
   frame,
   polys = [],
   manualMap = false,
@@ -41,6 +71,7 @@ function dispose3d() {
   view3d = null;
   delete $("view3d").dataset.renderedModels;
   delete $("view3d").dataset.replayFrameTime;
+  delete $("view3d").dataset.viewAnimation;
   $("cameraInfo").textContent = "";
   modelLoading = false;
   const old = $("canvas3d");
@@ -59,6 +90,10 @@ function reset3d() {
   $("view3").disabled = true;
   $("chase").hidden = true;
   $("lighting").hidden = true;
+  $("hudModeLabel").hidden = true;
+  $("handLabel").hidden = true;
+  $("classicPlayerLabel").hidden = true;
+  $("viewer").dataset.hudMode = "broadcast";
   $("reset").textContent = "All players";
   $("noFrame").hidden = true;
   mapBytes = null;
@@ -76,6 +111,9 @@ function setMode3d(value) {
   $("view3").setAttribute("aria-pressed", String(value));
   $("chase").hidden = !value;
   $("lighting").hidden = !value;
+  $("hudModeLabel").hidden = !value;
+  $("handLabel").hidden = !value;
+  applyHudMode();
   $("reset").textContent = value ? "Auto follow" : "All players";
   draw();
 }
@@ -118,7 +156,7 @@ async function open3d() {
       meta.map,
       mapBytes,
       mapWad,
-      mapSky,
+      frame?.lighting?.skyName || mapSky,
       mapManifest,
     );
     creating.then(
@@ -153,6 +191,7 @@ async function open3d() {
     view3d = result;
     view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d.visibility(Number($("visibility3d").value));
+    view3d.hand($("rightHand").value === "right");
     setMode3d(true);
     status(
       "3D ready · " +
@@ -182,13 +221,25 @@ function render3d() {
     ? frame.players?.find((p) => p.slot === selected)
     : frame.players?.[0];
   $("noFrame").hidden = !!chosen;
-  if (!chosen) return;
+  if (!chosen) {
+    drawClassicAim($("hudAim"), null, $("canvas3d"), frame.time, [], true);
+    return;
+  }
   drawing3d = true;
   try {
     resize3d();
     const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
     $("view3d").dataset.renderedModels = String(count);
     $("view3d").dataset.replayFrameTime = String(frame.time);
+    $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
+    drawClassicAim(
+      $("hudAim"),
+      chosen,
+      $("canvas3d"),
+      frame.time,
+      clientIndex.get(chosen.slot) || [],
+      chase || hudMode === "clean",
+    );
     $("cameraInfo").textContent =
       (chase ? "Chase · " : "Follow · ") +
       chosen.name +
@@ -240,6 +291,7 @@ function status(s) {
   $("status").textContent = s;
 }
 function stop() {
+  audio.stop(time);
   playing = false;
   $("play").textContent = "▶ Play";
 }
@@ -249,6 +301,12 @@ function clear() {
   meta = null;
   frame = null;
   events = [];
+  timeline = new HudTimeline();
+  clientIndex = new Map();
+  rosterSignature = feedSignature = playerSignature = "";
+  audio.setEvents([]);
+  audio.setCatalog(null);
+  $("soundToggle").disabled = true;
   polys = [];
   selected = 0;
   pending = false;
@@ -262,7 +320,8 @@ function clear() {
   $("clock").textContent = "00:00";
   $("roundClock").textContent = "ROUND —";
   $("empty").hidden = false;
-  for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = true;
+  for (const id of ["seek", "play", "prev", "next", "prevRound", "nextRound"])
+    $(id).disabled = true;
   draw();
 }
 function restart() {
@@ -324,7 +383,13 @@ function receive(m) {
     $("progress").hidden = $("cancel").hidden = true;
     meta = m.meta;
     events = m.events.sort((a, b) => a.time - b.time);
+    timeline = new HudTimeline(events);
+    clientIndex = eventIndex(m.clientEvents || []);
+    rosterSignature = feedSignature = playerSignature = "";
+    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
     time = meta.start;
+    audio.setEvents(m.sounds || [], time);
+    $("soundToggle").disabled = false;
     for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
     $("seek").min = meta.start;
     $("seek").max = meta.end;
@@ -342,6 +407,14 @@ function receive(m) {
       mark.className = "marker";
       mark.style.left =
         (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
+      f.append(mark);
+    }
+    for (const e of timeline.rounds) {
+      const mark = document.createElement("span");
+      mark.className = "marker round-marker";
+      mark.style.left =
+        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
+      mark.title = e.result + " · " + clock(e.time - meta.start);
       f.append(mark);
     }
     $("markers").replaceChildren(f);
@@ -370,6 +443,7 @@ function receive(m) {
       frame = changed ? m.frame : frame;
       if (changed) {
         updateHUD();
+        updateAudioListener();
         draw();
       }
     }
@@ -382,6 +456,8 @@ async function loadStock(name, gen) {
     const manifest = await fetch(assetRoot + "manifest.json").then((r) =>
       r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
     );
+    if (gen !== generation) return;
+    audio.setCatalog(manifest);
     const map = manifest.maps[name.toLowerCase()];
     if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
       if (gen === generation && !manualMap)
@@ -413,118 +489,211 @@ function request() {
   requestedTime = time;
   worker.postMessage({ kind: "frame", time, request: ++req });
 }
-function seek(t) {
+function seek(t, continuous = false) {
   if (!meta) return;
   time = Math.max(meta.start, Math.min(meta.end, t));
+  if (!continuous) audio.stop(time);
   $("seek").value = time;
   $("time").textContent =
     clock(time - meta.start) + " / " + clock(meta.end - meta.start);
   $("clock").textContent = clock(time - meta.start);
   request();
 }
+function applyHudMode() {
+  $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
+  $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
+  $("classicTarget").hidden = !mode3d || hudMode !== "classic";
+}
+function choosePlayer(slot) {
+  selected = slot;
+  updateAudioListener();
+  updateHUD();
+  draw();
+}
 function updateHUD() {
   if (!meta || !frame) return;
   const now = frame.time ?? time,
-    players = frame.players || [],
-    teams = {},
-    scores = {},
-    stats = {},
-    health = {},
-    accounts = {},
-    fov = {},
-    attrs = {},
-    deaths = [];
-  let roundEnd = null;
-  for (const e of events) {
-    if (e.time > now) break;
-    if (e.kind === "team") teams[e.slot] = e.team;
-    else if (e.kind === "score") scores[e.team] = e.score;
-    else if (e.kind === "playerScore") stats[e.slot] = e;
-    else if (e.kind === "health") {
-      if (e.slot === 0) {
-        for (let i = 1; i <= 32; i++) health[i] = e.health;
-      } else health[e.slot] = e.health;
-    } else if (e.kind === "fov") {
-      if (e.slot === 0) {
-        for (let i = 1; i <= 32; i++) fov[i] = e.fov;
-      } else fov[e.slot] = e.fov;
-    } else if (e.kind === "account") accounts[e.slot] = e.money;
-    else if (e.kind === "attributes") attrs[e.slot] = e.flags;
-    else if (e.kind === "roundTime" && e.seconds >= 0)
-      roundEnd = e.time + e.seconds;
-    else if (e.kind === "death" && now - e.time < 6) deaths.push(e);
-  }
-  $("scoreT").textContent = scores.TERRORIST ?? "—";
-  $("scoreCT").textContent = scores.CT ?? "—";
-  $("roundClock").textContent =
-    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —";
-  const group = { TERRORIST: [], CT: [] };
+    players = frame.players || [];
+  const {
+    teams,
+    scores,
+    stats,
+    health,
+    accounts,
+    fov,
+    attrs,
+    deaths,
+    roundEnd,
+  } = timeline.at(now);
+  const setText = (id, text) => {
+    text = String(text);
+    if ($(id).textContent !== text) $(id).textContent = text;
+  };
+  setText("scoreT", scores.TERRORIST ?? "—");
+  setText("scoreCT", scores.CT ?? "—");
+  setText(
+    "roundClock",
+    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —",
+  );
+  const visible = new Map();
   for (const p of players) {
-    const team = teams[p.slot];
-    p.team = team || "UNKNOWN";
+    p.team = teams[p.slot] || "UNKNOWN";
     p.health = health[p.slot] ?? null;
     p.fov = fov[p.slot] ?? 90;
     p.account = accounts[p.slot] ?? null;
     p.flags = attrs[p.slot] ?? null;
-    if (team === "TERRORIST" || team === "CT") group[team].push(p);
+    p.viewEvent = latestEvent(clientIndex, p.slot, now);
+    visible.set(p.slot, p);
   }
-  for (const [team, id] of [
-    ["TERRORIST", "rosterT"],
-    ["CT", "rosterCT"],
-  ]) {
-    const rows = group[team].map((p) => {
-      const b = document.createElement("button");
-      b.className = "player" + (p.slot === selected ? " selected" : "");
-      b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
-      b.dataset.slot = p.slot;
-      const a = document.createElement("span");
-      a.className = "slot";
-      a.textContent = p.slot;
-      const n = document.createElement("span");
-      n.className = "name";
-      n.textContent = p.name;
-      const s = document.createElement("span");
-      s.className = "stat";
-      s.textContent = stats[p.slot]
-        ? stats[p.slot].kills + "/" + stats[p.slot].deaths
-        : "—";
-      b.append(a, n, s);
-      const detail = document.createElement("span");
-      detail.className = "detail";
-      detail.textContent =
-        (p.health === null ? "HP —" : "HP " + p.health) +
-        (p.account === null ? "" : " · $" + p.account.toLocaleString("en-US")) +
-        (p.weapon
-          ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
-          : "");
-      if (p.health !== null)
-        b.style.setProperty("--hp", Math.max(0, Math.min(100, p.health)) + "%");
-      if (p.flags !== null && p.flags & 1) b.classList.add("absent");
-      b.append(detail);
-      b.onclick = () => {
-        selected = p.slot;
-        updateHUD();
-        draw();
+  // An HLTV frame can omit dead/occluded entities, but the historical userinfo
+  // still identifies roster members. Keep their row without fabricating a pose.
+  const roster = new Map((frame.roster || []).map((p) => [p.slot, p]));
+  for (const p of players) roster.set(p.slot, p);
+  const rows = [...roster.values()]
+    .map((p) => {
+      const v = visible.get(p.slot);
+      return {
+        slot: p.slot,
+        name: p.name,
+        team: teams[p.slot] || "UNKNOWN",
+        visible: !!v,
+        health: health[p.slot] ?? null,
+        account: accounts[p.slot] ?? null,
+        flags: attrs[p.slot] ?? null,
+        weapon: v?.weapon ?? null,
+        kills: stats[p.slot]?.kills ?? null,
+        deaths: stats[p.slot]?.deaths ?? null,
       };
-      return b;
-    });
-    $(id).replaceChildren(...rows);
+    })
+    .filter((p) => ["TERRORIST", "CT"].includes(p.team))
+    .sort((a, b) => a.slot - b.slot);
+  const signature = JSON.stringify([selected, rows]);
+  if (signature !== rosterSignature) {
+    rosterSignature = signature;
+    for (const [team, id] of [
+      ["TERRORIST", "rosterT"],
+      ["CT", "rosterCT"],
+    ]) {
+      const root = $(id),
+        existing = new Map(
+          [...root.children].map((el) => [Number(el.dataset.slot), el]),
+        );
+      const keep = [];
+      for (const p of rows.filter((p) => p.team === team)) {
+        let b = existing.get(p.slot);
+        if (!b) {
+          b = document.createElement("button");
+          b.dataset.slot = p.slot;
+          for (const name of ["slot", "name", "stat", "detail"]) {
+            const span = document.createElement("span");
+            span.className = name;
+            b.append(span);
+          }
+          b.onclick = () => choosePlayer(Number(b.dataset.slot));
+        }
+        b.className =
+          "player" +
+          (p.slot === selected ? " selected" : "") +
+          (p.flags !== null && p.flags & 1 ? " absent" : "") +
+          (!p.visible ? " not-recorded" : "");
+        b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
+        b.disabled = !p.visible;
+        b.title = p.visible ? p.name : "Not recorded in this frame";
+        const stat = p.kills !== null ? p.kills + "/" + p.deaths : "—";
+        b.children[0].textContent = p.slot;
+        b.children[1].textContent = p.name;
+        b.children[2].textContent = stat;
+        b.children[3].textContent =
+          (p.health === null ? "HP —" : "HP " + p.health) +
+          (p.account === null
+            ? ""
+            : " · $" + p.account.toLocaleString("en-US")) +
+          (p.weapon
+            ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
+            : !p.visible
+              ? " · not recorded"
+              : "");
+        if (p.flags !== null) {
+          const badges = [
+            p.flags & 2 ? "C4" : "",
+            p.flags & 4 ? "VIP" : "",
+            p.flags & 8 ? "KIT" : "",
+            p.flags & 1 ? "DEAD" : "",
+          ].filter(Boolean);
+          if (badges.length)
+            b.children[3].textContent += " · " + badges.join(" ");
+        }
+        b.style.setProperty(
+          "--hp",
+          p.health === null ? "0%" : Math.max(0, Math.min(100, p.health)) + "%",
+        );
+        keep.push(b);
+      }
+      // Move only changed nodes, preserving keyboard focus and the user's scroll.
+      let cursor = root.firstChild;
+      for (const b of keep) {
+        if (b !== cursor) root.insertBefore(b, cursor);
+        cursor = b.nextSibling;
+      }
+      const set = new Set(keep);
+      for (const n of [...root.children]) if (!set.has(n)) n.remove();
+    }
   }
-  $("feed").replaceChildren(
-    ...deaths.slice(-4).map((e) => {
-      const el = document.createElement("div");
-      el.className = "kill";
-      const name = (slot) =>
-        players.find((p) => p.slot === slot)?.name || "Player " + slot;
-      el.textContent =
-        (e.killer ? name(e.killer) : "World") +
-        " · " +
-        e.weapon +
-        " · " +
-        name(e.victim);
-      return el;
-    }),
+  const options = rows.filter((p) => p.visible),
+    optionSignature = JSON.stringify(options.map((p) => [p.slot, p.name]));
+  if (optionSignature !== playerSignature) {
+    playerSignature = optionSignature;
+    const auto = document.createElement("option");
+    auto.value = "0";
+    auto.textContent = "Auto follow";
+    $("classicPlayer").replaceChildren(
+      auto,
+      ...options.map((p) => {
+        const o = document.createElement("option");
+        o.value = p.slot;
+        o.textContent = p.name;
+        return o;
+      }),
+    );
+  }
+  $("classicPlayer").value = String(selected);
+  const followed = selected ? visible.get(selected) : players[0];
+  setText(
+    "classicTarget",
+    followed
+      ? followed.name +
+          (followed.health !== null ? " (" + followed.health + ")" : "")
+      : "No recorded target",
   );
+  const deathSignature = JSON.stringify(deaths);
+  if (deathSignature !== feedSignature) {
+    feedSignature = deathSignature;
+    $("feed").replaceChildren(
+      ...deaths.map((e) => {
+        const el = document.createElement("div");
+        el.className = "kill";
+        const part = (text, team) => {
+          const s = document.createElement("span");
+          s.textContent = text;
+          s.className = team === "CT" ? "ct" : team === "TERRORIST" ? "t" : "";
+          return s;
+        };
+        const name = (slot) => roster.get(slot)?.name || "Player " + slot;
+        el.append(
+          part(
+            e.killer ? e.killerName || name(e.killer) : "World",
+            teams[e.killer],
+          ),
+        );
+        const weapon = document.createElement("span");
+        weapon.className = "death-weapon";
+        weapon.textContent = " " + e.weapon + (e.headshot ? " · HS" : "") + " ";
+        el.append(weapon);
+        el.append(part(e.victimName || name(e.victim), teams[e.victim]));
+        return el;
+      }),
+    );
+  }
 }
 function draw() {
   if (mode3d) {
@@ -617,9 +786,27 @@ function draw() {
   }
   ctx.globalAlpha = 1;
 }
+function updateAudioListener() {
+  const p =
+    (frame?.players || []).find((p) => p.slot === selected) ||
+    (frame?.players || [])[0];
+  const positions = new Map(
+    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
+      e.slot,
+      e.origin,
+    ]),
+  );
+  audio.updateListener(p, positions);
+}
 function toggle() {
   if (!meta) return;
-  playing = !playing;
+  if (playing) {
+    stop();
+    return;
+  }
+  playing = true;
+  void audio.unlock();
+  updateAudioListener();
   if (playing && time >= meta.end) seek(meta.start);
   $("play").textContent = playing ? "Ⅱ Pause" : "▶ Play";
   last = performance.now();
@@ -627,15 +814,17 @@ function toggle() {
 function tick(t) {
   if (playing && meta) {
     const dt = Math.min(0.25, (t - last) / 1000);
-    seek(time + dt * speed);
+    const target = Math.min(meta.end, time + dt * speed);
+    audio.schedule(Math.min(meta.end, target + 0.1 * speed), speed, time);
+    seek(target, true);
     if (time >= meta.end) stop();
   }
   last = t;
   requestAnimationFrame(tick);
 }
-function jump(direction) {
+function jump(direction, round = false) {
   if (!meta) return;
-  const kills = events.filter((e) => e.kind === "death");
+  const kills = round ? timeline.rounds : timeline.deaths;
   const e =
     direction > 0
       ? kills.find((e) => e.time > time + 0.25)
@@ -718,11 +907,35 @@ $("cancel").onclick = () => {
 };
 $("play").onclick = toggle;
 $("seek").oninput = (e) => seek(Number(e.target.value));
-$("speed").onchange = (e) => (speed = Number(e.target.value));
+$("speed").onchange = (e) => {
+  audio.stop(time);
+  speed = Number(e.target.value);
+};
+$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
+$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
 $("prev").onclick = () => jump(-1);
 $("next").onclick = () => jump(1);
+$("prevRound").onclick = () => jump(-1, true);
+$("nextRound").onclick = () => jump(1, true);
+$("rightHand").onchange = (e) => {
+  view3d?.hand(e.target.value === "right");
+  draw();
+};
+$("hudMode").onchange = (e) => {
+  hudMode = e.target.value;
+  applyHudMode();
+  draw();
+};
+$("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
+$("lightingReset").onclick = () => {
+  $("gamma3d").value = "2.2";
+  $("brightness3d").value = "0";
+  $("visibility3d").value = "0";
+  $("gamma3d").oninput();
+};
 $("reset").onclick = () => {
   selected = 0;
+  updateAudioListener();
   updateHUD();
   draw();
 };
@@ -740,13 +953,19 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     seek(time + (e.key === "ArrowLeft" ? -5 : 5));
   }
+  if (e.key.toLowerCase() === "r") {
+    jump(1, true);
+    return;
+  }
   if (/^[1-9]$/.test(e.key)) {
     selected = Number(e.key);
+    updateAudioListener();
     updateHUD();
     draw();
   }
   if (e.key === "Escape") {
     selected = 0;
+    updateAudioListener();
     updateHUD();
     draw();
   }
@@ -762,6 +981,9 @@ document.addEventListener("drop", (e) => {
   e.preventDefault();
   const f = e.dataTransfer?.files[0];
   if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && playing) stop();
 });
 restart();
 requestAnimationFrame(tick);
