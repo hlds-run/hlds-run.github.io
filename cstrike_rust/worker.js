@@ -26,6 +26,7 @@ self.onmessage = async ({ data: m }) => {
         events: JSON.parse(decoder.events()),
         sounds: JSON.parse(decoder.sound_events()),
         clientEvents: JSON.parse(decoder.client_events()),
+        inventory: JSON.parse(decoder.protocol_inventory()),
       });
     }
     if (m.kind === "frame" && decoder)
@@ -34,6 +35,10 @@ self.onmessage = async ({ data: m }) => {
         frame: JSON.parse(decoder.frame(m.time)),
         request: m.request,
       });
+    if(m.kind==="protocolOccurrences"&&decoder) self.postMessage({
+      kind:"protocolOccurrences",request:m.request,
+      ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
+    });
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
     if (m.kind === "map")
       self.postMessage({
