@@ -54,7 +54,7 @@ export class BrowserRenderer {
         }
     }
     /**
-     * @param {HTMLCanvasElement} canvas
+     * @param {any} canvas
      * @param {string} name
      * @param {Uint8Array | number[]} bsp
      * @param {Uint8Array | number[]} wad
@@ -101,6 +101,13 @@ export class BrowserRenderer {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] >>> 0;
+    }
+    /**
+     * @param {number} width
+     * @param {number} height
+     */
+    resize(width, height) {
+        wasm.browserrenderer_resize(this.__wbg_ptr, width, height);
     }
     /**
      * @param {number} gamma
@@ -849,6 +856,10 @@ function __wbg_get_imports() {
             const ret = arg0.has(getStringFromWasm0(arg1, arg2));
             return ret;
         },
+        __wbg_height_a6466ebf29036658: function(arg0) {
+            const ret = arg0.height;
+            return ret;
+        },
         __wbg_height_ac6f1c3f49c13fe2: function(arg0) {
             const ret = arg0.height;
             return ret;
@@ -865,6 +876,16 @@ function __wbg_get_imports() {
             let result;
             try {
                 result = arg0 instanceof HTMLCanvasElement;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_instanceof_OffscreenCanvas_fcf6ec01367f54ec: function(arg0) {
+            let result;
+            try {
+                result = arg0 instanceof OffscreenCanvas;
             } catch (_) {
                 result = false;
             }
@@ -2049,6 +2070,10 @@ function __wbg_get_imports() {
         __wbg_viewport_cdae9e8b2f33343d: function(arg0, arg1, arg2, arg3, arg4) {
             arg0.viewport(arg1, arg2, arg3, arg4);
         },
+        __wbg_width_000813f5f73b7341: function(arg0) {
+            const ret = arg0.width;
+            return ret;
+        },
         __wbg_width_babc5dc7654771b1: function(arg0) {
             const ret = arg0.width;
             return ret;
@@ -2071,12 +2096,12 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 370, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_12);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 370, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_14);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0) {
@@ -2153,15 +2178,15 @@ function wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7(arg0, arg
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_12(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_12(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_13(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_14(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h0578a9a0eedf47b7_14(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
