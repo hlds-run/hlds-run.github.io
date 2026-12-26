@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..0d8f3eb
+index 0000000..d0f5bb6
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1576 @@
+@@ -0,0 +1,1646 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2471,7 +2471,7 @@ index 0000000..0d8f3eb
 +                        };
 +                        if let Some(result)=result{events.push(json!({"time":time,"kind":"roundOutcome","result":result,"token":token}));}
 +                    }
-+                    _=>{}
++                    _=>if let Some(row)=replay_hud_message(f64::from(time),&name,payload,local_slot,world.max_clients){events.push(row);},
 +                }
 +            }
 +        }
@@ -2575,6 +2575,32 @@ index 0000000..0d8f3eb
 +                    sounds.push(json!({"time":f.time,"kind":"sound","source":"recordedLocal","path":path,
 +                        "entity":world.player_num+1,"channel":channel,"origin":origin,"volume":volume.clamp(0.,1.),
 +                        "attenuation":attenuation.clamp(0.,4.),"pitch":pitch,"flags":flags,"static":false}));
++                }
++            }
++        }
++        if !world.is_hltv {
++            // ReloadSound is a local client cue, not a positioned HLTV sound.
++            let slot=world.player_num+1;
++            let mut observed=sounds.iter().filter(|a|a["entity"].as_i64()==Some(i64::from(slot)))
++                .filter_map(|a|{
++                    let path=a["path"].as_str()?;
++                    matches!(path,"sound/weapons/generic_reload.wav"|"sound/weapons/generic_shot_reload.wav").then(||(path.to_owned(),a["time"].as_f64().unwrap_or_default()))
++                }).collect::<Vec<_>>();
++            for id in world.frame_ids(){
++                let Some(f)=world.frame(id)else{continue;};
++                let mut data=f.user_messages.as_slice();
++                while let Some((&cmd,rest))=data.split_first(){
++                    let Some(msg)=world.user_msg(i32::from(cmd))else{break;};
++                    let (len,rest)=if msg.size==-1{let Some((&n,rest))=rest.split_first()else{break;};(usize::from(n),rest)}
++                        else{let Ok(n)=usize::try_from(msg.size)else{break;};(n,rest)};
++                    let Some(payload)=rest.get(..len)else{break;};data=&rest[len..];
++                    if len!=2||cstr(&msg.name)!="ReloadSound"||sounds.len()>=LIMIT{continue;}
++                    let Some(e)=replay_hud_message(f64::from(f.time),"ReloadSound",payload,Some(slot),world.max_clients)else{continue;};
++                    let t=f64::from(f.time);let path=e["path"].as_str().unwrap_or_default();
++                    if observed.iter().any(|(p,old)|p==path&&(*old-t).abs()<0.045){continue;}
++                    let origin=f.demo_info.as_ref().and_then(|i|xyz(&i[..],di::REF_PARAMS+rp::VIEWORG)).unwrap_or([0.;3]);
++                    sounds.push(json!({"time":t,"kind":"sound","source":"recordedReload","path":path,"entity":slot,"channel":1,"origin":origin,"volume":e["volume"],"attenuation":0.0,"pitch":100,"flags":0,"static":false}));
++                    observed.push((path.to_owned(),t));
 +                }
 +            }
 +        }
@@ -2944,6 +2970,39 @@ index 0000000..0d8f3eb
 +        });
 +        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"corpses":corpses,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
++}
++
++/// Typed HUD metadata. Messages without a recipient in HLTV retain a null
++/// slot and are never attributed to a player by guesswork.
++fn replay_hud_message(time:f64,name:&str,payload:&[u8],local:Option<i32>,max_clients:i32)->Option<Value>{
++    let valid=|id:u8|(1..=max_clients).contains(&i32::from(id));
++    let len=payload.len();
++    Some(match name{
++        "Location" if len>=2&&valid(payload[0])=>{
++            let end=payload[1..].iter().position(|&b|b==0)?.min(31);
++            json!({"time":time,"kind":"location","slot":payload[0],"location":cstr(&payload[1..1+end])})
++        },
++        "Spectator" if len==2&&valid(payload[0])&&payload[1]<=1=>json!({"time":time,"kind":"spectator","slot":payload[0],"spectating":payload[1]!=0}),
++        "ShowTimer" if len==0=>json!({"time":time,"kind":"showTimer","slot":local}),
++        "ResetHUD" if len<=1=>json!({"time":time,"kind":"hudReset","slot":local}),
++        "Health" if len==1=>json!({"time":time,"kind":"health","slot":local,"health":payload[0]}),
++        "SetFOV" if len==1=>json!({"time":time,"kind":"fov","slot":local,"fov":if payload[0]==0{90}else{payload[0]}}),
++        "Damage" if len==12=>{
++            let coord=|i:usize|f32::from(i16::from_le_bytes([payload[i],payload[i+1]]))/8.;
++            json!({"time":time,"kind":"damageReceived","slot":local,"armorTaken":payload[0],"healthTaken":payload[1],
++                "damageBits":i32_at(payload,2)as u32,"origin":[coord(6),coord(8),coord(10)]})
++        },
++        "StatusIcon" if len>=2&&payload[0]<=2=>{
++            let end=payload[1..].iter().position(|&b|b==0)?+1;
++            let name=&payload[1..end];if name.is_empty()||name.len()>31||!name.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')){return None;}
++            let status=payload[0];let color=if status==0{if end+1!=len{return None;}None}else{if end+4!=len{return None;}Some([payload[end+1],payload[end+2],payload[end+3]])};
++            json!({"time":time,"kind":"statusIcon","slot":local,"name":cstr(name),"status":status,"color":color})
++        },
++        "ReloadSound" if len==2=>json!({"time":time,"kind":"reloadSound","slot":local,"volume":f32::from(payload[0])/255.,"path":if payload[1]!=0{"sound/weapons/generic_reload.wav"}else{"sound/weapons/generic_shot_reload.wav"}}),
++        "ItemStatus" if len==1=>json!({"time":time,"kind":"itemStatus","slot":local,"nightVision":payload[0]&1!=0,"defuser":payload[0]&2!=0}),
++        "HideWeapon" if len==1=>json!({"time":time,"kind":"hudFlags","slot":local,"flags":payload[0]}),
++        _=>return None,
++    })
 +}
 +
 +/// Extract only bounded, known demo-local payloads, without executing any commands.
@@ -3646,6 +3705,17 @@ index 0000000..0d8f3eb
 +mod tests {
 +    use super::*;
 +    #[test]
++    fn typed_hud_metadata_never_fabricates_hltv_recipient(){
++        assert_eq!(replay_hud_message(1.,"Location",b"\x05Bombsite A\0",None,32).unwrap()["location"],"Bombsite A");
++        assert_eq!(replay_hud_message(1.,"Spectator",&[7,1],None,32).unwrap()["spectating"],true);
++        let icon=replay_hud_message(1.,"StatusIcon",b"\x02c4\0\xff\x80\x00",None,32).unwrap();
++        assert!(icon["slot"].is_null());assert_eq!(icon["color"],json!([255,128,0]));
++        assert!(replay_hud_message(1.,"StatusIcon",b"\x02c4\0",Some(1),32).is_none());
++        let reload=replay_hud_message(1.,"ReloadSound",&[128,1],Some(1),32).unwrap();
++        assert_eq!(reload["path"],"sound/weapons/generic_reload.wav");assert_eq!(reload["slot"],1);
++        assert!(replay_hud_message(1.,"Location",b"\x00bad\0",None,32).is_none());
++    }
++    #[test]
 +    fn replay_effects_seek_excludes_future_and_expired() {
 +        let events=vec![json!({"time":1.0,"window":2.0,"kind":"smoke"}),json!({"time":2.0,"window":0.2,"kind":"sprite"}),json!({"time":4.0,"window":2.0,"kind":"explosion"})];
 +        assert_eq!(recent_effects(&events,0.9).len(),0);
@@ -3734,7 +3804,7 @@ index 0000000..0d8f3eb
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..57039eb
+index 0000000..e808a71
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
 @@ -0,0 +1,136 @@
@@ -3760,7 +3830,7 @@ index 0000000..57039eb
 +    match name {
 +        "TeamInfo"|"TeamScore"|"DeathMsg"|"ScoreInfo"|"SpecHealth2"|"HLTV"|
 +        "ScoreAttrib"|"Account"|"Money"|"Battery"|"CurWeapon"|"AmmoX"|"WeaponList"|
-+        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass" => "Partial",
++        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass"|"Location"|"Spectator"|"ShowTimer"|"ResetHUD"|"Health"|"SetFOV"|"Damage"|"StatusIcon"|"ReloadSound" => "Partial",
 +        "SayText"|"SendAudio"|"HudText"|"HudTextPro" => "Excluded",
 +        _ => "Counted",
 +    }
@@ -3870,7 +3940,7 @@ index 0000000..57039eb
 +    fn identifiers_do_not_export_arbitrary_payload() {
 +        assert_eq!(identifier(b"RoundTime\0PRIVATE").as_deref(),Some("RoundTime"));
 +        assert!(identifier(b"private message").is_none());
-+        assert_eq!(user_coverage("Damage"),"Counted");
++        assert_eq!(user_coverage("Damage"),"Partial"); // victim-local amounts, no attacker attribution
 +        assert_eq!(temp_name(115),"TE_BLOODSPRITE");
 +    }
 +}
@@ -5259,10 +5329,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..ef8b23c
+index 0000000..e7af7d9
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,150 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -5411,12 +5481,14 @@ index 0000000..ef8b23c
 +Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
++
++HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..1a20917
+index 0000000..f5908f6
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1408 @@
+@@ -0,0 +1,1410 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,findExample,fetchPinned} from "./replay-examples.js";
@@ -6238,15 +6310,16 @@ index 0000000..1a20917
 +  setText("scoreCT", scores.CT ?? "—");
 +  setText(
 +    "roundClock",
-+    roundEnd !== null ? clock(roundEnd - now) : "—:—",
++    state.timerShown===false?(state.bomb?.planted?"C4":"—:—"):roundEnd !== null ? clock(roundEnd - now) : "—:—",
 +  );
 +  const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
-+  setText("roundNumber",completed===null?"Round —":"Round "+(completed+(roundEnd!==null&&roundEnd>now?1:0)));
++  setText("roundNumber",completed===null?"Round —":"Round "+(completed+((roundEnd!==null&&roundEnd>now)||state.bomb?.planted?1:0)));
 +  const visible = new Map();
 +  for (const p of players) {
 +    p.team = teams[p.slot] || "UNKNOWN";
 +    const local = frame.pov?.slot === p.slot ? frame.pov : null;
-+    p.health = local?.health ?? health[p.slot] ?? null;
++    p.health = health[p.slot] ?? local?.health ?? null;
++    p.location=state.locations[p.slot]??null;p.spectating=state.spectating[p.slot]??null;p.statusIcons=state.statusIcons[p.slot]??null;
 +    p.fov = local?.fov ?? fov[p.slot] ?? 90;
 +    p.account = accounts[p.slot] ?? null;
 +    p.flags = attrs[p.slot] ?? null;
@@ -6267,8 +6340,8 @@ index 0000000..1a20917
 +        team: teams[p.slot] || "UNKNOWN",
 +        visible: !!v || frame.pov?.slot===p.slot,
 +        health:
-+          (frame.pov?.slot === p.slot ? frame.pov.health : null) ??
 +          health[p.slot] ??
++          (frame.pov?.slot === p.slot ? frame.pov.health : null) ??
 +          null,
 +        account: accounts[p.slot] ?? null,
 +        flags: attrs[p.slot] ?? null,
@@ -6280,6 +6353,7 @@ index 0000000..1a20917
 +        deaths: stats[p.slot]?.deaths ?? null,
 +        combat:state.combat[p.slot]??null,
 +        network:state.network[p.slot]??null,
++        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,
 +        identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
 +      };
 +    })
@@ -6335,7 +6409,7 @@ index 0000000..1a20917
 +        b.children[2].textContent=p.health===null?"—":String(p.health);
 +        b.children[2].setAttribute("aria-label",p.health===null?"Health not recorded":"HP "+p.health);
 +        renderPlayerDetails(b.children[3],p);
-+        b.title=p.name+(p.visible?"":" · Not recorded in this frame");
++        b.title=p.name+(p.location?" · "+p.location:"")+(p.spectating?" · Spectating":"")+(p.visible?"":" · Not recorded in this frame");
 +        b.style.setProperty(
 +          "--hp",
 +          p.health === null ? "0%" : Math.max(0, Math.min(100, p.health)) + "%",
@@ -6381,7 +6455,7 @@ index 0000000..1a20917
 +    $("chase").setAttribute("aria-pressed", "false");
 +  }
 +  const followedStats = followed ? stats[followed.slot] : null;
-+  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
++  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
 +  setText("observedName", followed?.name || "No player recorded");
 +  renderFollowDetails($("observedStats"),followed,followedStats);
 +  setText(
@@ -6719,15 +6793,15 @@ index 0000000..1a20917
 +  const lastRestart=timeline.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=time)?.time??-Infinity;
 +  const roundHistory=timeline.rounds.filter(r=>r.time<=time&&r.time>lastRestart);
 +  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory.length,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-+  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
++  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
 +  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
-+  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events since start/restart. ADR needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
++  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events, recipient-local damage received and last reported location. ADR still needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
 +  const rounds=$("scoreboardRounds");rounds.replaceChildren(...roundHistory.map((r,i)=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(i+1);b.title=`Recorded round ${i+1} · ${r.result}`;b.onclick=()=>seek(r.time);return b;}));
 +  const playerRow=p=>{
 +    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
 +    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
 +    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
-+    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
++    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
 +    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
 +    return row;
 +  };
@@ -7284,10 +7358,10 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..81dbe61
+index 0000000..96cae6d
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1219 @@
+@@ -0,0 +1,1220 @@
 +// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -7803,6 +7877,7 @@ index 0000000..81dbe61
 +  if (!listener || !Array.isArray(position) || !Array.isArray(listener.origin))
 +    return [0, 0];
 +  if (listener.slot === event.entity) return [volume, volume];
++  if(event.source==="recordedReload")return [0,0]; // explicitly local client cue
 +  const delta = position.map((x, i) => x - listener.origin[i]);
 +  const distance = Math.hypot(...delta);
 +  const clip = Math.max(
@@ -8658,10 +8733,10 @@ index 0000000..ccebb8a
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..bc0e757
+index 0000000..23d4631
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,419 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -8681,6 +8756,8 @@ index 0000000..bc0e757
 +  ammo: {},
 +  weaponList: {},
 +  progress: {},
++  locations:{},spectating:{},statusIcons:{},damageReceived:{},
++  timerShown:true,
 +  bomb: null,
 +  roundEnd: null,
 +});
@@ -8702,6 +8779,8 @@ index 0000000..bc0e757
 +  ammo: { ...s.ammo },
 +  weaponList: { ...s.weaponList },
 +  progress: { ...s.progress },
++  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},
++  timerShown:s.timerShown,
 +  bomb:s.bomb,
 +  roundEnd: s.roundEnd,
 +});
@@ -8720,7 +8799,7 @@ index 0000000..bc0e757
 +  if(e.kind==="identity"){
 +    const old=s.identities[e.slot];
 +    if(old!==undefined&&old!==e.userId||!e.connected) {
-+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress"])delete s[field][e.slot];
++      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
 +    }
 +    s.identities[e.slot]=e.connected?e.userId:0;
 +  }
@@ -8732,7 +8811,7 @@ index 0000000..bc0e757
 +    const m = e.kind === "health" ? s.health : s.fov,
 +      value = e[e.kind];
 +    if (e.slot === 0) for (let i = 1; i <= 32; i++) m[i] = value;
-+    else m[e.slot] = value;
++    else if(Number.isInteger(e.slot)&&e.slot>0)m[e.slot] = value;
 +  } else if (e.kind === "account") s.accounts[e.slot] = e.money;
 +  else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
 +  else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
@@ -8745,11 +8824,25 @@ index 0000000..bc0e757
 +      s.progress[e.slot]={time:e.time,start:e.time-elapsed,end:e.time+e.seconds-elapsed,total:e.seconds};
 +    }else delete s.progress[e.slot];
 +  }
-+  else if(e.kind==="bombDrop") s.bomb=e;
++  else if(e.kind==="location"&&Number.isInteger(e.slot))s.locations[e.slot]=e.location;
++  else if(e.kind==="spectator"&&Number.isInteger(e.slot))s.spectating[e.slot]=e.spectating;
++  else if(e.kind==="showTimer")s.timerShown=true;
++  else if(e.kind==="hudReset"){s.timerShown=true;if(e.slot!=null)delete s.statusIcons[e.slot];}
++  else if(e.kind==="statusIcon"&&e.slot!=null){
++    const icons={...s.statusIcons[e.slot]};
++    if(e.status===0)delete icons[e.name];else {
++      if(!icons[e.name]&&Object.keys(icons).length>=4)delete icons[Object.keys(icons)[0]];
++      icons[e.name]={status:e.status,color:e.color};
++    }s.statusIcons[e.slot]=icons;
++  }
++  else if(e.kind==="damageReceived"&&e.slot!=null){
++    const d=s.damageReceived[e.slot]||{health:0,armor:0};s.damageReceived[e.slot]={health:d.health+e.healthTaken,armor:d.armor+e.armorTaken};
++  }
++  else if(e.kind==="bombDrop"){s.bomb=e;if(e.planted)s.timerShown=false;}
 +  else if(e.kind==="bombPickup") s.bomb=null;
-+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};}}
++  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};}}
 +  else if(e.kind==="death"){
-+    delete s.progress[e.victim];
++    delete s.progress[e.victim];delete s.statusIcons[e.victim];
 +    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
 +    if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
 +    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
@@ -9538,10 +9631,10 @@ index 0000000..5cfb4a2
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..bbc4727
+index 0000000..6e60701
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,264 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -9774,7 +9867,7 @@ index 0000000..bbc4727
 +}
 +export function renderFollowDetails(container, p, stats) {
 +  if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths]);
++  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
 +  if (container.dataset.followSignature === signature) return;
 +  container.dataset.followSignature = signature;
 +  const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -9789,6 +9882,12 @@ index 0000000..bbc4727
 +  measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
 +  measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
 +  measured.push(metric("ADR", "ADR —", "armor"));
++  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
++  for(const [name,icon] of Object.entries(p.statusIcons||{})){
++    const chip=metric("Recorded status "+name,name.replace(/_/g," "),"follow-status");
++    if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";
++    chip.title="Recorded status icon"+(icon.status===2?" (flashing)":"");measured.push(chip);
++  }
 +  container.replaceChildren(...measured);
 +}
 +export function appendKillWeapon(container, weapon, headshot) {
@@ -9907,10 +10006,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..cdb9dc0
+index 0000000..e52ae0d
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1518 @@
+@@ -0,0 +1,1520 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -11429,6 +11528,8 @@ index 0000000..cdb9dc0
 +.director-indicator[hidden]{display:none;}
 +
 +.marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
++
++.follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -12250,6 +12351,89 @@ index 0000000..3534948
 +let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
 +assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
 +}finally{await browser.close()}
+diff --git a/web/test-hud-metadata-browser.mjs b/web/test-hud-metadata-browser.mjs
+new file mode 100644
+index 0000000..606bb82
+--- /dev/null
++++ b/web/test-hud-metadata-browser.mjs
+@@ -0,0 +1,33 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++
++ await page.locator('#seek').fill('900.8');await page.locator('#view3').click();
++ await page.waitForFunction(()=>document.querySelector('#roundClock').textContent==='C4'&&document.querySelector('#view3d').dataset.cameraPose,null,{timeout:60000});
++ const n=await page.locator('#roundNumber').textContent();console.log('Planted timer',n);
++ await page.keyboard.down('Tab');await page.locator('[data-score-tab="combat"]').click();
++ const cols=await page.locator('#scoreboardColumns th').allTextContents();console.log('Details columns',cols);assert(cols.includes('Recorded damage taken')&&cols.includes('Location')&&cols.includes('Observer')&&cols.includes('ADR'));
++ assert((await page.locator('#scoreboardRows').innerText()).includes('Player')||(await page.locator('#scoreboardRows').innerText()).includes('Spectating'));
++ await page.keyboard.up('Tab');await page.locator('#scoreboardClose').click();
++ await page.locator('#seek').fill('937.4');await page.waitForFunction(()=>document.querySelector('#roundClock').textContent!=='C4');
++ await page.locator('#seek').fill('900.8');await page.waitForFunction(()=>document.querySelector('#roundClock').textContent==='C4');
++ assert.equal(await page.locator('#roundNumber').textContent(),n);
++ assert.deepEqual(errors,[]);console.log('PASS',gl?'gl':'gpu','recorded bomb timer, rewind, additional scoreboard metadata');
++}finally{await browser.close()}
+diff --git a/web/test-hud-metadata-recording.mjs b/web/test-hud-metadata-recording.mjs
+new file mode 100644
+index 0000000..a1ff13e
+--- /dev/null
++++ b/web/test-hud-metadata-recording.mjs
+@@ -0,0 +1,12 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';import {HudTimeline} from './replay-hud.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const open=path=>{const r=new Replay(fs.readFileSync(path));while(!r.step(256)){};return r;};
++let r=open(process.env.REPLAY_DEM),events=JSON.parse(r.events()),only=k=>events.filter(e=>e.kind===k);
++assert.equal(only('location').length,15);assert.equal(only('spectator').length,238);assert.equal(only('showTimer').length,50);assert.equal(only('statusIcon').length,9);assert.equal(only('reloadSound').length,42);
++assert(only('statusIcon').every(e=>e.slot===null));assert(only('reloadSound').every(e=>e.slot===null));assert(only('damageReceived').every(e=>e.slot===null));
++assert(!JSON.parse(r.sound_events()).some(e=>e.source==='recordedReload'));
++const t=new HudTimeline(events),planted=only('bombDrop').find(e=>e.planted);assert(planted);assert.equal(t.at(planted.time+.01).timerShown,false);
++const subsequent=only('showTimer').find(e=>e.time>planted.time);assert(subsequent);assert.equal(t.at(subsequent.time+.01).timerShown,true);
++console.log('actual bomb timer',planted.time,subsequent.time,'location examples',only('location').map(e=>[e.slot,e.location]).slice(0,10));
++r.free();r=open(process.env.REPLAY_POV);events=JSON.parse(r.events());assert(only('health').some(e=>e.slot===1));assert(only('statusIcon').every(e=>e.slot===1));assert(only('damageReceived').every(e=>e.slot===1));r.free();
++console.log('PASS actual HUD metadata counts, no HLTV recipient fabrication, original bomb timer state, actual POV recipient');
+diff --git a/web/test-hud-metadata.mjs b/web/test-hud-metadata.mjs
+new file mode 100644
+index 0000000..fc9d683
+--- /dev/null
++++ b/web/test-hud-metadata.mjs
+@@ -0,0 +1,20 @@
++import assert from 'node:assert/strict';import {HudTimeline} from './replay-hud.js';import {stereoGain} from './replay-audio.js';
++const d=new HudTimeline([
++ {time:0,kind:"identity",slot:1,userId:2,connected:true},
++ {time:1,kind:"location",slot:1,location:"Bombsite A"},
++ {time:2,kind:"spectator",slot:1,spectating:true},
++ {time:2,kind:"statusIcon",slot:1,name:"c4",status:2,color:[255,128,0]},
++ {time:2,kind:"statusIcon",slot:null,name:"buyzone",status:1,color:[0,255,0]},
++ {time:3,kind:"damageReceived",slot:1,healthTaken:20,armorTaken:5},
++ {time:4,kind:"damageReceived",slot:null,healthTaken:90,armorTaken:90},
++ {time:4,kind:"bombDrop",planted:true,origin:[0,0,0]},
++ {time:5,kind:"statusIcon",slot:1,name:"c4",status:0,color:null},
++ {time:6,kind:"showTimer"},
++ {time:7,kind:"identity",slot:1,userId:3,connected:true}
++]);
++let s=d.at(4.5);assert.equal(s.locations[1],"Bombsite A");assert.equal(s.spectating[1],true);assert.deepEqual(s.damageReceived[1],{health:20,armor:5});assert.equal(s.damageReceived.null,undefined);assert.equal(s.statusIcons[1].c4.status,2);assert.equal(s.statusIcons.null,undefined);assert.equal(s.timerShown,false);
++assert.equal(d.at(5.5).statusIcons[1].c4,undefined);assert.equal(d.at(6.5).timerShown,true);
++assert.equal(d.at(7.5).locations[1],undefined);assert.equal(d.at(7.5).damageReceived[1],undefined);assert.equal(d.at(4.5).locations[1],"Bombsite A");
++const cue={source:"recordedReload",entity:1,volume:.7,origin:[0,0,0],attenuation:0};
++assert.deepEqual(stereoGain(cue,{slot:1,origin:[0,0,0]}),[.7,.7]);assert.deepEqual(stereoGain(cue,{slot:2,origin:[0,0,0]}),[0,0]);
++console.log("PASS seek-stable recorded HUD metadata, recipient-local damage and reload isolation");
 diff --git a/web/test-inspector-browser.mjs b/web/test-inspector-browser.mjs
 new file mode 100644
 index 0000000..08a2895
