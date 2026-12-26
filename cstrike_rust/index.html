@@ -27,6 +27,9 @@
         ><label class="file secondary"
           ><span>Add BSP map</span
           ><input id="bsp" type="file" accept=".bsp" /></label
+        ><label class="file secondary"
+          ><span>Add WAD</span
+          ><input id="wad" type="file" accept=".wad" /></label
         ><button id="cancel" hidden>Cancel decoding</button
         ><span id="status" role="status"
           >Drop a protocol 5 / 48 DEM to start.</span
@@ -38,7 +41,9 @@
             <span>TERRORISTS</span><strong id="scoreT">—</strong>
           </div>
           <div class="stage">
-            <strong id="mapname">NO MAP</strong><span id="clock">00:00</span>
+            <strong id="mapname">NO MAP</strong
+            ><span id="roundClock">ROUND —</span
+            ><small>Replay <span id="clock">00:00</span></small>
           </div>
           <div class="team ct">
             <strong id="scoreCT">—</strong><span>COUNTER-TERRORISTS</span>
@@ -46,6 +51,11 @@
         </div>
         <div class="field">
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
+          <div id="view3d" hidden>
+            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
+            <div id="cameraInfo" role="status"></div>
+            <div id="noFrame" hidden>No recorded player at this time.</div>
+          </div>
           <div class="roster left" id="rosterT"></div>
           <div class="roster right" id="rosterCT"></div>
           <div id="feed" aria-live="off"></div>
@@ -78,17 +88,58 @@
                 <option>2</option>
                 <option>4</option></select
               >×</label
-            ><button id="reset">All players</button
+            >
+            <div class="view-switch" role="group" aria-label="Replay view">
+              <button id="view2" aria-pressed="true">2D</button>
+              <button id="view3" disabled aria-pressed="false">3D</button>
+            </div>
+            <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <details id="lighting" hidden>
+              <summary>Lighting</summary>
+              <label
+                >Gamma
+                <input
+                  id="gamma3d"
+                  type="range"
+                  min="1.8"
+                  max="3"
+                  step=".1"
+                  value="2.2" /></label
+              ><label
+                >Brightness
+                <input
+                  id="brightness3d"
+                  type="range"
+                  min="0"
+                  max="2"
+                  step=".1"
+                  value="0" /></label
+              ><label
+                >Minimum model light
+                <input
+                  id="visibility3d"
+                  type="range"
+                  min="0"
+                  max="128"
+                  step="8"
+                  value="48"
+              /></label>
+            </details>
+            <button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button>
           </div>
         </div>
       </section>
       <div class="note">
-        <strong>Experimental 2D replay.</strong> Team scores, kills and player
-        positions are decoded from the demo; unavailable fields remain blank.
-        Stock BSP geometry is loaded on demand, but older/custom map revisions
-        may differ. Add the exact BSP if necessary. Textured 3D playback and
-        multiplayer require further porting.
+        <strong>Experimental 2D and 3D replay.</strong> Team scores, kills and
+        player positions are decoded from the demo. 3D uses the original Rust
+        renderer (WebGPU required), with recorded entity positions and
+        approximate spectator camera and model poses. Held/view weapon models
+        use recorded resource IDs where available; in-eye weapon pose is idle,
+        not precise animation. Game effects, audio, exact gait reconstruction
+        and live HLTV are not yet supported. Stock BSP/WAD and models load on
+        demand; older or custom maps may differ. Add matching BSP and WAD
+        locally if necessary.
       </div>
       <p class="keys">
         Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc

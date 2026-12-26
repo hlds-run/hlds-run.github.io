@@ -20,6 +20,214 @@ let worker,
   requestedTime = NaN,
   last = 0,
   timer;
+let mapBytes,
+  mapWad,
+  mapSky,
+  mapManifest,
+  mapAsset,
+  matchMapCrc = false,
+  mode3d = false,
+  chase = false,
+  view3d,
+  viewRequest = 0,
+  preparing3d = false,
+  modelLoading = false,
+  drawing3d = false,
+  drawScheduled = false;
+function dispose3d() {
+  try {
+    view3d?.free();
+  } catch {}
+  view3d = null;
+  delete $("view3d").dataset.renderedModels;
+  delete $("view3d").dataset.replayFrameTime;
+  $("cameraInfo").textContent = "";
+  modelLoading = false;
+  const old = $("canvas3d");
+  old.replaceWith(old.cloneNode(false));
+}
+function reset3d() {
+  viewRequest++;
+  mode3d = false;
+  preparing3d = false;
+  modelLoading = false;
+  dispose3d();
+  $("view3d").hidden = true;
+  $("canvas").hidden = false;
+  $("view2").setAttribute("aria-pressed", "true");
+  $("view3").setAttribute("aria-pressed", "false");
+  $("view3").disabled = true;
+  $("chase").hidden = true;
+  $("lighting").hidden = true;
+  $("reset").textContent = "All players";
+  $("noFrame").hidden = true;
+  mapBytes = null;
+  mapWad = null;
+  mapSky = null;
+  mapManifest = null;
+  mapAsset = null;
+  matchMapCrc = false;
+}
+function setMode3d(value) {
+  mode3d = value;
+  $("view3d").hidden = !value;
+  $("canvas").hidden = value;
+  $("view2").setAttribute("aria-pressed", String(!value));
+  $("view3").setAttribute("aria-pressed", String(value));
+  $("chase").hidden = !value;
+  $("lighting").hidden = !value;
+  $("reset").textContent = value ? "Auto follow" : "All players";
+  draw();
+}
+function resize3d() {
+  const c = $("canvas3d"),
+    dpr = Math.min(1.5, devicePixelRatio || 1);
+  const w = Math.min(1920, Math.max(1, Math.round(c.clientWidth * dpr)));
+  const h = Math.min(1080, Math.max(1, Math.round(c.clientHeight * dpr)));
+  if (c.width !== w) c.width = w;
+  if (c.height !== h) c.height = h;
+}
+async function open3d() {
+  if (!mapBytes || !meta || preparing3d) return;
+  if (view3d) {
+    setMode3d(true);
+    return;
+  }
+  const token = ++viewRequest,
+    gen = generation;
+  preparing3d = true;
+  $("view3").disabled = true;
+  try {
+    if (!navigator.gpu) throw Error("WebGPU is unavailable. Use 2D view.");
+    status("Loading Rust 3D renderer and map textures…");
+    const api = await import("./view3d.js");
+    const wad =
+      mapWad ||
+      (/^maps\/[a-z0-9_-]+\.wad$/i.test(mapAsset?.wad || "")
+        ? await api.fetchAsset(mapManifest, mapAsset.wad).catch(() => null)
+        : null);
+    if (token !== viewRequest || gen !== generation) return;
+    mapWad = wad;
+    const c = $("canvas3d");
+    $("view3d").hidden = false;
+    $("canvas").hidden = true;
+    resize3d();
+    let timeout;
+    const creating = api.createView(
+      c,
+      meta.map,
+      mapBytes,
+      mapWad,
+      mapSky,
+      mapManifest,
+    );
+    creating.then(
+      (r) => {
+        if (token !== viewRequest || gen !== generation)
+          try {
+            r.free();
+          } catch {}
+      },
+      () => {},
+    );
+    let result;
+    try {
+      result = await Promise.race([
+        creating,
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () =>
+              reject(
+                Error("3D renderer preparation timed out. Use 2D or retry."),
+              ),
+            45000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (token !== viewRequest || gen !== generation) {
+      return;
+    }
+    view3d = result;
+    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
+    view3d.visibility(Number($("visibility3d").value));
+    setMode3d(true);
+    status(
+      "3D ready · " +
+        (matchMapCrc
+          ? "BSP geometry CRC matches recording."
+          : "Map revision not confirmed; dynamic brush transforms disabled."),
+    );
+  } catch (e) {
+    if (token === viewRequest) {
+      viewRequest++;
+      preparing3d = false;
+      dispose3d();
+      setMode3d(false);
+      $("view3").disabled = !mapBytes;
+      status("3D unavailable: " + String(e.message || e));
+    }
+  } finally {
+    if (token === viewRequest) {
+      preparing3d = false;
+      $("view3").disabled = !mapBytes;
+    }
+  }
+}
+function render3d() {
+  if (!view3d || !mode3d || !frame || drawing3d) return;
+  const chosen = selected
+    ? frame.players?.find((p) => p.slot === selected)
+    : frame.players?.[0];
+  $("noFrame").hidden = !!chosen;
+  if (!chosen) return;
+  drawing3d = true;
+  try {
+    resize3d();
+    const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
+    $("view3d").dataset.renderedModels = String(count);
+    $("view3d").dataset.replayFrameTime = String(frame.time);
+    $("cameraInfo").textContent =
+      (chase ? "Chase · " : "Follow · ") +
+      chosen.name +
+      " · " +
+      count +
+      " models";
+  } catch (e) {
+    setMode3d(false);
+    status("3D rendering stopped: " + String(e.message || e));
+    dispose3d();
+  } finally {
+    drawing3d = false;
+  }
+  if (view3d && !modelLoading && mode3d) {
+    const instance = view3d;
+    modelLoading = true;
+    instance
+      .loadModels(
+        frame.players || [],
+        frame.entities || [],
+        () => view3d === instance,
+      )
+      .then((changed) => {
+        if (view3d === instance && changed) schedule3d();
+      })
+      .finally(() => {
+        if (view3d === instance) modelLoading = false;
+      });
+  }
+}
+function schedule3d() {
+  if (drawScheduled) return;
+  drawScheduled = true;
+  requestAnimationFrame(() => {
+    drawScheduled = false;
+    render3d();
+  });
+}
+
 function clock(t) {
   t = Math.max(0, Math.floor(t || 0));
   return (
@@ -36,6 +244,7 @@ function stop() {
   $("play").textContent = "▶ Play";
 }
 function clear() {
+  reset3d();
   stop();
   meta = null;
   frame = null;
@@ -51,6 +260,7 @@ function clear() {
   $("scoreT").textContent = $("scoreCT").textContent = "—";
   $("mapname").textContent = "NO MAP";
   $("clock").textContent = "00:00";
+  $("roundClock").textContent = "ROUND —";
   $("empty").hidden = false;
   for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = true;
   draw();
@@ -141,6 +351,9 @@ function receive(m) {
   }
   if (m.kind === "map") {
     polys = m.map.polygons;
+    mapSky = m.map.sky;
+    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
+    $("view3").disabled = !mapBytes;
     draw();
     status(
       m.source === "stock"
@@ -153,9 +366,12 @@ function receive(m) {
     pending = false;
     if (m.request >= drawnReq) {
       drawnReq = m.request;
-      frame = m.frame;
-      updateHUD();
-      draw();
+      const changed = !frame || frame.time !== m.frame.time;
+      frame = changed ? m.frame : frame;
+      if (changed) {
+        updateHUD();
+        draw();
+      }
     }
     if (requestedTime !== time) request();
   }
@@ -182,6 +398,9 @@ async function loadStock(name, gen) {
       .join("");
     if (hash !== map.sha256) throw Error("Map hash mismatch");
     if (gen !== generation || manualMap) return;
+    mapBytes = bytes.slice(0);
+    mapManifest = manifest;
+    mapAsset = map;
     worker.postMessage({ kind: "map", bytes, source: "stock" }, [bytes]);
   } catch (e) {
     if (gen === generation && !manualMap)
@@ -210,20 +429,43 @@ function updateHUD() {
     teams = {},
     scores = {},
     stats = {},
+    health = {},
+    accounts = {},
+    fov = {},
+    attrs = {},
     deaths = [];
+  let roundEnd = null;
   for (const e of events) {
     if (e.time > now) break;
     if (e.kind === "team") teams[e.slot] = e.team;
     else if (e.kind === "score") scores[e.team] = e.score;
     else if (e.kind === "playerScore") stats[e.slot] = e;
+    else if (e.kind === "health") {
+      if (e.slot === 0) {
+        for (let i = 1; i <= 32; i++) health[i] = e.health;
+      } else health[e.slot] = e.health;
+    } else if (e.kind === "fov") {
+      if (e.slot === 0) {
+        for (let i = 1; i <= 32; i++) fov[i] = e.fov;
+      } else fov[e.slot] = e.fov;
+    } else if (e.kind === "account") accounts[e.slot] = e.money;
+    else if (e.kind === "attributes") attrs[e.slot] = e.flags;
+    else if (e.kind === "roundTime" && e.seconds >= 0)
+      roundEnd = e.time + e.seconds;
     else if (e.kind === "death" && now - e.time < 6) deaths.push(e);
   }
   $("scoreT").textContent = scores.TERRORIST ?? "—";
   $("scoreCT").textContent = scores.CT ?? "—";
+  $("roundClock").textContent =
+    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —";
   const group = { TERRORIST: [], CT: [] };
   for (const p of players) {
     const team = teams[p.slot];
     p.team = team || "UNKNOWN";
+    p.health = health[p.slot] ?? null;
+    p.fov = fov[p.slot] ?? 90;
+    p.account = accounts[p.slot] ?? null;
+    p.flags = attrs[p.slot] ?? null;
     if (team === "TERRORIST" || team === "CT") group[team].push(p);
   }
   for (const [team, id] of [
@@ -247,6 +489,18 @@ function updateHUD() {
         ? stats[p.slot].kills + "/" + stats[p.slot].deaths
         : "—";
       b.append(a, n, s);
+      const detail = document.createElement("span");
+      detail.className = "detail";
+      detail.textContent =
+        (p.health === null ? "HP —" : "HP " + p.health) +
+        (p.account === null ? "" : " · $" + p.account.toLocaleString("en-US")) +
+        (p.weapon
+          ? " · " + p.weapon.replace(/^models\/p_/, "").replace(/\.mdl$/, "")
+          : "");
+      if (p.health !== null)
+        b.style.setProperty("--hp", Math.max(0, Math.min(100, p.health)) + "%");
+      if (p.flags !== null && p.flags & 1) b.classList.add("absent");
+      b.append(detail);
       b.onclick = () => {
         selected = p.slot;
         updateHUD();
@@ -273,6 +527,10 @@ function updateHUD() {
   );
 }
 function draw() {
+  if (mode3d) {
+    schedule3d();
+    return;
+  }
   const ratio = Math.min(2, devicePixelRatio || 1),
     w = canvas.clientWidth,
     h = canvas.clientHeight;
@@ -368,7 +626,7 @@ function toggle() {
 }
 function tick(t) {
   if (playing && meta) {
-    const dt = Math.min(0.1, (t - last) / 1000);
+    const dt = Math.min(0.25, (t - last) / 1000);
     seek(time + dt * speed);
     if (time >= meta.end) stop();
   }
@@ -396,9 +654,58 @@ $("bsp").onchange = async (e) => {
     status("BSP exceeds 64 MiB.");
     return;
   }
+  const oldManifest = mapManifest;
+  reset3d();
+  mapManifest = oldManifest;
   manualMap = true;
+  const token = viewRequest,
+    gen = generation;
   const bytes = await file.arrayBuffer();
+  if (token !== viewRequest || gen !== generation) return;
+  mapBytes = bytes.slice(0);
   worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
+};
+$("wad").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file || !mapBytes) return;
+  if (file.size > 64 * 1024 * 1024) {
+    status("WAD exceeds 64 MiB.");
+    return;
+  }
+  const was3d = mode3d;
+  const token = ++viewRequest,
+    gen = generation;
+  dispose3d();
+  preparing3d = false;
+  modelLoading = false;
+  setMode3d(false);
+  const bytes = await file.arrayBuffer();
+  if (token !== viewRequest || gen !== generation) return;
+  mapWad = bytes;
+  $("view3").disabled = false;
+  if (was3d) open3d();
+  else status("Local WAD loaded.");
+};
+$("view2").onclick = () => {
+  if (preparing3d) {
+    viewRequest++;
+    preparing3d = false;
+    dispose3d();
+    $("view3").disabled = !mapBytes;
+  }
+  setMode3d(false);
+};
+$("view3").onclick = open3d;
+for (const id of ["gamma3d", "brightness3d", "visibility3d"])
+  $(id).oninput = () => {
+    view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
+    view3d?.visibility(Number($("visibility3d").value));
+    schedule3d();
+  };
+$("chase").onclick = () => {
+  chase = !chase;
+  $("chase").setAttribute("aria-pressed", String(chase));
+  schedule3d();
 };
 $("cancel").onclick = () => {
   ++generation;
@@ -445,6 +752,9 @@ document.addEventListener("keydown", (e) => {
   }
 });
 new ResizeObserver(draw).observe(canvas);
+new ResizeObserver(() => {
+  if (mode3d) schedule3d();
+}).observe($("view3d"));
 document.addEventListener("dragover", (e) => {
   if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
 });
