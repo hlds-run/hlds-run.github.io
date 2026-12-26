@@ -57,6 +57,7 @@ self.onmessage = async ({ data: m }) => {
       fieldsFor(m.group,m.id);
       self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
+    if(m.kind==="clientReceipt"&&decoder)self.postMessage({kind:"clientReceipt",request:m.request,...JSON.parse(decoder.protocol_client_receipt(m.index))});
     if(m.kind==="snapshot"&&decoder){
       const result=Number.isInteger(m.seq)?(m.mode==="wire"?decoder.snapshot_wire(m.seq,m.offset,m.filter):decoder.snapshot_entities(m.seq,m.offset,m.filter)):decoder.snapshot_at(m.at,m.offset,m.filter);
       self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
@@ -70,6 +71,7 @@ self.onmessage = async ({ data: m }) => {
       self.postMessage({kind:"map",map,surfaceMarks,source:m.source});
     }
   } catch (e) {
+    if(m.kind==="clientReceipt"){self.postMessage({kind:"clientReceipt",request:m.request,available:false,reason:"Original client packet could not be decoded."});return;}
     if(m.kind==="snapshot"){self.postMessage({kind:"snapshot",request:m.request,available:false,reason:"Stored entity snapshot could not be decoded."});return;}
     self.postMessage({
       kind: "error",
