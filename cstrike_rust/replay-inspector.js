@@ -1,8 +1,8 @@
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
 const clock=t=>{
-  const ms=Math.max(0,Math.round(t*1000));
-  return Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
+  const ms=Math.round(Math.abs(t)*1000);
+  return (t<0?"−":"")+Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
 };
 export class ProtocolInspector {
   constructor(send,seek){
@@ -31,7 +31,8 @@ export class ProtocolInspector {
     $("protocolToggle").disabled=!rows.length;
     $("protocolGroup").value="";$("protocolFilter").value="";
     const indexed=rows.reduce((n,r)=>n+r.indexed,0),total=rows.reduce((n,r)=>n+r.count,0);
-    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times";
+    const container=meta.demoContainer;
+    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
   }
   render(){
     const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
@@ -65,13 +66,14 @@ export class ProtocolInspector {
     if(m.request!==this.request||!this.selected)return;
     const r=this.selected;this.offset=m.offset||0;
     const n=m.times?.length||0,decoded=(m.details||[]).filter(d=>d.records.length>0).length;
-    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
+    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; partial timestamp index)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
     const frag=document.createDocumentFragment(),occurrences=[];
     for(const [i,t] of (m.times||[]).entries()){
       const row=document.createElement("div"),button=document.createElement("button");button.type="button";row.className="protocol-occurrence";
       const fileClock=r.group==="Demo record";
       const inRange=!fileClock&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
-      const label=fileClock&&Number.isFinite(t)?"File "+clock(t):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
+      const section=m.details?.[i]?.records?.[0]?.fields?.directoryEntry;
+      const label=fileClock&&Number.isFinite(t)?"File "+clock(t)+(Number.isInteger(section)?" · Section "+section:""):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
       button.textContent="#"+fmt(this.offset+i+1)+" · "+label;
       button.disabled=!inRange;
       button.onclick=()=>{this.dialog.close();this.seek(t);};
