@@ -532,7 +532,7 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..d487b40
+index 0000000..651b8a8
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
 @@ -0,0 +1,1105 @@
@@ -1598,7 +1598,7 @@ index 0000000..d487b40
 +        self.camera_pose["estimatedDecalPolygons"]=serde_json::json!(self.estimated_decal_polygons);
 +        let w = self.canvas.width().max(1);
 +        let h = self.canvas.height().max(1);
-+        replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time);
++        self.camera_pose["localShells"]=replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time,recorded_pov&&alive,self.right_hand);
 +        self.camera_pose["recordedCorpses"]=replay_effects::recorded_corpses(&self.models,&self.renderer,&mut self.scene,&frame,&view,sky_color,sky_vec);
 +        self.camera_pose["effectMarkers"] = replay_effects::effects(&self.sprites,&mut self.scene,&self.spatial,&frame,view.time);
 +        self.camera_pose["effectStreakVertices"] = serde_json::json!(replay_effects::streaks(self.tracer_dot, &mut self.scene, &frame, &view, w, h));
@@ -1643,10 +1643,10 @@ index 0000000..d487b40
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..73178ab
+index 0000000..3b2ab26
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,507 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1751,14 +1751,45 @@ index 0000000..73178ab
 +/// Deterministic short shell trajectories from recorded fire events. Native
 +/// client RNG and collision integration are unavailable: clamp to the first BSP
 +/// contact rather than inventing further bounces.
-+pub fn shells(models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,scene:&mut Scene,world:&gs_world::World,frame:&Value,time:f64){
-+    let Some(events)=frame["effects"].as_array()else{return;};
++fn local_shell_origin(models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,e:&Value,t:f64,right:bool)->Option<Vec3>{
++    // Rebuild the recorded source-time viewmodel pose, never the pose at the
++    // current playback cursor. The native attachment result is unrecorded.
++    let model=&models.get(e["viewModel"].as_str()?)?.0;
++    let origin=Vec3::from(vec3(&e["gunOrigin"])?);
++    let angles=Vec3::from(vec3(&e["gunAngles"])?);
++    let seq=i32::try_from(e["animationSequence"].as_i64()?).ok()?;
++    let desc=model.sequences.get(usize::try_from(seq).ok()?)?;
++    let elapsed=(t-e["animationTime"].as_f64()?)as f32;
++    if !elapsed.is_finite()||elapsed<0.{return None;}
++    let duration=(desc.numframes-1).max(1)as f32/desc.fps.max(1.);
++    let phase=elapsed/duration;
++    let frame=if desc.flags&1!=0{phase.rem_euclid(1.)*256.}else{(phase*256.).clamp(0.,255.)};
++    let mut view=View::new(origin,angles);view.time=t;
++    let rotation=gs_render::camera::camera_viewmodel_rotation(&view);
++    let pose=gs_studio::pose::setup_bones(model,&gs_studio::pose::AnimState{sequence:seq,frame,controller:[127;4],..Default::default()},&rotation,
++        &gs_studio::pose::PoseParams{time:t,interpolate:false,mirror:right});
++    let attachment=model.attachments.get(usize::try_from(e["attachment"].as_u64()?).ok()?)?;
++    let bone=pose.bones.get(usize::try_from(attachment.bone).ok()?)?;
++    let result=Vec3::from(gs_studio::anim::transform(bone,attachment.org));
++    (result.is_finite()&&result.distance_squared(origin)<256.*256.).then_some(result)
++}
++pub fn shells(models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,scene:&mut Scene,world:&gs_world::World,frame:&Value,time:f64,own_eye:bool,right:bool)->Value{
++    let Some(events)=frame["effects"].as_array()else{return json!([]);};
++    let mut local_markers=Vec::new();
 +    for e in events.iter().filter(|e|e["kind"]=="shell").take(60){
 +        let Some(t)=e["time"].as_f64()else{continue;};
 +        let age=(time-t)as f32;
 +        if !(0.0..2.0).contains(&age){continue;}
 +        let Some((model,handle))=e["model"].as_str().and_then(|n|models.get(n))else{continue;};
-+        let (Some(origin),Some(velocity))=(vec3(&e["origin"]).map(Vec3::from),vec3(&e["velocity"]).map(Vec3::from))else{continue;};
++        let local=e["source"]=="recordedLocalPrediction";
++        let (origin,velocity)=if local{
++            if !own_eye||frame["matchMapCrc"]!=true{continue;}
++            let(Some(origin),Some(velocity))=(local_shell_origin(models,e,t,right),vec3(&e[if right{"velocityRight"}else{"velocityLeft"}]).map(Vec3::from))else{continue;};
++            (origin,velocity)
++        }else{
++            let(Some(origin),Some(velocity))=(vec3(&e["origin"]).map(Vec3::from),vec3(&e["velocity"]).map(Vec3::from))else{continue;};
++            (origin,velocity)
++        };
 +        let gravity=frame["lighting"]["gravity"].as_f64().filter(|v|*v>=0.&&*v<=2000.).unwrap_or(800.)as f32;
 +        let mut position=origin;
 +        let steps=(age*60.).ceil().max(1.)as usize;
@@ -1775,7 +1806,9 @@ index 0000000..73178ab
 +        let pose=gs_studio::pose::setup_bones(model,&gs_studio::pose::AnimState::default(),&rotation,&gs_studio::pose::PoseParams{time,interpolate:false,mirror:false});
 +        if pose.bones.is_empty(){continue;}
 +        scene.studios.push(gs_render::StudioDraw{model:*handle,bones:pose.bones,origin:position.to_array(),light:gs_render::StudioLight::FULLBRIGHT,local_lights:Vec::new(),body:0,skin:0,rendermode:RenderMode::Normal,blend:1.,view_model:false,mirrored:false,shell:None});
++        if local{local_markers.push(json!({"time":t,"source":"recordedLocalPrediction","model":e["model"],"viewModel":e["viewModel"],"attachment":e["attachment"],"rightHand":right,"estimatedAttachment":true,"estimatedTrajectory":true,"origin":origin.to_array(),"position":position.to_array()}));}
 +    }
++    json!(local_markers)
 +}
 +pub fn muzzle(sprites:&Sprites,scene:&mut Scene,model:&StudioModel,bones:&[Mat3x4],seq:i32,normalized:f32){
 +    let Some(s)=model.sequences.get(seq.max(0)as usize)else{return;};
@@ -2152,10 +2185,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..0b45b84
+index 0000000..c640979
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2009 @@
+@@ -0,0 +1,2015 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2182,6 +2215,7 @@ index 0000000..0b45b84
 +mod replay_local_client;
 +mod replay_protocol_service;
 +mod replay_surface_marks;
++mod replay_local_shells;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -2850,6 +2884,9 @@ index 0000000..0b45b84
 +                if let Some(name)=e[field].as_str().filter(|n|sprite_path(n).is_some()){
 +                    sprites.insert(name.to_owned());
 +                }
++            }
++            if e["kind"]=="shell"&&e["source"]=="recordedLocalPrediction"{
++                if let Some(name)=e["viewModel"].as_str(){models.insert(("localShellViewModel".to_owned(),name.to_owned()));}
 +            }
 +            if matches!(e["kind"].as_str(),Some("breakModel"|"shell"|"recordedBrass"|"corpse")){
 +                if let (Some(kind),Some(name))=(e["kind"].as_str(),e["model"].as_str()){
@@ -3585,7 +3622,7 @@ index 0000000..0b45b84
 +        n.starts_with("models/w_") && n.ends_with(".mdl") && !n.contains("..")
 +    });
 +    let decal=|index:i32|world.replay_decal_name(index).map(cstr).filter(|n|!n.is_empty()&&n.len()<=16&&n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'{'|b'}'|b'_'|b'-'|b'!')));
-+    let mut effects=Vec::new();
++    let (mut effects,local_shell_keys)=replay_local_shells::collect(world);
 +    for (time,bytes) in &world.replay_temps {
 +        if !time.is_finite(){continue;}
 +        let mut reader=MsgReader::new(bytes);
@@ -3646,7 +3683,9 @@ index 0000000..0b45b84
 +            let origin=args.origin();
 +            let time=f.time+e.delay;
 +            if !time.is_finite() || !origin.iter().all(|v|v.is_finite()&&v.abs()<1e6){continue;}
-+            if let Some((model,origin,velocity,avel))=replay_shell_event(&short,&args){
++            // Local prediction cues supersede their exact network duplicate.
++            if !local_shell_keys.contains(&(time.to_bits(),e.index,e.args))
++                && let Some((model,origin,velocity,avel))=replay_shell_event(&short,&args){
 +                if origin.iter().chain(velocity.iter()).all(|v|v.is_finite()&&v.abs()<1e6){
 +                    effects.push(json!({"time":time,"kind":"shell","origin":origin,"velocity":velocity,"model":model,"slot":args.entindex(),"yaw":args.angles()[1],"spin":avel,"window":2,"estimatedTrajectory":true}));
 +                }
@@ -4562,6 +4601,169 @@ index 0000000..ab5bed6
 +  assert_eq!(clip_value(json!(0)),Some(Some(0)));assert_eq!(clip_value(json!(-1)),Some(None));assert_eq!(clip_value(json!(255)),Some(None));assert_eq!(clip_value(json!(-2)),None);
 +  assert_eq!(inventory_mask(json!(2684420096u32)),Some(2684420096));assert_eq!(inventory_mask(json!(-1)),Some(u32::MAX));assert_eq!(bool_value(json!(0.0)),Some(false));assert_eq!(bool_value(json!(2)),None);
 + }
++}
+diff --git a/crates/cstrike-web/src/replay_local_shells.rs b/crates/cstrike-web/src/replay_local_shells.rs
+new file mode 100644
+index 0000000..8ab77a0
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_local_shells.rs
+@@ -0,0 +1,157 @@
++//! Cosmetic shell cues from original local DEM command 6, not world physics.
++//! The pinned client obtains the shell origin from a viewmodel attachment.
++//! Record source-time viewmodel pose inputs; the original attachment result,
++//! random variant and client integration are not in the demo.
++use gs_common::layout::{demo_info as di,ref_params as rp};
++use gs_hltv::world::{World,ReplayClientEvent};
++use gs_pmove::math::angle_vectors;
++use gs_protocol::structs::EventArgs;
++use serde_json::{Value,json};
++use std::collections::HashSet;
++use super::{client_event,cstr,demo_fields,f32_at,i32_at,xyz};
++
++type EventKey=(u32,u16,[u8;72]);
++#[derive(Clone,Copy,Debug,PartialEq)]
++enum Punch{Both,PitchOnly,IntegerDivision,AfterVectors,None}
++#[derive(Clone,Copy,Debug)]
++struct CueSpec{
++    model:&'static str,spin:f32,reverse:bool,mul:f32,add_z:f32,
++    attachment:usize,fixed_side:Option<bool>,punch:Punch,
++}
++// Cosmetic parameter subset of the pinned cs-client fire_spec/fire_elite.
++// Forward/up/right origin offsets are not used in the original local branch:
++// its origin is the viewmodel attachment. Fixed side is used only by Elites.
++fn spec(script:&str)->Option<CueSpec>{
++    use Punch::*;
++    let (model,spin,reverse,mul,add_z,attachment,fixed_side,punch)=match script{
++        "ak47"=>("rshell",9.,false,1.,-75.,1,Option::None,Both),
++        "aug"=>("rshell",8.,true,1.25,-122.,1,Option::None,Both),
++        "deagle"=>("pshell",5.,false,0.75,25.,1,Option::None,Both),
++        "famas"=>("rshell",8.,true,1.25,-122.,1,Option::None,IntegerDivision),
++        "fiveseven"=>("pshell",4.,false,0.75,35.,1,Option::None,AfterVectors),
++        "g3sg1"=>("rshell",17.,false,1.5,-50.,1,Option::None,Both),
++        "galil"=>("rshell",9.,false,1.,-75.,1,Option::None,IntegerDivision),
++        "glock18"=>("pshell",4.,false,0.65,25.,1,Option::None,Both),
++        "m249"=>("rshell",10.,true,1.2,-75.,1,Option::None,Both),
++        "m4a1"=>("rshell",10.,false,1.,-45.,1,Option::None,Both),
++        "mac10"=>("pshell",7.,false,0.75,-65.,1,Option::None,Both),
++        "mp5n"=>("pshell",13.,false,1.,-50.,1,Option::None,Both),
++        "p228"=>("pshell",4.,false,0.75,35.,1,Option::None,Both),
++        "p90"=>("rshell",10.,true,1.25,-50.,1,Option::None,Both),
++        "sg550"=>("rshell",17.,false,1.5,-50.,1,Option::None,AfterVectors),
++        "sg552"=>("rshell",15.,false,1.65,-120.,1,Option::None,Both),
++        "tmp"=>("pshell",8.,false,1.2,-50.,1,Option::None,Both),
++        "ump45"=>("pshell",13.,false,1.,-50.,1,Option::None,Both),
++        "usp"=>("pshell",5.,false,0.5,45.,1,Option::None,PitchOnly),
++        "xm1014"=>("shotgunshell",3.,false,1.25,-50.,1,Option::None,Both),
++        "elite_left"=>("pshell",5.,false,0.75,25.,2,Some(false),None),
++        "elite_right"=>("pshell",5.,false,0.75,25.,3,Some(true),None),
++        // The native scripts do not spawn these shells; explicit Brass remains authoritative.
++        _=>return Option::None
++    };
++    Some(CueSpec{model,spin,reverse,mul,add_z,attachment,fixed_side,punch})
++}
++fn vec_finite(v:[f32;3])->bool{v.iter().all(|v|v.is_finite()&&v.abs()<1e6)}
++fn velocity(spec:CueSpec,args:&EventArgs,right_hand:bool)->Option<([f32;3],f32)>{
++    let mut angles=args.angles();
++    let movement=args.velocity();
++    if !vec_finite(angles)||!vec_finite(movement){return None;}
++    // Event angle convention is already the local client view.
++    let p=args.iparam1()as f32/100.;let y=args.iparam2()as f32/100.;
++    match spec.punch{
++        Punch::Both=>{angles[0]+=p;angles[1]+=y;},
++        Punch::PitchOnly=>angles[0]+=p,
++        Punch::IntegerDivision=>{angles[0]+=(args.iparam1()/10_000_000)as f32;angles[1]+=(args.iparam2()/10_000_000)as f32;},
++        Punch::AfterVectors|Punch::None=>{},
++    }
++    if !vec_finite(angles){return None;}
++    let(f,r,u)=angle_vectors(angles);
++    let yaw=angles[1]+if spec.punch==Punch::AfterVectors{y}else{0.};
++    let side=if spec.fixed_side.unwrap_or(right_hand){-70.}else{70.}*if spec.reverse{-1.}else{1.};
++    // Midpoints from the original client cosmetic random ranges. Not its original RNG.
++    let v=std::array::from_fn(|i|(movement[i]*0.5+r[i]*side+u[i]*125.+f[i]*87.5)*spec.mul+if i==2{spec.add_z}else{0.});
++    (vec_finite(v)&&yaw.is_finite()).then_some((v,yaw))
++}
++#[derive(Clone,Copy)]
++struct Animation{time:f32,model:i32,sequence:i32,body:i32,direct:bool}
++fn animation(time:f32,model:i32,sequence:i32,body:i32,direct:bool)->Option<Animation>{
++    (time.is_finite()&&model>0&&(0..=127).contains(&sequence)&&(0..=255).contains(&body))
++      .then_some(Animation{time,model,sequence,body,direct})
++}
++/// Return source-time estimated cosmetic attachment cues and exact network
++/// duplicate keys. Preserve distinct local commands even if their times coincide.
++pub fn collect(world:&World)->(Vec<Value>,HashSet<EventKey>){
++    let mut out=Vec::new();let mut keys=HashSet::new();
++    if world.is_hltv{return(out,keys);}
++    let slot=world.player_num+1;
++    if !(1..=world.max_clients).contains(&slot){return(out,keys);}
++    let mut prior:Option<Animation>=None;
++    let mut prior_time=f32::NEG_INFINITY;
++    let mut last_model=0;
++    for id in world.frame_ids(){
++        if out.len()>=200_000{break;}
++        let Some(frame)=world.frame(id)else{continue;};
++        let t=frame.time;
++        if !t.is_finite(){continue;}
++        if t<prior_time{prior=None;}
++        prior_time=t;
++        let info=frame.demo_info.as_ref().map(|d|&d[..]);
++        let model=info.map(|d|i32_at(d,di::VIEWMODEL)).unwrap_or(last_model);
++        if model!=last_model{prior=None;last_model=model;}
++        for (ordinal,(kind,data)) in demo_fields(&frame.demo_data).into_iter().enumerate(){
++            if kind==7{
++                prior=animation(t,model,i32_at(data,0),i32_at(data,4),true);
++                continue;
++            }
++            if kind!=6||data.len()!=84||f32_at(data,8)!=0.||out.len()>=200_000{continue;}
++            let Ok(index)=u16::try_from(i32_at(data,4))else{continue;};
++            let event_args:[u8;72]=data[12..84].try_into().unwrap();
++            let args=EventArgs(Box::new(event_args));
++            if args.entindex()!=slot{continue;}
++            let Some(info)=info.filter(|d|i32_at(d,di::REF_PARAMS+0x44)==0&&i32_at(d,di::REF_PARAMS+0x4c)==0&&
++                i32_at(d,di::REF_PARAMS+0x8c)>0&&i32_at(d,di::REF_PARAMS+0xb0)==slot)else{continue;};
++            let Some(view_model)=world.replay_model_name(model).map(cstr).map(|s|s.to_ascii_lowercase())else{continue;};
++            let event=ReplayClientEvent{index,packet_index:None,args:event_args,delay:0.};
++            let Some(row)=client_event(world,t,frame.seqnr,ordinal,&event)else{continue;};
++            let Some(weapon)=row["weapon"].as_str()else{continue;};
++            if view_model!=format!("models/v_{weapon}.mdl"){continue;}
++            let Some(script)=row["script"].as_str().and_then(|s|s.strip_prefix("events/")).and_then(|s|s.strip_suffix(".sc"))else{continue;};
++            if let Some(a)=prior.filter(|a|a.model==model&&a.time<=t)
++                && let Some(s)=spec(script)
++                && let (Some(gun),Some(angles),Some(simorg))=(xyz(info,di::VIEW),xyz(info,di::REF_PARAMS+rp::VIEWANGLES),xyz(info,di::REF_PARAMS+rp::SIMORG))
++                && args.origin().iter().zip(simorg).all(|(p,q)|p.is_finite()&&(*p-q).abs()<16.)
++                && gun.iter().zip(simorg).all(|(p,q)|(*p-q).abs()<96.)
++                && let (Some((right,yaw)),Some((left,_)))=(velocity(s,&args,true),velocity(s,&args,false))
++            {
++                let name=format!("models/{}.mdl",s.model);
++                out.push(json!({"time":t,"kind":"shell","model":name,"slot":slot,
++                    "source":"recordedLocalPrediction","eventIndex":index,"packetSequence":frame.seqnr,"frameCommandOrdinal":ordinal,
++                    "viewModel":view_model,"gunOrigin":gun,"gunAngles":angles,"animationSequence":a.sequence,
++                    "animationBody":a.body,"animationTime":a.time,"animationSource":if a.direct{"recordedWeaponAnimation"}else{"recordedLocalPrediction"},
++                    "attachment":s.attachment,"velocityRight":right,"velocityLeft":left,"yaw":yaw,"spin":s.spin,
++                    "window":2,"estimatedTrajectory":true,"estimatedAttachment":true}));
++                keys.insert((t.to_bits(),index,event_args));
++            }
++            // The original local event also changes the model animation. A direct
++            // command at the same or later time wins, as in the visual replay.
++            if prior.is_none_or(|a|!a.direct||a.time<t)
++                && let (Some(seq),Some(body))=(row["sequence"].as_i64().and_then(|n|i32::try_from(n).ok()),row["body"].as_i64().and_then(|n|i32::try_from(n).ok()))
++                && let Some(a)=animation(t,model,seq,body,false){prior=Some(a);}
++        }
++    }
++    (out,keys)
++}
++#[cfg(test)]
++mod tests{
++    use super::*;
++    #[test]fn known_local_cue_parameters_and_hand_mirroring(){
++        let mut args=EventArgs(Box::new([0;72]));args.set_angles([0.;3]);args.set_velocity([0.;3]);
++        let s=spec("usp").unwrap();
++        assert_eq!(s.attachment,1);assert_eq!(s.model,"pshell");
++        let (r,_)=velocity(s,&args,true).unwrap();let (l,_)=velocity(s,&args,false).unwrap();
++        assert_eq!(r,[43.75,35.,107.5]);assert_eq!(l,[43.75,-35.,107.5]);
++        assert!(spec("awp").is_none()&&spec("scout").is_none()&&spec("m3").is_none()&&spec("knife").is_none());
++        let elite=spec("elite_left").unwrap();assert_eq!(elite.attachment,2);
++        assert_eq!(velocity(elite,&args,true),velocity(elite,&args,false));
++    }
 +}
 diff --git a/crates/cstrike-web/src/replay_overview.rs b/crates/cstrike-web/src/replay_overview.rs
 new file mode 100644
@@ -7137,7 +7339,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..a3ce09f
+index 0000000..f0efef0
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,186 @@
@@ -7306,7 +7508,7 @@ index 0000000..a3ce09f
 +
 +**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 +
-+**ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events; native transient pose simulation is deterministic, and the original client RNG and collision timing are not recorded.
++**ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events. For eligible local command-6 fire events, the viewer estimates the shell attachment from the original event-time refdef, matching stock viewmodel and preceding recorded/derived model animation, not the current playback pose. Its own-eye cosmetic appearance uses a deterministic native-range midpoint and the selected hand, and is omitted on an unmatched BSP. Original attachment results, client RNG and collision timing are not recorded.
 +
 +**Lighting:** brighter replay defaults (gamma 2.7, brightness 1.5, minimum studio-model ambient 48, 75% shadow lift). The optional replay-only lightmap curve preserves black and full-light endpoints and does not change the sky, HUD, or emissive surfaces. Native lighting disables this curve and ambient minimum; the renderer preserves native texture upload gamma.
 +
@@ -15774,6 +15976,180 @@ index 0000000..cc951fe
 + }
 + console.log('PASS actual local prediction file receipts, frame association and derived cues',path,count);r.free();
 +}
+diff --git a/web/test-local-shell-browser.mjs b/web/test-local-shell-browser.mjs
+new file mode 100644
+index 0000000..f7b8e73
+--- /dev/null
++++ b/web/test-local-shell-browser.mjs
+@@ -0,0 +1,52 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {examples} from './replay-examples.js';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;
++assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);
++const url=REPLAY_URL||'http://127.0.0.1:8782/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const decoder=new Replay(await fs.readFile('/tmp/replay-example-kz.dem'));while(!decoder.step(256)){}
++const cues=JSON.parse(decoder.effect_events()).filter(e=>e.kind==='shell'&&e.source==='recordedLocalPrediction');assert.equal(cues.length,9);
++const first=cues[0].time,second=cues[1].time;
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{
++  const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;
++  const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});
++ });
++ const ex=examples[1],paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[ex.demo.url,'/tmp/replay-example-kz.dem'],[ex.bsp.url,'/tmp/replay-example-kz.bsp'],...ex.sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++ for(const [remote,local] of paths) await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ await page.goto(new URL('?example=kz-highblock&t=753.715&slot=1&paused=1',url).href);
++ const camera=()=>page.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++ const waitShell=(count,hand=true)=>page.waitForFunction(([count,hand])=>{const el=document.querySelector('#view3d'),p=JSON.parse(el.dataset.cameraPose||'{}');return p.recorded&&p.localShells?.length===count&&p.localShells.every(s=>s.rightHand===hand);},[count,hand],{timeout:100000});
++ await waitShell(1);const initial=(await camera()).localShells[0];assert.equal(initial.time,first);assert.equal(initial.attachment,1);assert(initial.estimatedTrajectory&&initial.estimatedAttachment);assert.equal(initial.viewModel,'models/v_usp.mdl');
++ assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');
++ const seek=async time=>{
++  await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=String(t);e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++  await page.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.05,time,{timeout:30000});
++ };
++ await seek(first+.16);await waitShell(1);const later=(await camera()).localShells[0];assert.deepEqual(later.origin,initial.origin);assert.notDeepEqual(later.position,initial.position);
++ await seek(first-.08);await waitShell(0);await seek(first+.16);await waitShell(1);assert.deepEqual((await camera()).localShells[0],later);
++ await seek(second+.06);await waitShell(2);assert.equal((await camera()).localShells.find(s=>s.time===first).time,first);
++ const settings=page.locator('#observerSettings');
++ await settings.locator('summary').click();await page.locator('#rightHand').selectOption('left');await waitShell(2,false);
++ const left=(await camera()).localShells.find(s=>s.time===first);assert.notDeepEqual(left.origin,initial.origin);
++ await page.locator('#rightHand').selectOption('right');await waitShell(2);
++ await page.locator('#gpuBackend').selectOption('webgl2');
++ await page.waitForFunction(()=>document.querySelector('#view3d').dataset.backend==='webgl2',null,{timeout:100000});await waitShell(2);
++ await page.locator('#renderThread').selectOption('main');
++ await page.waitForFunction(()=>document.querySelector('#view3d').dataset.thread==='main',null,{timeout:100000});await waitShell(2);
++ await settings.locator('summary').click();
++ await page.setViewportSize({width:390,height:844});await waitShell(2);
++ await page.screenshot({path:'/tmp/replay-local-shell-mobile.png'});
++ await page.setViewportSize({width:1440,height:900});
++ await page.goto(new URL('?example=navi-fx-dust2&t=89.287&slot=5&paused=1',url).href);
++ await page.waitForFunction(()=>{const p=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return p.recorded===false&&p.localShells?.length===0;},null,{timeout:100000});
++ assert.deepEqual(errors,[]);
++ console.log('PASS actual KZ source-time shell attachment, movement, rewind, selected hand, WebGPU/WebGL2 worker/main, mobile and no HLTV local shell');
++}finally{decoder.free();await browser.close();}
+diff --git a/web/test-local-shell-pixels-browser.mjs b/web/test-local-shell-pixels-browser.mjs
+new file mode 100644
+index 0000000..37b7bf6
+--- /dev/null
++++ b/web/test-local-shell-pixels-browser.mjs
+@@ -0,0 +1,58 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {examples} from './replay-examples.js';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_URL,REPLAY_RELEASE}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_RELEASE);
++const url=REPLAY_URL||'http://127.0.0.1:8782/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',backend=process.env.BACKEND||'webgpu';
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const decoder=new Replay(await fs.readFile('/tmp/replay-example-kz.dem'));while(!decoder.step(256)){}
++const cues=JSON.parse(decoder.effect_events()).filter(e=>e.kind==='shell'&&e.source==='recordedLocalPrediction');
++const assets=JSON.parse(decoder.effect_assets());
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:830,height:530}});page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{
++  const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:REPLAY_ASSETS+'/'+name;
++  const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});
++ });
++ await page.route(examples[1].bsp.url,async r=>r.fulfill({body:await fs.readFile('/tmp/replay-example-kz.bsp'),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ await page.goto(url);
++ const sample=JSON.parse(decoder.frame(cues[0].time+.05));
++ await page.evaluate(async({root,backend,release,bspUrl,assets,sample})=>{
++   document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++   const api=await import('./releases/'+release+'/view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json());
++   const bsp=await fetch(bspUrl).then(r=>r.arrayBuffer());
++   const view=await api.createView(document.querySelector('#testCanvas'),'kz_ea_highblock',bsp,null,null,manifest,backend,'main');
++   await view.loadModels([...sample.players,{viewModel:sample.pov.viewModel}],sample.entities,()=>true,assets);
++   window.testShell=async({frame,enabled,match=true,chase=false})=>{
++      const snapshot={...frame,matchMapCrc:match,effects:enabled?frame.effects:frame.effects.filter(e=>!(e.kind==='shell'&&e.source==='recordedLocalPrediction'))};
++      return view.render(snapshot,1,chase);
++   };
++ },{root,backend,release:REPLAY_RELEASE,bspUrl:examples[1].bsp.url,assets,sample});
++ let found=false;
++ // Actual recorded frames only. Turn off only the reconstructed shell for the
++ // A/B framebuffer; no synthetic shot, camera or movement is introduced.
++ outer: for(const cue of [cues[0],cues[6],cues[7]])for(const age of [.025,.05,.08,.12,.17,.22]){
++   const frame=JSON.parse(decoder.frame(cue.time+age));
++   const off=await page.evaluate(a=>window.testShell({...a,enabled:false}),{frame});
++   assert.deepEqual(off.camera.localShells,[]);
++   const before=await page.locator('#testCanvas').screenshot();
++   const on=await page.evaluate(a=>window.testShell({...a,enabled:true}),{frame});
++   assert(on.camera.localShells.length>0);
++   const after=await page.locator('#testCanvas').screenshot();
++   if(before.equals(after))continue;
++   const bad=await page.evaluate(a=>window.testShell({...a,enabled:true,match:false}),{frame});
++   assert.deepEqual(bad.camera.localShells,[]);
++   const offAgain=await page.evaluate(a=>window.testShell({...a,enabled:false}),{frame});
++   assert.deepEqual(offAgain.camera.localShells,[]);assert.deepEqual(await page.locator('#testCanvas').screenshot(),before);
++   const chase=await page.evaluate(a=>window.testShell({...a,enabled:true,chase:true}),{frame});
++   assert.deepEqual(chase.camera.localShells,[]);
++   await fs.writeFile('/tmp/replay-local-shell-before-'+backend+'.png',before);
++   await fs.writeFile('/tmp/replay-local-shell-after-'+backend+'.png',after);
++   console.log('PASS actual KZ local shell modifies rendered pixels',backend,cue.time,age,on.camera.localShells.length);
++   found=true;break outer;
++ }
++ assert(found,'No actual shell appearance in tested recorded frames');assert.deepEqual(errors,[]);
++}finally{decoder.free();await browser.close();}
+diff --git a/web/test-local-shell-recording.mjs b/web/test-local-shell-recording.mjs
+new file mode 100644
+index 0000000..28622d2
+--- /dev/null
++++ b/web/test-local-shell-recording.mjs
+@@ -0,0 +1,46 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {pathToFileURL} from 'node:url';
++import {resolve,join} from 'node:path';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++const {REPLAY_KZ,REPLAY_DEM,REPLAY_POV,REPLAY_OLD_PKG}=process.env;
++assert(REPLAY_KZ&&REPLAY_DEM&&REPLAY_POV&&REPLAY_OLD_PKG);
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const old=await import(pathToFileURL(resolve(REPLAY_OLD_PKG,'cstrike_web.js')));
++old.initSync({module:fs.readFileSync(join(REPLAY_OLD_PKG,'cstrike_web_bg.wasm'))});
++function open(type,path){const d=new type(fs.readFileSync(path));while(!d.step(256)){}return d;}
++const isLocal=e=>e.kind==='shell'&&e.source==='recordedLocalPrediction';
++for(const path of [REPLAY_KZ,REPLAY_POV,REPLAY_DEM]){
++ const r=open(Replay,path),o=open(old.Replay,path);
++ const meta=JSON.parse(r.metadata()),all=JSON.parse(r.effect_events()),local=all.filter(isLocal);
++ const original=JSON.parse(r.local_predicted_events());
++ assert.equal(local.length,meta.hltv?0:path===REPLAY_KZ?9:10);
++ assert.deepEqual(all.filter(e=>!isLocal(e)),JSON.parse(o.effect_events()));
++ assert.equal(r.local_predicted_events(),o.local_predicted_events());
++ assert.equal(r.client_events(),o.client_events());
++ assert.equal(r.sound_events(),o.sound_events());
++ for(const [i,e] of local.entries()){
++  const source=original[i];assert.equal(e.time,source.frameTime);assert.equal(e.packetSequence,source.packetSequence);assert.equal(e.frameCommandOrdinal,source.frameCommandOrdinal);assert.equal(e.eventIndex,source.eventIndex);
++  assert.equal(e.slot,meta.localSlot);assert.equal(e.attachment,1);assert.equal(e.model,'models/pshell.mdl');assert.equal(e.viewModel,'models/v_usp.mdl');
++  assert(e.estimatedAttachment&&e.estimatedTrajectory);assert(e.animationTime<=e.time);assert.notDeepEqual(e.velocityRight,e.velocityLeft);
++  const raw=JSON.parse(o.frame(e.time)).pov;
++  assert.deepEqual(e.gunOrigin,raw.gunOrigin);assert.deepEqual(e.gunAngles,raw.angles);assert.equal(e.viewModel,raw.viewModel);
++  if(e.animationSource==='recordedWeaponAnimation') {assert.equal(e.animationSequence,raw.weaponAnimation);assert.equal(e.animationTime,raw.weaponAnimationTime);}
++  if(i===0)assert.equal(e.animationSource,'recordedWeaponAnimation');
++ }
++ if(local.length){
++  const assets=JSON.parse(r.effect_assets());assert(assets.some(e=>e.kind==='localShellViewModel'&&e.model==='models/v_usp.mdl'));assert(assets.some(e=>e.kind==='shell'&&e.model==='models/pshell.mdl'));
++  const t=local[0].time;assert.equal(JSON.parse(r.frame(t-.001)).effects.filter(isLocal).length,0);
++  assert.equal(JSON.parse(r.frame(t+.001)).effects.filter(isLocal).length,1);
++  assert.equal(JSON.parse(r.frame(t-.001)).effects.filter(isLocal).length,0);
++  const end=local.at(-1).time+2.01;assert.equal(JSON.parse(r.frame(end)).effects.filter(isLocal).length,0);
++  assert.equal(JSON.parse(r.frame(t+.001)).effects.filter(isLocal).length,1);
++ }
++ for(let i=0;i<80;i++){
++  const t=meta.start+(meta.end-meta.start)*i/79;
++  const a=JSON.parse(r.frame(t)),b=JSON.parse(o.frame(t));
++  a.effects=a.effects.filter(e=>!isLocal(e));assert.deepEqual(a,b);
++ }
++ console.log('PASS actual frame-associated shell cues, exact original API and prior effects',path,local.length);
++ r.free();o.free();
++}
 diff --git a/web/test-local-surface-marks-browser.mjs b/web/test-local-surface-marks-browser.mjs
 new file mode 100644
 index 0000000..b92efd7
@@ -17911,10 +18287,10 @@ index 0000000..86922f5
 +}finally{await browser.close()}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..67e4315
+index 0000000..05c03f7
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,453 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -18311,6 +18687,8 @@ index 0000000..67e4315
 +        if(effect.kind==="corpse" && PLAYER_MODELS.has(effect.model))
 +          paths.set(effect.model,"models/player/"+effect.model+"/"+effect.model+".mdl");
 +        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
++          paths.set(effect.model,effect.model);
++        if (effect.kind==="localShellViewModel" && /^models\/v_[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
 +          paths.set(effect.model,effect.model);
 +        if (/^models\/(rshell|rshell_big|pshell|shotgunshell|shell|bm_shell)\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
 +          paths.set(effect.model,effect.model);
