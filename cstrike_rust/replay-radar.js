@@ -10,18 +10,30 @@ export class ReplayRadar {
     this.heightRange = [0,1];
     this.cache = new WeakMap();
     this.rasters = 0;
+    this.playable = null;
+    this.geometryMode = "playable";
   }
-  setMap(polygons = [], sites = [], landmarks = []) {
+  setMap(polygons = [], sites = [], landmarks = [], playable = null) {
     this.polygons = polygons;
     this.sites = sites;
     this.landmarks=landmarks;
+    this.playable=playable;
+    this.rebuildGeometry();
+  }
+  setGeometryMode(mode){this.geometryMode=mode;this.rebuildGeometry();}
+  rebuildGeometry(){
+    const polygons=this.polygons;
+    const playable=this.geometryMode==="playable"&&this.playable?.cells?.length>=30;
+    this.filtered=!!playable;
+    const radius=playable?this.playable.step*.5+12:0;
+    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
     this.cache = new WeakMap();
     this.bounds = null;
     let minX = Infinity,
       minY = Infinity,
       maxX = -Infinity,
       maxY = -Infinity;
-    for (const poly of polygons)
+    for (const poly of shapes)
       for (const p of poly) {
         if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
         minX = Math.min(minX, p[0]);
@@ -33,7 +45,7 @@ export class ReplayRadar {
       this.bounds = { minX, minY, maxX, maxY };
     // Draw the higher face last. The height field is derived from the exact
     // recorded map surfaces, not from invented routes or an external image.
-    this.relief = polygons.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
+    this.relief = shapes.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
       .map(poly=>({poly,z:poly.reduce((sum,p)=>sum+p[2],0)/poly.length}))
       .sort((a,b)=>a.z-b.z);
     const elevations=this.relief.map(f=>f.z);
@@ -94,10 +106,16 @@ export class ReplayRadar {
     for(const {poly,z} of this.relief){
       const elevation=Math.round(12+220*Math.max(0,Math.min(1,(z-low)/span)));
       depth.fillStyle=`rgb(${elevation},${elevation},${elevation})`;
-      depth.beginPath();
-      poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});
-      depth.closePath();depth.fill();
-      depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();
+      if(this.filtered){const a=project(poly[0]),b=project(poly[2]);depth.fillRect(Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.abs(a[0]-b[0]),Math.abs(a[1]-b[1]));}
+      else {depth.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});depth.closePath();depth.fill();depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();}
+    }
+    if(this.filtered){
+      // Preserve actual BSP surface boundaries while removing disconnected
+      // rooftops and technical islands outside the reachable collision sketch.
+      const mask=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):Object.assign(document.createElement("canvas"),{width,height});
+      const mc=mask.getContext("2d");mc.setTransform(ratio,0,0,ratio,0,0);mc.fillStyle="#fff";mc.strokeStyle="#fff";mc.lineWidth=.75;
+      for(const poly of this.polygons){mc.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?mc.lineTo(x,y):mc.moveTo(x,y)});mc.closePath();mc.fill();mc.stroke();}
+      depth.globalCompositeOperation="destination-in";depth.drawImage(mask,0,0,w,h);depth.globalCompositeOperation="source-over";
     }
     const heights=depth.getImageData(0,0,width,height).data;
     const output=c.getImageData(0,0,width,height);
@@ -302,6 +320,7 @@ export class ReplayRadar {
     canvas.dataset.players = String(players.length);
     canvas.dataset.sites = String(this.sites.length);
     canvas.dataset.reliefFaces=String(this.relief.length);
+    canvas.dataset.geometry=this.filtered?"playable":"all";
     canvas.dataset.landmarks=String(this.landmarks.length);
     canvas.dataset.utility=String(effects.length);
   }

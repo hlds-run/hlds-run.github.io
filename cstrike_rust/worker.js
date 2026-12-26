@@ -1,4 +1,4 @@
-import init, { Replay, map_geometry } from "./pkg/cstrike_web.js";
+import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 let decoder,
   ready = init();
 self.onmessage = async ({ data: m }) => {
@@ -37,7 +37,7 @@ self.onmessage = async ({ data: m }) => {
     if (m.kind === "map")
       self.postMessage({
         kind: "map",
-        map: JSON.parse(map_geometry(new Uint8Array(m.bytes))),
+        map: JSON.parse(map_geometry_with_samples(new Uint8Array(m.bytes),decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0)),
         source: m.source,
       });
   } catch (e) {
