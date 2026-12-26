@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>GoldSrc Replay | HLDS.run</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <div class="brand">HLDS.RUN / <span>REPLAY LAB</span></div>
+          <h1>Counter-Strike replay</h1>
+          <p>
+            Powered by the cstrike_rust HLTV decoder. Your demo stays on this
+            device.
+          </p>
+        </div>
+        <a href="https://github.com/moondev10/cstrike_rust">Upstream ↗</a>
+      </header>
+      <section class="import">
+        <label class="file"
+          ><span>Open demo</span
+          ><input id="demo" type="file" accept=".dem" /></label
+        ><label class="file secondary"
+          ><span>Add BSP map</span
+          ><input id="bsp" type="file" accept=".bsp" /></label
+        ><button id="cancel" hidden>Cancel decoding</button
+        ><span id="status" role="status"
+          >Drop a protocol 5 / 48 DEM to start.</span
+        ><progress id="progress" hidden></progress>
+      </section>
+      <section class="viewer" aria-label="Replay viewer" id="viewer">
+        <div class="scoreline">
+          <div class="team t">
+            <span>TERRORISTS</span><strong id="scoreT">—</strong>
+          </div>
+          <div class="stage">
+            <strong id="mapname">NO MAP</strong><span id="clock">00:00</span>
+          </div>
+          <div class="team ct">
+            <strong id="scoreCT">—</strong><span>COUNTER-TERRORISTS</span>
+          </div>
+        </div>
+        <div class="field">
+          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
+          <div class="roster left" id="rosterT"></div>
+          <div class="roster right" id="rosterCT"></div>
+          <div id="feed" aria-live="off"></div>
+          <div id="empty">Open a demo to watch recorded players.</div>
+        </div>
+        <div class="controls">
+          <div id="markers" aria-label="Recorded kill markers"></div>
+          <input
+            id="seek"
+            type="range"
+            min="0"
+            max="0"
+            step=".1"
+            value="0"
+            aria-label="Replay timeline"
+            disabled
+          />
+          <div class="toolbar">
+            <button id="play" disabled>▶ Play</button
+            ><button id="prev" disabled aria-label="Previous kill">
+              ‹ Kill</button
+            ><button id="next" disabled aria-label="Next kill">Kill ›</button
+            ><span id="time">00:00 / 00:00</span
+            ><label
+              >Speed
+              <select id="speed">
+                <option>.25</option>
+                <option>.5</option>
+                <option selected>1</option>
+                <option>2</option>
+                <option>4</option></select
+              >×</label
+            ><button id="reset">All players</button
+            ><button id="fullscreen">Fullscreen</button>
+          </div>
+        </div>
+      </section>
+      <div class="note">
+        <strong>Experimental 2D replay.</strong> Team scores, kills and player
+        positions are decoded from the demo; unavailable fields remain blank.
+        Stock BSP geometry is loaded on demand, but older/custom map revisions
+        may differ. Add the exact BSP if necessary. Textured 3D playback and
+        multiplayer require further porting.
+      </div>
+      <p class="keys">
+        Space play/pause · ←/→ seek 5 seconds · 1–9 select visible player · Esc
+        clear selection
+      </p>
+      <footer>
+        MIT-licensed upstream by moondev10. No game audio or executable game
+        assets are bundled.
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
