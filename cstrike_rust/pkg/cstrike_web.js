@@ -39,6 +39,23 @@ export class Replay {
         }
     }
     /**
+     * Asset names only, bounded and deduplicated. The browser independently
+     * allowlists against the approved catalog before fetching any file.
+     * @returns {string}
+     */
+    effect_assets() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_effect_assets(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Exact recorded temporary-entity payloads decoded by the common protocol parser.
      * The public result is bounded, data-only and has no script evaluation.
      * @returns {string}
@@ -133,6 +150,32 @@ export class Replay {
         }
     }
     /**
+     * Compute bounded, optional visual-only first-world-surface projections.
+     * Exact recorded decal events remain separate and always take priority.
+     * @param {Uint8Array | number[]} bytes
+     * @returns {string}
+     */
+    prepare_surface_marks(bytes) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.replay_prepare_surface_marks(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * Protocol inventory includes valid framed records independent of entity snapshots.
      * @returns {string}
      */
@@ -186,6 +229,21 @@ export class Replay {
         let deferred1_1;
         try {
             const ret = wasm.replay_sound_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
+    spray_inventory() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_spray_inventory(this.__wbg_ptr);
             deferred1_0 = ret[0];
             deferred1_1 = ret[1];
             return getStringFromWasm0(ret[0], ret[1]);

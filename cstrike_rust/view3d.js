@@ -248,6 +248,13 @@ async function workerTransport(canvas, mapName, bsp, wad, sky, preference, sampl
       model(name, bytes) {
         return call("model", { name, bytes }, [bytes.buffer]);
       },
+      sprayArchive(bytes,hashes) {
+        return call("sprayArchive", {bytes,hashes}, [bytes.buffer], 30000);
+      },
+      sprayWad(slot,bytes) {
+        return call("sprayWad",{slot,bytes},[bytes.buffer]);
+      },
+      removeSprayWad(slot) { return call("removeSprayWad",{slot}); },
       free() {
         fail(Error("Render worker disposed"));
       },
@@ -340,6 +347,9 @@ export async function createView(
       model(name, bytes) {
         renderer.add_model(name, bytes);
       },
+      sprayArchive(bytes,hashes) {return JSON.parse(renderer.add_spray_archive(bytes,JSON.stringify(hashes)));},
+      sprayWad(slot,bytes) {return JSON.parse(renderer.add_spray_wad(slot,bytes));},
+      removeSprayWad(slot) {renderer.remove_spray_wad(slot);},
       free() {
         renderer.free();
       },
@@ -362,6 +372,9 @@ export async function createView(
     visibility(value) {
       transport.settings({ visibility: value });
     },
+    importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
+    importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},
+    removeSprayWad(slot) {return Promise.resolve(transport.removeSprayWad(slot));},
     async loadModels(players, entities, active, effects = []) {
       if (!manifest) return false;
       const paths = new Map();
@@ -372,6 +385,9 @@ export async function createView(
       };
       for (const effect of effects) {
         addSprite(effect.sprite);
+        addSprite(effect.dropSprite);
+        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
+          paths.set(effect.model,effect.model);
         if (/^models\/(r|p|shotgun)shell\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
           paths.set(effect.model,effect.model);
       }

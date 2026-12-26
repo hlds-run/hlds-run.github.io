@@ -27,6 +27,8 @@ self.onmessage = async ({ data: m }) => {
         sounds: JSON.parse(decoder.sound_events()),
         clientEvents: JSON.parse(decoder.client_events()),
         inventory: JSON.parse(decoder.protocol_inventory()),
+        effectAssets: JSON.parse(decoder.effect_assets()),
+        sprayInventory: JSON.parse(decoder.spray_inventory()),
       });
     }
     if (m.kind === "frame" && decoder)
@@ -40,12 +42,13 @@ self.onmessage = async ({ data: m }) => {
       ...JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset))
     });
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
-    if (m.kind === "map")
-      self.postMessage({
-        kind: "map",
-        map: JSON.parse(map_geometry_with_samples(new Uint8Array(m.bytes),decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0)),
-        source: m.source,
-      });
+    if (m.kind === "map") {
+      const bytes = new Uint8Array(m.bytes);
+      const map = JSON.parse(map_geometry_with_samples(bytes,decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0));
+      let surfaceMarks={available:false,count:0};
+      if(decoder)try{surfaceMarks=JSON.parse(decoder.prepare_surface_marks(bytes));}catch(e){console.warn("Estimated marks omitted:",String(e?.message||e));}
+      self.postMessage({kind:"map",map,surfaceMarks,source:m.source});
+    }
   } catch (e) {
     self.postMessage({
       kind: "error",
