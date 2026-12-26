@@ -18,7 +18,7 @@ const blank = () => ({
   ammo: {},
   weaponList: {},
   progress: {},
-  locations:{},spectating:{},statusIcons:{},damageReceived:{},
+  locations:{},spectating:{},statusIcons:{},damageReceived:{},localVisuals:{},
   timerShown:true,
   bomb: null,
   roundEnd: null,
@@ -42,7 +42,7 @@ const clone = (s) => ({
   ammo: { ...s.ammo },
   weaponList: { ...s.weaponList },
   progress: { ...s.progress },
-  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},
+  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},localVisuals:{...s.localVisuals},
   timerShown:s.timerShown,
   bomb:s.bomb,
   roundEnd: s.roundEnd,
@@ -67,7 +67,7 @@ function apply(s, e) {
   if(e.kind==="identity"){
     const old=s.identities[e.slot];
     if(old!==undefined&&old!==e.userId||!e.connected) {
-      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived","localVisuals"])delete s[field][e.slot];
     }
     s.identities[e.slot]=e.connected?e.userId:0;
   }
@@ -119,7 +119,21 @@ function apply(s, e) {
   else if(e.kind==="location"&&Number.isInteger(e.slot))s.locations[e.slot]=e.location;
   else if(e.kind==="spectator"&&Number.isInteger(e.slot))s.spectating[e.slot]=e.spectating;
   else if(e.kind==="showTimer")s.timerShown=true;
-  else if(e.kind==="hudReset"){s.timerShown=true;if(e.slot!=null)delete s.statusIcons[e.slot];}
+  else if(e.kind==="hudReset"){
+    s.timerShown=true;
+    if(e.slot!=null){
+      delete s.statusIcons[e.slot];
+      const prior=s.localVisuals[e.slot]||{};
+      // CHud::ResetHUD resets night vision and flashlight, not train position.
+      // CHudAmmo::Reset preserves only the crosshair-hide bit.
+      s.localVisuals[e.slot]={...prior,nightVision:false,flashlight:false,battery:100,flags:(prior.flags||0)&0x40};
+    }
+  }
+  else if(Number.isInteger(e.slot)&&e.slot>0&&["nightVisionToggle","flashlightBattery","flashlightToggle","trainPosition","hudFlags"].includes(e.kind)){
+    const prior=s.localVisuals[e.slot]||{};
+    const next=e.kind==="nightVisionToggle"?{nightVision:e.enabled}:e.kind==="flashlightBattery"?{battery:e.battery}:e.kind==="flashlightToggle"?{flashlight:e.enabled,battery:e.battery}:e.kind==="trainPosition"?{trainPosition:e.position}:{flags:e.flags};
+    s.localVisuals[e.slot]={...prior,...next};
+  }
   else if(e.kind==="statusIcon"&&e.slot!=null){
     const icons={...s.statusIcons[e.slot]};
     if(e.status===0)delete icons[e.name];else {
@@ -355,6 +369,24 @@ export function loadScopeSprite(manifest){
   }catch{return false;}finally{scopeLoading=null;}})();
   return scopeLoading;
 }
+// A client-only HUD message has no general player recipient on HLTV. Even
+// on a POV DEM it can only describe the original camera, never an observer's
+// newly selected target or a chase camera.
+export function localVisualAt(state,meta,player,third=false){
+  if(third||meta?.hltv||!player?.pov||player.slot!==meta?.localSlot)return null;
+  return state.localVisuals[player.slot]||null;
+}
+export function nightVisionEnabled(state){
+  // CHud::DrawElements returns before drawing NVG when HIDEHUD_ALL is set.
+  return state?.nightVision===true&&!(state.flags&4);
+}
+export function localNightVisionLight(state,frame){
+  if(!nightVisionEnabled(state)||!Number.isFinite(frame?.time)||!Array.isArray(frame?.pov?.origin)||frame.pov.origin.length!==3||!frame.pov.origin.every(Number.isFinite))return null;
+  // The original client generates a random 750–800 radius every frame and
+  // the user may adjust tint alpha. Neither setting/seed is in these messages.
+  // Reconstruct only the default presentation, using a stable midpoint radius.
+  return {kind:"dlight",time:frame.time,window:.1,origin:frame.pov.origin,radius:775,decay:0,color:[1,20,1],estimated:true,source:"localNightVisionPresentation"};
+}
 // The classic spectator view: native crosshair shape and zoom cutoff, excluding
 // unknown client-only flags and RNG. No made-up clip or armour on HLTV.
 export function drawClassicAim(
@@ -365,6 +397,8 @@ export function drawClassicAim(
   eventList = [],
   clean = false,
   scopeStyle = "vector",
+  visual = null,
+  respectLocalFlags = false,
 ) {
   if (canvas.width !== viewSize.width) canvas.width = viewSize.width;
   if (canvas.height !== viewSize.height) canvas.height = viewSize.height;
@@ -374,8 +408,15 @@ export function drawClassicAim(
   c.clearRect(0, 0, w, h);
   canvas.dataset.aim = "none";
   delete canvas.dataset.scopeSprite;
+  delete canvas.dataset.nightVision;
+  const nightVision=nightVisionEnabled(visual);
+  if(nightVision){
+    c.fillStyle="rgba(50,225,50,"+110/255+")";
+    c.fillRect(0,0,w,h);canvas.dataset.nightVision="recorded-toggle-default-presentation";
+  }
   if (
     clean ||
+    (respectLocalFlags && (visual?.flags&4)) ||
     !player ||
     player.solid === 0 ||
     (typeof player.health === "number" && player.health === 0)
@@ -418,6 +459,7 @@ export function drawClassicAim(
     canvas.dataset.aim = "scope";
     return;
   }
+  if(respectLocalFlags&&(visual?.flags&0x41))return;
   const short = player.weapon?.replace(/^models\/p_/, "").replace(/\.mdl$/, ""),
     id = IDs[short];
   if (!id || fov <= 54 || [3, 13, 18, 24].includes(id)) {
@@ -454,7 +496,7 @@ export function drawClassicAim(
   dist = Math.max(1, Math.floor((dist * w) / base));
   len = Math.max(2, Math.floor((len * w) / base));
   c.fillStyle =
-    "rgba(50,250,50," + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
+    (nightVision ? "rgba(250,50,50," : "rgba(50,250,50,") + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
   c.fillRect(cx - dist - len + 1, cy, len, 1);
   c.fillRect(cx + dist, cy, len, 1);
   c.fillRect(cx, cy - dist - len + 1, 1, len);

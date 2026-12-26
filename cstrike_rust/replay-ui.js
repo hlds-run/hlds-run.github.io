@@ -238,7 +238,7 @@ export function renderPlayerDetails(container, p) {
 }
 export function renderFollowDetails(container, p, stats) {
   if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons,p.localVisual]);
   if (container.dataset.followSignature === signature) return;
   container.dataset.followSignature = signature;
   const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -258,6 +258,17 @@ export function renderFollowDetails(container, p, stats) {
   if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
   measured.push(metric("ADR", "ADR —", "armor"));
   if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
+  // These values come from the original client HUD (or its recorded reset),
+  // not from the observed player's entity model or inferred battery drain.
+  const visual=p.localVisual;
+  if(Number.isInteger(visual?.battery)&&visual.battery>=0&&visual.battery<=100){
+    const battery=metric("Local flashlight battery",`Light ${visual.battery}%`,"follow-status");
+    battery.title=visual.flashlight===true?"Recorded local flashlight on":visual.flashlight===false?"Recorded local flashlight off":"Recorded battery; on/off not recorded";
+    battery.dataset.localVisual="flashlight";measured.push(battery);
+  }
+  if(visual?.nightVision===true){const nvg=metric("Recorded local night vision","NVG","follow-status");nvg.title="Recorded toggle; default tint and reconstructed light";nvg.dataset.localVisual="nightVision";measured.push(nvg);}
+  if(Number.isInteger(visual?.trainPosition)&&visual.trainPosition>0){const train=metric("Recorded train HUD position",`Train ${visual.trainPosition}`,"follow-status");train.dataset.localVisual="train";measured.push(train);}
+
   for(const [name,icon] of Object.entries(p.statusIcons||{})){
     const chip=metric("Recorded status "+name,name.replace(/_/g," "),"follow-status");
     if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";

@@ -14,6 +14,8 @@ import {
   progressAt,
   equipmentAt,
   loadScopeSprite,
+  localVisualAt,
+  localNightVisionLight,
 } from "./replay-hud.js";
 const $ = (id) => document.getElementById(id),
   canvas = $("canvas");
@@ -408,11 +410,14 @@ async function render3d() {
     drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
     return;
   }
+  const hudState=timeline.at(snapshot.time);
+  const localVisual=localVisualAt(hudState,meta,chosen,third);
+  const nvgLight=localNightVisionLight(localVisual,snapshot);
   drawing3d = instance;
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
+      { ...snapshot, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
       slot,
       third,
       size,
@@ -423,7 +428,6 @@ async function render3d() {
     $("view3d").dataset.renderMs = String(ms);
     $("view3d").dataset.viewAnimation = JSON.stringify(animation);
     $("view3d").dataset.cameraPose = JSON.stringify(camera);
-    const hudState=timeline.at(snapshot.time);
     const bomb=hudState.bomb;
     const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
     if (!$("radarBox").hidden)
@@ -432,7 +436,7 @@ async function render3d() {
         angles: chosen.angles,
       },markers,snapshot.entities||[]);
     const hud=$("hudAim");
-    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
+    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic");
     delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
     const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
     drawFlash(hud,displayedFlash,chosen,third);
@@ -986,7 +990,7 @@ function updateHUD() {
   const followedStats = followed ? stats[followed.slot] : null;
   const followedEquipment=followed?equipmentAt(state,followed.slot):null;
   // HUD names and packet equipment must not mutate the recorded render target.
-  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null}:null;
+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
   setText("observedName", followed?.name || "No player recorded");
   renderFollowDetails($("observedStats"),followedDetails,followedStats);
   setText(
