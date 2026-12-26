@@ -1,4 +1,5 @@
 import { ReplayAudio } from "./replay-audio.js";
+import { ReplayRadar } from "./replay-radar.js";
 import {
   HudTimeline,
   eventIndex,
@@ -6,8 +7,8 @@ import {
   drawClassicAim,
 } from "./replay-hud.js";
 const $ = (id) => document.getElementById(id),
-  canvas = $("canvas"),
-  ctx = canvas.getContext("2d");
+  canvas = $("canvas");
+const radar = new ReplayRadar();
 const audio = new ReplayAudio((s) => {
   const toggle = $("soundToggle"),
     label = $("soundStatus");
@@ -37,6 +38,10 @@ let worker,
   feedSignature = "",
   playerSignature = "",
   hudMode = "broadcast",
+  radarSize = "small",
+  rosterMode = "full",
+  fpsLimit = 60,
+  lastRenderedAt = 0,
   frame,
   polys = [],
   manualMap = false,
@@ -72,6 +77,7 @@ function dispose3d() {
   delete $("view3d").dataset.renderedModels;
   delete $("view3d").dataset.replayFrameTime;
   delete $("view3d").dataset.viewAnimation;
+  delete $("view3d").dataset.backend;
   $("cameraInfo").textContent = "";
   modelLoading = false;
   const old = $("canvas3d");
@@ -94,6 +100,8 @@ function reset3d() {
   $("handLabel").hidden = true;
   $("classicPlayerLabel").hidden = true;
   $("viewer").dataset.hudMode = "broadcast";
+  $("radarBox").hidden = true;
+  $("observedPlayer").hidden = true;
   $("reset").textContent = "All players";
   $("noFrame").hidden = true;
   mapBytes = null;
@@ -136,7 +144,6 @@ async function open3d() {
   preparing3d = true;
   $("view3").disabled = true;
   try {
-    if (!navigator.gpu) throw Error("WebGPU is unavailable. Use 2D view.");
     status("Loading Rust 3D renderer and map textures…");
     const api = await import("./view3d.js");
     const wad =
@@ -158,6 +165,7 @@ async function open3d() {
       mapWad,
       frame?.lighting?.skyName || mapSky,
       mapManifest,
+      $("gpuBackend").value,
     );
     creating.then(
       (r) => {
@@ -189,12 +197,15 @@ async function open3d() {
       return;
     }
     view3d = result;
+    $("view3d").dataset.backend = view3d.backend;
     view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d.visibility(Number($("visibility3d").value));
     view3d.hand($("rightHand").value === "right");
     setMode3d(true);
     status(
       "3D ready · " +
+        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
+        " · " +
         (matchMapCrc
           ? "BSP geometry CRC matches recording."
           : "Map revision not confirmed; dynamic brush transforms disabled."),
@@ -231,6 +242,11 @@ function render3d() {
     const count = view3d.render({ ...frame, matchMapCrc }, selected, chase);
     $("view3d").dataset.renderedModels = String(count);
     $("view3d").dataset.replayFrameTime = String(frame.time);
+    if (!$("radarBox").hidden)
+      radar.draw($("radarCanvas"), frame.players || [], chosen.slot, true, {
+        origin: chosen.origin,
+        angles: chosen.angles,
+      });
     $("view3d").dataset.viewAnimation = JSON.stringify(view3d.viewAnimation());
     drawClassicAim(
       $("hudAim"),
@@ -273,10 +289,21 @@ function render3d() {
 function schedule3d() {
   if (drawScheduled) return;
   drawScheduled = true;
-  requestAnimationFrame(() => {
+  const next = (now) => {
+    if (
+      playing &&
+      fpsLimit &&
+      lastRenderedAt &&
+      now - lastRenderedAt < 1000 / fpsLimit - 0.8
+    ) {
+      requestAnimationFrame(next);
+      return;
+    }
     drawScheduled = false;
+    lastRenderedAt = now;
     render3d();
-  });
+  };
+  requestAnimationFrame(next);
 }
 
 function clock(t) {
@@ -308,6 +335,7 @@ function clear() {
   audio.setCatalog(null);
   $("soundToggle").disabled = true;
   polys = [];
+  radar.setMap();
   selected = 0;
   pending = false;
   manualMap = false;
@@ -424,6 +452,7 @@ function receive(m) {
   }
   if (m.kind === "map") {
     polys = m.map.polygons;
+    radar.setMap(polys, m.map.sites || []);
     mapSky = m.map.sky;
     matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
     $("view3").disabled = !mapBytes;
@@ -458,6 +487,7 @@ async function loadStock(name, gen) {
     );
     if (gen !== generation) return;
     audio.setCatalog(manifest);
+    mapManifest = manifest;
     const map = manifest.maps[name.toLowerCase()];
     if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
       if (gen === generation && !manualMap)
@@ -503,6 +533,11 @@ function applyHudMode() {
   $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
   $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
   $("classicTarget").hidden = !mode3d || hudMode !== "classic";
+  $("radarBox").hidden = !mode3d || hudMode === "clean" || radarSize === "off";
+  $("radarBox").dataset.size = radarSize;
+  $("viewer").dataset.radar = mode3d && hudMode !== "clean" ? radarSize : "off";
+  $("viewer").dataset.rosterMode = rosterMode;
+  $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast";
 }
 function choosePlayer(slot) {
   selected = slot;
@@ -602,9 +637,14 @@ function updateHUD() {
         const stat = p.kills !== null ? p.kills + "/" + p.deaths : "—";
         b.children[0].textContent = p.slot;
         b.children[1].textContent = p.name;
-        b.children[2].textContent = stat;
+        b.children[2].textContent = p.health === null ? "—" : String(p.health);
+        b.children[2].setAttribute(
+          "aria-label",
+          p.health === null ? "Health not recorded" : "HP " + p.health,
+        );
         b.children[3].textContent =
-          (p.health === null ? "HP —" : "HP " + p.health) +
+          "K/D " +
+          stat +
           (p.account === null
             ? ""
             : " · $" + p.account.toLocaleString("en-US")) +
@@ -658,6 +698,26 @@ function updateHUD() {
   }
   $("classicPlayer").value = String(selected);
   const followed = selected ? visible.get(selected) : players[0];
+  const followedStats = followed ? stats[followed.slot] : null;
+  setText("observedName", followed?.name || "No player recorded");
+  setText(
+    "observedStats",
+    followed
+      ? [
+          followed.health === null ? "HP —" : "HP " + followed.health,
+          followed.weapon?.replace(/^models\/p_/, "").replace(/\.mdl$/, "") ||
+            "Weapon —",
+          followedStats
+            ? "K/D " + followedStats.kills + "/" + followedStats.deaths
+            : "",
+          followed.account === null
+            ? ""
+            : "$" + followed.account.toLocaleString("en-US"),
+        ]
+          .filter(Boolean)
+          .join("   ·   ")
+      : "",
+  );
   setText(
     "classicTarget",
     followed
@@ -700,91 +760,7 @@ function draw() {
     schedule3d();
     return;
   }
-  const ratio = Math.min(2, devicePixelRatio || 1),
-    w = canvas.clientWidth,
-    h = canvas.clientHeight;
-  if (!w || !h) return;
-  if (
-    canvas.width !== Math.round(w * ratio) ||
-    canvas.height !== Math.round(h * ratio)
-  ) {
-    canvas.width = Math.round(w * ratio);
-    canvas.height = Math.round(h * ratio);
-  }
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#0c111a";
-  ctx.fillRect(0, 0, w, h);
-  const players = frame?.players || [];
-  let points = polys.length ? polys.flat() : players.map((p) => p.origin);
-  if (!points.length) return;
-  let minX = Infinity,
-    minY = Infinity,
-    maxX = -Infinity,
-    maxY = -Infinity;
-  for (const p of points) {
-    minX = Math.min(minX, p[0]);
-    maxX = Math.max(maxX, p[0]);
-    minY = Math.min(minY, p[1]);
-    maxY = Math.max(maxY, p[1]);
-  }
-  const scale = Math.min(
-      (w * 0.82) / Math.max(500, maxX - minX),
-      (h * 0.88) / Math.max(500, maxY - minY),
-    ),
-    cx = (maxX + minX) / 2,
-    cy = (maxY + minY) / 2;
-  const project = (p) => [
-    w / 2 + (p[0] - cx) * scale,
-    h / 2 - (p[1] - cy) * scale,
-  ];
-  if (polys.length) {
-    ctx.lineWidth = 0.6;
-    ctx.strokeStyle = "#526476";
-    ctx.fillStyle = "#263544";
-    for (const poly of polys) {
-      ctx.beginPath();
-      poly.forEach((p, i) => {
-        const [x, y] = project(p);
-        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-      });
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-  }
-  for (const p of players) {
-    const [x, y] = project(p.origin);
-    const color =
-      p.team === "CT"
-        ? "#78b5e7"
-        : p.team === "TERRORIST"
-          ? "#edb45b"
-          : "#b9c9d6";
-    ctx.globalAlpha = selected && selected !== p.slot ? 0.48 : 1;
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-    ctx.lineWidth = 2;
-    const angle = ((p.angles?.[1] || 0) * Math.PI) / 180;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + Math.cos(angle) * 14, y - Math.sin(angle) * 14);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(x, y, selected === p.slot ? 7 : 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#0c111a";
-    ctx.font = "bold 8px system-ui";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(String(p.slot), x, y);
-    if (selected === p.slot) {
-      ctx.fillStyle = "#fff";
-      ctx.font = "12px system-ui";
-      ctx.fillText(p.name, x, y - 14);
-    }
-  }
-  ctx.globalAlpha = 1;
+  radar.draw(canvas, frame?.players || [], selected);
 }
 function updateAudioListener() {
   const p =
@@ -917,6 +893,28 @@ $("prev").onclick = () => jump(-1);
 $("next").onclick = () => jump(1);
 $("prevRound").onclick = () => jump(-1, true);
 $("nextRound").onclick = () => jump(1, true);
+$("radarSize").onchange = (e) => {
+  radarSize = e.target.value;
+  applyHudMode();
+  draw();
+};
+$("rosterMode").onchange = (e) => {
+  rosterMode = e.target.value;
+  applyHudMode();
+};
+$("barsSize").onchange = (e) => {
+  $("viewer").style.setProperty("--bar-scale", e.target.value);
+};
+$("fpsLimit").onchange = (e) => {
+  fpsLimit = Number(e.target.value);
+  lastRenderedAt = 0;
+};
+$("gpuBackend").onchange = () => {
+  if (!mode3d) return;
+  dispose3d();
+  setMode3d(false);
+  void open3d();
+};
 $("rightHand").onchange = (e) => {
   view3d?.hand(e.target.value === "right");
   draw();
@@ -929,7 +927,7 @@ $("hudMode").onchange = (e) => {
 $("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
 $("lightingReset").onclick = () => {
   $("gamma3d").value = "2.2";
-  $("brightness3d").value = "0";
+  $("brightness3d").value = "1.0";
   $("visibility3d").value = "0";
   $("gamma3d").oninput();
 };
