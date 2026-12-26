@@ -13,7 +13,6 @@ import {
   assignObserverKeys,
   progressAt,
   equipmentAt,
-  recordedInventory,
   loadScopeSprite,
 } from "./replay-hud.js";
 const $ = (id) => document.getElementById(id),
@@ -622,7 +621,7 @@ function receive(m) {
     sprayInventory=m.sprayInventory||{count:0,hashes:[]};
     $("sprayStatus").textContent=spraySummary();
     updateSprayControls();
-    events = m.events.sort((a, b) => a.time - b.time);
+    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
     timeline = new HudTimeline(events);
     director=new DirectorTimeline(m.directorEvents||[]);
     $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
@@ -844,7 +843,7 @@ function updateHUD() {
   if(frame.pov&&!roster.has(frame.pov.slot))roster.set(frame.pov.slot,{slot:frame.pov.slot,name:"Recorded POV"});
   const allRows = [...roster.values()]
     .map((p) => {
-      const v = visible.get(p.slot);
+      const v = visible.get(p.slot),equipment=equipmentAt(state,p.slot);
       return {
         slot: p.slot,
         name: p.name,
@@ -856,9 +855,8 @@ function updateHUD() {
           null,
         account: accounts[p.slot] ?? null,
         flags: attrs[p.slot] ?? null,
-        weapon: (frame.pov?.slot===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? null,
-        ...equipmentAt(state,p.slot),
-        inventory:frame.pov?.slot===p.slot?recordedInventory(frame.pov.weapons):null,
+        weapon: equipment.activeSource==="clientdata_t"&&equipment.weaponId===0?null:(frame.pov?.slot===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? equipment.weaponName ?? null,
+        ...equipment,
         flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
         kills: stats[p.slot]?.kills ?? null,
         deaths: stats[p.slot]?.deaths ?? null,
@@ -966,14 +964,16 @@ function updateHUD() {
     $("chase").setAttribute("aria-pressed", "false");
   }
   const followedStats = followed ? stats[followed.slot] : null;
-  if(followed)Object.assign(followed,equipmentAt(state,followed.slot),{health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,inventory:followed.pov?recordedInventory(frame.pov.weapons):null});
+  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
+  // HUD names and packet equipment must not mutate the recorded render target.
+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null}:null;
   setText("observedName", followed?.name || "No player recorded");
-  renderFollowDetails($("observedStats"),followed,followedStats);
+  renderFollowDetails($("observedStats"),followedDetails,followedStats);
   setText(
     "classicTarget",
     followed
       ? followed.name +
-          (followed.health !== null ? " (" + followed.health + ")" : "")
+          (followedDetails?.health != null ? " (" + followedDetails.health + ")" : "")
       : "No recorded target",
   );
   const deathSignature = JSON.stringify(deaths);
@@ -1313,7 +1313,7 @@ function updateScoreboard(){
     const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
     const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
     const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:"Clip not recorded";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
     return row;
   };
   const grouped=[];

@@ -14,6 +14,7 @@ const blank = () => ({
   identities: {},
   armor: {},
   activeWeapons: {},
+  localActiveWeapons:{},localWeaponData:{},localInventory:{},
   ammo: {},
   weaponList: {},
   progress: {},
@@ -37,6 +38,7 @@ const clone = (s) => ({
   identities: { ...s.identities },
   armor: { ...s.armor },
   activeWeapons: { ...s.activeWeapons },
+  localActiveWeapons:{...s.localActiveWeapons},localWeaponData:{...s.localWeaponData},localInventory:{...s.localInventory},
   ammo: { ...s.ammo },
   weaponList: { ...s.weaponList },
   progress: { ...s.progress },
@@ -46,6 +48,11 @@ const clone = (s) => ({
   roundEnd: s.roundEnd,
 });
 const byTime = (a, b) => a.time - b.time;
+const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+function clearEquipment(s,slot){for(const k of ["activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo"])delete s[k][slot];}
+const validId=id=>Number.isInteger(id)&&id>=0&&id<=31;
+const validHudId=id=>Number.isInteger(id)&&id>=0&&id<=255;
+
 function upper(events, t) {
   let lo = 0,
     hi = events.length;
@@ -60,7 +67,7 @@ function apply(s, e) {
   if(e.kind==="identity"){
     const old=s.identities[e.slot];
     if(old!==undefined&&old!==e.userId||!e.connected) {
-      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
     }
     s.identities[e.slot]=e.connected?e.userId:0;
   }
@@ -76,7 +83,31 @@ function apply(s, e) {
   } else if (e.kind === "account") s.accounts[e.slot] = e.money;
   else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
   else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
-  else if(e.kind==="activeWeapon"&&e.slot!=null)s.activeWeapons[e.slot]=e;
+  else if(e.kind==="activeWeapon"&&e.slot!=null&&validHudId(e.weaponId))s.activeWeapons[e.slot]=e;
+  else if(e.kind==="localEquipmentSnapshot"&&Number.isInteger(e.slot)&&e.slot>0){
+    const old=s.localActiveWeapons[e.slot],active=e.active;
+    if(active&&validId(active.value)&&Number.isFinite(active.observedTime)){
+      const same=old?.id===active.value,unchanged=same&&old.observedFrame===active.observedFrame;
+      s.localActiveWeapons[e.slot]={id:active.value,time:unchanged?old.time:e.time,changedAt:same?old.changedAt:e.time,observedFrame:active.observedFrame};
+    }else delete s.localActiveWeapons[e.slot];
+    const inventory=e.inventory;
+    if(inventory&&Number.isInteger(inventory.value)&&inventory.value>=0&&inventory.value<=0xffffffff)s.localInventory[e.slot]=inventory.value;else delete s.localInventory[e.slot];
+    const previous=s.localWeaponData[e.slot]||{},list={};
+    // The decoder resolved each known field through the original referenced
+    // delta base. Replace the whole known snapshot: no guessed index-to-ID map
+    // or stale clip from a different branch of the packet history survives.
+    for(const w of e.weapons||[]){
+      if(!Number.isInteger(w.weaponIndex)||w.weaponIndex<0||w.weaponIndex>=64||!w.id||!validId(w.id.value)||w.id.value===0)continue;
+      const before=previous[w.weaponIndex],item={id:w.id.value};
+      if(w.clip&&(w.clip.value===null||Number.isInteger(w.clip.value)&&w.clip.value>=0&&w.clip.value<255)){
+        const same=before?.id===item.id&&before.clip===w.clip.value&&before.clipObservedFrame===w.clip.observedFrame;
+        item.clip=w.clip.value;item.clipAt=same?before.clipAt:e.time;item.clipObservedFrame=w.clip.observedFrame;
+      }
+      if(w.reloading&&typeof w.reloading.value==="boolean")item.reloading=w.reloading.value;
+      list[w.weaponIndex]=item;
+    }
+    s.localWeaponData[e.slot]=list;
+  }
   else if(e.kind==="ammo"&&e.slot!=null)s.ammo[e.slot]={...s.ammo[e.slot],[e.type]:e.count};
   else if(e.kind==="weaponList")s.weaponList[e.weaponId]=e;
   else if(e.kind==="progress"&&e.slot!=null){
@@ -101,9 +132,9 @@ function apply(s, e) {
   }
   else if(e.kind==="bombDrop"){s.bomb=e;if(e.planted)s.timerShown=false;}
   else if(e.kind==="bombPickup") s.bomb=null;
-  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};}}
+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
   else if(e.kind==="death"){
-    delete s.progress[e.victim];delete s.statusIcons[e.victim];
+    delete s.progress[e.victim];delete s.statusIcons[e.victim];clearEquipment(s,e.victim);
     const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
     if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
     if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
@@ -209,19 +240,32 @@ export function progressAt(state,slot,now){
   if(state.deaths?.some(d=>d.victim===slot&&d.time>=bar.time&&d.time<=now))return null;
   return {fraction:Math.max(0,Math.min(1,(now-bar.start)/bar.total)),remaining:Math.max(0,bar.end-now),total:bar.total};
 }
+const equipmentNames={1:"p228",3:"scout",4:"hegrenade",5:"xm1014",6:"c4",7:"mac10",8:"aug",9:"smokegrenade",10:"elite",11:"fiveseven",12:"ump45",13:"sg550",14:"galil",15:"famas",16:"usp",17:"glock18",18:"awp",19:"mp5",20:"m249",21:"m3",22:"m4a1",23:"tmp",24:"g3sg1",25:"flashbang",26:"deagle",27:"sg552",28:"ak47",29:"knife",30:"p90"};
 export function recordedInventory(mask){
   if(!Number.isInteger(mask))return null;
-  const ids={1:"p228",3:"scout",4:"hegrenade",5:"xm1014",6:"c4",7:"mac10",8:"aug",9:"smokegrenade",10:"elite",11:"fiveseven",12:"ump45",13:"sg550",14:"galil",15:"famas",16:"usp",17:"glock18",18:"awp",19:"mp5",20:"m249",21:"m3",22:"m4a1",23:"tmp",24:"g3sg1",25:"flashbang",26:"deagle",27:"sg552",28:"ak47",29:"knife",30:"p90"};
-  return Object.entries(ids).filter(([id])=>(mask&(1<<Number(id)))!==0).map(([,name])=>name);
+  return Object.entries(equipmentNames).filter(([id])=>(mask&(1<<Number(id)))!==0).map(([,name])=>name);
 }
 export function equipmentAt(state,slot){
-  const weapon=state.activeWeapons?.[slot],entry=weapon?state.weaponList?.[weapon.weaponId]:null;
-  // CS 1.6's immutable ammunition shared indices are accepted only for an
-  // actually-recorded weapon id, used where WeaponList was in omitted signon.
+  const hud=state.activeWeapons?.[slot],local=state.localActiveWeapons?.[slot];
+  // The actual CurWeapon message wins at the same or a later playback time.
+  // An explicitly recorded newer local active ID can supply missing state.
+  const fromLocal=!!local&&(!hud||local.time>hud.time&&(local.id!==hud.weaponId||local.changedAt>hud.time));
+  const weaponId=fromLocal?local.id:hud?.weaponId??null;
+  const activeSource=weaponId===null?null:fromLocal?"clientdata_t":"CurWeapon";
+  const candidates=weaponId>0?Object.values(state.localWeaponData?.[slot]||{}).filter(x=>x.id===weaponId):[];
+  const packet=candidates.length===1?candidates[0]:null;
+  const hudClip=weaponId>0&&hud?.weaponId===weaponId&&own(hud,"clip")&&(!local||local.id!==weaponId||hud.time>=local.changedAt);
+  const packetClip=packet&&own(packet,"clip");
+  // Never extrapolate magazine changes from firing. A newer actual incoming
+  // selected clip is a fallback; a same-time/newer original HUD value wins.
+  const usePacket=packetClip&&(!hudClip||packet.clipAt>hud.time);
+  const clip=usePacket?packet.clip:hudClip?hud.clip:null;
+  const clipSource=usePacket?"weapon_data_t":hudClip?"CurWeapon":null;
+  const entry=weaponId>0?state.weaponList?.[weaponId]:null;
   const csAmmo={1:9,3:2,5:5,7:6,8:4,10:10,11:7,12:6,13:2,14:4,15:4,16:6,17:10,18:1,19:10,20:3,21:5,22:4,23:10,24:2,26:8,27:4,28:2,30:7};
-  const type=entry?.ammoType??csAmmo[weapon?.weaponId];
-  return {armor:state.armor?.[slot]??null,clip:weapon?.clip??null,
-    ammo:type!=null?state.ammo?.[slot]?.[type]??null:null};
+  const type=entry?.ammoType??csAmmo[weaponId];
+  const ammo=type!=null?state.ammo?.[slot]?.[type]??null:null;
+  return {armor:state.armor?.[slot]??null,weaponId,weaponName:equipmentNames[weaponId]??null,activeSource,clip,clipSource,ammo,ammoSource:ammo===null?null:"AmmoX",inventory:recordedInventory(state.localInventory?.[slot]),reloading:typeof packet?.reloading==="boolean"?packet.reloading:null};
 }
 export function eventIndex(events = []) {
   const m = new Map();
