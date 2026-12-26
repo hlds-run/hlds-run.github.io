@@ -37,6 +37,7 @@ self.onmessage = async ({ data: m }) => {
         kind: "loaded",
         meta,
         events: JSON.parse(decoder.events()),
+        localHudEvents: JSON.parse(decoder.local_hud_events()),
         sounds: JSON.parse(decoder.sound_events()),
         clientEvents: JSON.parse(decoder.client_events()),
         inventory: JSON.parse(decoder.protocol_inventory()),
