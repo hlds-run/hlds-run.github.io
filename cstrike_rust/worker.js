@@ -29,6 +29,7 @@ self.onmessage = async ({ data: m }) => {
         inventory: JSON.parse(decoder.protocol_inventory()),
         effectAssets: JSON.parse(decoder.effect_assets()),
         sprayInventory: JSON.parse(decoder.spray_inventory()),
+        directorEvents: JSON.parse(decoder.director_events()),
       });
     }
     if (m.kind === "frame" && decoder)

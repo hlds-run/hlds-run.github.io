@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..1a02a57
+index 0000000..d487b40
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1092 @@
+@@ -0,0 +1,1105 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1032,6 +1032,14 @@ index 0000000..1a02a57
 +        let players = frame["players"]
 +            .as_array()
 +            .ok_or_else(|| err("No decoded player list"))?;
++        // The browser may supply a camera explicitly decoded from recorded
++        // director metadata. It is an observer pose, never a player or weapon.
++        let director=&frame["directorCamera"];
++        let director_pose=vec3(&director["origin"]).zip(vec3(&director["angles"]))
++            .zip(director["fov"].as_f64().filter(|v|*v>=1.&&*v<180.))
++            .filter(|((origin,angles),_)|origin.iter().chain(angles.iter()).all(|v|v.is_finite()&&v.abs()<1e6));
++        let third_person=third_person||director_pose.is_some();
++        let director_target=serde_json::json!({"origin":director["origin"],"angles":director["angles"],"slot":0,"solid":0});
 +        let local = &frame["pov"];
 +        let recorded_pov = !third_person
 +            && local["slot"].as_u64().is_some_and(|id| slot == 0 || id == u64::from(slot))
@@ -1039,7 +1047,7 @@ index 0000000..1a02a57
 +            && vec3(&local["angles"]).is_some();
 +        let fallback_target = serde_json::json!({"slot":local["slot"],"origin":local["origin"],
 +            "angles":local["angles"],"health":local["health"],"solid":2});
-+        let target = if recorded_pov {
++        let target = if director_pose.is_some(){&director_target} else if recorded_pov {
 +            players.iter().find(|p| p["slot"] == local["slot"]).unwrap_or(&fallback_target)
 +        } else if slot == 0 {
 +            match players.first() { Some(p)=>p, None=>return Ok(0) }
@@ -1078,7 +1086,9 @@ index 0000000..1a02a57
 +                }
 +            }
 +        }
-+        if third_person {
++        if let Some(((pos,ang),_))=director_pose {
++            origin=Vec3::from(pos);view_angles=Vec3::from(ang);
++        }else if third_person {
 +            view_angles = Vec3::new(12., angles[1], 0.);
 +            let (forward, _, _) = gs_render::camera::angle_vectors(view_angles);
 +            let desired = origin - forward * 70.;
@@ -1127,7 +1137,7 @@ index 0000000..1a02a57
 +        if let Some(w) = lighting["waveHeight"].as_f64().filter(|w| w.abs() <= 256.) {
 +            view.wave_height = w as f32;
 +        }
-+        if !third_person {
++        if let Some((_,fov))=director_pose{view.fov=fov as f32;}else if !third_person {
 +            if let Some(fov) = (if recorded_pov {&local["fov"]} else {&target["fov"]}).as_f64().filter(|v| *v >= 1. && *v <= 179.) {
 +                view.fov = fov as f32;
 +            }
@@ -1135,6 +1145,9 @@ index 0000000..1a02a57
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
 +            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"}});
++        if director_pose.is_some(){
++            self.camera_pose["directorSource"]=director["source"].clone();
++        }
 +        self.scene.studios.clear();
 +        self.scene.replay_xray.clear();
 +        self.scene.sprites.clear();
@@ -2139,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..909369d
+index 0000000..0d8f3eb
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1534 @@
+@@ -0,0 +1,1576 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2303,6 +2316,48 @@ index 0000000..909369d
 +        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32}).to_string()
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
++    /// Recorded director metadata only; never execute commands or expose raw text/audio.
++    pub fn director_events(&self)->String{
++        let world=&self.player.world;
++        let mut rows=Vec::new();
++        for c in &world.replay_director_commands{
++            let time=c.time;
++            let mut r=MsgReader::new(&c.data);
++            let mut value=match c.kind {
++                1=>json!({"kind":"START"}),
++                2=>json!({"kind":"EVENT","primary":r.read_i16() as u16,"secondary":r.read_i16()as u16,"flags":r.read_i32()as u32}),
++                3=>json!({"kind":"MODE","mode":r.read_u8()}),
++                4|14=>{
++                    let origin=r.read_coord3();let angles=r.read_coord3();let fov=r.read_u8();
++                    let last=if c.kind==14{u16::from(r.read_u8())}else{r.read_i16()as u16};
++                    if !origin.iter().chain(angles.iter()).all(|v|v.is_finite())||!(1..180).contains(&fov){continue;}
++                    json!({"kind":if c.kind==4{"CAMERA"}else{"CAMPATH"},"origin":origin,"angles":angles,"fov":fov,"targetOrFlags":last})
++                },
++                5=>json!({"kind":"TIMESCALE","scale":r.read_f32()}),
++                6|7|9|10=>json!({"kind":c.name(),"excluded":true}),
++                8=>json!({"kind":"STATUS","slots":r.read_i32(),"spectators":r.read_i32(),"proxies":r.read_i16()as u16}),
++                11=>json!({"kind":"CHASE","primary":r.read_i16()as u16,"secondary":r.read_i16()as u16,"distance":r.read_f32(),"flags":r.read_u8()}),
++                12=>json!({"kind":"INEYE","target":r.read_i16()as u16}),
++                13=>json!({"kind":"MAP","target":r.read_i16()as u16,"angle":r.read_f32(),"distance":r.read_f32()}),
++                15=>{
++                    let n=r.read_u8();let mut points=Vec::new();
++                    for _ in 0..n{
++                        let offset=f32::from(r.read_i16())/100.;let origin=r.read_coord3();
++                        let angles=r.read_coord3();let fov=r.read_u8();let flags=r.read_u8();
++                        if !(1..180).contains(&fov){continue;}
++                        points.push(json!({"offset":offset,"origin":origin,"angles":angles,"fov":fov,"flags":flags}));
++                    }
++                    json!({"kind":"WAYPOINTS","points":points})
++                },
++                _=>continue,
++            };
++            if r.bad()||(!matches!(c.kind,6|7|9|10)&&!r.at_end()){continue;}
++            value["time"]=json!(time);value["source"]=json!("svc_director");rows.push(value);
++        }
++        for (t,scale) in &world.replay_timescales{rows.push(json!({"time":t,"kind":"TIMESCALE","source":"svc_timescale","scale":scale}));}
++        rows.sort_by(|a,b|a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
++        json!(rows).to_string()
++    }
 +    pub fn protocol_inventory(&self) -> String {
 +        replay_inventory::inventory(&self.player.world).to_string()
 +    }
@@ -3679,10 +3734,10 @@ index 0000000..909369d
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..d8f95e5
+index 0000000..57039eb
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,136 @@
 +//! Metadata-only inspection of actual framed GoldSrc protocol messages.
 +//! The inventory never returns message payloads, executable text or audio data.
 +use gs_hltv::world::{ReplayMessageCount, World};
@@ -3712,7 +3767,7 @@ index 0000000..d8f95e5
 +}
 +fn service_coverage(id:u8)->&'static str {
 +    match id {
-+        3|5|6|7|10|11|12|13|14|15|16|17|21|22|23|24|29|35|36|39|40|41|43|44|46|50 => "Partial",
++        3|5|6|7|10|11|12|13|14|15|16|17|21|22|23|24|29|35|36|39|40|41|43|44|46|50|51|55 => "Partial",
 +        8|9|26|31|32|34|52|53|56|57|58 => "Excluded",
 +        _ => "Counted",
 +    }
@@ -3749,6 +3804,16 @@ index 0000000..d8f95e5
 +    if matches!(short,"knife"|"elite_left"|"elite_right"|"decal_reset"|"createsmoke"|"createexplo")
 +        || super::fire_choices::fire_choices(short).is_some() {"Partial"} else {"Counted"}
 +}
++fn director_counts(world:&World)->std::collections::BTreeMap<i32,ReplayMessageCount>{
++    let mut counts=std::collections::BTreeMap::new();let mut budget=200_000;
++    for c in &world.replay_director_commands{
++        counts.entry(c.kind).or_insert_with(ReplayMessageCount::default).record(c.time,&mut budget);
++    }
++    for (time,_) in &world.replay_timescales{
++        counts.entry(55).or_insert_with(ReplayMessageCount::default).record(*time,&mut budget);
++    }
++    counts
++}
 +pub fn inventory(world:&World)->Value {
 +    let mut rows=Vec::new();
 +    for (&id,c) in &world.replay_service_counts {
@@ -3776,10 +3841,17 @@ index 0000000..d8f95e5
 +        };
 +        rows.push(row("Demo record",&id.to_string(),name,coverage,c));
 +    }
++    for (id,c) in director_counts(world){
++        let name=if id==55{"svc_timescale"}else{usize::try_from(id).ok().and_then(|i|gs_hltv::director::NAMES.get(i).copied()).unwrap_or("Unknown director")};
++        let coverage=if matches!(id,6|7|9|10){"Excluded"}else if matches!(id,1|2|3|4|8|11|12|14|15|55){"Partial"}else{"Counted"};
++        rows.push(row("Director",&id.to_string(),name,coverage,&c));
++    }
 +    json!(rows)
 +}
 +pub fn occurrences(world:&World,group:&str,id:&str,offset:usize)->Value {
++    let director=if group=="Director"{director_counts(world)}else{Default::default()};
 +    let count=match group {
++        "Director"=>id.parse::<i32>().ok().and_then(|n|director.get(&n)),
 +        "Demo record"=>id.parse::<u8>().ok().and_then(|n|world.replay_demo_counts.get(&n)),
 +        "Service"=>id.parse::<u8>().ok().and_then(|n|world.replay_service_counts.get(&n)),
 +        "User"=>world.replay_user_counts.iter().find(|((n,name),_)|user_key(*n,name)==id).map(|(_,c)|c),
@@ -4247,7 +4319,7 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..fce784c 100644
+index 2cef6ec..7589416 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -314,0 +315,2 @@ impl Server {
@@ -4351,7 +4423,7 @@ index 2cef6ec..fce784c 100644
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +751,6 @@ impl Server {
+@@ -689,4 +751,11 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -4362,12 +4434,12 @@ index 2cef6ec..fce784c 100644
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed {
 +                    world.replay_event_counts.entry(index).or_default().record(self.time + delay, &mut world.replay_count_budget);
-@@ -693,0 +758,7 @@ impl Server {
++                }
 +                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
 +                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
-+                }
+@@ -693,0 +763,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
 @@ -738,0 +810,2 @@ impl Server {
@@ -4389,7 +4461,35 @@ index 2cef6ec..fce784c 100644
 @@ -848,0 +926,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(kind,digest);
-@@ -1084,0 +1164,12 @@ impl Server {
+@@ -886 +965 @@ impl Server {
+-                    c.read_from_stream(s);
++                    let valid=c.read_from_stream(s);
+@@ -887,0 +967,10 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    if valid&&c.time.is_finite()&&c.data.len()+1==len&&world.replay_director_commands.len()<200_000 {
++                        let mut record=c.clone();
++                        // Excluded director text, executable stufftext, banner and
++                        // sound never enter the browser-visible event payload.
++                        if matches!(record.kind,6|7|9|10){record.data.clear();}
++                        world.replay_director_commands.push(record);
++                    }
++                    #[cfg(not(feature = "browser-replay"))]
++                    let _=valid;
+@@ -891,0 +981,8 @@ impl Server {
++                    #[cfg(feature = "browser-replay")]
++                    if !s.overflowed&&len>0&&payload.len()==len+1&&self.time.is_finite()&&world.replay_director_commands.len()<200_000{
++                        let kind=i32::from(payload[1]);
++                        if (1..=15).contains(&kind){
++                            let data=if matches!(kind,6|7|9|10){Vec::new()}else{payload[2..].to_vec()};
++                            world.replay_director_commands.push(DirectorCmd{time:self.time,kind,data,index:0});
++                        }
++                    }
+@@ -921,0 +1019,4 @@ impl Server {
++                #[cfg(feature = "browser-replay")]
++                if !s.overflowed&&self.time.is_finite()&&v.is_finite()&&world.replay_timescales.len()<200_000{
++                    world.replay_timescales.push((self.time,v));
++                }
+@@ -1084,0 +1186,12 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -4402,7 +4502,7 @@ index 2cef6ec..fce784c 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1241,10 @@ impl Server {
+@@ -1149,0 +1263,10 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -4414,7 +4514,7 @@ index 2cef6ec..fce784c 100644
 +        }
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..bbf8170 100644
+index bd20619..81e6672 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,46 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -4501,7 +4601,7 @@ index bd20619..bbf8170 100644
 +    }
 +}
 +
-@@ -144,0 +225,38 @@ pub struct World {
+@@ -144,0 +225,42 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -4521,6 +4621,10 @@ index bd20619..bbf8170 100644
 +    pub replay_count_budget: usize,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_demo_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_director_commands: Vec<crate::director::DirectorCmd>,
++    #[cfg(feature = "browser-replay")]
++    pub replay_timescales: Vec<(f32,f32)>,
 +
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_grenade_tracks:Vec<ReplayGrenadeTrack>,
@@ -4540,7 +4644,7 @@ index bd20619..bbf8170 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +320,37 @@ impl World {
+@@ -201,0 +324,41 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -4559,6 +4663,10 @@ index bd20619..bbf8170 100644
 +            replay_count_budget: 1_000_000,
 +            #[cfg(feature = "browser-replay")]
 +            replay_demo_counts: Default::default(),
++            #[cfg(feature = "browser-replay")]
++            replay_director_commands: Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_timescales: Vec::new(),
 +
 +            #[cfg(feature = "browser-replay")]
 +            replay_grenade_tracks:Vec::new(),
@@ -4578,7 +4686,7 @@ index bd20619..bbf8170 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +433,19 @@ impl World {
+@@ -277,0 +441,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
@@ -4590,6 +4698,7 @@ index bd20619..bbf8170 100644
 +            self.replay_temp_counts.clear();
 +            self.replay_count_budget = 1_000_000;
 +            self.replay_demo_counts.clear();
++            self.replay_director_commands.clear();self.replay_timescales.clear();
 +            self.replay_grenade_tracks.clear();self.replay_grenade_active.clear();self.replay_grenade_models.clear();
 +            self.replay_pings.clear();
 +            self.replay_decal_names.clear();
@@ -4598,13 +4707,13 @@ index bd20619..bbf8170 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +609,5 @@ impl World {
+@@ -434,0 +618,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +616,24 @@ impl World {
+@@ -436,0 +625,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -4629,7 +4738,7 @@ index bd20619..bbf8170 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +651,9 @@ impl World {
+@@ -447,0 +660,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -4639,7 +4748,7 @@ index bd20619..bbf8170 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +714,8 @@ impl World {
+@@ -502 +723,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -4649,7 +4758,7 @@ index bd20619..bbf8170 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +827,24 @@ impl World {
+@@ -607,0 +836,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_sounds = nf.replay_sounds.clone();
@@ -4674,7 +4783,7 @@ index bd20619..bbf8170 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +852,15 @@ impl World {
+@@ -608,0 +861,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -4690,7 +4799,7 @@ index bd20619..bbf8170 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +875,73 @@ impl World {
+@@ -616,0 +884,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -4764,7 +4873,7 @@ index bd20619..bbf8170 100644
 +        out
 +    }
 +
-@@ -754,7 +1085,8 @@ impl World {
+@@ -754,7 +1094,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -5150,10 +5259,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..2bd364e
+index 0000000..ef8b23c
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,148 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -5300,13 +5409,16 @@ index 0000000..2bd364e
 +### Public examples
 +
 +Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples.
++
++Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..6236704
+index 0000000..1a20917
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1350 @@
+@@ -0,0 +1,1408 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
++import {DirectorTimeline} from "./replay-director.js";
 +import {examples,findExample,fetchPinned} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
@@ -5349,6 +5461,7 @@ index 0000000..6236704
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 +let exampleFetch=null, examplePlan=null, exampleSky=null;
++let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false;
 +let worker,
 +  generation = 0,
 +  meta,
@@ -5663,6 +5776,40 @@ index 0000000..6236704
 +    ? snapshot?.players?.find((p) => p.slot === slot)
 +    : snapshot?.players?.[0];
 +}
++function observedTarget(snapshot,slot,third){
++  if(directorEnabled&&directorView&&snapshot===frame)return {...directorView,slot:0,name:"Recorded director camera",solid:0,health:null};
++  return followTarget(snapshot,slot,third);
++}
++function setDirectorEnabled(value){
++  const enabled=!!value&&!!meta?.hltv&&director.available;
++  if(enabled&&!directorEnabled)manualChase=chase;
++  if(!enabled&&directorEnabled){chase=manualChase;$("chase").setAttribute("aria-pressed",String(chase));}
++  directorEnabled=enabled;$("directorFollow").checked=directorEnabled;
++  if(!directorEnabled)directorView=null;
++}
++function updateDirector(){
++  const controls=$("directorStatus"),banner=$("directorIndicator");
++  const now=frame?.time??time,players=frame?.players||[],state=director.at(now);
++  let name="",target=null;
++  if(directorEnabled&&frame){
++    directorView=director.cameraAt(now,[...players,...(frame.entities||[])]);
++    target=director.playerAt(now,players);
++    selected=directorView?0:target??0;
++    chase=!!directorView||director.chaseAt(now);
++    $("chase").setAttribute("aria-pressed",String(chase));
++    name=directorView?(directorView.source==="recordedDirectorCut"?"Recorded camera":"Recorded waypoint path"):
++      target!==null?(players.find(p=>p.slot===target)?.name||("Player "+target)):(state.event?"Recorded target unavailable · auto follow":"Waiting for recorded target · auto follow");
++  }else directorView=null;
++  const scale=directorRate?state.scale:1;
++  controls.dataset.directorTarget=target==null?"":String(target);
++  controls.dataset.directorEvent=state.event?.kind||"";
++  controls.dataset.recordedScale=String(state.scale);
++  controls.dataset.effectiveRate=String(speed*scale);
++  controls.dataset.spectators=state.spectators==null?"":String(state.spectators);
++  controls.textContent=[state.event?state.event.kind:"No recorded target",state.spectators==null?null:state.spectators.toLocaleString()+" recorded spectators",director.scales.length?"Recorded rate "+state.scale+"×":null].filter(Boolean).join(" · ");
++  banner.hidden=!(directorEnabled||directorRate&&state.scale!==1);
++  banner.textContent=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
++}
 +async function render3d() {
 +  if (!view3d || !mode3d || !frame) return;
 +  if (drawing3d) {
@@ -5672,8 +5819,9 @@ index 0000000..6236704
 +  const instance = view3d,
 +    snapshot = frame,
 +    slot = selected,
-+    third = chase;
-+  const chosen = followTarget(snapshot, slot, third);
++    recordedDirector=directorEnabled?directorView:null,
++    third = chase||!!recordedDirector;
++  const chosen = observedTarget(snapshot, slot, third);
 +  const size = resize3d();
 +  $("noFrame").hidden = !!chosen;
 +  if (!chosen) {
@@ -5684,7 +5832,7 @@ index 0000000..6236704
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals },
++      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
 +      slot,
 +      third,
 +      size,
@@ -5714,7 +5862,7 @@ index 0000000..6236704
 +      drawXray(hud,camera,snapshot.players||[],xrayEnabled);
 +      if(!third)drawActionProgress(hud,progressAt(hudState,chosen.slot,snapshot.time));
 +    }
-+    $("cameraInfo").textContent=(third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
++    $("cameraInfo").textContent=(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
 +  } catch (e) {
 +    if (view3d === instance) {
 +      setMode3d(false);
@@ -5797,6 +5945,8 @@ index 0000000..6236704
 +  inspector.reset();
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires matching HLTV BSP";
 +  timeline = new HudTimeline();
++  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;
++  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
 +  clientIndex = new Map();
 +  rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
@@ -5891,6 +6041,8 @@ index 0000000..6236704
 +    updateSprayControls();
 +    events = m.events.sort((a, b) => a.time - b.time);
 +    timeline = new HudTimeline(events);
++    director=new DirectorTimeline(m.directorEvents||[]);
++    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
 +    clientIndex = eventIndex(m.clientEvents || []);
 +    rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
@@ -5926,6 +6078,13 @@ index 0000000..6236704
 +      mark.style.left =
 +        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
 +      mark.title = e.result + " · " + clock(e.time - meta.start);
++      f.append(mark);
++    }
++    for(const e of [...director.scales.filter((e,i,a)=>i===0||e.scale!==a[i-1].scale),...director.targets.filter(e=>["CAMERA","CAMPATH","WAYPOINTS"].includes(e.kind))]){
++      if(e.time<meta.start||e.time>meta.end)continue;
++      const mark=document.createElement("span");mark.className="marker director-marker";
++      mark.style.left=(100*(e.time-meta.start)/(meta.end-meta.start))+"%";
++      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
 +      f.append(mark);
 +    }
 +    $("markers").replaceChildren(f);
@@ -6047,6 +6206,7 @@ index 0000000..6236704
 +  $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast";
 +}
 +function choosePlayer(slot) {
++  setDirectorEnabled(false);
 +  selected = slot;
 +  updateAudioListener();
 +  updateHUD();
@@ -6054,6 +6214,7 @@ index 0000000..6236704
 +}
 +function updateHUD() {
 +  if (!meta || !frame) return;
++  updateDirector();
 +  const now = frame.time ?? time,
 +    players = frame.players || [];
 +  const state=timeline.at(now);
@@ -6209,7 +6370,7 @@ index 0000000..6236704
 +    );
 +  }
 +  $("classicPlayer").value = String(selected);
-+  const followed = followTarget(frame, selected, chase);
++  const followed = observedTarget(frame, selected, chase);
 +  const localOnly =
 +    frame.pov &&
 +    (!selected || selected === frame.pov.slot) &&
@@ -6269,7 +6430,7 @@ index 0000000..6236704
 +  radar.draw(canvas, frame?.players || [], selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])],frame?.entities||[]);
 +}
 +function updateAudioListener() {
-+  const p = followTarget(frame, selected, chase) || frame?.players?.[0];
++  const p = observedTarget(frame, selected, chase) || frame?.players?.[0];
 +  const positions = new Map(
 +    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
 +      e.slot,
@@ -6294,8 +6455,11 @@ index 0000000..6236704
 +function tick(t) {
 +  if (playing && meta) {
 +    const dt = Math.min(0.25, (t - last) / 1000);
-+    const target = Math.min(meta.end, time + dt * speed);
-+    audio.schedule(Math.min(meta.end, target + 0.1 * speed), speed, time);
++    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
++    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
++    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
++    const boundary=directorRate?director.nextScale(time):Infinity;
++    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001),rate,time);
 +    seek(target, true);
 +    if (time >= meta.end) stop();
 +  }
@@ -6460,7 +6624,9 @@ index 0000000..6236704
 +    schedule3d();
 +  };
 +$("chase").onclick = () => {
++  setDirectorEnabled(false);
 +  chase = !chase;
++  updateDirector();
 +  $("chase").setAttribute("aria-pressed", String(chase));
 +  schedule3d();
 +};
@@ -6478,7 +6644,7 @@ index 0000000..6236704
 +$("seek").oninput = (e) => seek(Number(e.target.value));
 +$("speed").onchange = (e) => {
 +  audio.stop(time);
-+  speed = Number(e.target.value);
++  speed = Number(e.target.value);updateDirector();
 +};
 +$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
 +$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
@@ -6513,6 +6679,8 @@ index 0000000..6236704
 +  view3d?.hand(e.target.value === "right");
 +  draw();
 +};
++$("directorFollow").onchange=e=>{setDirectorEnabled(e.target.checked);if(meta&&frame){updateHUD();updateAudioListener();draw();}shortcutToggle("Director",directorEnabled);};
++$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
 +$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
 +$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
@@ -6534,6 +6702,7 @@ index 0000000..6236704
 +$("lightingReset").onclick = () => applyLightingPreset("2.7","1.5","48",".75");
 +$("lightingNative").onclick = () => applyLightingPreset("2.2","1.0","0","0");
 +$("reset").onclick = () => {
++  setDirectorEnabled(false);
 +  selected = 0;
 +  updateAudioListener();
 +  updateHUD();
@@ -6606,7 +6775,7 @@ index 0000000..6236704
 +  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
 +  if(key==="escape"){
 +    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
-+    if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
++    if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
 +    return;
 +  }
 +  if(!meta)return;
@@ -6711,10 +6880,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..889f157
+index 0000000..fd0a407
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,330 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -6758,6 +6927,7 @@ index 0000000..889f157
 +          <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
 +        </div>
 +        <div class="field">
++          <div id="directorIndicator" class="director-indicator" hidden></div>
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
 +          <div id="view3d" hidden>
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
@@ -6798,7 +6968,7 @@ index 0000000..889f157
 +          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
 +            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
 +            <p class="protocol-note">Counts reflect framed records in this DEM. Partial = at least one path used by playback, not exact reproduction. Counted = not yet presented. Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock; their timestamps are not seekable.</p>
-+            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
++            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
 +            <div class="protocol-body">
 +              <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
 +              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button></div></section>
@@ -6854,6 +7024,11 @@ index 0000000..889f157
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
 +              <div class="settings-popover">
++              <div class="director-controls">
++                <label title="Follow recorded director target changes or camera cuts; player choice overrides it."><span>Follow director</span><input id="directorFollow" type="checkbox" disabled /></label>
++                <label title="Apply recorded svc_timescale in addition to the selected playback speed."><span>Recorded slow motion</span><input id="directorTimescale" type="checkbox" disabled /></label>
++                <small id="directorStatus">No director data loaded.</small>
++              </div>
 +              <div class="observer-advanced">
 +                <label id="gpuLabel"
 +              >Renderer
@@ -8332,6 +8507,108 @@ index 0000000..81dbe61
 +    }
 +  }
 +}
+diff --git a/web/replay-director.js b/web/replay-director.js
+new file mode 100644
+index 0000000..57d6e2f
+--- /dev/null
++++ b/web/replay-director.js
+@@ -0,0 +1,96 @@
++// Seek-stable director metadata; no text, sound or execution of demo commands.
++function indexAt(rows,time){
++  let lo=0,hi=rows.length;
++  while(lo<hi){const mid=(lo+hi)>>1;if(rows[mid].time<=time)lo=mid+1;else hi=mid;}
++  return lo;
++}
++function at(rows,time){return rows[indexAt(rows,time)-1]||null;}
++const add=(a,b)=>a.map((v,i)=>v+b[i]),sub=(a,b)=>a.map((v,i)=>v-b[i]),mul=(a,k)=>a.map(v=>v*k);
++const dot=(a,b)=>a.reduce((n,v,i)=>n+v*b[i],0),length=a=>Math.hypot(...a),norm=a=>length(a)>1e-8?mul(a,1/length(a)):[0,0,0];
++const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
++const angle=x=>((x+180)%360+360)%360-180;
++const validVec=a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite);
++function camera(p,source){
++  if(!validVec(p?.origin)||!validVec(p?.angles)||!Number.isFinite(p?.fov)||p.fov<1||p.fov>=180)return null;
++  return {origin:p.origin.slice(),angles:p.angles.map(angle),fov:p.fov,source};
++}
++// Quadratic interpolation based on the GoldSrc spectator CInterpolation
++// convention. Degenerate adjacent lines are handled deterministically.
++function center(p,s,e,n){
++  if(!p&&!n)return mul(add(s,e),.5);
++  if(p&&!n){const a=norm(sub(p,s)),b=sub(e,s);return add(s,mul(norm(sub(norm(b),a)),length(b)*.5));}
++  if(!p&&n){const a=sub(s,e),b=norm(sub(n,e));return add(e,mul(norm(sub(norm(a),b)),length(a)*.5));}
++  const c=sub(norm(sub(e,s)),norm(sub(p,s))),d=sub(norm(sub(s,e)),norm(sub(n,e))),nn=cross(c,d),m=cross(nn,d),den=dot(m,c);
++  if(Math.abs(den)<1e-8)return mul(add(s,e),.5);
++  const w=sub(e,s),sv=dot(m,w)/den,u=-dot(c,cross(nn,w))/den;
++  return mul(add(add(s,mul(c,sv)),add(e,mul(d,u))),.5);
++}
++function wayCamera(event,time){
++  const pts=(event.points||[]).filter(p=>camera(p,"waypoint")&&Number.isFinite(p.offset)).slice().sort((a,b)=>a.offset-b.offset);
++  if(!pts.length)return null;
++  const local=time-event.time;
++  if(local<pts[0].offset)return null;
++  let i=pts.findIndex(p=>p.offset>local);
++  if(i<0)return camera(pts.at(-1),"recordedWaypointEndpoint");
++  if(i===0)return null;
++  const a=pts[i-1],b=pts[i],span=b.offset-a.offset;if(span<=0)return camera(b,"recordedWaypointEndpoint");
++  let t=(local-a.offset)/span;const sa=Boolean(a.flags&2),sb=Boolean(a.flags&4);
++  if(sa&&sb)t=t*(1-(t-1)**2)+(1-t)*t*t;else if(sa)t=t*t;else if(sb)t=1-(t-1)**2;
++  const c=center(pts[i-2]?.origin,a.origin,b.origin,pts[i+1]?.origin);
++  return camera({origin:a.origin.map((v,j)=>(1-t)**2*v+2*t*(1-t)*c[j]+t*t*b.origin[j]),
++    angles:a.angles.map((v,j)=>angle(v+angle(b.angles[j]-v)*t)),fov:a.fov+(b.fov-a.fov)*t},"recordedWaypointsInterpolated");
++}
++export class DirectorTimeline{
++  constructor(events=[]){
++    const rows=events.filter(e=>Number.isFinite(e.time)).slice().sort((a,b)=>a.time-b.time);
++    this.targets=rows.filter(e=>["EVENT","INEYE","CHASE","CAMERA","CAMPATH","WAYPOINTS","MAP","START"].includes(e.kind));
++    this.modes=rows.filter(e=>e.kind==="MODE"||e.kind==="START");
++    this.scales=rows.filter(e=>e.kind==="TIMESCALE"&&e.source==="svc_timescale"&&Number.isFinite(e.scale)&&e.scale>=.05&&e.scale<=8);
++    this.status=rows.filter(e=>e.kind==="STATUS"&&Number.isInteger(e.spectators)&&e.spectators>=0);
++    this.available=this.targets.some(e=>e.kind!=="START");
++  }
++  at(time){
++    const event=at(this.targets,time),mode=at(this.modes,time),status=at(this.status,time),scale=at(this.scales,time);
++    return {event:event?.kind==="START"?null:event,mode:mode?.kind==="START"?null:mode?.mode??null,
++      spectators:status?.spectators??null,slots:status?.slots??null,proxies:status?.proxies??null,
++      scale:scale?.scale??1};
++  }
++  playerAt(time,players){
++    const {event}=this.at(time);if(!event)return null;
++    const slot=event.kind==="INEYE"?event.target:event.kind==="EVENT"||event.kind==="CHASE"?event.primary:null;
++    return Number.isInteger(slot)&&players.some(p=>p.slot===slot)?slot:null;
++  }
++  cameraAt(time,players=[]){
++    const {event,mode}=this.at(time);if(!event)return null;
++    // A later explicit non-roaming mode supersedes a fixed camera.
++    const modeEvent=at(this.modes,time);
++    if(modeEvent?.kind==="MODE"&&modeEvent.time>event.time&&mode!==3)return null;
++    if(event.kind==="WAYPOINTS")return wayCamera(event,time);
++    if(event.kind!=="CAMERA"&&event.kind!=="CAMPATH")return null;
++    const pose=camera(event,"recordedDirectorCut");if(!pose)return null;
++    // CAMERA can explicitly target an entity; use a present actor only.
++    if(event.kind==="CAMERA"&&event.targetOrFlags>0){
++      const p=players.find(p=>p.slot===event.targetOrFlags);
++      if(p&&validVec(p.origin)){
++        const eye=add(p.origin,[0,0,p.solid===0?-8:p.hull===1?12:17]),d=sub(eye,pose.origin);
++        if(length(d)>1e-5)pose.angles=[-Math.atan2(d[2],Math.hypot(d[0],d[1]))*180/Math.PI,Math.atan2(d[1],d[0])*180/Math.PI,0].map(angle);
++      }
++    }
++    return pose;
++  }
++  chaseAt(time){
++    const {event,mode}=this.at(time);
++    return event?.kind==="CHASE"||(event?.kind==="EVENT"&&(mode===1||mode===2));
++  }
++  nextScale(time){return this.scales[indexAt(this.scales,time)]?.time??Infinity;}
++  advance(time,elapsed,base){
++    let t=time,wall=Math.max(0,elapsed);
++    // Actual scale transitions are integrated exactly across frame boundaries.
++    for(let i=0;i<128&&wall>1e-8;i++){
++      const rate=base*this.at(t).scale,next=this.nextScale(t),remain=(next-t)/rate;
++      if(remain>=wall||!Number.isFinite(next))return t+wall*rate;
++      t=next;wall-=remain;
++    }
++    return t;
++  }
++}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
 index 0000000..ccebb8a
@@ -9630,10 +9907,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..b886a47
+index 0000000..cdb9dc0
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1510 @@
+@@ -0,0 +1,1518 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -11144,6 +11421,14 @@ index 0000000..b886a47
 +.example-source{color:#91a7bc;text-decoration:none;padding:5px;font-size:12px;}
 +.example-source:hover{color:white;}
 +@media(max-width:600px){.examples-list{grid-template-columns:minmax(0,1fr);}.examples-heading{gap:4px;}.example-open{padding:5px 7px;}.example-play{width:26px;height:26px;}}
++
++.director-controls{display:grid;gap:6px;border-bottom:1px solid #354050;padding:4px 0 9px;margin-bottom:6px;}
++.director-controls label{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;}
++.director-controls small{font-size:11px;line-height:1.35;color:#9eb0c3;}
++.director-indicator{position:absolute;z-index:7;top:8%;left:50%;transform:translateX(-50%);max-width:70%;padding:5px 10px;border-radius:5px;background:#111b26df;border:1px solid #6f859755;color:#e3edf5;font-size:12px;text-align:center;pointer-events:none;}
++.director-indicator[hidden]{display:none;}
++
++.marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -11689,6 +11974,150 @@ index 0000000..9e09328
 +  assert.deepEqual(errors,[]);
 +  console.log("PASS actual corpse and brass messages",backend,{corpse:corpse.length,brass:brass.length,renderable:direct.length});
 +}finally{await browser.close();decoder.free();}
+diff --git a/web/test-director-browser.mjs b/web/test-director-browser.mjs
+new file mode 100644
+index 0000000..a28680d
+--- /dev/null
++++ b/web/test-director-browser.mjs
+@@ -0,0 +1,49 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);const manifest=await fs.readFile(REPLAY_CATALOG),map=await fs.readFile(REPLAY_BSP),wad=await fs.readFile(REPLAY_WAD);
++const gl=process.env.BACKEND==='webgl2';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const out=process.env.REPLAY_SCREENSHOTS||"/tmp";
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ page.on('console',e=>{if(e.type()==='error'&&!e.text().includes('404'))console.log('CONSOLE',e.text())});
++ await page.route('**/stock-assets/v1/**',async r=>{
++  const p=new URL(r.request().url()).pathname.split('/stock-assets/v1/')[1];let b;
++  if(p==='manifest.json')b=manifest;else if(p==='maps/de_dust2.bsp')b=map;else if(p==='maps/de_dust2.wad')b=wad;else if(p==='wads/decals.wad')b=await fs.readFile(REPLAY_ASSETS+'/'+p);
++  else if(/^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[pvw]_[a-z0-9_]+\.mdl|models\/(rshell|pshell|shell|shotgunshell)\.mdl|sprites\/[a-z0-9_]+\.spr|sound\/[a-z0-9_/.-]+\.wav)$/.test(p)){try{b=await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}}
++  return r.fulfill(b?{body:b,headers:{'Access-Control-Allow-Origin':'*'},contentType:p==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await page.goto(process.env.REPLAY_URL||'http://127.0.0.1:8080/');
++ await page.locator('#demo').setInputFiles(REPLAY_DEM);
++ await page.getByText('Stock map loaded; exact historical revision not guaranteed.').waitFor({timeout:90000});
++
++ await page.locator('#seek').fill('90.25');await page.locator('#view3').click();
++ await page.locator('#observerSettings summary').click();await page.locator('#directorFollow').check();
++ const state=page.locator('#directorStatus'),banner=page.locator('#directorIndicator');
++ async function seekTarget(t,slot){await page.locator('#seek').fill(String(t));await page.waitForFunction(({t,slot})=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.25&&document.querySelector('#directorStatus').dataset.directorTarget===String(slot),{t,slot},{timeout:60000});assert((await banner.textContent()).includes('Director'));assert.equal(await page.locator('.player.selected').getAttribute('data-slot'),String(slot));}
++ await page.locator('#observerSettings summary').click();
++ await seekTarget(90.25,6);assert.equal(await state.getAttribute('data-spectators'),'7075');
++ await seekTarget(94.2,5);await seekTarget(104.25,10);await seekTarget(94.2,5);
++ await seekTarget(104.25,10);
++ await page.locator('.player[data-slot="5"]').click();
++ assert.equal(await page.locator('#directorFollow').isChecked(),false);
++ await page.locator('#seek').fill('94.2');await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-94.2)<.2);
++ await page.locator('#seek').fill('104.25');await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-104.25)<.2);
++ assert.equal(await page.locator('.player.selected').getAttribute('data-slot'),'5');
++ await page.locator('#seek').fill('128.0');await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.recordedScale==='0.5');
++ await page.locator('#observerSettings summary').click();await page.locator('#directorTimescale').check();await page.locator('#observerSettings summary').click();
++ assert.equal(await state.getAttribute('data-effective-rate'),'0.5');assert((await banner.textContent()).includes('0.5×'));
++ const getTime=()=>page.locator('#seek').inputValue().then(Number);
++ const start=await getTime();await page.keyboard.press('Space');await page.waitForTimeout(700);await page.keyboard.press('Space');const delta=(await getTime())-start;
++ console.log('Measured recorded half-speed advance',delta);assert(delta>.12&&delta<.60);
++ await page.locator('#seek').fill('129.8');await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.effectiveRate==='1');
++ await page.locator('#seek').fill('128.2');await page.waitForFunction(()=>document.querySelector('#directorStatus').dataset.effectiveRate==='0.5');
++ await page.locator('#observerSettings summary').click();await page.locator('#directorTimescale').uncheck();await page.locator('#observerSettings summary').click();
++ assert.equal(await state.getAttribute('data-effective-rate'),'1');
++ await page.locator('#protocolToggle').click();await page.locator('#protocolGroup').selectOption('Director');
++ assert(await page.locator('#protocolRows').innerText().then(x=>x.includes('EVENT')&&x.includes('573')));
++ assert.deepEqual(errors,[]);
++ console.log('PASS',gl?'gl':'gpu','actual director follow/rewind, manual override, recorded spectator count, measured slow motion, inventory');
++}finally{await browser.close()}
+diff --git a/web/test-director-camera-browser.mjs b/web/test-director-camera-browser.mjs
+new file mode 100644
+index 0000000..4098ae3
+--- /dev/null
++++ b/web/test-director-camera-browser.mjs
+@@ -0,0 +1,26 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {DirectorTimeline} from './replay-director.js';
++const backend=process.env.BACKEND||'webgpu',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',base=process.env.REPLAY_URL||'http://127.0.0.1:8781/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++try{
++ const page=await browser.newPage({viewport:{width:830,height:530}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
++ await page.route(base.replace(/\/$/,'')+'/director-test',r=>r.fulfill({body:'<!doctype html><canvas id="canvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>',contentType:'text/html'}));
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?process.env.REPLAY_CATALOG:name==='maps/de_dust2.bsp'?process.env.REPLAY_BSP:name==='maps/de_dust2.wad'?process.env.REPLAY_WAD:process.env.REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});
++ await page.goto(base.replace(/\/$/,'')+'/director-test');
++ await page.evaluate(async({root,backend})=>{
++   const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());
++   const view=await api.createView(document.querySelector('#canvas'),'de_dust2',bsp,wad,null,manifest,backend,'main');
++   window.drawCut=(camera,time)=>view.render({time,players:[],entities:[],effects:[],directorCamera:camera},0,true);
++ },{root,backend});
++ // Synthetic typed command data for camera-only coverage. The historical
++ // HLTV fixture has EVENT/STATUS/TIMESCALE but no camera/waypoint commands.
++ const d=new DirectorTimeline([{time:0,kind:"CAMERA",origin:[-735,-800,164],angles:[0,0,0],fov:90,targetOrFlags:0},
++  {time:2,kind:"WAYPOINTS",points:[{offset:0,origin:[-735,-800,164],angles:[0,0,0],fov:90,flags:0},{offset:4,origin:[-635,-770,184],angles:[12,90,0],fov:70,flags:0}]}]);
++ const a=d.cameraAt(1),b=d.cameraAt(4);
++ const p=await page.evaluate(a=>window.drawCut(a,1),a);
++ assert.deepEqual(p.camera.origin,a.origin);assert.deepEqual(p.camera.angles,a.angles);assert.equal(p.camera.fov,a.fov);assert.equal(p.camera.directorSource,a.source);assert.equal(p.camera.gunOrigin,null);assert.equal(p.camera.bob,0);
++ const before=await page.locator('#canvas').screenshot();
++ const q=await page.evaluate(b=>window.drawCut(b,4),b);
++ assert.deepEqual(q.camera.origin,b.origin);assert.deepEqual(q.camera.angles,b.angles);assert.equal(q.camera.fov,b.fov);assert.equal(q.camera.directorSource,b.source);assert.deepEqual(q.camera.punch,[0,0,0]);
++ const after=await page.locator('#canvas').screenshot();assert.notDeepEqual(before,after);
++ assert.deepEqual(errors,[]);console.log('PASS synthetic typed director camera/waypoint renderer',backend,p.camera.origin,q.camera.origin);
++}finally{await browser.close()}
+diff --git a/web/test-director-recording.mjs b/web/test-director-recording.mjs
+new file mode 100644
+index 0000000..18a7d54
+--- /dev/null
++++ b/web/test-director-recording.mjs
+@@ -0,0 +1,16 @@
++import fs from 'node:fs'; import assert from 'node:assert/strict'; import {initSync,Replay} from './pkg/cstrike_web.js'; import {DirectorTimeline} from './replay-director.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const r=new Replay(fs.readFileSync(process.env.REPLAY_DEM));while(!r.step(256)){}
++const ev=JSON.parse(r.director_events()),d=new DirectorTimeline(ev);
++const counts=Object.fromEntries([...new Set(ev.map(x=>x.kind))].map(k=>[k,ev.filter(x=>x.kind===k).length]));
++assert.deepEqual(counts,{START:1,STATUS:186,MESSAGE:769,TIMESCALE:63,EVENT:573});
++assert(ev.filter(e=>e.kind==="MESSAGE").every(e=>e.excluded&&Object.keys(e).sort().join(",")==="excluded,kind,source,time"));
++for(const [t,slot] of [[90.25,6],[94.2,5],[104.25,10],[128.2,7]]){
++ const snapshot=JSON.parse(r.frame(t));assert.equal(d.playerAt(t,snapshot.players),slot);
++}
++assert.equal(d.at(90.25).spectators,7075);assert.equal(d.at(128.2).scale,.5);assert.equal(d.at(129.8).scale,1);
++assert.deepEqual(d.at(94.2),d.at(94.2));
++const rows=JSON.parse(r.protocol_inventory()).filter(e=>e.group==="Director");assert.equal(rows.length,5);
++const event=rows.find(e=>e.name==="EVENT");assert.equal(event.count,573);assert.equal(event.coverage,"Partial");
++const occ=JSON.parse(r.protocol_occurrences("Director",event.id,0));assert.equal(occ.count,573);assert.equal(occ.times.length,100);
++console.log("PASS actual director records, excluded content, seek-stable primary, status/timescale and inventory",counts);r.free();
+diff --git a/web/test-director-state.mjs b/web/test-director-state.mjs
+new file mode 100644
+index 0000000..a4088cd
+--- /dev/null
++++ b/web/test-director-state.mjs
+@@ -0,0 +1,29 @@
++import {DirectorTimeline} from "./replay-director.js";
++import assert from "node:assert/strict";
++const d=new DirectorTimeline([
++ {time:0,kind:"START"},{time:1,kind:"STATUS",spectators:100,slots:200,proxies:5},
++ {time:2,kind:"EVENT",primary:6,secondary:5},{time:4,kind:"TIMESCALE",source:"svc_timescale",scale:.5},
++ {time:5,kind:"EVENT",primary:5,secondary:6},{time:6,kind:"TIMESCALE",source:"svc_timescale",scale:1}
++]);
++const players=[{slot:5},{slot:6}];
++assert(d.available);
++assert.equal(d.playerAt(1,players),null);
++assert.equal(d.playerAt(2,players),6);
++assert.equal(d.playerAt(5,players),5);
++assert.equal(d.at(4).scale,.5);assert.equal(d.at(6).scale,1);
++assert.equal(d.at(1.5).spectators,100);assert.equal(d.playerAt(4,[{slot:5}]),null);
++assert.equal(d.playerAt(2,players),6);console.log("PASS seek-stable recorded director metadata");
++assert.equal(d.advance(3.5,1,1),4.25);
++assert.equal(d.advance(5.5,2,1),7);
++const cuts=new DirectorTimeline([
++ {time:10,kind:"CAMERA",origin:[100,200,30],angles:[10,350,0],fov:80,targetOrFlags:0},
++ {time:20,kind:"WAYPOINTS",points:[{offset:0,origin:[0,0,10],angles:[0,350,0],fov:90,flags:0},{offset:4,origin:[100,40,30],angles:[0,10,0],fov:100,flags:0}]},
++ {time:25,kind:"MODE",mode:4}
++]);
++assert.deepEqual(cuts.cameraAt(11),{origin:[100,200,30],angles:[10,-10,0],fov:80,source:"recordedDirectorCut"});
++assert.deepEqual(cuts.cameraAt(22),{origin:[50,20,20],angles:[0,0,0],fov:95,source:"recordedWaypointsInterpolated"});
++assert.equal(cuts.cameraAt(26),null);
++assert.deepEqual(cuts.cameraAt(22),cuts.cameraAt(22));
++const targeted=new DirectorTimeline([{time:0,kind:"CAMERA",origin:[0,0,17],angles:[0,0,0],fov:90,targetOrFlags:5}]);
++assert.deepEqual(targeted.cameraAt(1,[{slot:5,origin:[0,100,0],solid:2}]).angles,[0,90,0]);
++console.log("PASS exact recorded camera cut, interpolated synthetic waypoint, scale transition integration");
 diff --git a/web/test-effects.mjs b/web/test-effects.mjs
 new file mode 100644
 index 0000000..ac38723
@@ -13911,10 +14340,10 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..41b6e43
+index 0000000..b46b686
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +let decoder,
 +  ready = init();
@@ -13946,6 +14375,7 @@ index 0000000..41b6e43
 +        inventory: JSON.parse(decoder.protocol_inventory()),
 +        effectAssets: JSON.parse(decoder.effect_assets()),
 +        sprayInventory: JSON.parse(decoder.spray_inventory()),
++        directorEvents: JSON.parse(decoder.director_events()),
 +      });
 +    }
 +    if (m.kind === "frame" && decoder)
