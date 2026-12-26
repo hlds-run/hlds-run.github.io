@@ -12,6 +12,16 @@ export class Replay {
         wasm.__wbg_replay_free(ptr, 0);
     }
     /**
+     * Navigate exact stored sample times, not an estimated video frame rate.
+     * @param {number} time
+     * @param {number} direction
+     * @returns {number}
+     */
+    adjacent_frame_time(time, direction) {
+        const ret = wasm.replay_adjacent_frame_time(this.__wbg_ptr, time, direction);
+        return ret;
+    }
+    /**
      * Recorded, typed game sound messages. Only allowlisted non-musical WAV effects
      * are exported, not sentences, voice, soundtrack, radio or arbitrary URLs.
      * @returns {string}

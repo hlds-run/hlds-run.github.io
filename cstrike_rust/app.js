@@ -1,7 +1,7 @@
 import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
 import { ReplayAudio } from "./replay-audio.js";
 import { ReplayRadar } from "./replay-radar.js";
-import {drawActionProgress,drawFlash,drawXray} from "./replay-overlays.js";
+import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
 import {
   HudTimeline,
   eventIndex,
@@ -36,7 +36,7 @@ const audio = new ReplayAudio((s) => {
 });
 const assetRoot =
   "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
-let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", xrayEnabled=false;
+let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 let worker,
   generation = 0,
   meta,
@@ -48,6 +48,7 @@ let worker,
   playerSignature = "",
   hudMode = "broadcast",
   scopeStyle = "vector",
+  replayBob = true,
   radarSize = "small",
   rosterMode = "full",
   fpsLimit = 60,
@@ -315,7 +316,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean" },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob },
       slot,
       third,
       size,
@@ -336,9 +337,10 @@ async function render3d() {
       },markers,snapshot.entities||[]);
     const hud=$("hudAim");
     drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
-    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;
+    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
     drawFlash(hud,snapshot.flash,chosen,third);
     if(hudMode!=="clean"){
+      drawGrenadeTrails(hud,camera,hudState.teams,grenadeTrailsEnabled);
       drawXray(hud,camera,snapshot.players||[],xrayEnabled);
       if(!third)drawActionProgress(hud,progressAt(hudState,chosen.slot,snapshot.time));
     }
@@ -554,6 +556,7 @@ function receive(m) {
     );
     return;
   }
+  if(m.kind==="step"){if(meta){stop();seek(m.time);}return;}
   if (m.kind === "frame") {
     pending = false;
     if (m.request >= drawnReq) {
@@ -640,6 +643,7 @@ function updateHUD() {
   const now = frame.time ?? time,
     players = frame.players || [];
   const state=timeline.at(now);
+  scoreboardState=state;
   const {
     teams,
     scores,
@@ -701,6 +705,7 @@ function updateHUD() {
         deaths: stats[p.slot]?.deaths ?? null,
         combat:state.combat[p.slot]??null,
         network:state.network[p.slot]??null,
+        identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
       };
     })
     .sort((a, b) => a.slot - b.slot);
@@ -884,7 +889,7 @@ function tick(t) {
 }
 function jump(direction, round = false) {
   if (!meta) return;
-  const kills = round ? timeline.rounds : timeline.deaths;
+  const kills = round ? (timeline.roundStarts.length?timeline.roundStarts:timeline.rounds) : timeline.deaths;
   const e =
     direction > 0
       ? kills.find((e) => e.time > time + 0.25)
@@ -1007,6 +1012,7 @@ $("rightHand").onchange = (e) => {
   view3d?.hand(e.target.value === "right");
   draw();
 };
+$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 $("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 $("hudMode").onchange = (e) => {
   hudMode = e.target.value;
@@ -1032,21 +1038,33 @@ $("fullscreen").onclick = () =>
     : $("viewer").requestFullscreen?.();
 function updateScoreboard(){
   const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
-  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||a.slot-b.slot);
-  const signature=JSON.stringify([scoreboardTab,rows]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-  const columns={match:["Player","HP","K / Frags","D","K/D Ratio","ADR","Ping"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","ADR"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
+  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||(b.kills??-1)-(a.kills??-1)||a.slot-b.slot);
+  const s=scoreboardState||{},opponents=rows.filter(p=>p.team==="TERRORIST"),weapons=[...new Set(rows.flatMap(p=>Object.keys(s.weaponKills?.[p.identity]||{})))].sort((a,b)=>rows.reduce((n,p)=>n+(s.weaponKills?.[p.identity]?.[b]||0)-(s.weaponKills?.[p.identity]?.[a]||0),0)).slice(0,12);
+  const lastRestart=timeline.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=time)?.time??-Infinity;
+  const roundHistory=timeline.rounds.filter(r=>r.time<=time&&r.time>lastRestart);
+  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory.length,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
+  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
   $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
-  $("scoreboardHint").textContent=scoreboardTab==="combat"?"Death events since the recorded start or restart. ADR requires attacker-attributed damage data.":scoreboardTab==="economy"?"Only recorded equipment and account data; held weapon is not a full inventory.":"K/D uses recorded ScoreInfo frags and deaths. ADR is unavailable without attacker-attributed damage.";
-  target.replaceChildren(...rows.map(p=>{
-    const row=document.createElement("tr");row.className=p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"";
+  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events since start/restart. ADR needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
+  const rounds=$("scoreboardRounds");rounds.replaceChildren(...roundHistory.map((r,i)=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(i+1);b.title=`Recorded round ${i+1} · ${r.result}`;b.onclick=()=>seek(r.time);return b;}));
+  const playerRow=p=>{
+    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
     const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
-    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat;
-    const data=scoreboardTab==="match"?[label,p.health??"—",p.kills??"—",p.deaths??"—",ratio,"—",p.network?.ping??"—"]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—",c?.teamkills??"—",c?.suicides??"—","—"]:[label,p.account==null?"—":"$"+p.account.toLocaleString("en-US"),p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0)td.className="scoreboard-player";if(scoreboardTab==="economy"&&i===1)td.className="scoreboard-money";if(scoreboardTab==="economy"&&i===3&&p.weapon)td.replaceChildren(weaponGlyph(p.weapon,true));if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
+    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
+    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
     return row;
-  }));
+  };
+  const grouped=[];
+  for(const [team,name] of [["CT","Counter-Terrorists"],["TERRORIST","Terrorists"],["UNKNOWN","Unassigned"]]){
+    if(scoreboardTab==="duels"&&team!=="CT")continue;
+    const members=rows.filter(p=>team==="UNKNOWN"?!["CT","TERRORIST"].includes(p.team):p.team===team);if(!members.length)continue;
+    const row=document.createElement("tr"),th=document.createElement("th");row.className="scoreboard-team "+(team==="CT"?"ct":team==="TERRORIST"?"t":"");th.colSpan=columns.length;const score=document.createElement("strong");score.textContent=s.scores?.[team]??"—";th.append(score,document.createTextNode("  "+name));row.append(th);grouped.push(row,...members.map(playerRow));
+  }
+  target.replaceChildren(...grouped);
 }
 for(const tab of document.querySelectorAll("[data-score-tab]"))tab.addEventListener("click",()=>{scoreboardPinned=true;scoreboardTab=tab.dataset.scoreTab;for(const b of document.querySelectorAll("[data-score-tab]"))b.setAttribute("aria-selected",String(b===tab));scoreboardSignature="";showScoreboard();});
+$("scoreboardClose").onclick=()=>{scoreboardPinned=scoreboardHeld=false;showScoreboard();};
 function showScoreboard(){
   const el=$("scoreboard");if(!el)return;
   el.hidden=!(scoreboardHeld||scoreboardPinned);
@@ -1055,13 +1073,22 @@ function showScoreboard(){
 }
 if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
+const shortcuts=[
+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / auto follow"]
+];
+$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
+function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
+$("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
+$("trailsToggle").onclick=()=>{grenadeTrailsEnabled=!grenadeTrailsEnabled;$("trailsToggle").setAttribute("aria-pressed",String(grenadeTrailsEnabled));draw();};
 function isTextControl(e){return e.target?.matches?.("input,textarea,select,[contenteditable=true]");}
+function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
+function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 document.addEventListener("keydown", (e) => {
   if(e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
   const key=e.key.toLowerCase();
-  if(key==="tab"&&meta&&!e.shiftKey){
-    e.preventDefault();scoreboardHeld=true;showScoreboard();return;
-  }
+  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);return;}
+  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);}return;}
+  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();return;}
   if(key==="escape"){
     if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();return;}
     if(!document.fullscreenElement){selected=0;updateAudioListener();updateHUD();draw();}
@@ -1070,14 +1097,23 @@ document.addEventListener("keydown", (e) => {
   if(!meta)return;
   if(e.code==="Space"){e.preventDefault();if(!e.repeat)toggle();return;}
   if(key==="arrowleft"||key==="arrowright"){e.preventDefault();seek(time+(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1));return;}
-  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();jump(key==="arrowup"?-1:1,true);return;}
-  if(key==="r"){e.preventDefault();jump(e.shiftKey?-1:1,true);return;}
-  if(key==="j"||key==="k"){e.preventDefault();jump(key==="j"?-1:1);return;}
+  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));return;}
+  if(key===","||key==="."){e.preventDefault();stop();worker.postMessage({kind:"step",time,direction:key===","?-1:1});return;}
+  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);return;}
+  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);return;}
+  if(key==="[") {e.preventDefault();jump(-1,true);return;}
+  if(key==="]") {e.preventDefault();jump(1,true);return;}
+  if(key==="r"){e.preventDefault();const start=timeline.roundStarts.findLast(r=>r.time<=time);seek(start?.time??meta.start);return;}
+  if(key==="n"){e.preventDefault();jump(e.shiftKey?-1:1);return;}
+  if(key==="end"){e.preventDefault();seek(meta.end);return;}
   if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
   if(key==="v"){e.preventDefault();(mode3d?$("view2"):$("view3")).click();return;}
   if(key==="c"&&mode3d){e.preventDefault();$("chase").click();return;}
   if(key==="m"){e.preventDefault();$("soundToggle").click();return;}
   if(key==="x"){e.preventDefault();$("xrayToggle")?.click();return;}
+  if(key==="g"){e.preventDefault();$("trailsToggle").click();return;}
+  if(key==="b"){e.preventDefault();$("radarSize").value=radarSize==="off"?"small":"off";$("radarSize").dispatchEvent(new Event("change"));return;}
+  if(key==="p"){e.preventDefault();$("viewer").classList.toggle("hide-player-keys");return;}
   if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));return;}
   if(/^[0-9]$/.test(key)&&keySlots.has(key)){
     e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible))choosePlayer(slot);

@@ -67,16 +67,18 @@ export function installReplayControls() {
   const $ = (id) => document.getElementById(id);
   const controls = {
     play: ["play", "Play", "Space"],
-    prev: ["previousKill", "Previous kill", "J"],
-    next: ["nextKill", "Next kill", "K"],
-    prevRound: ["previousRound", "Previous round outcome", "Shift+R"],
-    nextRound: ["nextRound", "Next round outcome", "R"],
+    prev: ["previousKill", "Previous kill", "Shift+N"],
+    next: ["nextKill", "Next kill", "N"],
+    prevRound: ["previousRound", "Previous round", "["],
+    nextRound: ["nextRound", "Next round", "]"],
     chase: ["camera", "Chase camera", "C"],
     xrayToggle: ["xray", "X-Ray", "X"],
     localResourcesToggle: ["map", "Local map resources"],
     reset: ["users", "All players", "Escape"],
     fullscreen: ["fullscreen", "Fullscreen", "F"],
     scoreboardToggle: ["scoreboard", "Scoreboard", "Tab"],
+    trailsToggle: ["target", "Grenade trails", "G"],
+    helpToggle: ["help", "Keyboard shortcuts", "?"],
     soundToggle: ["sound", "Sound on", "M"],
     lightingReset: ["reset", "Reset lighting"],
     cancel: ["close", "Cancel decoding"],
@@ -202,6 +204,14 @@ function gear(p, { armor = true } = {}) {
     }
   return list;
 }
+function weaponsAndGear(p) {
+  const held=weaponKey(p.weapon),items=Array.isArray(p.inventory)?p.inventory.map(weaponKey):[];
+  const result=[];if(held)result.push(held);
+  const utility=new Set(["hegrenade","flashbang","smokegrenade","c4","knife"]);
+  for(const item of items)if(!utility.has(item)&&!result.includes(item))result.push(item);
+  for(const item of gear(p))if(!result.includes(item))result.push(item);
+  return result;
+}
 export function renderPlayerDetails(container, p) {
   const equip = textNode("", "equipment");
   const dead = (Number.isInteger(p.flags) && (p.flags & 1) !== 0) || p.health === 0;
@@ -209,8 +219,9 @@ export function renderPlayerDetails(container, p) {
     equip.append(symbol("skull", "ui-icon dead-icon"), textNode("Dead", "sr-only"));
     equip.title = "Dead";
   } else {
-    equip.append(weaponGlyph(p.weapon, true));
-    for (const item of gear(p)) equip.append(weaponGlyph(item, true));
+    const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null,true));
+    for (const item of items)equip.append(weaponGlyph(item,true));
+    equip.title=p.inventory?"Recorded inventory":"Held weapon and recorded gear only";
   }
   if(Number(p.flashAlpha)>10){const blind=textNode("✦","flash-indicator");blind.title="Recorded flash blindness";blind.setAttribute("aria-label","Blinded");equip.append(blind);}
   const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
@@ -228,11 +239,12 @@ export function renderFollowDetails(container, p, stats) {
   const cash = metric("Money", Number.isFinite(p.account) ? "$" + p.account.toLocaleString("en-US") : "$—", "money");
   const kd = metric("Kills / deaths", scalar(stats?.kills) + " / " + scalar(stats?.deaths), "kd");
   const equip = textNode("", "follow-equipment");
-  equip.append(weaponGlyph(p.weapon));
-  for (const item of gear(p)) equip.append(weaponGlyph(item, true));
+  const items=weaponsAndGear(p);if(!items.length)equip.append(weaponGlyph(null));
+  for (const [i,item] of items.entries())equip.append(weaponGlyph(item,i!==0));
   const measured = [hp, cash, kd, equip];
-  if (Number.isFinite(p.armor)) measured.push(metric("Armor", String(p.armor), "armor"));
-  if (Number.isFinite(p.clip) || Number.isFinite(p.ammo)) measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
+  measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
+  measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
+  measured.push(metric("ADR", "ADR —", "armor"));
   container.replaceChildren(...measured);
 }
 export function appendKillWeapon(container, weapon, headshot) {

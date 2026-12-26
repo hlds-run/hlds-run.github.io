@@ -4,6 +4,8 @@ const blank = () => ({
   scores: {},
   stats: {},
   combat: {},
+  duels: {},
+  weaponKills: {},
   network: {},
   health: {},
   accounts: {},
@@ -23,6 +25,8 @@ const clone = (s) => ({
   scores: { ...s.scores },
   stats: { ...s.stats },
   combat: { ...s.combat },
+  duels: { ...s.duels },
+  weaponKills: { ...s.weaponKills },
   network: { ...s.network },
   health: { ...s.health },
   accounts: { ...s.accounts },
@@ -79,12 +83,15 @@ function apply(s, e) {
   }
   else if(e.kind==="bombDrop") s.bomb=e;
   else if(e.kind==="bombPickup") s.bomb=null;
-  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART")s.combat={};}
+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};}}
   else if(e.kind==="death"){
     delete s.progress[e.victim];
     const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
     if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
-    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};}
+    if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
+      const identity=slot=>s.identities[slot]?`u${s.identities[slot]}`:`s${slot}`,a=identity(e.killer),b=identity(e.victim);s.duels[a+":"+b]=(s.duels[a+":"+b]||0)+1;
+      const weapon=e.weapon||"Unknown",counts=s.weaponKills[a]||{};s.weaponKills[a]={...counts,[weapon]:(counts[weapon]||0)+1};
+    }
   }
 
   else if (e.kind === "roundTime" && e.seconds >= 0)
@@ -142,6 +149,13 @@ export class HudTimeline {
           .slice(Math.max(0, i - 3), i)
           .some((p) => p.result === r.result && r.time - p.time < 2),
     );
+    this.roundStarts=[];
+    const boundaries=[this.events[0]?.time??0,...this.rounds.map(r=>r.time),...this.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time)].sort((a,b)=>a-b);
+    for(let i=0;i<boundaries.length;i++){
+      const a=boundaries[i],b=boundaries[i+1]??Infinity;
+      const start=this.events.find(e=>e.kind==="roundTime"&&e.seconds>0&&e.time>=a&&e.time<b);
+      if(start&&!this.roundStarts.some(t=>Math.abs(t.time-start.time)<2))this.roundStarts.push({time:start.time});
+    }
   }
   at(now) {
     const target = upper(this.events, now);
