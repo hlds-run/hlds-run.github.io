@@ -15,6 +15,7 @@ export function drawFlash(canvas,flash,chosen,third){
   c.save();c.fillStyle=`rgba(255,255,255,${Math.max(0,Math.min(1,flash.alpha/255))})`;
   c.fillRect(0,0,canvas.width,canvas.height);c.restore();
   canvas.dataset.flashAlpha=String(flash.alpha);
+  canvas.dataset.flashSource=flash.estimated?"estimated":"recorded";
 }
 // The actual occluded player silhouette is drawn by the 3D renderer; this
 // HUD pass only provides an optional name for a submitted model, never a box.

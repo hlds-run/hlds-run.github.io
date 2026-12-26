@@ -28,7 +28,7 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   hotkeys, tabbed score/details/duels/weapons/economy scoreboard and actual round-outcome strip, K/D ratio and recorded ping,
   real team-color X-Ray hidden-player contours using posed body/weapon triangles, depth-tested mask and resolution-aware edge composition (replay only), and responsive fullscreen
   layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
-  not imply a complete loadout. Action progress and flash blindness appear only for
+  not imply a complete loadout. Action progress and recorded flash blindness appear only for
   an identified recorded recipient.
 - Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
   resolved through the recorded precache and the existing approved catalog. The browser uses
@@ -136,3 +136,5 @@ Blood sprites, short particle streams, and destructible-prop fragments use the r
 **Lighting:** brighter replay defaults (gamma 2.7, brightness 1.5, minimum studio-model ambient 48, 75% shadow lift). The optional replay-only lightmap curve preserves black and full-light endpoints and does not change the sky, HUD, or emissive surfaces. Native lighting disables this curve and ambient minimum; the renderer preserves native texture upload gamma.
 
 **X-ray occlusion:** capture player triangles against the world/opaque-brush depth before drawing any studio models; subtract visible player coverage during composition. Visible model triangles cannot generate self-occlusion contours. Name labels are restricted to actors whose sampled bounds are entirely obstructed by map geometry. Partly hidden models can retain only the genuinely occluded contour.
+
+Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.

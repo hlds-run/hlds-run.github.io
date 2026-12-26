@@ -41,6 +41,7 @@
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
             <canvas id="hudAim" aria-hidden="true"></canvas>
+            <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
             <div id="classicTarget" hidden></div>
             <div id="radarBox" hidden>
               <div class="radarCaption">RADAR</div>
@@ -71,6 +72,7 @@
               </table></div>
             </div>
           </div>
+          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
           <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
           <dialog id="protocolDialog" aria-labelledby="protocolTitle">
             <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
@@ -157,6 +159,7 @@
             </label>
                 <label title="Estimated marks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
                 <small id="bulletMarksHint" class="muted">Requires matching HLTV BSP</small>
+                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
                 <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
                 <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
                 <label id="classicPlayerLabel" hidden
