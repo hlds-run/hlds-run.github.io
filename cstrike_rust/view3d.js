@@ -12,7 +12,7 @@ const PLAYER_MODELS = new Set([
   "urban",
   "vip",
 ]);
-let rendererModule, initializing;
+const initializing = new Map();
 export async function fetchAsset(manifest, path, max = MAX_MAP) {
   const item = manifest?.files?.[path];
   if (
@@ -29,23 +29,83 @@ export async function fetchAsset(manifest, path, max = MAX_MAP) {
     throw Error("Asset size mismatch: " + path);
   return bytes;
 }
-export async function createView(canvas, mapName, bsp, wad, skyName, manifest) {
-  if (!navigator.gpu)
-    throw Error("WebGPU is not available in this browser. Use 2D view.");
-  // wgpu 30 uses nullable pipeline-layout slots. Older browsers expose WebGPU but
-  // reject them synchronously; preflight before crossing the Rust async boundary.
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) throw Error("No suitable WebGPU adapter. Use 2D view.");
-  const probe = await adapter.requestDevice();
+async function capableWebGpu() {
+  if (!navigator.gpu) return false;
   try {
-    probe.createPipelineLayout({ bindGroupLayouts: [null] });
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return false;
+    const probe = await adapter.requestDevice();
+    try {
+      probe.createPipelineLayout({ bindGroupLayouts: [null] });
+      return true;
+    } finally {
+      probe.destroy();
+    }
   } catch {
-    throw Error(
-      "This WebGPU version is too old for the 3D renderer. Use 2D view or update your browser.",
-    );
-  } finally {
-    probe.destroy();
+    return false;
   }
+}
+async function moduleFor(backend) {
+  if (initializing.has(backend)) return initializing.get(backend);
+  const pkg = backend === "webgl2" ? "render-gl-pkg" : "render-pkg";
+  const promise = (async () => {
+    // Only the chosen GPU implementation is loaded; WebGPU users never pay for
+    // the larger WebGL 2 translation layer.
+    const m = await (backend === "webgl2"
+      ? import("./render-gl-pkg/cstrike_web_render.js")
+      : import("./render-pkg/cstrike_web_render.js"));
+    let compressed;
+    if (backend === "webgl2") {
+      const parts = await fetch("./render-gl-pkg/parts.json").then((r) =>
+        r.ok ? r.json() : null,
+      );
+      if (parts !== null) {
+        if (!Array.isArray(parts) || !parts.length || parts.length > 8 || new Set(parts).size !== parts.length)
+          throw Error("Invalid WebGL renderer manifest");
+        const buffers = await Promise.all(
+          parts.map((name) => {
+            if (!/^renderer-[0-9]+\.part$/.test(name))
+              throw Error("Invalid renderer part name");
+            return fetch("./render-gl-pkg/" + name).then((r) => {
+              if (!r.ok) throw Error("WebGL renderer part unavailable");
+              return r.arrayBuffer();
+            });
+          }),
+        );
+        compressed = new Blob(buffers);
+      }
+    }
+    if (!compressed) {
+      const response = await fetch(
+        "./" + pkg + "/cstrike_web_render_bg.wasm.gz",
+      );
+      if (!response.ok || !response.body)
+        throw Error("3D renderer package unavailable.");
+      compressed = await response.blob();
+    }
+    if (typeof DecompressionStream !== "function")
+      throw Error("Browser lacks gzip decoding. Update it or use 2D.");
+    const decoded = await new Response(
+      compressed.stream().pipeThrough(new DecompressionStream("gzip")),
+    ).arrayBuffer();
+    await m.default({ module_or_path: decoded });
+    return m;
+  })().catch((e) => {
+    initializing.delete(backend);
+    throw e;
+  });
+  initializing.set(backend, promise);
+  return promise;
+}
+export async function createView(
+  canvas,
+  mapName,
+  bsp,
+  wad,
+  skyName,
+  manifest,
+  preference = "auto",
+) {
   let sky = [];
   if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
     try {
@@ -62,36 +122,57 @@ export async function createView(canvas, mapName, bsp, wad, skyName, manifest) {
       sky = [];
     }
   }
-  if (!initializing)
-    initializing = import("./render-pkg/cstrike_web_render.js")
-      .then(async (m) => {
-        const response = await fetch(
-          "./render-pkg/cstrike_web_render_bg.wasm.gz",
-        );
-        if (!response.ok || !response.body)
-          throw Error("3D renderer package unavailable.");
-        if (typeof DecompressionStream !== "function")
-          throw Error("Browser lacks gzip decoding. Update it or use 2D.");
-        const decoded = await new Response(
-          response.body.pipeThrough(new DecompressionStream("gzip")),
-        ).arrayBuffer();
-        await m.default({ module_or_path: decoded });
-        rendererModule = m;
-      })
-      .catch((e) => {
-        initializing = null;
-        throw e;
-      });
-  await initializing;
-  const renderer = await rendererModule.BrowserRenderer.create(
-    canvas,
-    mapName,
-    new Uint8Array(bsp),
-    wad ? new Uint8Array(wad) : new Uint8Array(),
-    sky,
-  );
+  const gpuOkay = preference !== "webgl2" && (await capableWebGpu());
+  const backends =
+    preference === "webgpu"
+      ? gpuOkay
+        ? ["webgpu"]
+        : []
+      : preference === "webgl2"
+        ? ["webgl2"]
+        : gpuOkay
+          ? ["webgpu", "webgl2"]
+          : ["webgl2"];
+  if (!backends.length)
+    throw Error("WebGPU unavailable or too old. Select WebGL 2 or Auto.");
+  let renderer, lastError, chosen;
+  for (const backend of backends) {
+    try {
+      const m = await moduleFor(backend);
+      renderer = await m.BrowserRenderer.create(
+        canvas,
+        mapName,
+        new Uint8Array(bsp),
+        wad ? new Uint8Array(wad) : new Uint8Array(),
+        sky,
+        backend,
+      );
+      chosen = renderer.backend();
+      if (chosen !== backend) {
+        renderer.free();
+        renderer = null;
+        throw Error("Unexpected GPU backend: " + chosen);
+      }
+      break;
+    } catch (error) {
+      lastError = error;
+      if (backends.at(-1) !== backend) {
+        // A canvas cannot switch context types. Replace only this new replay
+        // canvas (not the user's other canvases) before the second backend.
+        const replacement = canvas.cloneNode(false);
+        canvas.replaceWith(replacement);
+        canvas = replacement;
+      }
+    }
+  }
+  if (!renderer)
+    throw Error(
+      "3D GPU initialization failed: " +
+        String(lastError?.message || lastError || "no backend"),
+    );
   const added = new Set();
   return {
+    backend: chosen,
     render(frame, slot, chase) {
       return renderer.draw(JSON.stringify(frame), slot, chase);
     },
