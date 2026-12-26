@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..b67ceec
+index 0000000..c83de33
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1046 @@
+@@ -0,0 +1,1051 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1227,6 +1227,10 @@ index 0000000..b67ceec
 +        let target_slot = if recorded_pov { local["viewEntity"].as_u64().filter(|v|*v>0).or_else(||local["slot"].as_u64()) } else { target["slot"].as_u64() };
 +        let mut xray_slots=Vec::new();
 +        for p in players {
++            // The corpse is a separate recorded client object. Avoid drawing
++            // the same dead player entity over its corpse when its packet pose remains.
++            let dead=p["solid"].as_i64()==Some(0)||p["health"].as_i64().is_some_and(|h|h<=0);
++            if dead&&frame["corpses"].as_array().is_some_and(|rows|rows.iter().any(|e|e["slot"]==p["slot"]&&e["model"].as_str().is_some_and(|n|self.models.contains_key(n)))){continue;}
 +            if !third_person && p["slot"].as_u64() == target_slot {
 +                continue;
 +            }
@@ -1550,6 +1554,7 @@ index 0000000..b67ceec
 +        let w = self.canvas.width().max(1);
 +        let h = self.canvas.height().max(1);
 +        replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time);
++        self.camera_pose["recordedCorpses"]=replay_effects::recorded_corpses(&self.models,&self.renderer,&mut self.scene,&frame,&view,sky_color,sky_vec);
 +        self.camera_pose["effectMarkers"] = replay_effects::effects(&self.sprites,&mut self.scene,&self.spatial,&frame,view.time);
 +        self.camera_pose["effectStreakVertices"] = serde_json::json!(replay_effects::streaks(self.tracer_dot, &mut self.scene, &frame, &view, w, h));
 +        self.camera_pose["recordedTentEffects"] = replay_effects::recorded_tents(&self.sprites,&self.models,&self.renderer,&mut self.scene,&self.spatial,&frame,&view,w,h,sky_color,sky_vec);
@@ -1584,10 +1589,10 @@ index 0000000..b67ceec
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..b786c44
+index 0000000..2cde6d5
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,443 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1904,12 +1909,13 @@ index 0000000..b786c44
 +)->Value{
 +    let mut spray_count=0usize;
 +    let mut fragment_count=0usize;
++    let mut brass_count=0usize;
 +    let mut particle_vertices=0usize;
 +    let mut markers=Vec::new();
-+    let Some(events)=frame["effects"].as_array()else{return json!({"bloodSprites":0,"breakFragments":0,"bloodParticleVertices":0,"events":[]});};
++    let Some(events)=frame["effects"].as_array()else{return json!({"bloodSprites":0,"breakFragments":0,"recordedBrass":0,"bloodParticleVertices":0,"events":[]});};
 +    let (forward,right,up)=gs_render::camera::angle_vectors(view.angles);
 +    let params=gs_effects::ViewParams{origin:view.origin.to_array(),forward:forward.to_array(),right:right.to_array(),up:up.to_array(),world_to_screen:gs_render::camera::view_projection(view,w,h).to_cols_array(),gravity:frame["lighting"]["gravity"].as_f64().filter(|v|*v>=0.&&*v<=2000.).unwrap_or(800.) as f32};
-+    for e in events.iter().filter(|e|matches!(e["kind"].as_str(),Some("bloodSprite"|"bloodStream"|"breakModel"))).take(16) {
++    for e in events.iter().filter(|e|matches!(e["kind"].as_str(),Some("bloodSprite"|"bloodStream"|"breakModel"|"recordedBrass"))).take(16) {
 +        let Some(t)=e["time"].as_f64()else{continue;};
 +        let age=view.time-t;
 +        // Bound worst-case replay reconstruction work for malformed recordings.
@@ -1922,7 +1928,7 @@ index 0000000..b786c44
 +        let fragment=e["model"].as_str().and_then(|n|models.get(n));
 +        env.models[1]=spray.map(|(s,_)|sprite_info(s,1)).or_else(||fragment.map(|(s,_)|studio_info(s,1)));
 +        env.models[2]=drop.map(|(s,_)|sprite_info(s,2));
-+        let pal=if kind=="breakModel"{[0u8;768]}else{
++        let pal=if matches!(kind,"breakModel"|"recordedBrass"){[0u8;768]}else{
 +            let Some(pal)=replay_blood_palette(number(e,"colorIndex")as i32)else{continue;};pal
 +        };
 +        let mut fx=gs_effects::Effects::new(&pal,gs_effects::EngineRng::new(replay_effect_seed(t,org,0x542a8e77)));
@@ -1936,6 +1942,11 @@ index 0000000..b786c44
 +            "bloodStream"=>{
 +                let Some(dir)=vec3(&e["direction"]).filter(|v|v.iter().all(|n|n.is_finite()&&n.abs()<10.))else{continue;};
 +                fx.blood_stream(org,dir,number(e,"colorIndex")as i32,number(e,"speed").clamp(0.,255.)as i32);
++            },
++            "recordedBrass"=>{
++                if fragment.is_none(){continue;}
++                let Some(vel)=vec3(&e["velocity"]).filter(|v|v.iter().all(|n|n.is_finite()&&n.abs()<1e5))else{continue;};
++                fx.temp_model(org,vel,[0.,number(e,"rotation"),0.],2.,env.models[1],number(e,"sound").clamp(0.,2.)as i32);
 +            },
 +            "breakModel"=>{
 +                if fragment.is_none(){continue;}
@@ -1954,7 +1965,7 @@ index 0000000..b786c44
 +            now=next;
 +        }
 +        fx.set_time(age,age);
-+        let before=[spray_count,fragment_count,particle_vertices];
++        let before=[spray_count,fragment_count,particle_vertices,brass_count];
 +        if kind=="bloodStream"{
 +            let geometry=fx.draw(&env,&params,&[]);
 +            let vertices=geometry.particles.into_iter().map(|v|gs_render::studio::StudioVertex{pos:v.pos,uv:v.uv,color:v.color});
@@ -1976,22 +1987,54 @@ index 0000000..b786c44
 +                    spray_count+=1;
 +                }else if model.kind==gs_effects::ModelKind::Studio{
 +                    let Some((model,handle))=fragment else{continue;};
-+                    if fragment_count>=256{continue;}
++                    if fragment_count+brass_count>=256{continue;}
 +                    let rotation=gs_studio::pose::entity_rotation(tent.origin,tent.angles);
 +                    let pose=gs_studio::pose::setup_bones(model,&gs_studio::pose::AnimState::default(),&rotation,&gs_studio::pose::PoseParams{time:view.time,interpolate:false,mirror:false});
 +                    if pose.bones.is_empty(){continue;}
 +                    let light=renderer.studio_light(&gs_render::studio::LightTarget{origin:tent.origin,effects:0,model_flags:model.flags,renderfx:0,iuser4:0},&view.light_styles,sky_color,sky_vec,&[]).unwrap_or(gs_render::StudioLight::FULLBRIGHT);
 +                    scene.studios.push(gs_render::StudioDraw{model:*handle,bones:pose.bones,origin:tent.origin,light,local_lights:Vec::new(),body:tent.body,skin:tent.skin,rendermode:mode,blend,view_model:false,mirrored:false,shell:None});
-+                    fragment_count+=1;
++                    if kind=="recordedBrass"{brass_count+=1;}else{fragment_count+=1;}
 +                }
 +            }
 +        }
-+        let counts=[spray_count-before[0],fragment_count-before[1],particle_vertices-before[2]];
++        let counts=[spray_count-before[0],fragment_count-before[1],particle_vertices-before[2],brass_count-before[3]];
 +        if counts.iter().any(|&n|n>0){
-+            markers.push(json!({"kind":kind,"time":t,"origin":org,"counts":counts,"estimatedClientSimulation":true,"paletteExact":kind=="breakModel"}));
++            markers.push(json!({"kind":kind,"time":t,"origin":org,"counts":counts,"estimatedClientSimulation":true,"paletteExact":matches!(kind,"breakModel"|"recordedBrass")}));
 +        }
 +    }
-+    json!({"bloodSprites":spray_count,"breakFragments":fragment_count,"bloodParticleVertices":particle_vertices,"events":markers})
++    json!({"bloodSprites":spray_count,"breakFragments":fragment_count,"recordedBrass":brass_count,"bloodParticleVertices":particle_vertices,"events":markers})
++}
++
++/// ClCorpse carries an explicit model, pose origin, angles, sequence and
++/// animation offset. Preserve those values and the original model animation.
++/// The optional local-client fall/sinking motion is not a recorded fact.
++pub fn recorded_corpses(
++    models:&HashMap<String,(Arc<StudioModel>,StudioHandle)>,renderer:&Renderer,
++    scene:&mut Scene,frame:&Value,view:&View,sky_color:[f32;3],sky_vec:[f32;3],
++)->Value{
++    let mut rows=Vec::new();
++    let Some(corpses)=frame["corpses"].as_array()else{return json!(rows);};
++    for e in corpses.iter().take(64){
++        let Some((model,handle))=e["model"].as_str().and_then(|n|models.get(n))else{continue;};
++        let (Some(origin),Some(angles),Some(time))=(vec3(&e["origin"]),vec3(&e["angles"]),e["time"].as_f64())else{continue;};
++        let sequence=number(e,"sequence")as i32;
++        let age=view.time-time;
++        if !(0.0..609.0).contains(&age)||sequence<0||sequence as usize>=model.sequences.len(){continue;}
++        let animtime=(time+f64::from(number(e,"animationDelay")))as f32;
++        // The native corpse starts frame=0 and advances the studio animation
++        // using the recorded animation offset; its nonlooping death sequence
++        // remains at the last pose. The position itself stays as recorded.
++        let state=gs_studio::pose::AnimState{sequence,frame:age.min(255.)as f32,animtime,
++            prev_animtime:animtime,framerate:1.,prev_sequence:sequence,..Default::default()};
++        let rotation=gs_studio::pose::entity_rotation(origin,angles);
++        let pose=gs_studio::pose::setup_bones(model,&state,&rotation,&gs_studio::pose::PoseParams{time:view.time,interpolate:true,mirror:false});
++        if pose.bones.is_empty(){continue;}
++        let light=renderer.studio_light(&gs_render::studio::LightTarget{origin,effects:0,model_flags:model.flags,renderfx:0,iuser4:0},&view.light_styles,sky_color,sky_vec,&[]).unwrap_or(gs_render::StudioLight::FULLBRIGHT);
++        scene.studios.push(gs_render::StudioDraw{model:*handle,bones:pose.bones,origin,light,local_lights:Vec::new(),body:number(e,"body")as i32,skin:0,rendermode:RenderMode::Normal,blend:1.,view_model:false,mirrored:false,shell:None});
++        rows.push(json!({"slot":e["slot"],"origin":origin,"angles":angles,"sequence":sequence,"animtime":animtime,
++            "model":e["model"],"time":time,"positionSource":"ClCorpse","settlingReconstructed":false}));
++    }
++    json!(rows)
 +}
 diff --git a/crates/cstrike-web/Cargo.toml b/crates/cstrike-web/Cargo.toml
 new file mode 100644
@@ -2024,10 +2067,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..399c4df
+index 0000000..4775fea
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1389 @@
+@@ -0,0 +1,1453 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2492,7 +2535,7 @@ index 0000000..399c4df
 +                    sprites.insert(name.to_owned());
 +                }
 +            }
-+            if matches!(e["kind"].as_str(),Some("breakModel"|"shell")){
++            if matches!(e["kind"].as_str(),Some("breakModel"|"shell"|"recordedBrass"|"corpse")){
 +                if let (Some(kind),Some(name))=(e["kind"].as_str(),e["model"].as_str()){
 +                    models.insert((kind.to_owned(),name.to_owned()));
 +                }
@@ -2539,6 +2582,10 @@ index 0000000..399c4df
 +                  (0..3).all(|i|(d["origin"][i].as_f64().unwrap_or_default()-e["origin"][i].as_f64().unwrap_or_default()).abs()<8.)))
 +            .take(256).cloned().collect::<Vec<_>>();
 +        estimated_decals.reverse();
++        let event_index=self.replay_effect_index.as_deref().unwrap_or(&[]);
++        let corpse_stop=event_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=time);
++        let corpses=event_index[..corpse_stop].iter().rev().take_while(|e|e["time"].as_f64().unwrap_or_default()>reset.max(time-609.))
++            .filter(|e|e["kind"]=="corpse").take(64).cloned().collect::<Vec<_>>();
 +        let flash = local_flash(&self.pov_screen_fades, time, self.player.world.player_num+1);
 +        // The native GetFrameByTime selects the next frame when time falls between
 +        // samples. Use the preceding sample for discrete state so a kill or spawn
@@ -2767,7 +2814,7 @@ index 0000000..399c4df
 +                "skyName":cstr(&l.movevars[mv::SKYNAME..mv::SKYNAME+mv::SKYNAME_LEN]),
 +                "gravity":f32_at(&l.movevars,mv::FLOATS),"zmax":f32_at(&l.movevars,mv::FLOATS+14*4),"waveHeight":f32_at(&l.movevars,mv::FLOATS+15*4)})
 +        });
-+        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
++        json!({"time":time.max(sample_time),"sampleTime":sample_time,"players":players,"roster":roster,"entities":entities,"trails":trails,"effects":effects,"decals":decals,"estimatedDecals":estimated_decals,"corpses":corpses,"flash":flash,"camera":camera,"pov":pov,"lighting":lighting}).to_string()
 +    }
 +}
 +
@@ -2951,6 +2998,57 @@ index 0000000..399c4df
 +    let vel=std::array::from_fn(|i|mv[i]+right[i]*-70.+up[i]*125.+f[i]*87.5);
 +    Some((model,pos,vel,spin))
 +}
++fn recorded_user_effects(world:&World)->Vec<Value>{
++    let mut effects=Vec::new();
++    for id in world.frame_ids(){
++        let Some(frame)=world.frame(id)else{continue;};
++        let mut data=frame.user_messages.as_slice();
++        while let Some((&cmd,rest))=data.split_first(){
++            let Some(msg)=world.user_msg(i32::from(cmd))else{break;};
++            let (len,rest)=if msg.size==-1{
++                let Some((&n,rest))=rest.split_first()else{break;};(usize::from(n),rest)
++            }else{
++                let Ok(n)=usize::try_from(msg.size)else{break;};(n,rest)
++            };
++            let Some(bytes)=rest.get(..len)else{break;};
++            data=&rest[len..];
++            let name=cstr(&msg.name);
++            if !matches!(name.as_str(),"ClCorpse"|"Brass"){continue;}
++            let mut r=MsgReader::new(bytes);
++            if name=="ClCorpse"{
++                let name=r.read_string().to_ascii_lowercase();
++                let origin=[0;3].map(|_|r.read_i32()as f32/128.);
++                let angles=r.read_coord3();
++                let delay=r.read_i32()as f32/100.;
++                let sequence=r.read_u8();let body=r.read_u8();let team=r.read_u8();let slot=r.read_u8();
++                let player=name.strip_prefix("models/player/").and_then(|n|n.split_once('/')).and_then(|(a,b)|(b==format!("{a}.mdl")).then_some(a)).unwrap_or(&name);
++                if r.bad()||!frame.time.is_finite()||!origin.iter().chain(angles.iter()).all(|v|v.is_finite()&&v.abs()<1e6)||!delay.is_finite()||delay.abs()>600.||!(1..=world.max_clients).contains(&i32::from(slot)){continue;}
++                // Every stock model is resolved by the existing approved catalog; do
++                // not fetch untrusted raw model paths embedded in user messages.
++                if !matches!(player,"arctic"|"gign"|"gsg9"|"guerilla"|"leet"|"sas"|"terror"|"urban"|"vip"|"player"){continue;}
++                effects.push(json!({"time":frame.time,"kind":"corpse","model":player,"origin":origin,"angles":angles,"animationDelay":delay,
++                    "sequence":sequence,"body":body,"team":team,"slot":slot,"window":0,"source":"ClCorpse"}));
++            }else{
++                r.read_u8();let mut origin=r.read_coord3();let _=r.read_coord3();let mut velocity=r.read_coord3();
++                let rotation=r.read_angle();let model_index=i32::from(r.read_i16());let sound=r.read_u8();
++                r.read_u8();let slot=r.read_u8();
++                if r.bad()||!frame.time.is_finite(){continue;}
++                let model=world.replay_model_name(model_index).map(cstr).map(|s|s.to_ascii_lowercase()).filter(|s|matches!(s.as_str(),"models/rshell.mdl"|"models/rshell_big.mdl"|"models/pshell.mdl"|"models/shotgunshell.mdl"|"models/shell.mdl"|"models/bm_shell.mdl"));
++                let owner=(1..=world.max_clients).contains(&i32::from(slot)).then_some(slot);
++                // Pinned CHud::MsgFunc_Brass cosmetic right-hand offset, not a
++                // shot trajectory. The server message supplies the shell pose.
++                #[allow(clippy::approx_constant)]
++                let rad=3.1416*rotation/180.;
++                let (s,c)=rad.sin_cos();velocity[0]-=120.*s;velocity[1]+=120.*c;
++                origin[0]+=9.*s;origin[1]-=9.*c;
++                if !origin.iter().chain(velocity.iter()).all(|v|v.is_finite()&&v.abs()<1e6){continue;}
++                effects.push(json!({"time":frame.time,"kind":"recordedBrass","model":model,"origin":origin,"velocity":velocity,"rotation":rad,
++                    "sound":sound,"slot":owner,"modelIndex":model_index,"assetAvailable":model.is_some(),"window":2.,"source":"Brass","estimatedTrajectory":true}));
++            }
++        }
++    }
++    effects
++}
 +fn replay_effects(world: &World) -> Vec<Value> {
 +    use gs_protocol::{messages::TempEntity as T, tempent};
 +    let sprite=|index:i16| world.replay_model_name(i32::from(index)).and_then(|b|sprite_path(&cstr(b)));
@@ -3033,6 +3131,15 @@ index 0000000..399c4df
 +            }
 +        }
 +    }
++    let direct=recorded_user_effects(world);
++    // Prefer explicitly recorded shell messages over an inferred cosmetic shell
++    // from a neighboring game-script event for the same slot and model.
++    let brass:Vec<_>=direct.iter().filter(|e|e["kind"]=="recordedBrass").collect();
++    effects.retain(|e|{
++        e["kind"]!="shell"||!brass.iter().any(|b|b["slot"]==e["slot"]&&b["model"]==e["model"]&&
++            (b["time"].as_f64().unwrap_or_default()-e["time"].as_f64().unwrap_or_default()).abs()<0.1)
++    });
++    effects.extend(direct);
 +    effects.sort_by(|a,b| a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default())
 +        .then_with(||(a["kind"]!="sprayReset").cmp(&(b["kind"]!="sprayReset"))));
 +    effects
@@ -3419,7 +3526,7 @@ index 0000000..399c4df
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..105e356
+index 0000000..d8f95e5
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
 @@ -0,0 +1,119 @@
@@ -3445,7 +3552,7 @@ index 0000000..105e356
 +    match name {
 +        "TeamInfo"|"TeamScore"|"DeathMsg"|"ScoreInfo"|"SpecHealth2"|"HLTV"|
 +        "ScoreAttrib"|"Account"|"Money"|"Battery"|"CurWeapon"|"AmmoX"|"WeaponList"|
-+        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade" => "Partial",
++        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass" => "Partial",
 +        "SayText"|"SendAudio"|"HudText"|"HudTextPro" => "Excluded",
 +        _ => "Counted",
 +    }
@@ -4766,10 +4873,10 @@ index 0000000..7726824
 +}
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..d925e65
+index 0000000..f36a9d7
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -4902,6 +5009,8 @@ index 0000000..d925e65
 +**Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching HLTV BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events, local prediction or exact hit positions. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
 +
 +**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
++
++**ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events; native transient pose simulation is deterministic, and the original client RNG and collision timing are not recorded.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
 index 0000000..e7093dd
@@ -11024,6 +11133,86 @@ index 0000000..7cb4f9b
 +console.log(
 +  "PASS actual source format, native PCM gain, channel replacement, timing and stop.",
 +);
+diff --git a/web/test-corpses-brass-browser.mjs b/web/test-corpses-brass-browser.mjs
+new file mode 100644
+index 0000000..9e09328
+--- /dev/null
++++ b/web/test-corpses-brass-browser.mjs
+@@ -0,0 +1,74 @@
++// Actual recorded ClCorpse and Brass messages; a controlled camera verifies
++// real asset rendering without claiming original spectator perspective.
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_BSP,REPLAY_WAD,REPLAY_ASSETS}=process.env;assert(REPLAY_DEM&&REPLAY_CATALOG&&REPLAY_BSP&&REPLAY_WAD&&REPLAY_ASSETS);
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decoder=new Replay(await fs.readFile(REPLAY_DEM));while(!decoder.step(256)){}
++const records=JSON.parse(decoder.effect_events()),corpse=records.filter(e=>e.kind==="corpse"),brass=records.filter(e=>e.kind==="recordedBrass"),direct=brass.filter(e=>e.assetAvailable);
++assert(corpse.length&&direct.length);
++const counts=JSON.parse(decoder.protocol_inventory());
++assert.equal(corpse.length,counts.find(r=>r.name==="ClCorpse").count);
++assert.equal(brass.length,counts.find(r=>r.name==="Brass").count);
++assert(!records.filter(e=>e.kind==="shell").some(e=>direct.some(b=>b.slot===e.slot&&b.model===e.model&&Math.abs(b.time-e.time)<.1)));
++const reset=records.find(e=>e.kind==="decalReset"&&e.time>corpse[0].time);
++assert(reset);
++assert(JSON.parse(decoder.frame(corpse[0].time+.1)).corpses.some(e=>e.time===corpse[0].time));
++assert(!JSON.parse(decoder.frame(reset.time+.01)).corpses.some(e=>e.time===corpse[0].time));
++const groups=[{kind:"corpse",event:corpse[0]},{kind:"recordedBrass",event:direct[0]}].map(g=>({...g,frame:JSON.parse(decoder.frame(g.event.time+.08))}));
++const assets=JSON.parse(decoder.effect_assets());
++const backend=process.env.BACKEND||"webgpu";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++try{
++  const page=await browser.newPage({viewport:{width:830,height:530}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async route=>{
++    const name=route.request().url().slice(root.length);
++    const file=name==="manifest.json"?REPLAY_CATALOG:name==="maps/de_dust2.bsp"?REPLAY_BSP:name==="maps/de_dust2.wad"?REPLAY_WAD:
++      /^(gfx\/env\/des[a-z]{2}\.tga|models\/player\/[a-z0-9]+\/[a-z0-9]+\.mdl|models\/[a-z0-9_]+\.mdl|sprites\/[a-z0-9_]+\.spr|wads\/decals\.wad)$/.test(name)?REPLAY_ASSETS+"/"+name:null;
++    const body=file?await fs.readFile(file).catch(()=>null):null;
++    return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8768/");
++  await page.evaluate(async({root,backend,assets})=>{
++    document.body.innerHTML='<canvas id="testCanvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>';
++    const api=await import("./view3d.js"),manifest=await fetch(root+"manifest.json").then(r=>r.json());
++    const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++    const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,null,manifest,backend,"main");
++    await view.loadModels([],[],()=>true,assets);
++    window.testCorpseBrass=async({event,frame,yaw,enabled,age=.08})=>{
++      const a=yaw*Math.PI/180,org=event.origin,d=event.kind==="corpse"?96:36,lift=event.kind==="corpse"?32:8,cam=[org[0]-Math.cos(a)*d,org[1]-Math.sin(a)*d,org[2]+lift],pitch=Math.atan2(lift,d)*180/Math.PI;
++      const p={slot:1,origin:cam,angles:[pitch,yaw,0],solid:2,health:100,fov:90};
++      const snapshot={time:event.time+age,players:[p],pov:p,lighting:frame.lighting,entities:[],effects:enabled&&event.kind==="recordedBrass"?[event]:[],corpses:enabled&&event.kind==="corpse"?[event]:[],decals:[],matchMapCrc:true,replayBob:false};
++      return view.render(snapshot,1,false);
++    };
++  },{root,backend,assets});
++  const result=(r,kind)=>kind==="corpse"?r.camera.recordedCorpses:r.camera.recordedTentEffects.recordedBrass;
++  for(const item of groups){
++    let matched=false;
++    for(const yaw of [0,45,90,135,180,225,270,315]){
++      const args={...item,yaw};
++      const offResult=await page.evaluate(a=>window.testCorpseBrass({...a,enabled:false}),args);
++      assert.equal(item.kind==="corpse"?result(offResult,item.kind).length:result(offResult,item.kind),0);
++      const before=await page.locator("#testCanvas").screenshot();
++      const onResult=await page.evaluate(a=>window.testCorpseBrass({...a,enabled:true}),args),row=result(onResult,item.kind);
++      if(item.kind==="corpse"){
++        assert.equal(row.length,1);assert.deepEqual(row[0].origin,item.event.origin);assert.equal(row[0].sequence,item.event.sequence);
++      }else assert(row>0);
++      const after=await page.locator("#testCanvas").screenshot();
++      if(before.equals(after))continue;
++      await page.evaluate(a=>window.testCorpseBrass({...a,enabled:false}),args);
++      const repeat=await page.evaluate(a=>window.testCorpseBrass({...a,enabled:true}),args);
++      assert.deepEqual(result(repeat,item.kind),row);
++      assert.deepEqual(await page.locator("#testCanvas").screenshot(),after);
++      await fs.writeFile("/tmp/replay-"+item.kind+"-"+backend+".png",after);
++      console.log("Recorded",item.kind,backend,"visible deterministic frame; source",item.event.source);
++      matched=true;break;
++    }
++    assert(matched,item.kind+" did not affect visible framebuffer");
++  }
++  assert.deepEqual(errors,[]);
++  console.log("PASS actual corpse and brass messages",backend,{corpse:corpse.length,brass:brass.length,renderable:direct.length});
++}finally{await browser.close();decoder.free();}
 diff --git a/web/test-effects.mjs b/web/test-effects.mjs
 new file mode 100644
 index 0000000..ac38723
@@ -12375,10 +12564,10 @@ index 0000000..4736f04
 +}
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..5257d3c
+index 0000000..b07f099
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,446 @@
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
 +const MAX_MAP = 64 * 1024 * 1024;
@@ -12767,9 +12956,11 @@ index 0000000..5257d3c
 +      for (const effect of effects) {
 +        addSprite(effect.sprite);
 +        addSprite(effect.dropSprite);
++        if(effect.kind==="corpse" && PLAYER_MODELS.has(effect.model))
++          paths.set(effect.model,"models/player/"+effect.model+"/"+effect.model+".mdl");
 +        if (effect.kind==="breakModel" && /^models\/[a-z0-9_]+\.mdl$/i.test(effect.model || "") && manifest.files[effect.model])
 +          paths.set(effect.model,effect.model);
-+        if (/^models\/(r|p|shotgun)shell\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
++        if (/^models\/(rshell|rshell_big|pshell|shotgunshell|shell|bm_shell)\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
 +          paths.set(effect.model,effect.model);
 +      }
 +      if (players.some(p => p.weapon || p.viewModel))
