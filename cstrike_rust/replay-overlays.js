@@ -24,7 +24,7 @@ export function drawXray(canvas,camera,players,enabled){
   const rendered=new Set(camera?.xrayModels||[]);
   c.save();let drawn=0;
   for(const a of camera?.actors||[]){
-    if(!rendered.has(a.slot))continue;
+    if(!rendered.has(a.slot)||!a.occluded)continue;
     const p=players.find(p=>p.slot===a.slot);if(!p)continue;
     const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
     if(![x,y].every(Number.isFinite))continue;

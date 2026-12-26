@@ -43,6 +43,7 @@ self.onmessage = async ({ data: m }) => {
       if (s.right !== undefined) renderer.set_right_hand(s.right);
       if (s.visibility !== undefined)
         renderer.set_model_visibility(s.visibility);
+      if (s.shadowLift !== undefined) renderer.set_shadow_lift(s.shadowLift);
     }
   } catch (e) {
     if (m.id !== undefined)

@@ -279,6 +279,7 @@ async function open3d(forcedThread) {
     $("view3d").dataset.samples = String(view3d.samples);
     view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d.visibility(Number($("visibility3d").value));
+    view3d.shadowLift(Number($("shadowLift3d").value));
     view3d.hand($("rightHand").value === "right");
     // Preload recorded transient sprite/fragment assets as soon as 3D opens.
     // Short-lived effects may otherwise expire before the next network download.
@@ -1062,13 +1063,15 @@ $("view2").onclick = () => {
   setMode3d(false);
 };
 $("view3").onclick = open3d;
-for (const id of ["gamma3d", "brightness3d", "visibility3d"])
+for (const id of ["gamma3d", "brightness3d", "visibility3d", "shadowLift3d"])
   $(id).oninput = () => {
     $("gammaValue").value = Number($("gamma3d").value).toFixed(1);
     $("brightnessValue").value = Number($("brightness3d").value).toFixed(1);
     $("visibilityValue").value = $("visibility3d").value;
+    $("shadowLiftValue").value = Math.round(Number($("shadowLift3d").value)*100)+"%";
     view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d?.visibility(Number($("visibility3d").value));
+    view3d?.shadowLift(Number($("shadowLift3d").value));
     schedule3d();
   };
 $("chase").onclick = () => {
@@ -1133,12 +1136,15 @@ $("hudMode").onchange = (e) => {
   draw();
 };
 $("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
-$("lightingReset").onclick = () => {
-  $("gamma3d").value = "2.2";
-  $("brightness3d").value = "1.0";
-  $("visibility3d").value = "0";
+function applyLightingPreset(gamma, brightness, visibility, lift) {
+  $("gamma3d").value = gamma;
+  $("brightness3d").value = brightness;
+  $("visibility3d").value = visibility;
+  $("shadowLift3d").value = lift;
   $("gamma3d").oninput();
-};
+}
+$("lightingReset").onclick = () => applyLightingPreset("2.7","1.5","48",".75");
+$("lightingNative").onclick = () => applyLightingPreset("2.2","1.0","0","0");
 $("reset").onclick = () => {
   selected = 0;
   updateAudioListener();

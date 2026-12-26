@@ -343,6 +343,7 @@ export async function createView(
         if (s.right !== undefined) renderer.set_right_hand(s.right);
         if (s.visibility !== undefined)
           renderer.set_model_visibility(s.visibility);
+        if (s.shadowLift !== undefined) renderer.set_shadow_lift(s.shadowLift);
       },
       model(name, bytes) {
         renderer.add_model(name, bytes);
@@ -371,6 +372,9 @@ export async function createView(
     },
     visibility(value) {
       transport.settings({ visibility: value });
+    },
+    shadowLift(value) {
+      transport.settings({ shadowLift: value });
     },
     importSprayArchive(bytes,hashes) {return Promise.resolve(transport.sprayArchive(new Uint8Array(bytes.slice(0)),hashes));},
     importSprayWad(slot,bytes) {return Promise.resolve(transport.sprayWad(slot,new Uint8Array(bytes.slice(0))));},
