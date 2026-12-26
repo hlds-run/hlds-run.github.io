@@ -43,6 +43,12 @@ let worker,
   generation = 0,
   meta,
   events = [],
+  effectAssets = [],
+  sprayInventory = {count:0,hashes:[]},
+  sprayArchiveBytes = null,
+  manualSprays = new Map(),
+  sprayRosterSignature = "",
+
   timeline = new HudTimeline(),
   clientIndex = new Map(),
   rosterSignature = "",
@@ -51,6 +57,7 @@ let worker,
   hudMode = "broadcast",
   scopeStyle = "vector",
   replayBob = true,
+  replayEstimatedDecals = true,
   radarSize = "small",
   rosterMode = "full",
   fpsLimit = 60,
@@ -83,6 +90,39 @@ let mapBytes,
   drawing3d = null,
   renderDirty = false,
   drawScheduled = false;
+function updateSprayControls(){
+  const slot=Number($("sprayPlayer").value);
+  const ready=!!view3d&&matchMapCrc;
+  $("sprayArchive").disabled=!ready||!sprayInventory.hashes.length;
+  $("sprayWad").disabled=!ready||!(slot>=1&&slot<=32);
+  $("sprayClear").disabled=!ready||!manualSprays.has(slot);
+}
+function updateSprayRoster(rows){
+  const signature=JSON.stringify(rows.map(p=>[p.slot,p.name]));
+  if(signature!==sprayRosterSignature){
+    sprayRosterSignature=signature;
+    const select=$("sprayPlayer"),old=select.value;
+    select.replaceChildren(new Option("Select slot",""));
+    for(const p of rows)if(p.slot>=1&&p.slot<=32)select.add(new Option(p.slot+" · "+(p.name||"Player"),String(p.slot)));
+    if(rows.some(p=>String(p.slot)===old))select.value=old;
+  }
+  updateSprayControls();
+}
+function spraySummary(){
+  const {count,hashes}=sprayInventory;
+  return count.toLocaleString()+" recorded spray placements · "+hashes.length+" original logo digests";
+}
+async function reapplyLocalSprays(instance){
+  if(view3d!==instance)return;
+  if(sprayArchiveBytes&&sprayInventory.hashes.length){
+    const res=await instance.importSprayArchive(sprayArchiveBytes,sprayInventory.hashes);
+    if(view3d===instance)$("sprayStatus").textContent=spraySummary()+" · recovered "+res.matched+"/"+res.requested;
+  }
+  for(const [slot,bytes] of manualSprays){
+    if(view3d!==instance)return;
+    await instance.importSprayWad(slot,bytes);
+  }
+}
 function dispose3d() {
   try {
     view3d?.free();
@@ -102,6 +142,7 @@ function dispose3d() {
   delete $("view3d").dataset.renderMs;
   $("cameraInfo").textContent = "";
   modelLoading = false;
+  updateSprayControls();
   const old = $("canvas3d");
   old.replaceWith(old.cloneNode(false));
 }
@@ -239,7 +280,17 @@ async function open3d(forcedThread) {
     view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
     view3d.visibility(Number($("visibility3d").value));
     view3d.hand($("rightHand").value === "right");
+    // Preload recorded transient sprite/fragment assets as soon as 3D opens.
+    // Short-lived effects may otherwise expire before the next network download.
+    modelLoading = true;
+    const instance = view3d;
+    void instance.loadModels(frame?.players || [], frame?.entities || [],
+      () => view3d === instance, effectAssets.slice(0, 192))
+      .then(async changed => { if (view3d === instance) {await reapplyLocalSprays(instance);if(changed||manualSprays.size||sprayArchiveBytes)schedule3d();} })
+      .catch(e => console.warn("Effect asset loading failed:", e.message))
+      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
     setMode3d(true);
+    updateSprayControls();
     status(
       "3D ready · " +
         (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
@@ -318,7 +369,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayEstimatedDecals },
       slot,
       third,
       size,
@@ -420,7 +471,13 @@ function clear() {
   meta = null;
   frame = null;
   events = [];
+  effectAssets = [];
+  sprayInventory={count:0,hashes:[]};sprayArchiveBytes=null;manualSprays.clear();sprayRosterSignature="";
+  $("sprayPlayer").replaceChildren(new Option("Select slot",""));$("sprayStatus").textContent="No DEM loaded.";
+  $("sprayArchive").value=$("sprayWad").value="";
+  updateSprayControls();
   inspector.reset();
+  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires matching HLTV BSP";
   timeline = new HudTimeline();
   clientIndex = new Map();
   rosterSignature = feedSignature = playerSignature = "";
@@ -506,6 +563,10 @@ function receive(m) {
     $("progress").hidden = $("cancel").hidden = true;
     meta = m.meta;
     inspector.load(m.inventory||[],meta);
+    effectAssets = m.effectAssets || [];
+    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
+    $("sprayStatus").textContent=spraySummary();
+    updateSprayControls();
     events = m.events.sort((a, b) => a.time - b.time);
     timeline = new HudTimeline(events);
     clientIndex = eventIndex(m.clientEvents || []);
@@ -552,6 +613,12 @@ function receive(m) {
     radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
     mapSky = m.map.sky;
     matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
+    updateSprayControls();
+    const marks=m.surfaceMarks||{available:false,count:0};
+    $("bulletMarks").disabled=!marks.available;
+    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements in demo":"Requires matching HLTV BSP";
+    // The map-dependent visual state changed even when paused at the same time.
+    frame=null;request();
     $("view3").disabled = !mapBytes;
     draw();
     status(
@@ -718,6 +785,7 @@ function updateHUD() {
   scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
   keySlots=assignObserverKeys(rows);
   currentRows=rows;
+  updateSprayRoster(scoreboardAllRows);
   for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
   if(selected&&!frame.pov&& !roster.has(selected))selected=0;
   const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
@@ -924,6 +992,45 @@ $("bsp").onchange = async (e) => {
   mapBytes = bytes.slice(0);
   worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
 };
+$("sprayPlayer").onchange=updateSprayControls;
+$("sprayArchive").onchange=async e=>{
+  const file=e.target.files[0],instance=view3d,gen=generation;
+  e.target.value="";
+  if(!file||!instance||!sprayInventory.hashes.length)return;
+  if(file.size>128*1024*1024){$("sprayStatus").textContent="HPAK exceeds 128 MiB.";return;}
+  try{
+    const bytes=await file.arrayBuffer();
+    if(instance!==view3d||gen!==generation)return;
+    const result=await instance.importSprayArchive(bytes,sprayInventory.hashes);
+    if(instance!==view3d||gen!==generation)return;
+    sprayArchiveBytes=bytes;
+    $("sprayStatus").textContent=spraySummary()+" · recovered "+result.matched+"/"+result.requested+" digest-matched logos";
+    draw();
+  }catch(err){$("sprayStatus").textContent="HPAK not loaded: "+String(err.message||err);}
+};
+$("sprayWad").onchange=async e=>{
+  const file=e.target.files[0],instance=view3d,gen=generation,slot=Number($("sprayPlayer").value);
+  e.target.value="";
+  if(!file||!instance||!(slot>=1&&slot<=32))return;
+  if(file.size<1024||file.size>20480){$("sprayStatus").textContent="Expected a 1–20 KiB GoldSrc tempdecal.wad.";return;}
+  try{
+    const bytes=await file.arrayBuffer();
+    if(instance!==view3d||gen!==generation)return;
+    const result=await instance.importSprayWad(slot,bytes);
+    if(instance!==view3d||gen!==generation)return;
+    manualSprays.set(slot,bytes);
+    $("sprayStatus").textContent="Manual slot "+slot+" logo: "+result.width+"×"+result.height+" (not verified)";
+    updateSprayControls();draw();
+  }catch(err){$("sprayStatus").textContent="Spray not loaded: "+String(err.message||err);}
+};
+$("sprayClear").onclick=async()=>{
+  const slot=Number($("sprayPlayer").value),instance=view3d;
+  if(!manualSprays.has(slot)||!instance)return;
+  await instance.removeSprayWad(slot);
+  if(instance!==view3d)return;
+  manualSprays.delete(slot);
+  $("sprayStatus").textContent=spraySummary();updateSprayControls();draw();
+};
 $("wad").onchange = async (e) => {
   const file = e.target.files[0];
   if (!file || !mapBytes) return;
@@ -1018,6 +1125,7 @@ $("rightHand").onchange = (e) => {
   draw();
 };
 $("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
+$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 $("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 $("hudMode").onchange = (e) => {
   hudMode = e.target.value;

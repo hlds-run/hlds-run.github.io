@@ -155,6 +155,8 @@
                 <option value="clean">Clean</option>
               </select>
             </label>
+                <label title="Estimated marks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
+                <small id="bulletMarksHint" class="muted">Requires matching HLTV BSP</small>
                 <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
                 <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
                 <label id="classicPlayerLabel" hidden
@@ -166,6 +168,14 @@
                   <div class="local-resource-buttons" id="localMapResources" hidden>
                     <label class="file secondary"><span>Add BSP map</span><input id="bsp" type="file" accept=".bsp" /></label>
                     <label class="file secondary"><span>Add WAD</span><input id="wad" type="file" accept=".wad" /></label>
+                    <div class="spray-import">
+                      <small id="sprayStatus">No DEM loaded.</small>
+                      <label class="file secondary" title="Local custom.hpk: match only digests recorded in this DEM."><span>Recover recorded sprays (.hpk)</span><input id="sprayArchive" type="file" accept=".hpk" disabled></label>
+                      <label>Manual spray slot <select id="sprayPlayer" aria-label="Manual spray player slot"><option value="">Select slot</option></select></label>
+                      <label class="file secondary" title="Unverified visual replacement for all recorded sprays in this player slot."><span>Add tempdecal.wad</span><input id="sprayWad" type="file" accept=".wad" disabled></label>
+                      <button id="sprayClear" disabled>Remove manual spray</button>
+                      <small>Local files only. Original logos require matching recorded digests; manual replacements are not verified.</small>
+                    </div>
                   </div>
                 </div>
               </div>
