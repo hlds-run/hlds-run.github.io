@@ -1,6 +1,6 @@
 import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
-let decoder,fieldsIndex,loadedFields,
+let decoder,fieldsIndex,loadedFields,localPredictionIndex,
   ready = init();
 function fieldsFor(group,id){
   if(!fieldsIndex)return;
@@ -19,7 +19,7 @@ self.onmessage = async ({ data: m }) => {
     if (m.kind === "load") {
       decoder?.free();
       decoder = new Replay(new Uint8Array(m.bytes));
-      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();
+      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
       let n = 0;
       while (!decoder.step(64)) {
         if (++n % 8 === 0) {
@@ -56,6 +56,23 @@ self.onmessage = async ({ data: m }) => {
     if(m.kind==="protocolOccurrences"&&decoder){
       const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
       fieldsFor(m.group,m.id);
+      if(m.group==="Demo record"&&String(m.id)==="6"&&Array.isArray(page.details)&&typeof decoder.local_predicted_events==="function"){
+        if(!localPredictionIndex){
+          localPredictionIndex=new Map();
+          for(const e of JSON.parse(decoder.local_predicted_events())){
+            if(e.fileMatches!==1||!Number.isInteger(e.file?.fileOffset))continue;
+            const key=e.file.fileOffset;
+            // A file record may only be linked if the associated stored command
+            // is unique on both sides. Do not select one of several matches.
+            localPredictionIndex.set(key,localPredictionIndex.has(key)?null:e);
+          }
+        }
+        for(const detail of page.details)for(const record of detail.records||[]){
+          const e=localPredictionIndex.get(record.fields?.fileOffset);if(!e)continue;
+          record.fields.playbackAssociation={source:"exactUniqueLocalCommandBody",frameTime:e.frameTime,scheduledEventTime:e.scheduledEventTime,storedFrame:e.storedFrame,packetSequence:e.packetSequence,script:e.script};
+          record.notes.push("Unique original local event body linked to its stored playback frame. The file time remains a separate clock.");
+        }
+      }
       self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
     if(m.kind==="clientReceipt"&&decoder)self.postMessage({kind:"clientReceipt",request:m.request,...JSON.parse(decoder.protocol_client_receipt(m.index))});
