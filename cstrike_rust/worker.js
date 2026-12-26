@@ -34,6 +34,7 @@ self.onmessage = async ({ data: m }) => {
         frame: JSON.parse(decoder.frame(m.time)),
         request: m.request,
       });
+    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
     if (m.kind === "map")
       self.postMessage({
         kind: "map",
