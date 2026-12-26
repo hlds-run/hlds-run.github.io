@@ -36,6 +36,12 @@ export class ProtocolInspector {
     const events=rows.filter(r=>r.group!=="Entity snapshot"), snapshots=rows.find(r=>r.group==="Entity snapshot")?.count??0;
     const indexed=events.reduce((n,r)=>n+r.indexed,0),total=events.reduce((n,r)=>n+r.count,0);
     const container=meta.demoContainer;
+    const coverage=events.reduce((c,r)=>(c[r.coverage]=(c[r.coverage]||0)+1,c),{});
+    const coverageEl=$("protocolCoverage");
+    if(coverageEl){
+      coverageEl.textContent=fmt(coverage.Partial)+" types with decoded fields · "+fmt(coverage.Counted)+" count-only · "+fmt(coverage.Excluded)+" payload excluded";
+      coverageEl.title="Type coverage, not a guarantee of every field or occurrence. Open a row to inspect the actual retained fields and any limits.";
+    }
     $("protocolSummary").textContent=fmt(events.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(snapshots?" · "+fmt(snapshots)+" stored frames":"")+(wireSummary?" · "+fmt(wireSummary.retainedEntries)+" packet entries"+(wireSummary.cappedFrames?" (trace limited)":""):"")+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
   }
   render(){
@@ -48,7 +54,7 @@ export class ProtocolInspector {
       small.textContent=r.group+" · "+r.id.split(":")[0];
       button.append(small);button.setAttribute("aria-pressed",String(this.selected===r));
       button.onclick=()=>{this.selected=r;this.render();this.page(0);};
-      name.append(button);count.textContent=fmt(r.count);coverage.textContent=r.coverage;coverage.dataset.coverage=r.coverage;
+      name.append(button);count.textContent=fmt(r.count);coverage.textContent=r.coverage;coverage.dataset.coverage=r.coverage;coverage.title=r.coverage==="Partial"?"Known fields decoded; individual payloads may be incomplete":r.coverage==="Excluded"?"Payload intentionally excluded; occurrence times retained":"Occurrence times/counts only";
       tr.append(name,count,coverage);frag.append(tr);
     }
     $("protocolRows").replaceChildren(frag);
