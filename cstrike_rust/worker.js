@@ -76,6 +76,10 @@ self.onmessage = async ({ data: m }) => {
       self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
     if(m.kind==="clientReceipt"&&decoder)self.postMessage({kind:"clientReceipt",request:m.request,...JSON.parse(decoder.protocol_client_receipt(m.index))});
+    if(m.kind==="resourceReceipt"&&decoder){
+      const result=typeof decoder.resource_receipt==="function"?JSON.parse(decoder.resource_receipt(m.index,m.offset,m.filter)):{available:false,reason:"Resource receipt API unavailable"};
+      self.postMessage({kind:"resourceReceipt",request:m.request,...result});
+    }
     if(m.kind==="baselineReceipt"&&decoder){
       const result=typeof decoder.baseline_receipt==="function"?JSON.parse(decoder.baseline_receipt(m.index,m.offset,m.filter)):{available:false,reason:"Baseline receipt API unavailable"};
       self.postMessage({kind:"baselineReceipt",request:m.request,...result});
@@ -94,6 +98,7 @@ self.onmessage = async ({ data: m }) => {
     }
   } catch (e) {
     if(m.kind==="clientReceipt"){self.postMessage({kind:"clientReceipt",request:m.request,available:false,reason:"Original client packet could not be decoded."});return;}
+    if(m.kind==="resourceReceipt"){self.postMessage({kind:"resourceReceipt",request:m.request,available:false,reason:"Original resource-list receipt could not be decoded."});return;}
     if(m.kind==="baselineReceipt"){self.postMessage({kind:"baselineReceipt",request:m.request,available:false,reason:"Original baseline receipt could not be decoded."});return;}
     if(m.kind==="snapshot"){self.postMessage({kind:"snapshot",request:m.request,available:false,reason:"Stored entity snapshot could not be decoded."});return;}
     self.postMessage({
