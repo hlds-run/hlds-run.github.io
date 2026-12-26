@@ -109,6 +109,7 @@ export async function createRawRenderer(
   wad,
   sky,
   preference = "auto",
+  samples = 4,
 ) {
   const gpuOkay = preference !== "webgl2" && (await capableWebGpu());
   const backends =
@@ -134,6 +135,7 @@ export async function createRawRenderer(
         wad ? new Uint8Array(wad) : new Uint8Array(),
         sky,
         backend,
+        samples,
       );
       chosen = renderer.backend();
       if (chosen !== backend) {
@@ -163,9 +165,9 @@ export async function createRawRenderer(
       "3D GPU initialization failed: " +
         String(lastError?.message || lastError || "no backend"),
     );
-  return { renderer, backend: chosen };
+  return { renderer, backend: chosen, samples: renderer.samples() };
 }
-async function workerTransport(canvas, mapName, bsp, wad, sky, preference) {
+async function workerTransport(canvas, mapName, bsp, wad, sky, preference, samples) {
   const thread = new Worker(new URL("./render-worker.js", import.meta.url), {
     type: "module",
   });
@@ -223,6 +225,7 @@ async function workerTransport(canvas, mapName, bsp, wad, sky, preference) {
         wad: wadBytes,
         sky: skies,
         preference,
+        samples,
       },
       [
         offscreen,
@@ -234,6 +237,7 @@ async function workerTransport(canvas, mapName, bsp, wad, sky, preference) {
     );
     return {
       backend: init.backend,
+      samples: init.samples,
       thread: "worker",
       render(frame, slot, chase, size) {
         return call("render", { frame, slot, chase, size });
@@ -262,6 +266,7 @@ export async function createView(
   manifest,
   preference = "auto",
   threadPreference = "auto",
+  samples = 4,
 ) {
   let sky = [];
   if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
@@ -293,6 +298,7 @@ export async function createView(
         wad,
         sky,
         preference,
+        samples,
       );
     } catch (e) {
       console.warn("Render worker unavailable; using main thread:", e.message);
@@ -302,16 +308,18 @@ export async function createView(
     }
   }
   if (!transport) {
-    const { renderer, backend } = await createRawRenderer(
+    const { renderer, backend, samples: actualSamples } = await createRawRenderer(
       canvas,
       mapName,
       bsp,
       wad,
       sky,
       preference,
+      samples,
     );
     transport = {
       backend,
+      samples: actualSamples,
       thread: "main",
       render(frame, slot, chase, size) {
         const start = performance.now();
@@ -319,6 +327,7 @@ export async function createView(
         return {
           count: renderer.draw(JSON.stringify(frame), slot, chase),
           animation: JSON.parse(renderer.view_animation()),
+          camera: JSON.parse(renderer.camera_pose()),
           ms: performance.now() - start,
         };
       },
@@ -339,6 +348,7 @@ export async function createView(
   const added = new Set();
   return {
     backend: transport.backend,
+    samples: transport.samples,
     thread: transport.thread,
     render(frame, slot, chase, size) {
       return transport.render(frame, slot, chase, size);
@@ -352,10 +362,26 @@ export async function createView(
     visibility(value) {
       transport.settings({ visibility: value });
     },
-    async loadModels(players, entities, active) {
+    async loadModels(players, entities, active, effects = []) {
       if (!manifest) return false;
       const paths = new Map();
+      const addSprite = name => {
+        if (/^sprites\/[a-z0-9_.-]+\.spr$/i.test(name || "") && !name.includes("..") && manifest.files[name.toLowerCase()])
+          paths.set(name, name.toLowerCase());
+      };
+      for (const effect of effects) {
+        addSprite(effect.sprite);
+        if (/^models\/(r|p|shotgun)shell\.mdl$/.test(effect.model || "") && manifest.files[effect.model])
+          paths.set(effect.model,effect.model);
+      }
+      if (players.some(p => p.weapon || p.viewModel))
+        for (let i=1;i<=3;i++) addSprite("sprites/muzzleflash" + i + ".spr");
       for (const p of players) {
+        if (
+          /^models\/v_[a-z0-9_]+\.mdl$/i.test(p.viewModel || "") &&
+          manifest.files[p.viewModel]
+        )
+          paths.set(p.viewModel, p.viewModel);
         if (PLAYER_MODELS.has(p.model))
           paths.set(
             p.model,
@@ -370,6 +396,7 @@ export async function createView(
       }
       for (const e of entities) {
         const name = e.model;
+        addSprite(name);
         if (
           /^models\/(w_[a-z0-9_]+|hostage|chick)\.mdl$/i.test(name || "") &&
           manifest.files[name.toLowerCase()]
@@ -384,7 +411,7 @@ export async function createView(
         await Promise.all(
           names.slice(i, i + 6).map(async ([name, path]) => {
             try {
-              const bytes = await fetchAsset(manifest, path, 16 * 1024 * 1024);
+              const bytes = await fetchAsset(manifest, path, (path.endsWith(".spr") ? 4 : 16) * 1024 * 1024);
               if (active()) await transport.model(name, bytes);
             } catch (e) {
               if (active()) console.warn("Model omitted:", name, e.message);

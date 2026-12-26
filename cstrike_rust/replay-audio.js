@@ -491,6 +491,7 @@ const STOCK_EFFECTS = new Set([
 ]);
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_VOICES = 64;
+const MAX_DYNAMIC_VOICES = 32;
 const MAX_CACHE_BYTES = 48 * 1024 * 1024;
 export function isEffectPath(path) {
   return (
@@ -508,8 +509,9 @@ export function isEffectPath(path) {
 // Match the upstream GoldSrc mixer: linear 1000-unit nominal clipping distance,
 // source attenuation and left/right separation. Own-camera sounds are centered.
 export function stereoGain(event, listener, position = event.origin) {
-  const volume = Math.max(0, Math.min(1, event.volume));
-  if (!listener) return [0, 0];
+  const volume = Math.max(0, Math.min(1, event.volume || 0));
+  if (!listener || !Array.isArray(position) || !Array.isArray(listener.origin))
+    return [0, 0];
   if (listener.slot === event.entity) return [volume, volume];
   const delta = position.map((x, i) => x - listener.origin[i]);
   const distance = Math.hypot(...delta);
@@ -517,11 +519,134 @@ export function stereoGain(event, listener, position = event.origin) {
     0,
     1 - (distance * Math.max(0, event.attenuation)) / 1000,
   );
-  const yaw = ((listener.angles?.[1] || 0) * Math.PI) / 180;
+  const [pitch = 0, yaw = 0, roll = 0] = (listener.angles || [0, 0, 0]).map(
+    (v) => ((v || 0) * Math.PI) / 180,
+  );
+  // GoldSrc AngleVectors(right): recorded view roll matters when available.
+  const sp = Math.sin(pitch),
+    cp = Math.cos(pitch),
+    sy = Math.sin(yaw),
+    cy = Math.cos(yaw),
+    sr = Math.sin(roll),
+    cr = Math.cos(roll);
+  const right = [-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp];
   const side = distance
-    ? (delta[0] * Math.sin(yaw) - delta[1] * Math.cos(yaw)) / distance
+    ? delta.reduce((sum, value, i) => sum + value * right[i], 0) / distance
     : 0;
   return [volume * clip * (1 - side), volume * clip * (1 + side)];
+}
+// The upstream 8-bit mixer uses a lookup table: channel volume is clamped
+// to 255 and quantized to steps of eight before mixing. The 16-bit path
+// keeps the full spatialized volume. Preserve that distinction after the
+// browser decodes the original PCM into float samples.
+export function pcmGain(gain, bits) {
+  const value = Math.floor(Math.max(0, gain) * 255 + 1e-8);
+  return bits === 8 ? (Math.min(255, value) & ~7) / 256 : value / 256;
+}
+// A transparent soft peak guard: identity through ±0.9 and a smooth
+// bounded knee above it. Unlike DynamicsCompressor, this adds no automatic
+// makeup gain or look-ahead delay. The headroom scaling is internal to the
+// shaper, not a reduction in normal listening volume.
+export function connectPeakGuard(context, input, destination) {
+  if (typeof context.createWaveShaper !== "function") {
+    input.connect(destination);
+    return false;
+  }
+  const headroom = 128,
+    knee = 0.9,
+    ceiling = 0.995;
+  const scale = context.createGain();
+  scale.gain.value = 1 / headroom;
+  const shaper = context.createWaveShaper();
+  const curve = new Float32Array(65537);
+  for (let i = 0; i < curve.length; i++) {
+    const x = ((i / (curve.length - 1)) * 2 - 1) * headroom,
+      a = Math.abs(x);
+    curve[i] =
+      Math.sign(x) *
+      (a <= knee
+        ? a
+        : knee +
+          (ceiling - knee) * (1 - Math.exp(-(a - knee) / (ceiling - knee))));
+  }
+  shaper.curve = curve;
+  shaper.oversample = "none";
+  const output = context.createGain();
+  input.connect(scale);
+  scale.connect(shaper);
+  shaper.connect(output);
+  output.connect(destination);
+  return true;
+}
+const isChange = (e) => (e.flags & 192) !== 0;
+const channelId = (e) => e.entity + ":" + e.channel;
+const dynamic = (e) => e.kind === "sound" && !e.static && e.channel !== 0;
+// A non-auto native channel has only one sound at a timestamp. Collapse
+// simultaneous replacements before scheduling; keep raw event counts for
+// diagnostics. A directly recorded sound is stronger evidence than a
+// reconstructed client-event sound when they conflict at the exact tick.
+// Stops and volume/pitch changes are ordered barriers, not duplicates.
+export function prepareEffects(raw) {
+  const sorted = raw
+    .filter(
+      (e) =>
+        Number.isFinite(e.time) && (e.kind === "stop" || isEffectPath(e.path)),
+    )
+    .sort((a, b) => a.time - b.time);
+  const queue = [];
+  let tick = null;
+  const starts = new Map();
+  let coalesced = 0,
+    invalidPitch = 0;
+  for (const e of sorted) {
+    if (e.time !== tick) {
+      starts.clear();
+      tick = e.time;
+    }
+    const key = channelId(e);
+    if (e.kind === "stop" || isChange(e)) {
+      starts.delete(key);
+    } else if (e.pitch === 0) {
+      ++invalidPitch; // S_StartSound ignores an ordinary start with pitch 0.
+      continue;
+    } else if (dynamic(e)) {
+      if (starts.has(key)) {
+        const previous = starts.get(key);
+        if (
+          queue[previous].source !== "clientEvent" &&
+          e.source === "clientEvent"
+        ) {
+          ++coalesced;
+          continue;
+        }
+        queue[previous] = null;
+        ++coalesced;
+      }
+      starts.set(key, queue.length);
+    }
+    queue.push(e);
+  }
+  const events = queue.filter(Boolean);
+  // Compute the next native replacement or explicit stop in replay time.
+  // An asynchronously decoded earlier cue may still play its remaining
+  // window, but cannot overwrite a future voice already scheduled.
+  const nextStart = new Map(),
+    nextStop = new Map();
+  for (let i = events.length - 1; i >= 0; --i) {
+    const e = events[i],
+      key = channelId(e);
+    if (e.kind === "stop") {
+      nextStop.set(key, e.time);
+      continue;
+    }
+    const cutoff = Math.min(
+      nextStop.get(key) ?? Infinity,
+      dynamic(e) ? (nextStart.get(key) ?? Infinity) : Infinity,
+    );
+    events[i] = { ...e, endAt: Number.isFinite(cutoff) ? cutoff : null };
+    if (dynamic(e) && !isChange(e)) nextStart.set(key, e.time);
+  }
+  return { raw: sorted, events, coalesced, invalidPitch };
 }
 function lowerBound(events, time) {
   let lo = 0,
@@ -535,7 +660,7 @@ function lowerBound(events, time) {
 }
 // GoldSrc WAV files can contain a cue point and a loop in a LIST/adtl or smpl chunk.
 // Do not guess looping if the file carries no explicit sample-loop metadata.
-function readLoop(bytes) {
+export function readWavInfo(bytes) {
   const d = new DataView(bytes);
   if (
     d.byteLength < 12 ||
@@ -544,6 +669,9 @@ function readLoop(bytes) {
   )
     return null;
   let rate = 0,
+    format = 0,
+    channels = 0,
+    bits = 0,
     cue = null,
     loop = null,
     marked = null;
@@ -552,7 +680,12 @@ function readLoop(bytes) {
       size = d.getUint32(p + 4, true),
       at = p + 8;
     if (size > d.byteLength - at) break;
-    if (id === 0x666d7420 && size >= 16) rate = d.getUint32(at + 4, true); // fmt
+    if (id === 0x666d7420 && size >= 16) {
+      format = d.getUint16(at, true);
+      channels = d.getUint16(at + 2, true);
+      rate = d.getUint32(at + 4, true);
+      bits = d.getUint16(at + 14, true);
+    }
     if (id === 0x63756520 && size >= 28 && d.getUint32(at, true) > 0)
       cue = d.getUint32(at + 24, true); // cue
     if (
@@ -565,19 +698,38 @@ function readLoop(bytes) {
       loop = [d.getUint32(at + 44, true), d.getUint32(at + 48, true) + 1]; // smpl
     p = at + size + (size & 1);
   }
-  if (!rate) return null;
-  if (loop && loop[1] > loop[0]) return [loop[0] / rate, loop[1] / rate];
-  return cue === null
-    ? null
-    : [
-        cue / rate,
-        marked !== null && marked > 0 ? (cue + marked) / rate : null,
-      ];
+  if (
+    format !== 1 ||
+    channels !== 1 ||
+    ![8, 16].includes(bits) ||
+    !Number.isInteger(rate) ||
+    rate < 1000 ||
+    rate > 192000
+  )
+    return null;
+  const seconds =
+    loop && loop[1] > loop[0]
+      ? [loop[0] / rate, loop[1] / rate]
+      : cue === null
+        ? null
+        : [
+            cue / rate,
+            marked !== null && marked > 0 ? (cue + marked) / rate : null,
+          ];
+  return { rate, bits, channels, loop: seconds };
 }
 export class ReplayAudio {
   constructor(report = () => {}) {
     this.report = report;
     this.events = [];
+    this.recordedEvents = [];
+    this.coalesced = 0;
+    this.invalidPitch = 0;
+    this.formats = new Map();
+    this.effectPaths = new Set();
+    this.outputLimiter = false;
+    this.counters = this.newCounters();
+    this.time = 0;
     this.manifest = null;
     this.enabled = true;
     this.context = null;
@@ -589,22 +741,26 @@ export class ReplayAudio {
     this.epoch = 0;
     this.active = new Map();
     this.voices = new Set();
-    this.channelVersion = new Map();
+
     this.pending = new Map();
     this.failed = new Set();
     this.started = 0;
     this.available = 0;
+    this.effectiveAvailable = 0;
     this.listener = null;
   }
   setEvents(events, time = 0) {
-    this.stop(time);
-    this.events = events
-      .filter(
-        (e) =>
-          Number.isFinite(e.time) &&
-          (e.kind === "stop" || isEffectPath(e.path)),
-      )
-      .sort((a, b) => a.time - b.time);
+    this.stop(time, false);
+    const prepared = prepareEffects(events);
+    this.recordedEvents = prepared.raw;
+    this.events = prepared.events;
+    this.coalesced = prepared.coalesced;
+    this.invalidPitch = prepared.invalidPitch;
+    this.effectPaths = new Set(
+      this.events.filter((e) => e.kind === "sound").map((e) => e.path),
+    );
+    this.counters = this.newCounters();
+    this.started = 0;
     this.cursor = lowerBound(this.events, time);
     this.countAvailable();
     this.notify();
@@ -613,12 +769,37 @@ export class ReplayAudio {
     this.manifest = manifest;
     if (manifest) this.failed.clear();
     this.countAvailable();
+    this.prefetch(this.time);
     this.notify();
   }
   countAvailable() {
-    this.available = this.events.filter(
+    this.available = this.recordedEvents.filter(
       (e) => e.kind === "sound" && this.has(e.path),
     ).length;
+    this.effectiveAvailable = this.events.filter(
+      (e) => e.kind === "sound" && this.has(e.path),
+    ).length;
+  }
+  newCounters() {
+    return { late: 0, replaced: 0, inaudible: 0, unavailable: 0, budget: 0 };
+  }
+  sourceFormats() {
+    const formats = new Map();
+    for (const [path, format] of this.formats) {
+      if (!this.effectPaths.has(path)) continue;
+      const key = format.rate + ":" + format.bits + ":" + format.channels;
+      if (!formats.has(key))
+        formats.set(key, {
+          rate: format.rate,
+          bits: format.bits,
+          channels: format.channels,
+          count: 0,
+        });
+      formats.get(key).count++;
+    }
+    return [...formats.values()].sort(
+      (a, b) => a.rate - b.rate || a.bits - b.bits,
+    );
   }
   has(path) {
     const item = this.manifest?.files?.[path];
@@ -632,8 +813,19 @@ export class ReplayAudio {
   notify() {
     this.report({
       enabled: this.enabled,
-      events: this.events.length,
+      events: this.recordedEvents.length,
       available: this.available,
+      effectiveEvents: this.events.length,
+      effectiveAvailable: this.effectiveAvailable,
+      coalesced: this.coalesced,
+      invalidPitch: this.invalidPitch,
+      sourceFormats: this.sourceFormats(),
+      outputSampleRate: this.context?.sampleRate || null,
+      decodedSampleRates: [
+        ...new Set([...this.cache.values()].map((s) => s.buffer.sampleRate)),
+      ],
+      outputLimiter: this.outputLimiter,
+      skipped: { ...this.counters },
       loaded: this.cache.size,
       active: this.voices.size,
       started: this.started,
@@ -653,11 +845,19 @@ export class ReplayAudio {
       this.context = new Context();
       this.master = this.context.createGain();
       this.master.gain.value = this.volume;
-      this.master.connect(this.context.destination);
+      // Keep stock PCM unmodified and let WebAudio resample to the actual
+      // output context rate. Peak-only protection on the stereo master avoids
+      // the harsh digital clipping of many concurrent full-volume effects.
+      this.outputLimiter = connectPeakGuard(
+        this.context,
+        this.master,
+        this.context.destination,
+      );
     }
     try {
       await this.context.resume();
     } catch {}
+    this.prefetch(this.time);
     this.notify();
   }
   setEnabled(enabled, time) {
@@ -686,7 +886,9 @@ export class ReplayAudio {
         if (!r.ok) throw Error("Unavailable");
         const bytes = await r.arrayBuffer();
         if (bytes.byteLength !== expected) throw Error("Unexpected size");
-        const loop = readLoop(bytes);
+        const info = readWavInfo(bytes);
+        if (!info) throw Error("Unexpected stock PCM format");
+        // decodeAudioData may detach bytes; capture original PCM metadata first.
         const buffer = await this.context.decodeAudioData(bytes);
         if (buffer.duration > 30 || buffer.numberOfChannels > 2)
           throw Error("Unexpected effect format");
@@ -697,7 +899,8 @@ export class ReplayAudio {
           this.cacheBytes -= this.cache.get(oldest).cost;
           this.cache.delete(oldest);
         }
-        const sample = { buffer, loop, cost };
+        const sample = { buffer, loop: info.loop, bits: info.bits, cost };
+        this.formats.set(path, info);
         this.cache.set(path, sample);
         this.cacheBytes += cost;
         return sample;
@@ -737,8 +940,9 @@ export class ReplayAudio {
       void this.get(path);
     }
   }
-  stop(time = 0) {
+  stop(time = 0, preload = true) {
     this.epoch++;
+    this.time = time;
     this.cursor = lowerBound(this.events, time);
     for (const v of this.voices) {
       try {
@@ -747,7 +951,7 @@ export class ReplayAudio {
     }
     this.voices.clear();
     this.active.clear();
-    this.channelVersion.clear();
+    if (preload) this.prefetch(time);
     this.notify();
   }
   updateListener(listener, positions) {
@@ -760,19 +964,46 @@ export class ReplayAudio {
         listener,
         positions?.get(v.event.entity) || v.event.origin,
       );
-      v.left.gain.setTargetAtTime(left, this.context.currentTime, 0.015);
-      v.right.gain.setTargetAtTime(right, this.context.currentTime, 0.015);
+      v.left.gain.setTargetAtTime(
+        pcmGain(left, v.bits),
+        this.context.currentTime,
+        0.015,
+      );
+      v.right.gain.setTargetAtTime(
+        pcmGain(right, v.bits),
+        this.context.currentTime,
+        0.015,
+      );
     }
   }
   channelKey(e, index) {
-    return e.channel === 0 ? "auto:" + index : e.entity + ":" + e.channel;
+    return !dynamic(e) ? "independent:" + index : channelId(e);
+  }
+  stopVoice(voice, due) {
+    if (due >= voice.endAt) return;
+    voice.endAt = due;
+    try {
+      voice.source.stop(Math.max(this.context.currentTime, due));
+    } catch {}
+  }
+  matchingVoices(e, due, path = false) {
+    return [...this.voices].filter(
+      (v) =>
+        v.event.entity === e.entity &&
+        v.event.channel === e.channel &&
+        (!path || v.event.path === e.path) &&
+        v.startAt <= due &&
+        v.endAt > due,
+    );
   }
   schedule(until, speed, nowTime) {
+    this.time = nowTime;
     if (
       !this.enabled ||
       !this.context ||
       this.context.state !== "running" ||
-      !this.manifest
+      !this.manifest ||
+      !(speed > 0)
     )
       return;
     this.prefetch(nowTime);
@@ -784,71 +1015,151 @@ export class ReplayAudio {
     ) {
       const index = this.cursor++,
         e = this.events[index];
-      if (e.time < nowTime - 0.25) continue;
+      if (e.time < nowTime - 0.25) {
+        this.counters.late++;
+        continue;
+      }
       const due = now + (e.time - nowTime) / speed;
       const key = this.channelKey(e, index);
       if (e.kind === "stop") {
-        this.channelVersion.set(key, index);
-        const v = this.active.get(key);
-        if (v) {
-          try {
-            v.source.stop(Math.max(now, due));
-          } catch {}
-        }
+        for (const v of this.matchingVoices(e, due)) this.stopVoice(v, due);
         continue;
       }
-      if (e.flags & 192) {
-        const v = this.active.get(key);
+      if (isChange(e)) {
+        const v = this.matchingVoices(e, due, true)
+          .sort((a, b) => a.startAt - b.startAt)
+          .at(-1);
         if (v) {
-          if (e.flags & 64) v.event.volume = e.volume;
-          if (e.flags & 128)
-            v.source.playbackRate.setValueAtTime(
-              Math.max(0.01, e.pitch / 100) * speed,
+          if (e.flags & 64) {
+            v.event.volume = e.volume;
+            const [left, right] = stereoGain(
+              v.event,
+              this.listener,
+              this.positions?.get(e.entity) || v.event.origin,
+            );
+            v.left.gain.setValueAtTime(
+              pcmGain(left, v.bits),
               Math.max(now, due),
             );
+            v.right.gain.setValueAtTime(
+              pcmGain(right, v.bits),
+              Math.max(now, due),
+            );
+          }
+          if (e.flags & 128 && e.pitch > 0)
+            v.source.playbackRate.setValueAtTime(
+              (e.pitch / 100) * speed,
+              Math.max(now, due),
+            );
+          continue;
         }
+        // Native S_AlterChannel falls through to a start if no matching
+        // sample is playing (except stops, handled above).
+      }
+      if (e.pitch === 0) continue;
+      if (dynamic(e))
+        for (const v of this.matchingVoices(e, due)) {
+          if (!v.event.static) this.stopVoice(v, due);
+        }
+      if (!this.has(e.path)) {
+        this.counters.unavailable++;
         continue;
       }
-      if (!this.has(e.path)) continue;
-      if (e.channel !== 0) this.channelVersion.set(key, index);
       const p = this.cache.get(e.path);
-      if (p) this.play(e, key, p, due, speed, epoch, index);
+      if (p) this.play(e, key, p, due, speed, epoch);
       else if (this.pending.has(e.path) || this.pending.size < 6)
         void this.get(e.path).then((sample) => {
-          if (sample) this.play(e, key, sample, due, speed, epoch, index);
+          if (epoch !== this.epoch) return;
+          if (sample) this.play(e, key, sample, due, speed, epoch);
+          else this.counters.unavailable++;
         });
+      else this.counters.budget++;
+    }
+    const skipped = Object.values(this.counters).reduce((a, b) => a + b, 0);
+    if (
+      skipped !== this.reportedSkipped &&
+      now - (this.lastSkipReport || 0) >= 0.5
+    ) {
+      this.reportedSkipped = skipped;
+      this.lastSkipReport = now;
+      this.notify();
     }
   }
-  play(e, key, sample, due, speed, epoch, index) {
+  play(e, key, sample, due, speed, epoch) {
     if (
-      (e.channel !== 0 && this.channelVersion.get(key) !== index) ||
       epoch !== this.epoch ||
       !this.enabled ||
       this.context.state !== "running"
     )
       return;
     const now = this.context.currentTime,
-      lag = Math.max(0, now - due);
-    if (lag > 0.25) return; // don't play stale effects when a network load takes too long
-    const pitch = Math.max(0.01, e.pitch / 100),
-      rate = pitch * speed,
-      offset = lag * rate;
-    if (offset >= sample.buffer.duration) return;
-    const old = this.active.get(key);
-    if (old) {
-      // An asynchronously fetched earlier event must not replace a later one.
-      if (old.event.time > e.time) return;
-      try {
-        old.source.stop(Math.max(now, due));
-      } catch {}
+      lag = Math.max(0, now - due),
+      cutoff = e.endAt === null ? Infinity : due + (e.endAt - e.time) / speed;
+    if (cutoff <= Math.max(now, due)) {
+      this.counters.replaced++;
+      return;
+    }
+    if (lag > 0.25) {
+      this.counters.late++;
+      return;
+    }
+    const rate = (e.pitch / 100) * speed;
+    if (!(rate > 0)) return;
+    let offset = lag * rate;
+    const loop =
+      sample.loop &&
+      sample.loop[0] >= 0 &&
+      sample.loop[0] < (sample.loop[1] ?? sample.buffer.duration) &&
+      (sample.loop[1] ?? sample.buffer.duration) <= sample.buffer.duration
+        ? [sample.loop[0], sample.loop[1] ?? sample.buffer.duration]
+        : null;
+    if (offset >= sample.buffer.duration) {
+      if (!loop) {
+        this.counters.late++;
+        return;
+      }
+      offset = loop[0] + ((offset - loop[0]) % (loop[1] - loop[0]));
+    }
+    const [l, r] = stereoGain(
+      e,
+      this.listener,
+      this.positions?.get(e.entity) || e.origin,
+    );
+    const leftGain = pcmGain(l, sample.bits),
+      rightGain = pcmGain(r, sample.bits);
+    // Native dynamic sounds with zero volume on both channels do not consume
+    // a mixer channel. Static sounds can become audible as the camera moves.
+    if (!e.static && !leftGain && !rightGain) {
+      this.counters.inaudible++;
+      return;
+    }
+    const at = Math.max(now, due),
+      end = Math.min(
+        cutoff,
+        loop ? Infinity : at + (sample.buffer.duration - offset) / rate,
+      );
+    const active = [...this.voices].filter(
+      (v) => !v.event.static && v.startAt <= at && v.endAt > at,
+    );
+    if (!e.static && active.length >= MAX_DYNAMIC_VOICES) {
+      // As in the original dynamic mixer, protect own-camera sounds from
+      // other entities and replace the voice with shortest remaining life.
+      const pick = active
+        .filter(
+          (v) =>
+            v.event.entity !== this.listener?.slot ||
+            e.entity === this.listener?.slot,
+        )
+        .sort((a, b) => a.endAt - b.endAt)[0];
+      if (!pick) {
+        this.counters.budget++;
+        return;
+      }
+      this.stopVoice(pick, at);
     }
     if (this.voices.size >= MAX_VOICES) {
-      const first = this.voices.values().next().value;
-      try {
-        first.source.stop();
-      } catch {}
-      this.voices.delete(first);
-      if (this.active.get(first.key) === first) this.active.delete(first.key);
+      this.counters.budget++;
+      return;
     }
     const source = this.context.createBufferSource(),
       left = this.context.createGain(),
@@ -856,29 +1167,29 @@ export class ReplayAudio {
       merge = this.context.createChannelMerger(2);
     source.buffer = sample.buffer;
     source.playbackRate.value = rate;
-    if (sample.loop) {
-      const [start, end] = sample.loop,
-        finish = end ?? sample.buffer.duration;
-      if (start >= 0 && start < finish && finish <= sample.buffer.duration) {
-        source.loop = true;
-        source.loopStart = start;
-        source.loopEnd = finish;
-      }
+    if (loop) {
+      source.loop = true;
+      [source.loopStart, source.loopEnd] = loop;
     }
-    const [l, r] = stereoGain(
-      e,
-      this.listener,
-      this.positions?.get(e.entity) || e.origin,
-    );
-    left.gain.value = l;
-    right.gain.value = r;
+    left.gain.value = leftGain;
+    right.gain.value = rightGain;
     source.connect(left);
     source.connect(right);
     left.connect(merge, 0, 0);
     right.connect(merge, 0, 1);
     merge.connect(this.master);
-    const v = { source, left, right, key, event: { ...e } };
-    this.active.set(key, v);
+    const v = {
+      source,
+      left,
+      right,
+      key,
+      event: { ...e },
+      bits: sample.bits,
+      startAt: at,
+      endAt: end,
+    };
+    if (!this.active.has(key) || this.active.get(key).startAt <= at)
+      this.active.set(key, v);
     this.voices.add(v);
     source.onended = () => {
       try {
@@ -892,7 +1203,12 @@ export class ReplayAudio {
       this.notify();
     };
     try {
-      source.start(Math.max(now, due), offset);
+      source.start(at, offset);
+      if (
+        Number.isFinite(cutoff) &&
+        (loop || cutoff < at + (sample.buffer.duration - offset) / rate)
+      )
+        source.stop(cutoff);
       this.started++;
       this.notify();
     } catch {

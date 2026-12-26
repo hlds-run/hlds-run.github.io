@@ -4,13 +4,17 @@ export class ReplayRadar {
   constructor() {
     this.polygons = [];
     this.sites = [];
+    this.landmarks = [];
     this.bounds = null;
+    this.relief = [];
+    this.heightRange = [0,1];
     this.cache = new WeakMap();
     this.rasters = 0;
   }
-  setMap(polygons = [], sites = []) {
+  setMap(polygons = [], sites = [], landmarks = []) {
     this.polygons = polygons;
     this.sites = sites;
+    this.landmarks=landmarks;
     this.cache = new WeakMap();
     this.bounds = null;
     let minX = Infinity,
@@ -27,6 +31,15 @@ export class ReplayRadar {
       }
     if (Number.isFinite(minX) && maxX > minX && maxY > minY)
       this.bounds = { minX, minY, maxX, maxY };
+    // Draw the higher face last. The height field is derived from the exact
+    // recorded map surfaces, not from invented routes or an external image.
+    this.relief = polygons.filter(poly=>poly.length>=3&&poly.every(p=>Number.isFinite(p[2])))
+      .map(poly=>({poly,z:poly.reduce((sum,p)=>sum+p[2],0)/poly.length}))
+      .sort((a,b)=>a.z-b.z);
+    const elevations=this.relief.map(f=>f.z);
+    const percentile=q=>elevations[Math.floor((elevations.length-1)*q)];
+    this.heightRange=elevations.length?[percentile(.02),percentile(.98)]:[0,1];
+
   }
   projection(width, height, players = [], compact = false) {
     let b = this.bounds;
@@ -70,22 +83,51 @@ export class ReplayRadar {
     c.setTransform(ratio, 0, 0, ratio, 0, 0);
     c.fillStyle = compact ? "#111721" : "#0c111a";
     c.fillRect(0, 0, w, h);
-    // All upward world faces are projected as actual BSP geometry, not an
-    // externally copied tactical drawing. Interior seam contrast is subdued.
-    c.fillStyle = "#323c4a";
-    c.strokeStyle = "#455262";
-    c.lineWidth = compact ? 0.35 : 0.55;
-    for (const poly of this.polygons) {
-      if (poly.length < 3) continue;
-      c.beginPath();
-      poly.forEach((p, i) => {
-        const [x, y] = project(p);
-        i ? c.lineTo(x, y) : c.moveTo(x, y);
-      });
-      c.closePath();
-      c.fill();
-      if (!compact) c.stroke();
+    // Rasterize once at device resolution, encoding elevation in grayscale.
+    // Neighbouring pixel height differences form a stable directional relief,
+    // a thin silhouette border, and dark ledges instead of triangle seams.
+    const heightCanvas=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):
+      Object.assign(document.createElement("canvas"),{width,height});
+    const depth=heightCanvas.getContext("2d",{willReadFrequently:true});
+    depth.setTransform(ratio,0,0,ratio,0,0);
+    const [low,high]=this.heightRange,span=Math.max(128,high-low);
+    for(const {poly,z} of this.relief){
+      const elevation=Math.round(12+220*Math.max(0,Math.min(1,(z-low)/span)));
+      depth.fillStyle=`rgb(${elevation},${elevation},${elevation})`;
+      depth.beginPath();
+      poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});
+      depth.closePath();depth.fill();
+      depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();
     }
+    const heights=depth.getImageData(0,0,width,height).data;
+    const output=c.getImageData(0,0,width,height);
+    const pixels=output.data;
+    const offset=Math.max(1,Math.round(ratio));
+    const at=(x,y)=>4*(Math.max(0,Math.min(height-1,y))*width+Math.max(0,Math.min(width-1,x)));
+    for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+      const i=at(x,y),alpha=heights[i+3]/255;
+      const l=at(x-offset,y),r=at(x+offset,y),u=at(x,y-offset),d=at(x,y+offset);
+      const near=Math.max(heights[l+3],heights[r+3],heights[u+3],heights[d+3]);
+      if(alpha===0){
+        if(near>15){
+          const a=near/255*.5;
+          pixels[i]=Math.round(13+57*a);pixels[i+1]=Math.round(19+68*a);pixels[i+2]=Math.round(29+80*a);
+        }
+        continue;
+      }
+      const z=heights[i]/255;
+      const gx=(heights[r]-heights[l])/255,gy=(heights[d]-heights[u])/255;
+      const outline=1-Math.min(heights[l+3],heights[r+3],heights[u+3],heights[d+3])/255;
+      const ledge=Math.min(1,Math.hypot(gx,gy)*3);
+      const directional=Math.max(-20,Math.min(24,18*(gx+gy)));
+      const base=37+z*48+directional-ledge*6;
+      const edge=outline*48 + ledge*10;
+      pixels[i]=Math.round(13*(1-alpha)+(base+edge)*alpha);
+      pixels[i+1]=Math.round(19*(1-alpha)+(base+11+edge)*alpha);
+      pixels[i+2]=Math.round(29*(1-alpha)+(base+25+edge)*alpha);
+      pixels[i+3]=255;
+    }
+    c.putImageData(output,0,0);
     for (const site of this.sites) {
       let x, y;
       c.strokeStyle = "#ff9072";
@@ -116,11 +158,28 @@ export class ReplayRadar {
       c.textBaseline = "middle";
       c.fillText(site.label || "Site", x, y);
     }
+    if(!compact){
+      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
+      for(const point of this.landmarks){
+        const [x,y]=project(point.origin);
+        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
+        c.fillStyle=labels[point.kind]||"#d6e0e9";
+        c.strokeStyle="#131c2c";c.lineWidth=2;
+        c.beginPath();c.arc(x,y,5,0,Math.PI*2);c.stroke();c.fill();
+        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
+        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
+      }
+      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
+      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
+      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
+      c.fillStyle=gradient;c.fillRect(12,45,100,5);
+      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
+    }
     this.cache.set(canvas, { image, width, height });
     this.rasters++;
     return image;
   }
-  draw(canvas, players, selected, compact = false, camera = null) {
+  draw(canvas, players, selected, compact = false, camera = null, effects = [], entities = []) {
     const ratio = Math.min(2, devicePixelRatio || 1),
       w = canvas.clientWidth,
       h = canvas.clientHeight;
@@ -154,6 +213,27 @@ export class ReplayRadar {
       c.closePath();
       c.fillStyle = "#d6e5ff29";
       c.fill();
+    }
+    // Utility markers use only positions/resources present in the recording.
+    const utilityStyle={bomb:"#ffb64a",smokeGrenade:"#aab6c9",smoke:"#aab6c9",flash:"#fff1a0",explosion:"#ff8155",hegrenade:"#ff8155",flashbang:"#fff1a0",smokegrenade:"#aab6c9"};
+    for(const e of entities){
+      const name=/^models\/w_(flashbang|hegrenade|smokegrenade|backpack|c4)\.mdl$/i.exec(e.model||"")?.[1]?.toLowerCase();
+      if(!name||!e.origin?.slice(0,2).every(Number.isFinite))continue;
+      const [x,y]=project(e.origin);
+      c.fillStyle=utilityStyle[name]||"#ffb64a";
+      c.strokeStyle="#0a111b";c.lineWidth=1;
+      c.beginPath();c.arc(x,y,compact?3:5,0,Math.PI*2);c.fill();c.stroke();
+      if(name==="backpack"||name==="c4"){
+        c.font="bold "+(compact?8:11)+"px system-ui";c.fillText("C4",x+5,y-5);
+      }
+    }
+    for(const effect of effects){
+      if(!utilityStyle[effect.kind]||!effect.origin?.slice(0,2).every(Number.isFinite))continue;
+      const [x,y]=project(effect.origin);
+      c.beginPath();c.arc(x,y,(effect.kind==="smoke"||effect.kind==="smokeGrenade")?(compact?13:24):(compact?5:10),0,Math.PI*2);
+      c.fillStyle=utilityStyle[effect.kind]+"55";c.fill();
+      c.strokeStyle=utilityStyle[effect.kind];c.lineWidth=1.5;c.stroke();
+      if(effect.kind==="bomb"){c.fillStyle="#ffb64a";c.font="bold "+(compact?9:13)+"px system-ui";c.fillText(effect.planted?"PLANTED":"C4",x,y-8);}
     }
     for (const p of players) {
       if (!p.origin?.slice(0, 2).every(Number.isFinite)) continue;
@@ -199,7 +279,17 @@ export class ReplayRadar {
         c.font = "bold " + (compact ? 7 : 8) + "px system-ui";
         c.textAlign = "center";
         c.textBaseline = "middle";
-        c.fillText(String(p.slot), x, y);
+        c.fillText(String(p.hotkey ?? p.slot), x, y);
+      }
+      if(p.flags!==null&&(p.flags&2)){
+        c.fillStyle="#ffb64a";c.strokeStyle="#111923";c.lineWidth=1;
+        const bx=x+radius+2,by=y-radius-3;
+        c.fillRect(bx-4,by-3,8,6);c.strokeRect(bx-4,by-3,8,6);
+        c.font="bold "+(compact?6:8)+"px system-ui";c.fillStyle="#111923";c.fillText("C",bx,by);
+      }
+      if(Number(p.flashAlpha)>10){
+        c.beginPath();c.arc(x,y,radius+4,0,Math.PI*2);
+        c.strokeStyle="#fff";c.lineWidth=2;c.stroke();
       }
       if (chosen && !compact) {
         c.fillStyle = "#fff";
@@ -211,5 +301,8 @@ export class ReplayRadar {
     canvas.dataset.staticRasters = String(this.rasters);
     canvas.dataset.players = String(players.length);
     canvas.dataset.sites = String(this.sites.length);
+    canvas.dataset.reliefFaces=String(this.relief.length);
+    canvas.dataset.landmarks=String(this.landmarks.length);
+    canvas.dataset.utility=String(effects.length);
   }
 }

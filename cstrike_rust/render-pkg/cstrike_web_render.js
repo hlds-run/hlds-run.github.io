@@ -54,15 +54,32 @@ export class BrowserRenderer {
         }
     }
     /**
+     * @returns {string}
+     */
+    camera_pose() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.browserrenderer_camera_pose(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @param {any} canvas
      * @param {string} name
      * @param {Uint8Array | number[]} bsp
      * @param {Uint8Array | number[]} wad
      * @param {Array<any>} sky
      * @param {string} backend
+     * @param {number} requested_samples
      * @returns {Promise<BrowserRenderer>}
      */
-    static create(canvas, name, bsp, wad, sky, backend) {
+    static create(canvas, name, bsp, wad, sky, backend, requested_samples) {
+        const val5 = +requested_samples;
         let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
         try {
             ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -80,7 +97,7 @@ export class BrowserRenderer {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.browserrenderer_create(canvas, ptr0, len0, ptr1, len1, ptr2, len2, sky, ptr3, len3);
+        const ret = wasm.browserrenderer_create(canvas, ptr0, len0, ptr1, len1, ptr2, len2, sky, ptr3, len3, val5);
         return ret;
     }
     /**
@@ -108,6 +125,13 @@ export class BrowserRenderer {
      */
     resize(width, height) {
         wasm.browserrenderer_resize(this.__wbg_ptr, width, height);
+    }
+    /**
+     * @returns {number}
+     */
+    samples() {
+        const ret = wasm.browserrenderer_samples(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * @param {number} gamma
@@ -1228,23 +1252,23 @@ function __wbg_get_imports() {
             arg0.writeTexture(arg1, getArrayU8FromWasm0(arg2, arg3), arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 204, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 328, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hbfc07663410b5fe0);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 143, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUDevice")], shim_idx: 267, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 143, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_13);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("any")], shim_idx: 267, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_15);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 143, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_14);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("undefined")], shim_idx: 267, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_16);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0) {
@@ -1291,15 +1315,15 @@ function wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38(arg0, arg
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_13(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_13(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_15(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_15(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_14(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_14(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_16(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h3e7131ffd1a4bd38_16(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
