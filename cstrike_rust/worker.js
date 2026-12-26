@@ -56,6 +56,10 @@ self.onmessage = async ({ data: m }) => {
       fieldsFor(m.group,m.id);
       self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
+    if(m.kind==="snapshot"&&decoder){
+      const result=Number.isInteger(m.seq)?decoder.snapshot_entities(m.seq,m.offset,m.filter):decoder.snapshot_at(m.at,m.offset,m.filter);
+      self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
+    }
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
     if (m.kind === "map") {
       const bytes = new Uint8Array(m.bytes);
@@ -65,6 +69,7 @@ self.onmessage = async ({ data: m }) => {
       self.postMessage({kind:"map",map,surfaceMarks,source:m.source});
     }
   } catch (e) {
+    if(m.kind==="snapshot"){self.postMessage({kind:"snapshot",request:m.request,available:false,reason:"Stored entity snapshot could not be decoded."});return;}
     self.postMessage({
       kind: "error",
       message: String(e?.message || e),
