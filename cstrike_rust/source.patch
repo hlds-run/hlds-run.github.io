@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..e404f88
+index 0000000..3d96968
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1896 @@
+@@ -0,0 +1,1909 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -3237,6 +3237,10 @@ index 0000000..e404f88
 +        "ReloadSound" if len==2=>json!({"time":time,"kind":"reloadSound","slot":local,"volume":f32::from(payload[0])/255.,"path":if payload[1]!=0{"sound/weapons/generic_reload.wav"}else{"sound/weapons/generic_shot_reload.wav"}}),
 +        "ItemStatus" if len==1=>json!({"time":time,"kind":"itemStatus","slot":local,"nightVision":payload[0]&1!=0,"defuser":payload[0]&2!=0}),
 +        "HideWeapon" if len==1=>json!({"time":time,"kind":"hudFlags","slot":local,"flags":payload[0]}),
++        "NVGToggle" if len==1=>json!({"time":time,"kind":"nightVisionToggle","slot":local,"enabled":payload[0]!=0,"value":payload[0]}),
++        "FlashBat" if len==1=>json!({"time":time,"kind":"flashlightBattery","slot":local,"battery":payload[0]}),
++        "Flashlight" if len==2=>json!({"time":time,"kind":"flashlightToggle","slot":local,"enabled":payload[0]!=0,"value":payload[0],"battery":payload[1]}),
++        "Train" if len==1=>json!({"time":time,"kind":"trainPosition","slot":local,"position":payload[0]}),
 +        _=>return None,
 +    })
 +}
@@ -3966,6 +3970,15 @@ index 0000000..e404f88
 +        assert!(replay_hud_message(1.,"Location",b"\x00bad\0",None,32).is_none());
 +    }
 +    #[test]
++    fn local_visual_messages_preserve_values_and_recipient(){
++        let nvg=replay_hud_message(2.,"NVGToggle",&[1],Some(1),32).unwrap();assert_eq!(nvg["enabled"],true);assert_eq!(nvg["slot"],1);
++        assert!(replay_hud_message(2.,"NVGToggle",&[1,2],Some(1),32).is_none());
++        let flash=replay_hud_message(2.,"Flashlight",&[1,42],Some(1),32).unwrap();assert_eq!(flash["enabled"],true);assert_eq!(flash["battery"],42);
++        assert!(replay_hud_message(2.,"Flashlight",&[1],Some(1),32).is_none());
++        let train=protocol_user_fields(2.,"Train",&[4],None,32).unwrap();assert_eq!(train["position"],4);assert!(train["slot"].is_null());
++        let battery=protocol_user_fields(2.,"FlashBat",&[100],None,32).unwrap();assert_eq!(battery["battery"],100);assert!(battery["slot"].is_null());
++    }
++    #[test]
 +    fn replay_effects_seek_excludes_future_and_expired() {
 +        let events=vec![json!({"time":1.0,"window":2.0,"kind":"smoke"}),json!({"time":2.0,"window":0.2,"kind":"sprite"}),json!({"time":4.0,"window":2.0,"kind":"explosion"})];
 +        assert_eq!(recent_effects(&events,0.9).len(),0);
@@ -4159,10 +4172,10 @@ index 0000000..a72f3b1
 +}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..a5ed148
+index 0000000..87312ad
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,138 @@
 +//! Metadata-only inspection of actual framed GoldSrc protocol messages.
 +//! The inventory only returns counts, indexed timing and occurrence ordinals; typed fields are separately decoded.
 +use gs_hltv::world::{ReplayMessageCount, World};
@@ -4185,7 +4198,9 @@ index 0000000..a5ed148
 +    match name {
 +        "TeamInfo"|"TeamScore"|"DeathMsg"|"ScoreInfo"|"SpecHealth2"|"HLTV"|
 +        "ScoreAttrib"|"Account"|"Money"|"Battery"|"CurWeapon"|"AmmoX"|"WeaponList"|
-+        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass"|"Location"|"Spectator"|"ShowTimer"|"ResetHUD"|"Health"|"SetFOV"|"Damage"|"StatusIcon"|"ReloadSound" => "Partial",
++        "BarTime"|"BarTime2"|"BombDrop"|"BombPickup"|"RoundTime"|"TextMsg"|"ScreenFade"|"ClCorpse"|"Brass"|"Location"|"Spectator"|"ShowTimer"|"ResetHUD"|"Health"|"SetFOV"|"Damage"|"StatusIcon"|"ReloadSound"|
++        "ItemStatus"|"HideWeapon"|"HealthInfo"|"Fog"|"HostagePos"|"HostageK"|"Radar"|"Scenario"|"Crosshair"|
++        "NVGToggle"|"FlashBat"|"Flashlight"|"Train" => "Partial",
 +        "SayText"|"SendAudio"|"HudText"|"HudTextPro" => "Excluded",
 +        _ => "Counted",
 +    }
@@ -5209,7 +5224,7 @@ index f63e182..ce229f2 100644
 +    }
 +
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..2b1d96e 100644
+index 2cef6ec..65262b8 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -464,0 +465,2 @@ impl Server {
@@ -5464,7 +5479,7 @@ index 2cef6ec..2b1d96e 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1323,33 @@ impl Server {
+@@ -1149,0 +1323,34 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -5481,7 +5496,8 @@ index 2cef6ec..2b1d96e 100644
 +                    b"Account"|b"Money"|b"Battery"|b"CurWeapon"|b"AmmoX"|b"WeaponList"|b"BarTime"|b"BarTime2"|
 +                    b"BombDrop"|b"BombPickup"|b"RoundTime"|b"ScreenFade"|b"ClCorpse"|b"Brass"|
 +                    b"Location"|b"Spectator"|b"ShowTimer"|b"ResetHUD"|b"Health"|b"SetFOV"|b"Damage"|b"StatusIcon"|
-+                    b"ReloadSound"|b"ItemStatus"|b"HideWeapon"|b"HealthInfo"|b"Fog"|b"HostagePos"|b"HostageK"|b"Radar"|b"Scenario"|b"Crosshair");
++                    b"ReloadSound"|b"ItemStatus"|b"HideWeapon"|b"HealthInfo"|b"Fog"|b"HostagePos"|b"HostageK"|b"Radar"|b"Scenario"|b"Crosshair"|
++                    b"NVGToggle"|b"FlashBat"|b"Flashlight"|b"Train");
 +                // Only known round-outcome localization tokens are retained
 +                // from TextMsg; never retain arbitrary server message text.
 +                let text=if name==b"TextMsg"&&bytes.len()>1{
@@ -6548,7 +6564,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..2b17561
+index 0000000..f2c7ccc
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,170 @@
@@ -6719,15 +6735,15 @@ index 0000000..2b17561
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
-+HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot.
++HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose the battery, an active NVG toggle and nonzero train HUD position, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 +
 +Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..d1f0ccc
+index 0000000..0452442
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1443 @@
+@@ -0,0 +1,1447 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,findExample,fetchPinned} from "./replay-examples.js";
@@ -6744,6 +6760,8 @@ index 0000000..d1f0ccc
 +  progressAt,
 +  equipmentAt,
 +  loadScopeSprite,
++  localVisualAt,
++  localNightVisionLight,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
@@ -7138,11 +7156,14 @@ index 0000000..d1f0ccc
 +    drawClassicAim($("hudAim"), null, size, snapshot.time, [], true);
 +    return;
 +  }
++  const hudState=timeline.at(snapshot.time);
++  const localVisual=localVisualAt(hudState,meta,chosen,third);
++  const nvgLight=localNightVisionLight(localVisual,snapshot);
 +  drawing3d = instance;
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
++      { ...snapshot, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
 +      slot,
 +      third,
 +      size,
@@ -7153,7 +7174,6 @@ index 0000000..d1f0ccc
 +    $("view3d").dataset.renderMs = String(ms);
 +    $("view3d").dataset.viewAnimation = JSON.stringify(animation);
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
-+    const hudState=timeline.at(snapshot.time);
 +    const bomb=hudState.bomb;
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
 +    if (!$("radarBox").hidden)
@@ -7162,7 +7182,7 @@ index 0000000..d1f0ccc
 +        angles: chosen.angles,
 +      },markers,snapshot.entities||[]);
 +    const hud=$("hudAim");
-+    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
++    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic");
 +    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
 +    const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
 +    drawFlash(hud,displayedFlash,chosen,third);
@@ -7716,7 +7736,7 @@ index 0000000..d1f0ccc
 +  const followedStats = followed ? stats[followed.slot] : null;
 +  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
 +  // HUD names and packet equipment must not mutate the recorded render target.
-+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null}:null;
++  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
 +  setText("observedName", followed?.name || "No player recorded");
 +  renderFollowDetails($("observedStats"),followedDetails,followedStats);
 +  setText(
@@ -10015,10 +10035,10 @@ index 0000000..ccebb8a
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..6002dd9
+index 0000000..8985159
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,505 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -10039,7 +10059,7 @@ index 0000000..6002dd9
 +  ammo: {},
 +  weaponList: {},
 +  progress: {},
-+  locations:{},spectating:{},statusIcons:{},damageReceived:{},
++  locations:{},spectating:{},statusIcons:{},damageReceived:{},localVisuals:{},
 +  timerShown:true,
 +  bomb: null,
 +  roundEnd: null,
@@ -10063,7 +10083,7 @@ index 0000000..6002dd9
 +  ammo: { ...s.ammo },
 +  weaponList: { ...s.weaponList },
 +  progress: { ...s.progress },
-+  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},
++  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},localVisuals:{...s.localVisuals},
 +  timerShown:s.timerShown,
 +  bomb:s.bomb,
 +  roundEnd: s.roundEnd,
@@ -10088,7 +10108,7 @@ index 0000000..6002dd9
 +  if(e.kind==="identity"){
 +    const old=s.identities[e.slot];
 +    if(old!==undefined&&old!==e.userId||!e.connected) {
-+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
++      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived","localVisuals"])delete s[field][e.slot];
 +    }
 +    s.identities[e.slot]=e.connected?e.userId:0;
 +  }
@@ -10140,7 +10160,21 @@ index 0000000..6002dd9
 +  else if(e.kind==="location"&&Number.isInteger(e.slot))s.locations[e.slot]=e.location;
 +  else if(e.kind==="spectator"&&Number.isInteger(e.slot))s.spectating[e.slot]=e.spectating;
 +  else if(e.kind==="showTimer")s.timerShown=true;
-+  else if(e.kind==="hudReset"){s.timerShown=true;if(e.slot!=null)delete s.statusIcons[e.slot];}
++  else if(e.kind==="hudReset"){
++    s.timerShown=true;
++    if(e.slot!=null){
++      delete s.statusIcons[e.slot];
++      const prior=s.localVisuals[e.slot]||{};
++      // CHud::ResetHUD resets night vision and flashlight, not train position.
++      // CHudAmmo::Reset preserves only the crosshair-hide bit.
++      s.localVisuals[e.slot]={...prior,nightVision:false,flashlight:false,battery:100,flags:(prior.flags||0)&0x40};
++    }
++  }
++  else if(Number.isInteger(e.slot)&&e.slot>0&&["nightVisionToggle","flashlightBattery","flashlightToggle","trainPosition","hudFlags"].includes(e.kind)){
++    const prior=s.localVisuals[e.slot]||{};
++    const next=e.kind==="nightVisionToggle"?{nightVision:e.enabled}:e.kind==="flashlightBattery"?{battery:e.battery}:e.kind==="flashlightToggle"?{flashlight:e.enabled,battery:e.battery}:e.kind==="trainPosition"?{trainPosition:e.position}:{flags:e.flags};
++    s.localVisuals[e.slot]={...prior,...next};
++  }
 +  else if(e.kind==="statusIcon"&&e.slot!=null){
 +    const icons={...s.statusIcons[e.slot]};
 +    if(e.status===0)delete icons[e.name];else {
@@ -10376,6 +10410,24 @@ index 0000000..6002dd9
 +  }catch{return false;}finally{scopeLoading=null;}})();
 +  return scopeLoading;
 +}
++// A client-only HUD message has no general player recipient on HLTV. Even
++// on a POV DEM it can only describe the original camera, never an observer's
++// newly selected target or a chase camera.
++export function localVisualAt(state,meta,player,third=false){
++  if(third||meta?.hltv||!player?.pov||player.slot!==meta?.localSlot)return null;
++  return state.localVisuals[player.slot]||null;
++}
++export function nightVisionEnabled(state){
++  // CHud::DrawElements returns before drawing NVG when HIDEHUD_ALL is set.
++  return state?.nightVision===true&&!(state.flags&4);
++}
++export function localNightVisionLight(state,frame){
++  if(!nightVisionEnabled(state)||!Number.isFinite(frame?.time)||!Array.isArray(frame?.pov?.origin)||frame.pov.origin.length!==3||!frame.pov.origin.every(Number.isFinite))return null;
++  // The original client generates a random 750–800 radius every frame and
++  // the user may adjust tint alpha. Neither setting/seed is in these messages.
++  // Reconstruct only the default presentation, using a stable midpoint radius.
++  return {kind:"dlight",time:frame.time,window:.1,origin:frame.pov.origin,radius:775,decay:0,color:[1,20,1],estimated:true,source:"localNightVisionPresentation"};
++}
 +// The classic spectator view: native crosshair shape and zoom cutoff, excluding
 +// unknown client-only flags and RNG. No made-up clip or armour on HLTV.
 +export function drawClassicAim(
@@ -10386,6 +10438,8 @@ index 0000000..6002dd9
 +  eventList = [],
 +  clean = false,
 +  scopeStyle = "vector",
++  visual = null,
++  respectLocalFlags = false,
 +) {
 +  if (canvas.width !== viewSize.width) canvas.width = viewSize.width;
 +  if (canvas.height !== viewSize.height) canvas.height = viewSize.height;
@@ -10395,8 +10449,15 @@ index 0000000..6002dd9
 +  c.clearRect(0, 0, w, h);
 +  canvas.dataset.aim = "none";
 +  delete canvas.dataset.scopeSprite;
++  delete canvas.dataset.nightVision;
++  const nightVision=nightVisionEnabled(visual);
++  if(nightVision){
++    c.fillStyle="rgba(50,225,50,"+110/255+")";
++    c.fillRect(0,0,w,h);canvas.dataset.nightVision="recorded-toggle-default-presentation";
++  }
 +  if (
 +    clean ||
++    (respectLocalFlags && (visual?.flags&4)) ||
 +    !player ||
 +    player.solid === 0 ||
 +    (typeof player.health === "number" && player.health === 0)
@@ -10439,6 +10500,7 @@ index 0000000..6002dd9
 +    canvas.dataset.aim = "scope";
 +    return;
 +  }
++  if(respectLocalFlags&&(visual?.flags&0x41))return;
 +  const short = player.weapon?.replace(/^models\/p_/, "").replace(/\.mdl$/, ""),
 +    id = IDs[short];
 +  if (!id || fov <= 54 || [3, 13, 18, 24].includes(id)) {
@@ -10475,7 +10537,7 @@ index 0000000..6002dd9
 +  dist = Math.max(1, Math.floor((dist * w) / base));
 +  len = Math.max(2, Math.floor((len * w) / base));
 +  c.fillStyle =
-+    "rgba(50,250,50," + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
++    (nightVision ? "rgba(250,50,50," : "rgba(50,250,50,") + Math.min(1, Math.max(0.47, 1 - shots * 0.07)) + ")";
 +  c.fillRect(cx - dist - len + 1, cy, len, 1);
 +  c.fillRect(cx + dist, cy, len, 1);
 +  c.fillRect(cx, cy - dist - len + 1, 1, len);
@@ -11216,10 +11278,10 @@ index 0000000..ce3dd2d
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..4bcbc0a
+index 0000000..a5007c5
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,287 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -11460,7 +11522,7 @@ index 0000000..4bcbc0a
 +}
 +export function renderFollowDetails(container, p, stats) {
 +  if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
++  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,p.statusIcons,p.localVisual]);
 +  if (container.dataset.followSignature === signature) return;
 +  container.dataset.followSignature = signature;
 +  const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -11480,6 +11542,17 @@ index 0000000..4bcbc0a
 +  if(p.reloading===true){const reload=metric("Local weapon_data_t","Reloading","follow-status");reload.title="Recorded local reload state";measured.push(reload);}
 +  measured.push(metric("ADR", "ADR —", "armor"));
 +  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
++  // These values come from the original client HUD (or its recorded reset),
++  // not from the observed player's entity model or inferred battery drain.
++  const visual=p.localVisual;
++  if(Number.isInteger(visual?.battery)&&visual.battery>=0&&visual.battery<=100){
++    const battery=metric("Local flashlight battery",`Light ${visual.battery}%`,"follow-status");
++    battery.title=visual.flashlight===true?"Recorded local flashlight on":visual.flashlight===false?"Recorded local flashlight off":"Recorded battery; on/off not recorded";
++    battery.dataset.localVisual="flashlight";measured.push(battery);
++  }
++  if(visual?.nightVision===true){const nvg=metric("Recorded local night vision","NVG","follow-status");nvg.title="Recorded toggle; default tint and reconstructed light";nvg.dataset.localVisual="nightVision";measured.push(nvg);}
++  if(Number.isInteger(visual?.trainPosition)&&visual.trainPosition>0){const train=metric("Recorded train HUD position",`Train ${visual.trainPosition}`,"follow-status");train.dataset.localVisual="train";measured.push(train);}
++
 +  for(const [name,icon] of Object.entries(p.statusIcons||{})){
 +    const chip=metric("Recorded status "+name,name.replace(/_/g," "),"follow-status");
 +    if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";
@@ -14580,6 +14653,127 @@ index 0000000..631f3e9
 +// clip update. Repeated seeks must not mutate nested equipment maps.
 +const large=new HudTimeline([...timeline.events,...Array.from({length:600},(_,i)=>({kind:'ping',slot:2,time:0.02*i,ping:50,loss:0}))]);const baseline=equipmentAt(large.at(4),1);for(let i=0;i<30;i++){large.at(13);large.at(.2);assert.deepEqual(equipmentAt(large.at(4),1),baseline);}
 +console.log('PASS local equipment source precedence, reset, invalidated base, exact ID, no other recipient and seek checkpoints');
+diff --git a/web/test-local-visual-browser.mjs b/web/test-local-visual-browser.mjs
+new file mode 100644
+index 0000000..ccb344b
+--- /dev/null
++++ b/web/test-local-visual-browser.mjs
+@@ -0,0 +1,34 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {examples} from './replay-examples.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_BSP,REPLAY_WAD,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS&&REPLAY_BSP&&REPLAY_WAD);const url=REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]}),errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});
++ const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++ for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ // Observe the actual renderer request without changing its inputs. This is
++ // optional on browsers falling back to main-thread rendering.
++ await page.addInitScript(()=>{const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...rest){if(m.kind==='render')window.__testLastRender={time:m.frame?.time,effects:m.frame?.effects,third:m.chase};return post.call(this,m,...rest);};});
++ async function open(id){if(process.env.BACKEND){await page.goto(url);const details=page.locator('#observerSettings');await details.locator('summary').click();await page.locator('#gpuBackend').selectOption(process.env.BACKEND);await details.locator('summary').click();await page.locator('[data-example='+id+']').click();}else await page.goto(new URL('?example='+id,url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});if(process.env.BACKEND)assert.equal(await page.locator('#view3d').getAttribute('data-backend'),process.env.BACKEND);if((await page.locator('#play').getAttribute('aria-label'))==='Pause')await page.locator('#play').click();}
++ async function seek(time){await page.locator('#seek').evaluate((e,t)=>{e.value=String(t);e.dispatchEvent(new Event('input',{bubbles:true}));},time);await page.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.15,time,{timeout:30000});}
++ async function setHud(value){const details=page.locator('#observerSettings');if(!(await details.evaluate(e=>e.open)))await details.locator('summary').click();await page.locator('#hudMode').selectOption(value);if(await details.evaluate(e=>e.open))await details.locator('summary').click();}
++ const battery=page.locator('#observedStats [data-local-visual="flashlight"]'),nvg=page.locator('#observedStats [data-local-visual="nightVision"]'),hud=page.locator('#hudAim');
++ await open('kz-highblock');await seek(730);assert.equal(await battery.innerText(),'Light 100%');assert.equal(await nvg.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),null);
++ await page.locator('#protocolToggle').click();await page.locator('#protocolGroup').selectOption('User');await page.locator('#protocolFilter').fill('NVGToggle');assert((await page.locator('#protocolRows').innerText()).includes('Partial'));await page.getByRole('button',{name:/^NVGToggle/}).click();await page.waitForFunction(()=>document.querySelectorAll('.protocol-occurrence').length===2);await page.locator('.protocol-occurrence summary').first().click();const field=JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent());assert.equal(field.slot,1);assert.equal(field.value,0);assert.equal(field.enabled,false);const pending=page.waitForEvent('download');await page.locator('#protocolExport').click();const dl=await pending;assert.deepEqual(JSON.parse(await fs.readFile(await dl.path(),'utf8')).occurrences[0].records[0].fields,field);await page.locator('#protocolClose').click();
++ await page.screenshot({path:'/tmp/replay-local-visual-actual.png'});
++ // The public recording only contains NVG OFF and Train 0. For the enabled
++ // presentation exercise, append clearly synthetic typed events at the decoder
++ // boundary; the original fixture and inspector data are not altered.
++ await page.route('**/worker.js',async route=>{const original=await fs.readFile(new URL('./worker.js',import.meta.url),'utf8');const patch=`const nativePost=self.postMessage.bind(self);self.postMessage=(m,...rest)=>{if(m.kind==='loaded'&&!m.meta.hltv){m.events.push({time:732,kind:'hudFlags',slot:1,flags:0},{time:732,kind:'nightVisionToggle',slot:1,enabled:true},{time:732,kind:'flashlightToggle',slot:1,enabled:true,battery:42},{time:732,kind:'trainPosition',slot:1,position:4},{time:733,kind:'hudFlags',slot:1,flags:64},{time:734,kind:'hudFlags',slot:1,flags:4},{time:735,kind:'hudFlags',slot:1,flags:0},{time:736,kind:'nightVisionToggle',slot:1,enabled:false},{time:736,kind:'flashlightBattery',slot:1,battery:39},{time:736,kind:'trainPosition',slot:1,position:0});}return nativePost(m,...rest);};\n`;await route.fulfill({contentType:'application/javascript',body:patch+original});});
++ await open('kz-highblock');await seek(732.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.nightVision==='recorded-toggle-default-presentation');assert.equal(await battery.innerText(),'Light 42%');assert(await nvg.isVisible());assert.equal(await page.locator('#observedStats [data-local-visual="train"]').innerText(),'Train 4');
++ const pixel=await hud.evaluate(e=>Array.from(e.getContext('2d').getImageData(1,1,1,1).data));assert(Math.abs(pixel[0]-50)<=2&&Math.abs(pixel[1]-225)<=2&&Math.abs(pixel[2]-50)<=2&&pixel[3]===110,JSON.stringify(pixel));
++ const render=await page.evaluate(()=>window.__testLastRender);if(render){const light=render.effects.find(e=>e.source==='localNightVisionPresentation');assert(light);assert.equal(light.radius,775);assert.deepEqual(light.color,[1,20,1]);assert.equal(light.estimated,true);}
++ await page.screenshot({path:'/tmp/replay-local-visual-synthetic.png'});
++ await setHud('classic');await seek(733.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.aim==='none');assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');
++ await seek(734.5);assert.equal(await hud.getAttribute('data-night-vision'),null);await seek(735.5);await page.waitForFunction(()=>document.querySelector('#hudAim').dataset.nightVision!==undefined);
++ await setHud('clean');await seek(735.6);assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');await seek(736.5);assert.equal(await hud.getAttribute('data-night-vision'),null);
++ await setHud('broadcast');await seek(732.5);assert.equal(await battery.innerText(),'Light 42%');assert.equal(await hud.getAttribute('data-night-vision'),'recorded-toggle-default-presentation');
++ await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/replay-local-visual-mobile.png'});assert(await battery.isVisible());assert(await nvg.isVisible());
++ await page.setViewportSize({width:1440,height:900});await open('navi-fx-dust2');assert.equal(await battery.count(),0);assert.equal(await hud.getAttribute('data-night-vision'),null);assert.deepEqual(errors,[]);
++ console.log('PASS actual KZ OFF/battery100 and original fields+export; synthetic enabled tint, light, flags, clean, rewind, mobile; HLTV isolation');
++}finally{await browser.close()}
+diff --git a/web/test-local-visual-playback-parity.mjs b/web/test-local-visual-playback-parity.mjs
+new file mode 100644
+index 0000000..827b937
+--- /dev/null
++++ b/web/test-local-visual-playback-parity.mjs
+@@ -0,0 +1,14 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import crypto from 'node:crypto';import path from 'node:path';import {pathToFileURL} from 'node:url';
++const prev=process.env.REPLAY_BASELINE_PKG;assert(prev);
++const a=await import(pathToFileURL(path.resolve(prev,'cstrike_web.js')).href),b=await import('./pkg/cstrike_web.js');a.initSync({module:fs.readFileSync(prev+'/cstrike_web_bg.wasm')});b.initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const hash=s=>crypto.createHash('sha256').update(s).digest('hex'),newKinds=new Set(['nightVisionToggle','flashlightBattery','flashlightToggle','trainPosition']);
++for(const file of process.argv.slice(2)){
++ const bytes=fs.readFileSync(file),snapshots=[];
++ for(const mod of [a,b]){
++  const r=new mod.Replay(bytes);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),times=Array.from({length:80},(_,i)=>meta.start+(meta.end-meta.start)*i/79);times.push(...times.slice().reverse());
++  const methods={};for(const name of ['sound_events','client_events','director_events','effect_assets','spray_inventory','overview_seeds','local_hud_events','wire_summary'])methods[name]=hash(r[name]());
++  const events=JSON.parse(r.events()).filter(e=>!newKinds.has(e.kind)),users=JSON.parse(r.protocol_user_metadata()).filter(e=>!newKinds.has(e.kind)),inventory=JSON.parse(r.protocol_inventory()).map(({coverage,...row})=>row);
++  snapshots.push({meta,methods,events,users,inventory,frames:times.map(t=>hash(r.frame(t)))});r.free();
++ }
++ assert.deepEqual(snapshots[0],snapshots[1]);console.log('PASS unchanged legacy events, original fields, inventory counts and playback frames',file,160);
++}
+diff --git a/web/test-local-visual-recording.mjs b/web/test-local-visual-recording.mjs
+new file mode 100644
+index 0000000..c3e407d
+--- /dev/null
++++ b/web/test-local-visual-recording.mjs
+@@ -0,0 +1,15 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';
++import {initSync,Replay} from './pkg/cstrike_web.js';import {HudTimeline} from './replay-hud.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++for(const path of process.argv.slice(2)){
++ const r=new Replay(fs.readFileSync(path));while(!r.step(256)){};
++ const meta=JSON.parse(r.metadata()),rows=JSON.parse(r.protocol_user_metadata()),events=JSON.parse(r.events());
++ const names=['NVGToggle','FlashBat','Flashlight','Train','HideWeapon'];
++ const relevant=rows.filter(e=>names.includes(e.message));const count=Object.fromEntries(names.map(n=>[n,relevant.filter(e=>e.message===n).length]));
++ assert.deepEqual(count, meta.hltv?{NVGToggle:0,FlashBat:2,Flashlight:0,Train:9,HideWeapon:1}:path.includes('kz')?{NVGToggle:2,FlashBat:2,Flashlight:0,Train:3,HideWeapon:0}:{NVGToggle:0,FlashBat:1,Flashlight:0,Train:2,HideWeapon:1});
++ assert(relevant.every(e=>e.slot===(meta.hltv?null:meta.localSlot)));assert(relevant.filter(e=>e.message==='FlashBat').every(e=>e.battery===100));assert(relevant.filter(e=>e.message==='Train').every(e=>e.position===0));
++ assert(relevant.filter(e=>e.message==='NVGToggle').every(e=>!e.enabled&&e.value===0));
++ const inventory=JSON.parse(r.protocol_inventory());for(const row of relevant){const item=inventory.find(e=>e.id===row.messageKey);assert.equal(item.coverage,'Partial');}
++ const t=new HudTimeline(events);if(meta.hltv)assert.deepEqual(t.at(meta.end).localVisuals,{});else assert.equal(t.at(meta.end).localVisuals[meta.localSlot]?.battery,100);
++ console.log('PASS recorded local visual metadata',path,count);r.free();
++}
+diff --git a/web/test-local-visual-state.mjs b/web/test-local-visual-state.mjs
+new file mode 100644
+index 0000000..355817a
+--- /dev/null
++++ b/web/test-local-visual-state.mjs
+@@ -0,0 +1,34 @@
++import assert from 'node:assert/strict';
++import {HudTimeline} from './replay-hud.js';
++const rows=[
++ {time:1,kind:'hudFlags',slot:1,flags:0x7f},
++ {time:2,kind:'nightVisionToggle',slot:1,enabled:true},
++ {time:3,kind:'flashlightToggle',slot:1,enabled:true,battery:75},
++ {time:4,kind:'flashlightBattery',slot:1,battery:30},
++ {time:5,kind:'trainPosition',slot:1,position:4},
++ {time:6,kind:'nightVisionToggle',slot:null,enabled:false},
++ {time:7,kind:'hudReset',slot:1},
++ {time:8,kind:'identity',slot:1,userId:2,connected:false},
++];
++const t=new HudTimeline(rows);
++assert.deepEqual(t.at(.5).localVisuals,{});
++assert.deepEqual(t.at(6).localVisuals[1],{flags:127,nightVision:true,flashlight:true,battery:30,trainPosition:4});
++assert.deepEqual(t.at(7).localVisuals[1],{flags:64,nightVision:false,flashlight:false,battery:100,trainPosition:4});
++assert.deepEqual(t.at(8).localVisuals,{});
++assert.equal(t.at(2).localVisuals[1].nightVision,true);assert.equal(t.at(2).localVisuals[1].flashlight,undefined);
++assert.equal(t.at(6).localVisuals[2],undefined);
++console.log('PASS local visual HUD reset/seek/identity and unassigned HLTV isolation');
++import {localVisualAt,nightVisionEnabled,localNightVisionLight} from './replay-hud.js';
++const player={slot:1,pov:true},meta={hltv:false,localSlot:1};
++assert.equal(localVisualAt(t.at(6),meta,player).battery,30);
++assert.equal(localVisualAt(t.at(6),{...meta,hltv:true},player),null);
++assert.equal(localVisualAt(t.at(6),meta,{...player,pov:false}),null);
++assert.equal(localVisualAt(t.at(6),meta,player,true),null);
++assert.equal(localVisualAt(t.at(6),meta,{...player,slot:2}),null);
++assert.equal(nightVisionEnabled(t.at(6).localVisuals[1]),false,'HIDEHUD_ALL suppresses night vision');
++const nvg={nightVision:true,flags:0};assert.equal(nightVisionEnabled(nvg),true);
++assert.deepEqual(localNightVisionLight(nvg,{time:3,pov:{origin:[1,2,3]}}),{kind:'dlight',time:3,window:.1,origin:[1,2,3],radius:775,decay:0,color:[1,20,1],estimated:true,source:'localNightVisionPresentation'});
++assert.equal(localNightVisionLight({nightVision:true,flags:4},{time:3,pov:{origin:[1,2,3]}}),null);
++assert.equal(localNightVisionLight(nvg,{time:3,pov:{origin:[1,2,NaN]}}),null);
++assert.equal(localNightVisionLight(null,{time:3,pov:{origin:[1,2,3]}}),null);
++console.log('PASS default night vision presentation scoped to recorded local camera');
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
