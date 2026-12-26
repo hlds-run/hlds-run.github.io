@@ -365,6 +365,7 @@ export async function createView(
     async loadModels(players, entities, active, effects = []) {
       if (!manifest) return false;
       const paths = new Map();
+      if (manifest.files["wads/decals.wad"]) paths.set("wads/decals.wad","wads/decals.wad");
       const addSprite = name => {
         if (/^sprites\/[a-z0-9_.-]+\.spr$/i.test(name || "") && !name.includes("..") && manifest.files[name.toLowerCase()])
           paths.set(name, name.toLowerCase());
@@ -411,7 +412,7 @@ export async function createView(
         await Promise.all(
           names.slice(i, i + 6).map(async ([name, path]) => {
             try {
-              const bytes = await fetchAsset(manifest, path, (path.endsWith(".spr") ? 4 : 16) * 1024 * 1024);
+              const bytes = await fetchAsset(manifest, path, (path.endsWith(".spr") || path.endsWith(".wad") ? 4 : 16) * 1024 * 1024);
               if (active()) await transport.model(name, bytes);
             } catch (e) {
               if (active()) console.warn("Model omitted:", name, e.message);

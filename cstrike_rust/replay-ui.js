@@ -71,8 +71,6 @@ export function installReplayControls() {
     next: ["nextKill", "Next kill", "K"],
     prevRound: ["previousRound", "Previous round outcome", "Shift+R"],
     nextRound: ["nextRound", "Next round outcome", "R"],
-    view2: ["overview", "2D"],
-    view3: ["cube", "3D"],
     chase: ["camera", "Chase camera", "C"],
     xrayToggle: ["xray", "X-Ray", "X"],
     localResourcesToggle: ["map", "Local map resources"],

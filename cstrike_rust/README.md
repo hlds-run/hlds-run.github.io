@@ -22,10 +22,11 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   regression tests for pitch, yaw, roll, translation and desktop/mobile aspect ratios.
 - Broadcast, classic spectator and clean HUD modes; recorded health, team scores, weapon,
   round clock, C4/VIP/defuse/death attributes when supplied. No invented health, money or ammo.
-  The classic crosshair follows the native HUD rules for known fields; the approved stock sniper scope sprite is decoded when available, with a geometric fallback.
+  The classic crosshair follows native HUD rules for known fields; the default sniper optic is a crisp resolution-independent vector reticle, with an optional original stock sprite.
   A cached relief-shaded BSP-derived radar shows recorded players, headings, bomb sites,
   recorded bomb markers and supported effects. The icon-based observer HUD has team-number
-  hotkeys, a Tab scoreboard, configurable X-Ray (replay only), and responsive fullscreen
+  hotkeys, tabbed match/combat/economy scoreboard, K/D ratio and recorded ping,
+  real team-color X-Ray player silhouettes (replay only), and responsive fullscreen
   layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
   not imply a complete loadout. Action progress and flash blindness appear only for
   an identified recorded recipient.
@@ -41,8 +42,7 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   is reconstructed from the recorded camera. Follow view remains an approximation
   of server-recorded viewpoint, not exact client POV.
 - Four-sample MSAA where supported; recorded temporary-entity sprites and light events,
-  studio muzzle events, and shell models from recorded fire events. Client-only
-  trajectories and random variants are estimates; unsupported events remain unsupported.
+  studio muzzle events, and shell models from recorded fire events. Recorded sparks and streaks reuse native tracer geometry; missing RNG and dot texture are approximated. World decal names are resolved from server messages/resource lists, placed using the native renderer on CRC-matched maps, and reset/rewound by recorded decal-reset events. Player decal events use the native stock fallback where the original custom image is not recorded. Custom logos without their image bytes are not reproduced. Client-only trajectories and random variants are estimates; unsupported events remain unsupported.
   The client RNG, some client-only animation, stance/input flags, exact scope arc texture,
   ambient/static sign-on effects and local client information may be absent from HLTV.
   Client-event sound/animation variants use the original choice table with a deterministic

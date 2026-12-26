@@ -36,7 +36,7 @@ const audio = new ReplayAudio((s) => {
 });
 const assetRoot =
   "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
-let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", xrayEnabled=false;
+let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", xrayEnabled=false;
 let worker,
   generation = 0,
   meta,
@@ -47,6 +47,7 @@ let worker,
   feedSignature = "",
   playerSignature = "",
   hudMode = "broadcast",
+  scopeStyle = "vector",
   radarSize = "small",
   rosterMode = "full",
   fpsLimit = 60,
@@ -116,6 +117,7 @@ function reset3d() {
   $("xrayToggle").hidden=true;
   $("lighting").hidden = true;
   $("hudModeLabel").hidden = true;
+  $("scopeStyleLabel").hidden = true;
   $("handLabel").hidden = true;
   $("classicPlayerLabel").hidden = true;
   $("viewer").dataset.hudMode = "broadcast";
@@ -140,6 +142,7 @@ function setMode3d(value) {
   $("xrayToggle").hidden = !value;
   $("lighting").hidden = !value;
   $("hudModeLabel").hidden = !value;
+  $("scopeStyleLabel").hidden = !value;
   $("handLabel").hidden = !value;
   applyHudMode();
   setControl($("reset"), value ? "target" : "users", value ? (meta?.hltv === false ? "Recorded POV" : "Auto follow") : "All players", "Escape");
@@ -312,7 +315,7 @@ async function render3d() {
   renderDirty = false;
   try {
     const { count, animation, camera, ms } = await instance.render(
-      { ...snapshot, matchMapCrc },
+      { ...snapshot, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean" },
       slot,
       third,
       size,
@@ -332,7 +335,7 @@ async function render3d() {
         angles: chosen.angles,
       },markers,snapshot.entities||[]);
     const hud=$("hudAim");
-    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean");
+    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle);
     delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.xrayActors;
     drawFlash(hud,snapshot.flash,chosen,third);
     if(hudMode!=="clean"){
@@ -656,8 +659,10 @@ function updateHUD() {
   setText("scoreCT", scores.CT ?? "—");
   setText(
     "roundClock",
-    roundEnd !== null ? "ROUND " + clock(roundEnd - now) : "ROUND —",
+    roundEnd !== null ? clock(roundEnd - now) : "—:—",
   );
+  const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
+  setText("roundNumber",completed===null?"Round —":"Round "+(completed+(roundEnd!==null&&roundEnd>now?1:0)));
   const visible = new Map();
   for (const p of players) {
     p.team = teams[p.slot] || "UNKNOWN";
@@ -694,6 +699,8 @@ function updateHUD() {
         flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
         kills: stats[p.slot]?.kills ?? null,
         deaths: stats[p.slot]?.deaths ?? null,
+        combat:state.combat[p.slot]??null,
+        network:state.network[p.slot]??null,
       };
     })
     .sort((a, b) => a.slot - b.slot);
@@ -999,6 +1006,7 @@ $("rightHand").onchange = (e) => {
   view3d?.hand(e.target.value === "right");
   draw();
 };
+$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 $("hudMode").onchange = (e) => {
   hudMode = e.target.value;
   applyHudMode();
@@ -1022,18 +1030,22 @@ $("fullscreen").onclick = () =>
     ? document.exitFullscreen()
     : $("viewer").requestFullscreen?.();
 function updateScoreboard(){
-  const target=$("scoreboardRows"),table=$("scoreboard");
-  if(!target||!table||table.hidden)return;
+  const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
   const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||a.slot-b.slot);
-  const signature=JSON.stringify(rows);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
+  const signature=JSON.stringify([scoreboardTab,rows]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
+  const columns={match:["Player","HP","K / Frags","D","K/D Ratio","ADR","Ping"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","ADR"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
+  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
+  $("scoreboardHint").textContent=scoreboardTab==="combat"?"Death events since the recorded start or restart. ADR requires attacker-attributed damage data.":scoreboardTab==="economy"?"Only recorded equipment and account data; held weapon is not a full inventory.":"K/D uses recorded ScoreInfo frags and deaths. ADR is unavailable without attacker-attributed damage.";
   target.replaceChildren(...rows.map(p=>{
     const row=document.createElement("tr");row.className=p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"";
-    const data=[(p.hotkey!=null?p.hotkey+" · ":"")+p.name,p.health??"—",p.kills??"—",p.deaths??"—","—",p.account==null?"—":"$"+p.account.toLocaleString("en-US"),
-      [p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,""),p.armor!=null?"Armor "+p.armor:"",p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0)td.className="scoreboard-player";if(i===5)td.className="scoreboard-money";if(i===6&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}row.append(td);}
+    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
+    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat;
+    const data=scoreboardTab==="match"?[label,p.health??"—",p.kills??"—",p.deaths??"—",ratio,"—",p.network?.ping??"—"]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—",c?.teamkills??"—",c?.suicides??"—","—"]:[label,p.account==null?"—":"$"+p.account.toLocaleString("en-US"),p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0)td.className="scoreboard-player";if(scoreboardTab==="economy"&&i===1)td.className="scoreboard-money";if(scoreboardTab==="economy"&&i===3&&p.weapon)td.replaceChildren(weaponGlyph(p.weapon,true));if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
     return row;
   }));
 }
+for(const tab of document.querySelectorAll("[data-score-tab]"))tab.addEventListener("click",()=>{scoreboardPinned=true;scoreboardTab=tab.dataset.scoreTab;for(const b of document.querySelectorAll("[data-score-tab]"))b.setAttribute("aria-selected",String(b===tab));scoreboardSignature="";showScoreboard();});
 function showScoreboard(){
   const el=$("scoreboard");if(!el)return;
   el.hidden=!(scoreboardHeld||scoreboardPinned);
