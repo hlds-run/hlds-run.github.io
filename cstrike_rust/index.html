@@ -81,12 +81,20 @@
           <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
           <dialog id="protocolDialog" aria-labelledby="protocolTitle">
             <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
-            <p class="protocol-note">Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = at least one path used by playback; Counted = not yet presented; Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock and cannot be used to seek.</p>
-            <div class="protocol-filters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label></div>
-            <div class="protocol-body">
+            <p class="protocol-note" id="protocolNote">Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = at least one path used by playback; Counted = not yet presented; Excluded = intentionally not replayed. Categories overlap. Demo file records have a separate clock and cannot be used to seek.</p>
+            <div class="protocol-filters" id="protocolFilters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option><option>Entity snapshot</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label><button id="protocolCurrentSnapshot" type="button" disabled>Inspect current frame</button></div>
+            <div class="protocol-body" id="protocolBody">
               <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Playback</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
               <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button><button id="protocolExport" disabled>Export JSON</button></div></section>
             </div>
+            <section id="protocolSnapshotView" hidden aria-label="Stored entity snapshot">
+              <div class="snapshot-toolbar"><button id="snapshotBack" type="button">‹ Events</button><button id="snapshotPreviousFrame" type="button">‹ Frame</button><button id="snapshotNextFrame" type="button">Frame ›</button><button id="snapshotSeek" type="button">Seek here</button></div>
+              <h3 id="snapshotHeading"></h3><p id="snapshotSource" class="protocol-field-note"></p>
+              <p class="protocol-field-note">Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.</p>
+              <div class="snapshot-filter"><label for="snapshotFilter">Entity</label><input id="snapshotFilter" type="search" placeholder="ID, model or type" maxlength="128" autocomplete="off"><span id="snapshotPageSummary" role="status"></span></div>
+              <div class="snapshot-content"><div id="snapshotRows"></div><details id="snapshotSchemas" class="snapshot-entity" hidden><summary>Registered delta schema fields</summary><pre id="snapshotSchemaFields"></pre></details></div>
+              <div class="protocol-pagination"><button id="snapshotPreviousPage" type="button">‹ Entities</button><button id="snapshotNextPage" type="button">Entities ›</button><button id="snapshotExport" type="button">Export JSON</button></div>
+            </section>
           </dialog>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
