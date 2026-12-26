@@ -24,6 +24,8 @@ self.onmessage = async ({ data: m }) => {
         kind: "loaded",
         meta,
         events: JSON.parse(decoder.events()),
+        sounds: JSON.parse(decoder.sound_events()),
+        clientEvents: JSON.parse(decoder.client_events()),
       });
     }
     if (m.kind === "frame" && decoder)

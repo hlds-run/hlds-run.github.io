@@ -12,6 +12,23 @@ export class Replay {
         wasm.__wbg_replay_free(ptr, 0);
     }
     /**
+     * Recorded, typed game sound messages. Only allowlisted non-musical WAV effects
+     * are exported, not sentences, voice, soundtrack, radio or arbitrary URLs.
+     * @returns {string}
+     */
+    client_events() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_client_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Decode only recognized, recorded user messages. No server text or commands are executed.
      * @returns {string}
      */
@@ -71,6 +88,21 @@ export class Replay {
         this.__wbg_ptr = ret[0];
         ReplayFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * @returns {string}
+     */
+    sound_events() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.replay_sound_events(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
     }
     /**
      * Run a bounded slice; call from a worker until complete.
