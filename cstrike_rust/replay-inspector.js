@@ -7,7 +7,7 @@ const clock=t=>{
 };
 export class ProtocolInspector {
   constructor(send,seek,currentTime){
-    this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;
+    this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;this.clientReceiptRequest=0;this.clientReceiptPending=new Map();
     this.snapshot=new SnapshotInspector(send,seek,currentTime,(active)=>this.snapshotMode(active));
     $("protocolToggle").onclick=()=>{if(this.rows.length){this.snapshot.leave();this.dialog.showModal();this.render();}};
     $("protocolClose").onclick=()=>this.dialog.close();
@@ -19,7 +19,7 @@ export class ProtocolInspector {
   }
   get open(){return this.dialog.open;}
   reset(){
-    this.request++;
+    this.request++;this.clientReceiptPending.clear();
     this.snapshot.reset();
     this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
     if(this.open)this.dialog.close();
@@ -53,13 +53,13 @@ export class ProtocolInspector {
     }
     $("protocolRows").replaceChildren(frag);
     if(this.selected&&!rows.includes(this.selected)){
-      this.selected=null;this.currentPage=null;this.request++;$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
+      this.selected=null;this.currentPage=null;this.request++;this.clientReceiptPending.clear();$("protocolSelected").textContent="Select a message";$("protocolOccurrenceSummary").textContent="";
       $("protocolOccurrences").replaceChildren();$("protocolPrev").disabled=$("protocolNext").disabled=$("protocolExport").disabled=true;
     }
   }
   page(offset){
     if(!this.selected)return;
-    const r=this.selected;this.offset=offset;this.currentPage=null;
+    const r=this.selected;this.offset=offset;this.currentPage=null;this.clientReceiptPending.clear();
     $("protocolSelected").textContent=r.name;
     $("protocolOccurrenceSummary").textContent="Reading recorded occurrences…";
     $("protocolOccurrences").replaceChildren();
@@ -105,6 +105,15 @@ export class ProtocolInspector {
           const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
           if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
           pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
+          if(Number.isInteger(record.fields?.clientReceiptIndex)&&record.fields.clientReceiptAvailable){
+            const open=document.createElement("button"),receipt=document.createElement("div");open.type="button";open.className="client-receipt-open";open.textContent="Inspect original client / weapon delta";receipt.className="client-receipt-result";receipt.hidden=true;
+            open.onclick=()=>{
+              if(record.localReceipt){receipt.hidden=!receipt.hidden;return;}
+              const request=++this.clientReceiptRequest;open.disabled=true;open.textContent="Reading original packet fields…";
+              this.clientReceiptPending.set(request,{record,receipt,open,pageRequest:this.request});
+              this.send({kind:"clientReceipt",request,index:record.fields.clientReceiptIndex});
+            };body.append(open,receipt);
+          }
           for(const note of record.notes||[]){const caption=document.createElement("p");caption.className="protocol-field-note";caption.textContent=note;body.append(caption);}
           disclosure.append(body);
         }
@@ -128,6 +137,14 @@ export class ProtocolInspector {
     $("protocolSnapshotView").hidden=!active;
   }
   receiveSnapshot(m){this.snapshot.receive(m);}
+  receiveClientReceipt(m){
+    const pending=this.clientReceiptPending.get(m.request);this.clientReceiptPending.delete(m.request);
+    if(!pending||pending.pageRequest!==this.request||!pending.receipt.isConnected)return;
+    const {kind,request,...data}=m;const {record,receipt,open}=pending;open.disabled=false;open.textContent="Show / hide original delta";receipt.hidden=false;receipt.replaceChildren();
+    if(!data.available){receipt.textContent=data.reason||"Original packet fields unavailable.";open.textContent="Retry packet inspection";return;}
+    record.localReceipt=data;const summary=document.createElement("p");summary.className="protocol-field-note";summary.textContent=`Client fields ${data.clientData?.presentFields??0} · ${data.retainedWeaponDeltas}/${data.weaponDeltaCount} weapon entries · local recipient ${data.recipientSlot??"not recorded"}`;
+    const pre=document.createElement("pre");pre.textContent=JSON.stringify(data,null,2);const download=document.createElement("button");download.type="button";download.textContent="Export local packet JSON";download.onclick=()=>exportJson(data,`replay-client-packet-${data.sourcePacketSequence}-${data.receiptIndex}.json`);receipt.append(summary,pre,download);
+  }
   exportPage(){
     if(!this.currentPage?.occurrences.length)return;
     const safe=s=>String(s).replace(/[^a-zA-Z0-9_-]+/g,"_").slice(0,80);

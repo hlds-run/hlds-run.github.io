@@ -612,6 +612,7 @@ function receive(m) {
   }
   if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
   if(m.kind==="snapshot"){inspector.receiveSnapshot(m);return;}
+  if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
   if (m.kind === "loaded") {
     clearTimeout(timer);
     $("progress").hidden = $("cancel").hidden = true;
