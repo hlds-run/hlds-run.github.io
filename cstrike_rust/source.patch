@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..24325e4
+index 0000000..01130f0
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2005 @@
+@@ -0,0 +1,2009 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2178,6 +2178,7 @@ index 0000000..24325e4
 +mod replay_inventory;
 +mod replay_demo_file;
 +mod replay_snapshots;
++mod replay_resources;
 +mod replay_local_client;
 +mod replay_protocol_service;
 +mod replay_surface_marks;
@@ -2376,6 +2377,9 @@ index 0000000..24325e4
 +        replay_inventory::occurrences(&self.player.world,group,id,offset).to_string()
 +    }
 +    /// Direct entity state from a retained decoded frame; no render interpolation.
++    pub fn resource_receipt(&self,index:usize,offset:usize,filter:&str)->String{
++        replay_resources::packet(&self.player.world,index,offset,filter).to_string()
++    }
 +    pub fn baseline_receipt(&self,index:usize,offset:usize,filter:&str)->String{
 +        replay_snapshots::baseline(&self.player.world,index,offset,filter).to_string()
 +    }
@@ -4637,10 +4641,10 @@ index 0000000..36ac7d2
 +}
 diff --git a/crates/cstrike-web/src/replay_protocol_service.rs b/crates/cstrike-web/src/replay_protocol_service.rs
 new file mode 100644
-index 0000000..6ad14f5
+index 0000000..9effff1
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_protocol_service.rs
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,100 @@
 +//! Numeric and simple identifier fields from safe, bounded recorded services.
 +//! No raw bytes, userinfo, server names, commands, voices or audio contents.
 +use gs_common::layout::clientdata as cd;
@@ -4701,7 +4705,11 @@ index 0000000..6ad14f5
 +        39 if len==18=>{let id=r.read_u8();let size=r.read_u8();let name=r.read_bytes(16);json!({"messageId":id,"size":if size==255{-1}else{i16::from(size)},"name":ident(name)})},
 +        40 if len==2=>json!({"entityCount":r.read_i16(),"delta":false}),
 +        41 if len==3=>json!({"entityCount":r.read_i16(),"delta":true,"deltaSequenceByte":r.read_u8()}),
-+        43 if len==2=>json!({"resourceCount":r.read_u16()&4095,"resourceNamesOmitted":true}),
++        43 if len==2||len==6=>{
++            let count=r.read_u16()&4095;let index=(len==6).then(||r.read_i32()as u32);
++            let receipt=index.and_then(|i|world.replay_resource_packets.get(i as usize));
++            json!({"resourceCount":count,"resourceNamesOmitted":true,"resourceReceiptIndex":index,"resourceReceiptAvailable":receipt.is_some(),"retainedResourceEntries":receipt.map(|p|p.entries.len()),"consistencyCount":receipt.map(|p|p.consistency_count)})
++        },
 +        44 if len>=97=>{
 +            let v=[0;16].map(|_|r.read_f32());let footsteps=r.read_u8()!=0;
 +            let rollangle=r.read_f32();let rollspeed=r.read_f32();let skycolor=[0;3].map(|_|r.read_f32());let skyvec=[0;3].map(|_|r.read_f32());
@@ -4736,6 +4744,64 @@ index 0000000..6ad14f5
 +}
 +pub fn records(world:&World,id:u8)->Value{
 +    json!(world.replay_protocol_services.iter().filter(|r|r.id==id).filter_map(|r|fields(world,r)).collect::<Vec<_>>())
++}
+diff --git a/crates/cstrike-web/src/replay_resources.rs b/crates/cstrike-web/src/replay_resources.rs
+new file mode 100644
+index 0000000..893ff05
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_resources.rs
+@@ -0,0 +1,52 @@
++//! Original resource-list metadata only. Resource paths are validated and
++//! displayed as data, never fetched or executed. Custom hashes, reserved bytes,
++//! arbitrary text and non-effect sound names are not exported.
++use gs_hltv::world::{World,ReplayResourceEntry};
++use serde_json::{json,Value};
++const PAGE:usize=32;
++fn kind_name(kind:u8)->&'static str{match kind{0=>"sound",1=>"skin",2=>"model",3=>"decal",4=>"generic",5=>"event script",6=>"world",_=>"unknown"}}
++fn safe_name(r:&ReplayResourceEntry)->(Option<&str>,Option<String>,bool){
++ if r.flags&4!=0{return (None,None,false)}
++ let Some(name)=r.name.as_deref()else{return (None,None,false)};
++ if r.kind==0{
++  let path=crate::effect_path(name.as_bytes());return (path.as_ref().map(|_|name),path,false);
++ }
++ let l=name.to_ascii_lowercase();
++ if r.kind==2&&l.starts_with('*'){return (Some(name),None,true)}
++ let path=if matches!(r.kind,1|2|4|6){Some(if l.ends_with(".wad")&&!l.contains('/') {format!("wads/{l}")}else{l})}else{None};
++ (Some(name),path,false)
++}
++pub fn packet(world:&World,index:usize,offset:usize,filter:&str)->Value{
++ let Some(p)=world.replay_resource_packets.get(index)else{return json!({"available":false,"reason":"Original resource-list receipt not retained"})};
++ let filter=filter.chars().take(128).collect::<String>().trim().to_ascii_lowercase();let resource_index=filter.parse::<u16>().ok();let list_index=filter.strip_prefix('#').and_then(|v|v.parse::<usize>().ok());
++ let mut selected=Vec::new();let mut visible=0usize;let mut custom=0usize;
++ for (ordinal,r) in p.entries.iter().enumerate(){
++  let (name,path,embedded)=safe_name(r);if name.is_some(){visible+=1;}if r.flags&4!=0{custom+=1;}
++  let kind=kind_name(r.kind);
++  if !filter.is_empty()&&!resource_index.map_or_else(||list_index.map_or_else(||kind.contains(&filter)||name.is_some_and(|n|n.to_ascii_lowercase().contains(&filter))||path.as_ref().is_some_and(|p|p.contains(&filter))||filter=="custom"&&r.flags&4!=0||filter=="omitted"&&name.is_none(),|i|i==ordinal),|i|r.index==i){continue;}
++  selected.push((ordinal,r,kind,name,path,embedded));
++ }
++ let total=selected.len();let start=offset.min(total);
++ let resources=selected[start..(start+PAGE).min(total)].iter().map(|(ordinal,r,kind,name,path,embedded)|json!({
++    "listIndex":ordinal,"resourceKind":r.kind,"resourceType":kind,"resourceIndex":r.index,"downloadBytes":r.download_bytes,"wireFlags":r.flags,
++    "fatalIfMissing":r.flags&1!=0,"wasMissingBit":r.flags&2!=0,"custom":r.flags&4!=0,"customDigestPresent":r.flags&4!=0,"reservedPresent":r.reserved_present,
++    "nameBytes":r.name_bytes,"nameLengthCapped":r.name_bytes>=8191,"name":name,"nameExcluded":name.is_none(),"catalogPath":path,"embeddedModel":embedded,"retainedByCore":r.retained_by_core,
++ })).collect::<Vec<_>>();
++ let consistency=p.consistency.iter().map(|e|json!({"bitWidth":e.bit_width,"encodedValue":e.encoded,"listIndex":e.list_index,"withinDeclaredList":e.list_index<p.declared_count})).collect::<Vec<_>>();
++ json!({"available":true,"stateKind":"originalResourceList","resourceReceiptIndex":index,"time":p.time,"sourcePacketSequence":p.packet_sequence,"packetPayloadOffset":p.packet_payload_offset,"packetPayloadBytes":p.packet_payload_bytes,
++   "declaredResources":p.declared_count,"retainedResources":p.entries.len(),"visibleNames":visible,"omittedNames":p.entries.len().saturating_sub(visible),"customResources":custom,
++   "consistencyPresent":p.consistency_present,"consistencyCount":p.consistency_count,"retainedConsistencyEntries":consistency.len(),"consistencyCapped":consistency.len()<p.consistency_count,"consistency":consistency,
++   "filter":filter,"filteredResources":total,"offset":start,"pageSize":PAGE,"resources":resources,
++   "note":"Original precache resource-list metadata. List index and resource index are separate. Names are limited to validated asset paths and allowlisted discrete game-effect identifiers. Custom hashes, reserved contents and arbitrary names are excluded; nothing is fetched or executed by this inspector. Catalog presence cannot prove an exact historical asset revision."})
++}
++#[cfg(test)]
++mod tests{
++ use super::*;
++ fn entry(kind:u8,name:&str,flags:u8)->ReplayResourceEntry{ReplayResourceEntry{kind,index:1,download_bytes:1,flags,name_bytes:name.len(),name:Some(name.into()),reserved_present:false,retained_by_core:true}}
++ #[test]fn sound_names_and_custom_assets_are_not_inferred(){
++   assert_eq!(safe_name(&entry(0,"weapons/usp_unsil-1.wav",0)),(Some("weapons/usp_unsil-1.wav"),Some("sound/weapons/usp_unsil-1.wav".into()),false));
++   assert_eq!(safe_name(&entry(0,"music/example.wav",0)),(None,None,false));
++   assert_eq!(safe_name(&entry(2,"models/secret.mdl",4)),(None,None,false));
++   assert_eq!(safe_name(&entry(2,"*23",0)),(Some("*23"),None,true));
++ }
 +}
 diff --git a/crates/cstrike-web/src/replay_snapshots.rs b/crates/cstrike-web/src/replay_snapshots.rs
 new file mode 100644
@@ -5373,7 +5439,7 @@ index f63e182..ce229f2 100644
 +    }
 +
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..07a9db4 100644
+index 2cef6ec..d41a0ac 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
 @@ -464,0 +465,2 @@ impl Server {
@@ -5410,7 +5476,7 @@ index 2cef6ec..07a9db4 100644
 +                            if let Some((i,_))=world.replay_local_client_packets.iter().enumerate().next_back().filter(|(_,p)|p.packet_sequence==self.frame.seqnr&&p.packet_payload_offset as usize==payload_start&&p.time==self.time){v.extend_from_slice(&(i as u32).to_le_bytes());}
 +                            Some(v)
 +                        },
-+                        40|43 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
++                        40 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
 +                        41 if bytes.len()>=3=>Some(bytes[..3].to_vec()),
 +                        44 if (97..=130).contains(&bytes.len())=>Some(bytes.to_vec()),
 +                        46 if bytes.len()>=2=>Some(bytes[..2].to_vec()),
@@ -5530,7 +5596,7 @@ index 2cef6ec..07a9db4 100644
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +802,10 @@ impl Server {
+@@ -689,4 +802,15 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -5545,12 +5611,12 @@ index 2cef6ec..07a9db4 100644
 +                    if time.is_finite()&&world.replay_protocol_events.len()<200_000 {
 +                        world.replay_protocol_events.push(crate::world::ReplayEventRecord{time,packet_time:self.time,index,packet_index:None,args,delay:Some(delay),service:21});
 +                    }
-@@ -693,0 +813,7 @@ impl Server {
++                }
 +                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
 +                    self.frame.replay_client_events.push(crate::world::ReplayClientEvent{index,packet_index:None,args,delay});
-+                }
+@@ -693,0 +818,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
 @@ -699 +825,26 @@ impl Server {
@@ -5662,7 +5728,57 @@ index 2cef6ec..07a9db4 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1354,43 @@ impl Server {
+@@ -1089,0 +1294,2 @@ impl Server {
++        #[cfg(feature="browser-replay")]
++        let start=s.byte_pos();
+@@ -1091,0 +1298,2 @@ impl Server {
++        #[cfg(feature="browser-replay")]
++        let mut entries=Vec::with_capacity(n.min(4095)as usize);
+@@ -1098 +1306,2 @@ impl Server {
+-            let name = cut(&s.read_bit_string(), 0x104);
++            let original_name=s.read_bit_string();
++            let name = cut(&original_name, 0x104);
+@@ -1109 +1318,2 @@ impl Server {
+-            if s.read_bit() {
++            let reserved_present=s.read_bit();
++            if reserved_present {
+@@ -1114 +1324,6 @@ impl Server {
+-            if !name.starts_with(b"gfx/temp/") {
++            let retained_by_core=!name.starts_with(b"gfx/temp/");
++            #[cfg(feature="browser-replay")]
++            if !s.overflowed{
++                entries.push(crate::world::ReplayResourceEntry{kind:kind as u8,index:index as u16,download_bytes:download_size as u32,flags,name_bytes:original_name.len(),name:crate::world::safe_replay_resource_name(kind as u8,flags,&original_name),reserved_present,retained_by_core});
++            }
++            if retained_by_core {
+@@ -1121 +1336,4 @@ impl Server {
+-        if s.read_bit() {
++        let consistency_present=s.read_bit();
++        #[cfg(feature="browser-replay")]
++        let (mut consistency,mut consistency_count,mut last)=(Vec::new(),0usize,0u32);
++        if consistency_present {
+@@ -1124 +1342,8 @@ impl Server {
+-                s.read_bits(b);
++                let value=s.read_bits(b);
++                #[cfg(feature="browser-replay")]
++                if !s.overflowed{
++                    last=if b==5{last.saturating_add(value)}else{value};consistency_count+=1;
++                    if consistency.len()<4096{consistency.push(crate::world::ReplayConsistencyEntry{bit_width:b as u8,encoded:value as u16,list_index:last});}
++                }
++                #[cfg(not(feature="browser-replay"))]
++                let _=value;
+@@ -1127,0 +1353,11 @@ impl Server {
++        #[cfg(feature="browser-replay")]
++        if !s.overflowed&&self.time.is_finite()&&world.replay_protocol_services.len()<200_000{
++            let payload_bytes=s.byte_pos().saturating_sub(start);
++            let mut fields=(n as u16).to_le_bytes().to_vec();
++            if let (Ok(packet_payload_offset),Ok(packet_payload_bytes))=(u32::try_from(start),u32::try_from(payload_bytes)){
++                if let Some(index)=world.capture_resource_packet(crate::world::ReplayResourcePacket{time:self.time,packet_sequence:self.frame.seqnr,packet_payload_offset,packet_payload_bytes,declared_count:n,entries,consistency_present,consistency_count,consistency}){
++                    fields.extend_from_slice(&index.to_le_bytes());
++                }
++            }
++            world.replay_protocol_services.push(crate::world::ReplayServiceRecord{time:self.time,id:43,fields,payload_bytes});
++        }
+@@ -1149,0 +1386,43 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -5706,11 +5822,39 @@ index 2cef6ec..07a9db4 100644
 +            }
 +        }
 +
+@@ -1356,0 +1636,27 @@ pub fn save_as_demo(world: &mut World, sys: &Sys, name: &str, director: &mut dyn
++
++#[cfg(all(test,feature="browser-replay"))]
++mod replay_resource_tests{
++    use super::*;
++    struct EmptyFiles;
++    impl crate::Files for EmptyFiles{
++        fn read(&self,_:&str)->Option<Vec<u8>>{None}
++        fn write(&self,_:&str,_:&[u8])->bool{false}
++    }
++    #[test]
++    fn original_resource_receipt_preserves_flag_bits_and_consistency_without_private_contents(){
++        let sys=Sys::new(Box::new(EmptyFiles));let mut server=Server::new(sys.clone());let mut world=World::new(sys);
++        let mut w=BitBuffer::new(512);w.start_bit_mode();w.write_bits(3,12);
++        let entries=[(2,b"models/v_usp.mdl".as_slice(),12,1234,3,false),(3,b"private_custom_name".as_slice(),75,0xabcdef,4,true),(4,b"gfx/temp/internal.tga".as_slice(),2,99,1,false)];
++        for (kind,name,index,size,flags,reserved) in entries{
++            w.write_bits(kind,4);w.write_bit_string(name);w.write_bits(index,12);w.write_bits(size,24);w.write_bits(flags,3);
++            if flags&4!=0{for _ in 0..16{w.write_bits(0xaa,8);}}
++            w.write_bits(u32::from(reserved),1);if reserved{for _ in 0..32{w.write_bits(0xbb,8);}}
++        }
++        w.write_bits(1,1);w.write_bits(1,1);w.write_bits(0,1);w.write_bits(1,10);w.write_bits(1,1);w.write_bits(1,1);w.write_bits(1,5);w.write_bits(0,1);w.end_bit_mode();
++        let mut reader=BitBuffer::from_bytes(w.bytes());server.parse_resource_list(&mut reader,&mut world);assert!(!reader.overflowed);
++        let packet=&world.replay_resource_packets[0];assert_eq!(packet.declared_count,3);assert_eq!(packet.entries.len(),3);assert_eq!(packet.entries[0].flags,3);assert_eq!(packet.entries[0].name.as_deref(),Some("models/v_usp.mdl"));
++        let custom=&packet.entries[1];assert_eq!(custom.flags,4);assert_eq!(custom.download_bytes,0xabcdef);assert!(custom.reserved_present);assert_eq!(custom.name,None);assert!(!packet.entries[2].retained_by_core);assert_eq!(packet.entries[2].name,None);
++        assert_eq!(packet.consistency_count,2);assert_eq!((packet.consistency[0].bit_width,packet.consistency[0].encoded,packet.consistency[0].list_index),(10,1,1));assert_eq!((packet.consistency[1].bit_width,packet.consistency[1].encoded,packet.consistency[1].list_index),(5,1,2));
++        let service=&world.replay_protocol_services[0];assert_eq!(service.id,43);assert_eq!(service.fields.len(),6);assert_eq!(service.payload_bytes,w.bytes().len());
++    }
++}
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..f5bfcf8 100644
+index bd20619..798db94 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,182 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,222 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -5872,6 +6016,46 @@ index bd20619..f5bfcf8 100644
 +#[cfg(feature="browser-replay")]
 +const REPLAY_BASELINE_BUDGET:usize=8*1024*1024;
 +
++/// Numeric resource-list receipt; checksums, reserved contents, download URLs
++/// and custom resource names are not copied into the browser sidecar.
++#[cfg(feature="browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayResourceEntry {
++    pub kind:u8,pub index:u16,pub download_bytes:u32,pub flags:u8,pub name_bytes:usize,
++    pub name:Option<String>,pub reserved_present:bool,pub retained_by_core:bool,
++}
++#[cfg(feature="browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayConsistencyEntry{pub bit_width:u8,pub encoded:u16,pub list_index:u32}
++#[cfg(feature="browser-replay")]
++#[derive(Debug,Clone)]
++pub struct ReplayResourcePacket{
++    pub time:f32,pub packet_sequence:u32,pub packet_payload_offset:u32,pub packet_payload_bytes:u32,pub declared_count:u32,
++    pub entries:Vec<ReplayResourceEntry>,pub consistency_present:bool,pub consistency_count:usize,pub consistency:Vec<ReplayConsistencyEntry>,
++}
++#[cfg(feature="browser-replay")]
++const REPLAY_RESOURCE_BUDGET:usize=8*1024*1024;
++#[cfg(feature="browser-replay")]
++pub(crate) fn safe_replay_resource_name(kind:u8,flags:u8,name:&[u8])->Option<String>{
++    if flags&4!=0||name.is_empty()||name.len()>128{return None;}
++    let n=std::str::from_utf8(name).ok()?;let l=n.to_ascii_lowercase();
++    if l.contains("..")||l.starts_with('/')||l.starts_with("gfx/temp/"){return None;}
++    // Inline BSP submodels are references, not paths or separate files.
++    if kind==2&&l.starts_with('*')&&l.len()>1&&l[1..].bytes().all(|b|b.is_ascii_digit()){return Some(n.into());}
++    if kind==3&&name.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'{'|b'}'|b'!'|b'#')){return Some(n.into());}
++    if !name.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.'))||l.split('/').any(|p|p.is_empty()||p=="."){return None;}
++    let visual=(l.starts_with("models/")&&l.ends_with(".mdl"))||(l.starts_with("sprites/")&&l.ends_with(".spr"))||(l.starts_with("maps/")&&l.ends_with(".bsp"));
++    let ok=match kind{
++        // Syntactic candidate only; the Web decoder additionally restricts it
++        // to the existing discrete game-effect path allowlist before export.
++        0=>l.ends_with(".wav")&&l.contains('/'),
++        1|2|6=>visual,
++        4=>visual||l.ends_with(".wad")||((l.starts_with("gfx/env/")||l.starts_with("sprites/"))&&(l.ends_with(".tga")||l.ends_with(".bmp")))||(l.starts_with("maps/")&&l.ends_with(".txt")),
++        5=>l.starts_with("events/")&&l.ends_with(".sc"),
++        _=>false,
++    };ok.then(||n.into())
++}
++
 +/// Source metadata for the last entity packet used to build a stored replay frame.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Copy, Default)]
@@ -5893,7 +6077,7 @@ index bd20619..f5bfcf8 100644
 +    pub entity_packet: Option<ReplayEntityPacket>,
 +}
 +
-@@ -58,0 +241,10 @@ pub struct Frame {
+@@ -58,0 +281,10 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5904,7 +6088,7 @@ index bd20619..f5bfcf8 100644
 +    pub replay_source: ReplayFrameSource,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -76,0 +269,10 @@ pub struct InFrame {
+@@ -76,0 +309,10 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5915,7 +6099,7 @@ index bd20619..f5bfcf8 100644
 +    pub replay_entity_packet: Option<ReplayEntityPacket>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -122,0 +325,24 @@ pub struct Resource {
+@@ -122,0 +365,24 @@ pub struct Resource {
 +/// Bounded packet inventory, no payloads or private text retained.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Default)]
@@ -5940,7 +6124,7 @@ index bd20619..f5bfcf8 100644
 +    }
 +}
 +
-@@ -144,0 +371,62 @@ pub struct World {
+@@ -144,0 +411,66 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5970,6 +6154,10 @@ index bd20619..f5bfcf8 100644
 +    pub replay_baseline_packets:Vec<ReplayBaselinePacket>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_baseline_budget:usize,
++    #[cfg(feature = "browser-replay")]
++    pub replay_resource_packets:Vec<ReplayResourcePacket>,
++    #[cfg(feature = "browser-replay")]
++    replay_resource_budget:usize,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_service_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
 +    #[cfg(feature = "browser-replay")]
@@ -6003,7 +6191,7 @@ index bd20619..f5bfcf8 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +490,61 @@ impl World {
+@@ -201,0 +534,65 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -6032,6 +6220,10 @@ index bd20619..f5bfcf8 100644
 +            replay_baseline_packets:Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_baseline_budget:REPLAY_BASELINE_BUDGET,
++            #[cfg(feature = "browser-replay")]
++            replay_resource_packets:Vec::new(),
++            #[cfg(feature = "browser-replay")]
++            replay_resource_budget:REPLAY_RESOURCE_BUDGET,
 +            #[cfg(feature = "browser-replay")]
 +            replay_service_counts: Default::default(),
 +            #[cfg(feature = "browser-replay")]
@@ -6065,13 +6257,13 @@ index bd20619..f5bfcf8 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +627,20 @@ impl World {
+@@ -277,0 +675,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
 +            self.replay_unframed_sounds.clear();
 +            self.replay_temps.clear();
-+            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();self.replay_delta_schemas.clear();self.replay_schema_current.clear();self.replay_wire_budget=REPLAY_WIRE_BUDGET;self.replay_local_client_packets.clear();self.replay_local_client_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_baseline_packets.clear();self.replay_baseline_budget=REPLAY_BASELINE_BUDGET;
++            self.replay_protocol_users.clear();self.replay_protocol_events.clear();self.replay_protocol_sounds.clear();self.replay_protocol_services.clear();self.replay_delta_schemas.clear();self.replay_schema_current.clear();self.replay_wire_budget=REPLAY_WIRE_BUDGET;self.replay_local_client_packets.clear();self.replay_local_client_budget=REPLAY_LOCAL_CLIENT_BUDGET;self.replay_baseline_packets.clear();self.replay_baseline_budget=REPLAY_BASELINE_BUDGET;self.replay_resource_packets.clear();self.replay_resource_budget=REPLAY_RESOURCE_BUDGET;
 +            self.replay_service_counts.clear();
 +            self.replay_user_counts.clear();
 +            self.replay_event_counts.clear();
@@ -6086,13 +6278,22 @@ index bd20619..f5bfcf8 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +804,5 @@ impl World {
+@@ -432,0 +850,8 @@ impl World {
++    #[cfg(feature="browser-replay")]
++    pub fn capture_resource_packet(&mut self,packet:ReplayResourcePacket)->Option<u32>{
++        let size=std::mem::size_of::<ReplayResourcePacket>()+packet.entries.iter().map(|r|std::mem::size_of::<ReplayResourceEntry>()+r.name.as_ref().map_or(0,|s|s.len())).sum::<usize>()+packet.consistency.len()*std::mem::size_of::<ReplayConsistencyEntry>();
++        if size>self.replay_resource_budget||self.replay_resource_packets.len()>=256{return None;}
++        self.replay_resource_budget-=size;
++        let index=u32::try_from(self.replay_resource_packets.len()).ok()?;self.replay_resource_packets.push(packet);Some(index)
++    }
++
+@@ -434,0 +860,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +811,24 @@ impl World {
+@@ -436,0 +867,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -6117,7 +6318,7 @@ index bd20619..f5bfcf8 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +846,9 @@ impl World {
+@@ -447,0 +902,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -6127,7 +6328,7 @@ index bd20619..f5bfcf8 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +909,8 @@ impl World {
+@@ -502 +965,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -6137,7 +6338,7 @@ index bd20619..f5bfcf8 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +1022,29 @@ impl World {
+@@ -607,0 +1078,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
@@ -6167,7 +6368,7 @@ index bd20619..f5bfcf8 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +1052,15 @@ impl World {
+@@ -608,0 +1108,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -6183,7 +6384,7 @@ index bd20619..f5bfcf8 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +1075,73 @@ impl World {
+@@ -616,0 +1131,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -6257,7 +6458,7 @@ index bd20619..f5bfcf8 100644
 +        out
 +    }
 +
-@@ -644,0 +1176,20 @@ impl World {
+@@ -644,0 +1232,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -6278,7 +6479,7 @@ index bd20619..f5bfcf8 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -658 +1209,8 @@ impl World {
+@@ -658 +1265,8 @@ impl World {
 -    pub fn parse_baseline(&mut self, s: &mut BitBuffer) {
 +    pub fn parse_baseline(&mut self, s: &mut BitBuffer) -> Option<i32> {
 +        self.parse_baseline_traced(s,None)
@@ -6288,10 +6489,10 @@ index bd20619..f5bfcf8 100644
 +        let _=&mut trace;
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;}
-@@ -661 +1219 @@ impl World {
+@@ -661 +1275 @@ impl World {
 -            return;
 +            return None;
-@@ -673,0 +1232,10 @@ impl World {
+@@ -673,0 +1288,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6302,7 +6503,7 @@ index bd20619..f5bfcf8 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -686,0 +1255,10 @@ impl World {
+@@ -686,0 +1311,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6313,7 +6514,7 @@ index bd20619..f5bfcf8 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -693,0 +1272,10 @@ impl World {
+@@ -693,0 +1328,10 @@ impl World {
 +        (!s.overflowed).then_some(count)
 +    }
 +
@@ -6324,10 +6525,10 @@ index bd20619..f5bfcf8 100644
 +        self.replay_baseline_budget-=size;
 +        let index=u32::try_from(self.replay_baseline_packets.len()).ok()?;
 +        self.replay_baseline_packets.push(packet);Some(index)
-@@ -708,0 +1297,2 @@ impl World {
+@@ -708,0 +1353,2 @@ impl World {
 +        #[cfg(feature="browser-replay")]
 +        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
-@@ -710,0 +1301,7 @@ impl World {
+@@ -710,0 +1357,7 @@ impl World {
 +        } else {
 +            #[cfg(feature="browser-replay")]
 +            if let Some((delta,field_count))=recorded{
@@ -6335,13 +6536,13 @@ index bd20619..f5bfcf8 100644
 +                self.replay_schema_current.insert(name.clone(),version);
 +                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
 +            }else{self.replay_schema_current.remove(&name);}
-@@ -731,0 +1329,5 @@ impl World {
+@@ -731,0 +1385,5 @@ impl World {
 +        self.parse_client_data_traced(s,delta_seq,to,cd,None)
 +    }
 +    pub fn parse_client_data_traced(&mut self,s:&mut BitBuffer,delta_seq:u32,to:&mut BitBuffer,cd:&mut [u8;CLIENTDATA_SIZE],mut trace:Option<&mut ReplayLocalClientTrace>){
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -742 +1344,8 @@ impl World {
+@@ -742 +1400,8 @@ impl World {
 -        dc.parse(s, &base, cd, self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6351,10 +6552,10 @@ index bd20619..f5bfcf8 100644
 +        dc.parse(s,&base,cd,self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;trace.client=Some(ReplayLocalDeltaReceipt::new(self.replay_schema_index("clientdata_t"),mask_bytes,mask,&receipt));}
-@@ -747 +1356 @@ impl World {
+@@ -747 +1412 @@ impl World {
 -            s.read_bits(6);
 +            let index=s.read_bits(6)as u8;
-@@ -750 +1359,8 @@ impl World {
+@@ -750 +1415,8 @@ impl World {
 -            dw.parse(s, &from, &mut w, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6364,7 +6565,7 @@ index bd20619..f5bfcf8 100644
 +            {let _=index;dw.parse(s,&from,&mut w,self.dtime);}
 +            #[cfg(feature="browser-replay")]
 +            if let Some(trace)=trace.as_deref_mut(){trace.weapon_count+=1;if trace.weapons.len()<64{trace.weapons.push((index,ReplayLocalDeltaReceipt::new(self.replay_schema_index("weapon_data_t"),mask_bytes,mask,&receipt)));}}
-@@ -754,7 +1370,16 @@ impl World {
+@@ -754,7 +1426,16 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -6388,7 +6589,7 @@ index bd20619..f5bfcf8 100644
 +        let from = a;
 +        d.parse(s, &from, &mut a, self.dtime);
 +        (!s.overflowed).then_some(a)
-@@ -772,0 +1398,8 @@ impl World {
+@@ -772,0 +1454,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
 +    #[cfg(feature="browser-replay")]
@@ -6397,13 +6598,13 @@ index bd20619..f5bfcf8 100644
 +        self.replay_schema_index(name)
 +    }
 +
-@@ -774,0 +1408,5 @@ impl World {
+@@ -774,0 +1464,5 @@ impl World {
 +        self.uncompress_full_traced(time,entitynum,dst,s,None)
 +    }
 +    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -811 +1449,14 @@ impl World {
+@@ -811 +1505,14 @@ impl World {
 -            d.parse(s, &from, &mut e, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6419,16 +6620,16 @@ index bd20619..f5bfcf8 100644
 +            }
 +            #[cfg(not(feature="browser-replay"))]
 +            let _=(mask_bytes,mask);
-@@ -833,0 +1485,5 @@ impl World {
+@@ -833,0 +1541,5 @@ impl World {
 +        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
 +    }
 +    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -871,0 +1528,2 @@ impl World {
+@@ -871,0 +1584,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
-@@ -880 +1538,10 @@ impl World {
+@@ -880 +1594,10 @@ impl World {
 -                d.parse(s, &from, &mut e, self.dtime);
 +                #[cfg(feature="browser-replay")]
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6440,10 +6641,10 @@ index bd20619..f5bfcf8 100644
 +                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                #[cfg(not(feature="browser-replay"))]
 +                let _=(mask_bytes,mask);
-@@ -885,0 +1553,2 @@ impl World {
+@@ -885,0 +1609,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
-@@ -890 +1559,10 @@ impl World {
+@@ -890 +1615,10 @@ impl World {
 -                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
 +                    #[cfg(feature="browser-replay")]
 +                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6455,7 +6656,7 @@ index bd20619..f5bfcf8 100644
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                    #[cfg(not(feature="browser-replay"))]
 +                    let _=(mask_bytes,mask);
-@@ -1266,0 +1945,9 @@ impl World {
+@@ -1266,0 +2001,9 @@ impl World {
 +    /// Exact sequence index and neighbors without a full-frame scan or changing
 +    /// the decoder dictionary cursor during interactive inspection.
 +    #[cfg(feature="browser-replay")]
@@ -6465,7 +6666,7 @@ index bd20619..f5bfcf8 100644
 +        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
 +    }
 +
-@@ -1376,0 +2064,24 @@ mod tests {
+@@ -1376,0 +2120,24 @@ mod tests {
 +    #[cfg(feature="browser-replay")]
 +    #[test]
 +    fn synthetic_instanced_baseline_has_no_entity_header_and_preserves_wire_mask(){
@@ -6860,7 +7061,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..ade607d
+index 0000000..78c4f87
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,172 @@
@@ -7033,15 +7234,15 @@ index 0000000..ade607d
 +
 +HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose the battery, an active NVG toggle and nonzero train HUD position, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 +
-+Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media. The inspector separates type-level coverage from per-occurrence data. Numeric menu, MOTD and status-message headers are retained while their text is omitted, along with sign-on, resource-request, extra-info flags and original baseline packet summary counts. Expand an available `svc_spawnbaseline` occurrence and choose **Inspect original baseline entities** to view the original zero-state delta masks, selected numeric values, registered schema version and exact source packet reference. Regular entity IDs and their two-bit type headers are distinct from instanced baseline indices, which have neither header field. Absent or string fields are not inferred; receipt storage is bounded and explicitly labeled. The three pinned actual recordings have 305 regular baseline entries and no instanced baselines; an independent bit-level comparison covers all 3,065 numeric fields, and a synthetic native fixture checks instanced framing. HLTV zero-payload clientdata markers are explicitly not player data. Local DEM events include the original typed arguments on their separate file clock. On the three pinned test recordings every discovered message type has typed numeric metadata or an explicit payload exclusion; this does not imply every field is available. The per-occurrence detail still reports exact, same-timestamp, excluded or unavailable records.
++Event Inspector occurrence rows can be expanded to inspect safe typed packet fields and export the current page as JSON. User, client event, sound, temporary entity and director data use the original packet timestamps where available. Duplicate timestamps are matched by occurrence ordinal only when counts agree, otherwise records are explicitly grouped. Sign-on and separate demo clocks are not fabricated into playback positions. Unknown or excluded fields are labeled instead of exporting raw bytes, chat, commands or embedded media. The inspector separates type-level coverage from per-occurrence data. Numeric menu, MOTD and status-message headers are retained while their text is omitted, along with sign-on, resource-request, extra-info flags and original baseline packet summary counts. The original `svc_resourcelist` receipt also exposes the separately indexed precache records, resource types, wire flags, download sizes, validated asset names and original consistency index encoding. Custom checksums/reserved bytes and non-effect audio names are omitted. The resource inspector compares recognized paths with the existing stock catalog without fetching them, and marks catalog presence independently of the recording's historical asset revision. Across the three actual fixtures all 2,500 entries and 62 consistency entries were independently checked against the original wire packet. Expand an available `svc_spawnbaseline` occurrence and choose **Inspect original baseline entities** to view the original zero-state delta masks, selected numeric values, registered schema version and exact source packet reference. Regular entity IDs and their two-bit type headers are distinct from instanced baseline indices, which have neither header field. Absent or string fields are not inferred; receipt storage is bounded and explicitly labeled. The three pinned actual recordings have 305 regular baseline entries and no instanced baselines; an independent bit-level comparison covers all 3,065 numeric fields, and a synthetic native fixture checks instanced framing. HLTV zero-payload clientdata markers are explicitly not player data. Local DEM events include the original typed arguments on their separate file clock. On the three pinned test recordings every discovered message type has typed numeric metadata or an explicit payload exclusion; this does not imply every field is available. The per-occurrence detail still reports exact, same-timestamp, excluded or unavailable records.
 +
 +Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef and weapon animation remain authoritative, and an exact duplicate network event or an actual nearby local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..d45d004
+index 0000000..4ef06dc
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1447 @@
+@@ -0,0 +1,1448 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,findExample,fetchPinned} from "./replay-examples.js";
@@ -7596,7 +7797,7 @@ index 0000000..d45d004
 +  rosterSignature = feedSignature = playerSignature = "";
 +  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
 +  audio.setEvents([]);
-+  audio.setCatalog(null);
++  audio.setCatalog(null);inspector.setCatalog(null);
 +  $("soundToggle").disabled = true;
 +  polys = [];
 +  radar.setMap();
@@ -7675,6 +7876,7 @@ index 0000000..d45d004
 +    return;
 +  }
 +  if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
++  if(m.kind==="resourceReceipt"){inspector.receiveResource(m);return;}
 +  if(m.kind==="snapshot"||m.kind==="baselineReceipt"){inspector.receiveSnapshot(m);return;}
 +  if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
 +  if (m.kind === "loaded") {
@@ -7787,7 +7989,7 @@ index 0000000..d45d004
 +      r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
 +    );
 +    if (gen !== generation) return;
-+    audio.setCatalog(manifest);
++    audio.setCatalog(manifest);inspector.setCatalog(manifest);
 +    mapManifest = manifest;
 +    const plan=examplePlan,example=plan?.example;
 +    if(example?.bsp&&example.map===name&&plan.gen===gen){
@@ -8544,10 +8746,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..0a41ac4
+index 0000000..773b0e6
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,348 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -8646,6 +8848,14 @@ index 0000000..0a41ac4
 +              <div class="snapshot-filter"><label for="snapshotFilter">Entity</label><input id="snapshotFilter" type="search" placeholder="ID, model or type" maxlength="128" autocomplete="off"><span id="snapshotPageSummary" role="status"></span></div>
 +              <div class="snapshot-content"><div id="snapshotRows"></div><details id="snapshotSchemas" class="snapshot-entity" hidden><summary>Registered delta schema fields</summary><pre id="snapshotSchemaFields"></pre></details></div>
 +              <div class="protocol-pagination"><button id="snapshotPreviousPage" type="button">‹ Entities</button><button id="snapshotNextPage" type="button">Entities ›</button><button id="snapshotExport" type="button">Export JSON</button></div>
++            </section>
++            <section id="protocolResourceView" hidden aria-label="Original resource list">
++              <div class="snapshot-toolbar"><button id="resourceBack" type="button">‹ Events</button></div>
++              <h3 id="resourceHeading"></h3><p id="resourceSource" class="protocol-field-note"></p>
++              <p class="protocol-field-note">Original list indices, resource types, sizes and flags. Validated names and recognized game-effect references are shown; arbitrary names, custom hashes and reserved contents remain omitted. Stock catalog presence is not proof of an exact historical asset. This view does not download assets.</p>
++              <div class="snapshot-filter"><label for="resourceFilter">Resource</label><input id="resourceFilter" type="search" placeholder="Name, type, index or #list index" maxlength="128" autocomplete="off"><span id="resourceSummary" role="status"></span></div>
++              <div class="snapshot-content"><div id="resourceRows"></div><details id="resourceConsistency" class="snapshot-entity" hidden><summary id="resourceConsistencyTitle">Original consistency entries</summary><pre id="resourceConsistencyFields"></pre></details></div>
++              <div class="protocol-pagination"><button id="resourcePrevious" type="button">‹ Resources</button><button id="resourceNext" type="button">Resources ›</button><button id="resourceExport" type="button">Export JSON</button></div>
 +            </section>
 +          </dialog>
 +          <div id="empty">Open a demo to watch recorded players.</div>
@@ -10844,11 +11054,12 @@ index 0000000..8985159
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
-index 0000000..cbb51c0
+index 0000000..eb9a5ac
 --- /dev/null
 +++ b/web/replay-inspector.js
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,178 @@
 +import {SnapshotInspector,exportJson} from "./replay-snapshot-inspector.js";
++import {ResourceInspector} from "./replay-resource-inspector.js";
 +const $=id=>document.getElementById(id);
 +const fmt=n=>Number(n||0).toLocaleString();
 +const clock=t=>{
@@ -10859,7 +11070,8 @@ index 0000000..cbb51c0
 +  constructor(send,seek,currentTime){
 +    this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;this.clientReceiptRequest=0;this.clientReceiptPending=new Map();
 +    this.snapshot=new SnapshotInspector(send,seek,currentTime,(active,mode)=>this.snapshotMode(active,mode));
-+    $("protocolToggle").onclick=()=>{if(this.rows.length){this.snapshot.leave();this.dialog.showModal();this.render();}};
++    this.resources=new ResourceInspector(send,(active)=>this.resourceMode(active));
++    $("protocolToggle").onclick=()=>{if(this.rows.length){this.resources.leave();this.snapshot.leave();this.dialog.showModal();this.render();}};
 +    $("protocolClose").onclick=()=>this.dialog.close();
 +    $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
 +    $("protocolPrev").onclick=()=>this.page(Math.max(0,this.offset-100));
@@ -10870,7 +11082,7 @@ index 0000000..cbb51c0
 +  get open(){return this.dialog.open;}
 +  reset(){
 +    this.request++;this.clientReceiptPending.clear();
-+    this.snapshot.reset();
++    this.snapshot.reset();this.resources.reset();
 +    this.rows=[];this.meta=null;this.selected=null;this.offset=0;this.currentPage=null;
 +    if(this.open)this.dialog.close();
 +    $("protocolToggle").disabled=true;
@@ -10965,6 +11177,9 @@ index 0000000..cbb51c0
 +          const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
 +          if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
 +          pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
++          if(Number.isInteger(record.fields?.resourceReceiptIndex)&&record.fields.resourceReceiptAvailable&&$("protocolResourceView")){
++            const open=document.createElement("button");open.type="button";open.className="resource-receipt-open";open.textContent="Inspect original resource list";open.onclick=()=>this.resources.open(record.fields.resourceReceiptIndex);body.append(open);
++          }
 +          if(Number.isInteger(record.fields?.baselineReceiptIndex)&&record.fields.baselineReceiptAvailable){
 +            const open=document.createElement("button");open.type="button";open.className="baseline-receipt-open";open.textContent="Inspect original baseline entities";open.onclick=()=>this.snapshot.openBaseline(record.fields.baselineReceiptIndex);body.append(open);
 +          }
@@ -10999,6 +11214,13 @@ index 0000000..cbb51c0
 +    for(const id of ["protocolSummary","protocolCoverage","protocolNote","protocolFilters","protocolBody"])if($(id))$(id).hidden=active;
 +    $("protocolSnapshotView").hidden=!active;
 +  }
++  resourceMode(active){
++    $("protocolTitle").textContent=active?"Original resource list":"Event inspector";
++    for(const id of ["protocolSummary","protocolCoverage","protocolNote","protocolFilters","protocolBody"])if($(id))$(id).hidden=active;
++    if($("protocolResourceView"))$("protocolResourceView").hidden=!active;
++  }
++  setCatalog(catalog){this.resources.setCatalog(catalog);}
++  receiveResource(m){this.resources.receive(m);}
 +  receiveSnapshot(m){this.snapshot.receive(m);}
 +  receiveClientReceipt(m){
 +    const pending=this.clientReceiptPending.get(m.request);this.clientReceiptPending.delete(m.request);
@@ -11070,10 +11292,10 @@ index 0000000..a503fc4
 +}
 diff --git a/web/replay-protocol-fields.js b/web/replay-protocol-fields.js
 new file mode 100644
-index 0000000..88fa746
+index 0000000..fcba976
 --- /dev/null
 +++ b/web/replay-protocol-fields.js
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +// The payload inspector operates on typed, already decoded game data only.
 +// It never loads resource paths, parses scripts or exports unparsed raw bytes.
 +const directorIds={START:1,EVENT:2,MODE:3,CAMERA:4,TIMESCALE:5,MESSAGE:6,SOUND:7,STATUS:8,BANNER:9,STUFFTEXT:10,CHASE:11,INEYE:12,MAP:13,CAMPATH:14,WAYPOINTS:15};
@@ -11106,6 +11328,7 @@ index 0000000..88fa746
 +  if(row.customHash)notes.push("Recorded custom spray digest; the original image is not part of this event.");
 +  if(row.slot===null)notes.push("No recipient slot is recorded; no player is inferred.");
 +  if(row.hltvNoPayload)notes.push("HLTV clientdata marker with zero payload: no local client or weapon fields are recorded.");
++  if(row.resourceNamesOmitted)notes.push(row.resourceReceiptAvailable?"Original resource-list summary; open its receipt for validated names and numeric metadata.":"Resource-list count only; original entry receipt unavailable.");
 +  if(row.decodedSummaryOnly)notes.push(row.baselineReceiptAvailable?"Original baseline packet summary; open its receipt for individual entity masks and numeric fields.":"Original baseline packet summary; individual baseline field masks are unavailable.");
 +  if(row.fallbackDirectoryOmitted)notes.push("Fallback directory string omitted; numeric cheats byte retained.");
 +  if(group==="Client event")notes.push("Recorded virtual game-script parameters; absent arguments are not inferred.");
@@ -11496,6 +11719,58 @@ index 0000000..5cfb4a2
 +    canvas.dataset.landmarks=String(this.landmarks.length);
 +    canvas.dataset.utility=String(effects.length);
 +  }
++}
+diff --git a/web/replay-resource-inspector.js b/web/replay-resource-inspector.js
+new file mode 100644
+index 0000000..7f1d0a7
+--- /dev/null
++++ b/web/replay-resource-inspector.js
+@@ -0,0 +1,46 @@
++import {exportJson} from './replay-snapshot-inspector.js';
++const $=id=>document.getElementById(id);
++const fmt=n=>Number(n||0).toLocaleString();
++const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
++// Matching a stock-catalog path is not a map/asset checksum or a claim that
++// the recording used that revision. Never download the path during inspection.
++export function resourceCatalogComparison(resource,catalog){
++  if(resource.embeddedModel)return {status:'embeddedBspModel',label:'Embedded BSP model'};
++  if(!resource.catalogPath)return {status:'referenceOnly',label:resource.nameExcluded?'Name omitted':'Reference only'};
++  if(!catalog?.files)return {status:'unknown',label:'Catalog not loaded'};
++  const path=resource.catalogPath;
++  if(Object.hasOwn(catalog.files,path))return {status:'catalogued',label:'In stock catalog',catalogBytes:catalog.files[path]?.bytes??null};
++  return {status:'notCatalogued',label:'Not in stock catalog'};
++}
++export class ResourceInspector{
++ constructor(send,setMode){
++  this.send=send;this.setMode=setMode;this.request=0;this.active=false;this.index=null;this.data=null;this.catalog=null;
++  const back=$('resourceBack');if(!back)return; // tolerate a cached pre-resource HTML shell
++  back.onclick=()=>this.leave();$('resourcePrevious').onclick=()=>this.show(Math.max(0,(this.data?.offset||0)-(this.data?.pageSize||32)));
++  $('resourceNext').onclick=()=>this.show((this.data?.offset||0)+(this.data?.pageSize||32));
++  $('resourceFilter').oninput=()=>{clearTimeout(this.timer);this.timer=setTimeout(()=>{if(this.active)this.show(0);},120);};
++  $('resourceExport').onclick=()=>{if(this.data?.available){const catalogComparison=this.data.resources.map(r=>({listIndex:r.listIndex,...resourceCatalogComparison(r,this.catalog)}));exportJson({...this.data,catalogComparison},`replay-resource-list-${this.index+1}-${this.data.offset+1}.json`);}};
++  this.disable();
++ }
++ reset(){this.leave();this.data=null;this.index=null;if($('resourceFilter'))$('resourceFilter').value='';}
++ leave(){clearTimeout(this.timer);this.request++;if(this.active){this.active=false;this.setMode(false);}}
++ setCatalog(catalog){this.catalog=catalog;if(this.active&&this.data?.available)this.render();}
++ open(index){if(!$('resourceBack')||!Number.isInteger(index)||index<0)return;this.active=true;this.index=index;this.setMode(true);$('resourceFilter').value='';this.show(0);}
++ disable(){for(const id of ['resourcePrevious','resourceNext','resourceExport'])if($(id))$(id).disabled=true;}
++ show(offset){if(!this.active)return;clearTimeout(this.timer);this.data=null;this.disable();$('resourceHeading').textContent='Reading original resource list…';$('resourceSource').textContent='';$('resourceSummary').textContent='';$('resourceRows').replaceChildren();$('resourceConsistency').hidden=true;this.send({kind:'resourceReceipt',request:++this.request,index:this.index,offset,filter:$('resourceFilter').value});}
++ receive(m){if(!this.active||m.request!==this.request)return;const {kind,request,...data}=m;this.data=data;if(!data.available){$('resourceHeading').textContent='Resource receipt unavailable';$('resourceSummary').textContent=data.reason||'Original resource-list fields not retained.';return;}this.render();}
++ render(){const data=this.data;if(!data?.available)return;
++  $('resourceHeading').textContent=`Resource list ${fmt(data.resourceReceiptIndex+1)} · ${fmt(data.declaredResources)} entries`;
++  $('resourceSource').textContent=`Source packet ${data.sourcePacketSequence} · received clock ${Number(data.time).toFixed(3)} · payload +${data.packetPayloadOffset} (${fmt(data.packetPayloadBytes)} bytes) · ${fmt(data.visibleNames)} visible names / ${fmt(data.omittedNames)} omitted`;
++  $('resourceSummary').textContent=data.resources.length?`${fmt(data.offset+1)}–${fmt(data.offset+data.resources.length)} of ${fmt(data.filteredResources)} matching entries`:'No matching resources';
++  const frag=document.createDocumentFragment();for(const r of data.resources){
++    const item=el('details',undefined,'snapshot-entity resource-entry'),sum=el('summary');const comparison=resourceCatalogComparison(r,this.catalog);
++    sum.append(el('strong',r.name??'Name omitted'),el('span',`${r.resourceType} · index ${fmt(r.resourceIndex)} · ${comparison.label}`));item.append(sum);item.open=data.resources.length===1;
++    item.append(el('p',`List index ${fmt(r.listIndex)} · wire type ${r.resourceKind} · ${fmt(r.downloadBytes)} download bytes · flags ${r.wireFlags}`,'protocol-field-note'));
++    const table=el('table',undefined,'snapshot-field-table'),body=el('tbody');const fields=[['Fatal if missing',r.fatalIfMissing],['Was-missing flag',r.wasMissingBit],['Custom resource',r.custom],['Custom checksum present',r.customDigestPresent],['Reserved bytes present',r.reservedPresent],['Retained by decoder',r.retainedByCore],['Recorded name bytes',r.nameBytes],['Catalog path',r.catalogPath??'—'],['Catalog bytes',comparison.catalogBytes==null?'—':fmt(comparison.catalogBytes)]];
++    for(const [label,value]of fields){const tr=el('tr');tr.append(el('td',label),el('td',String(value)));body.append(tr);}table.append(body);item.append(table);frag.append(item);
++  }$('resourceRows').replaceChildren(frag);
++  $('resourceConsistency').hidden=!data.consistencyPresent;$('resourceConsistency').open=false;$('resourceConsistencyTitle').textContent=`Original consistency entries (${fmt(data.retainedConsistencyEntries)} / ${fmt(data.consistencyCount)})`; $('resourceConsistencyFields').textContent=JSON.stringify(data.consistency,null,2);
++  $('resourcePrevious').disabled=data.offset===0;$('resourceNext').disabled=data.offset+data.resources.length>=data.filteredResources;$('resourceExport').disabled=false;
++ }
 +}
 diff --git a/web/replay-snapshot-inspector.js b/web/replay-snapshot-inspector.js
 new file mode 100644
@@ -11999,10 +12274,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..b769dbd
+index 0000000..e35763d
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1638 @@
+@@ -0,0 +1,1644 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -13641,6 +13916,12 @@ index 0000000..b769dbd
 +.viewer.immersive{position:fixed;inset:0;width:100%;height:100dvh;max-height:none;z-index:1000;border:0;border-radius:0;}
 +
 +#protocolCoverage{color:#9eafc0;font-size:12px;margin:3px 0 0;}
++
++#protocolResourceView{min-height:0;display:flex;flex-direction:column;gap:7px;overflow:hidden;}
++#resourceHeading{font-size:15px;margin:0;color:#e3edf6;}
++#resourceSummary{font-size:11px;color:#a6bad1;}
++.resource-entry summary strong{overflow-wrap:anywhere;min-width:0;}
++#resourceConsistencyFields{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#d4e4f3;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -16313,6 +16594,71 @@ index 0000000..c073e18
 +} finally {
 +  await browser.close();
 +}
+diff --git a/web/test-resource-browser.mjs b/web/test-resource-browser.mjs
+new file mode 100644
+index 0000000..f736673
+--- /dev/null
++++ b/web/test-resource-browser.mjs
+@@ -0,0 +1,18 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_DEM,REPLAY_KZ,REPLAY_URL,REPLAY_CATALOG}=process.env;assert(REPLAY_DEM&&REPLAY_KZ&&REPLAY_CATALOG);const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:['--no-sandbox']});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true}),errors=[],assetRequests=[];page.on('pageerror',e=>errors.push(e.message));const manifest=await fs.readFile(REPLAY_CATALOG);await page.route('**/stock-assets/v1/**',r=>{assetRequests.push(r.request().url());return r.request().url().endsWith('/manifest.json')?r.fulfill({body:manifest,contentType:'application/json',headers:{'Access-Control-Allow-Origin':'*'}}):r.fulfill({status:404});});await page.goto(REPLAY_URL||'http://127.0.0.1:8781/');
++ async function open(path){const before=assetRequests.length;await page.locator('#demo').setInputFiles(path);await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:90000});await page.waitForFunction(()=>document.querySelector('#mapname').textContent!=='');for(let i=0;i<50&&!assetRequests.slice(before).some(u=>u.endsWith('/manifest.json'));i++)await page.waitForTimeout(100);assert(assetRequests.slice(before).some(u=>u.endsWith('/manifest.json')));await page.waitForFunction(()=>/Map unavailable|Custom map:/.test(document.querySelector('#status').textContent));if(!(await page.locator('#protocolToggle').isVisible()))await page.locator('#mobileMore').click();await page.locator('#protocolToggle').click();}
++ async function resources(count){await page.locator('#protocolGroup').selectOption('Service');await page.locator('#protocolFilter').fill('svc_resourcelist');await page.getByRole('button',{name:/^svc_resourcelist/}).click();await page.waitForFunction(()=>document.querySelector('.protocol-occurrence summary')!==null);assert(await page.locator('.protocol-occurrence>button').first().isDisabled());await page.locator('.protocol-occurrence summary').first().click();const field=JSON.parse(await page.locator('.protocol-occurrence pre').first().textContent());assert.equal(field.resourceCount,count);assert.equal(field.resourceReceiptAvailable,true);await page.locator('.resource-receipt-open').click();await page.waitForFunction(n=>document.querySelector('#resourceHeading').textContent.includes(`${n} entries`)&&document.querySelectorAll('#resourceRows .resource-entry').length===32,count);assert.equal(await page.locator('#protocolTitle').innerText(),'Original resource list');assert(!(await page.locator('#protocolCoverage').isVisible()));}
++ async function filter(value,needle){await page.locator('#resourceFilter').fill(value);await page.waitForFunction(n=>document.querySelector('#resourceSummary').textContent.includes(n),needle);}
++ async function exported(){const pending=page.waitForEvent('download');await page.locator('#resourceExport').click();return JSON.parse(await fs.readFile(await(await pending).path(),'utf8'));}
++ await open(REPLAY_DEM);const initialStockRequests=assetRequests.length;await resources(781);assert((await page.locator('#resourceSource').innerText()).includes('Source packet 46606'));
++ await page.locator('#resourceNext').click();await page.waitForFunction(()=>document.querySelector('#resourceSummary').textContent.startsWith('33–'));let data=await exported();assert.equal(data.stateKind,'originalResourceList');assert.equal(data.offset,32);assert.equal(data.resources[0].listIndex,32);
++ await page.locator('#resourcePrevious').click();await page.waitForFunction(()=>document.querySelector('#resourceSummary').textContent.startsWith('1–32'));
++ await filter('maps/de_dust2.bsp','of 1 matching');await page.waitForFunction(()=>document.querySelector('#resourceRows').textContent.includes('In stock catalog'));data=await exported();assert.equal(data.resources[0].name,'maps/de_dust2.bsp');assert.equal(data.catalogComparison[0].status,'catalogued');assert(!('md5' in data.resources[0]));assert((await page.locator('#resourceRows').innerText()).includes('Download')||(await page.locator('#resourceRows').innerText()).includes('download bytes'));await page.screenshot({path:'/tmp/replay-resource-desktop.png'});
++ await filter('omitted','of 36 matching');data=await exported();assert(data.resources.every(r=>r.name===null&&r.nameExcluded));
++ await filter('#0','of 1 matching');data=await exported();assert.equal(data.resources[0].name,'events/decal_reset.sc');assert.equal(data.catalogComparison[0].status,'referenceOnly');assert.equal(assetRequests.length,initialStockRequests,'inspection does not fetch assets');await page.locator('#resourceBack').click();assert(await page.locator('#protocolCoverage').isVisible());await page.locator('#protocolClose').click();
++ await page.setViewportSize({width:390,height:844});await open(REPLAY_KZ);const kzStockRequests=assetRequests.length;await resources(882);await filter('maps/kz_ea_highblock.bsp','of 1 matching');await page.waitForFunction(()=>document.querySelector('#resourceRows').textContent.includes('Not in stock catalog'));data=await exported();assert.equal(data.resources[0].name,'maps/kz_ea_highblock.bsp');assert.equal(data.catalogComparison[0].status,'notCatalogued');assert.equal(data.consistencyCount,62);assert.equal(data.consistency.length,62);assert(data.consistency.some(x=>x.bitWidth===5));assert(data.consistency.some(x=>x.bitWidth===10));await page.locator('#resourceConsistency summary').click();assert((await page.locator('#resourceConsistencyFields').innerText()).includes('encodedValue'));await page.screenshot({path:'/tmp/replay-resource-mobile.png'});assert(await page.locator('#protocolDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));assert(await page.locator('#resourceExport').isVisible());assert.equal(assetRequests.length,kzStockRequests,'inspection does not fetch assets');
++ await page.locator('#resourceBack').click();await page.locator('#protocolGroup').selectOption('Service');await page.locator('#protocolFilter').fill('svc_spawnbaseline');await page.getByRole('button',{name:/^svc_spawnbaseline/}).click();await page.waitForFunction(()=>document.querySelector('.protocol-occurrence summary'));await page.locator('.protocol-occurrence summary').first().click();await page.locator('.baseline-receipt-open').click();await page.waitForFunction(()=>document.querySelector('#snapshotHeading').textContent.includes('146 entities'));assert(!(await page.locator('#protocolResourceView').isVisible()));assert.deepEqual(errors,[]);
++ console.log('PASS original resource list, validated asset names, catalog comparison (no asset fetch), pagination/filter, consistency/JSON, mobile and baseline mode reset');
++}finally{await browser.close()}
+diff --git a/web/test-resource-playback-parity.mjs b/web/test-resource-playback-parity.mjs
+new file mode 100644
+index 0000000..c225fbb
+--- /dev/null
++++ b/web/test-resource-playback-parity.mjs
+@@ -0,0 +1,3 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import crypto from 'node:crypto';import path from 'node:path';import {pathToFileURL} from 'node:url';
++const prev=process.env.REPLAY_BASELINE_PKG;assert(prev);const a=await import(pathToFileURL(path.resolve(prev,'cstrike_web.js')).href),b=await import('./pkg/cstrike_web.js');a.initSync({module:fs.readFileSync(prev+'/cstrike_web_bg.wasm')});b.initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
++for(const file of process.argv.slice(2)){const bytes=fs.readFileSync(file),snapshots=[];for(const mod of [a,b]){const r=new mod.Replay(bytes);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),times=Array.from({length:80},(_,i)=>meta.start+(meta.end-meta.start)*i/79);times.push(...times.slice().reverse());const methods={};for(const name of ['events','sound_events','client_events','director_events','effect_assets','spray_inventory','overview_seeds','local_hud_events','local_predicted_events','wire_summary','protocol_temp_metadata','protocol_client_metadata','protocol_sound_metadata','protocol_user_metadata','protocol_inventory','protocol_client_receipt_summary'])methods[name]=hash(r[name]());const baseline=JSON.parse(r.protocol_service_metadata(22));const resources=JSON.parse(r.protocol_service_metadata(43)).map(({resourceReceiptIndex,resourceReceiptAvailable,retainedResourceEntries,consistencyCount,...summary})=>summary);snapshots.push({meta,methods,baseline,resources,frames:times.map(t=>hash(r.frame(t)))});r.free();}assert.deepEqual(snapshots[0],snapshots[1]);console.log('PASS old playback APIs, baseline receipts, original resource summary, packet inventory and frame JSON unchanged',file,160);}
+diff --git a/web/test-resource-recording.mjs b/web/test-resource-recording.mjs
+new file mode 100644
+index 0000000..68542c5
+--- /dev/null
++++ b/web/test-resource-recording.mjs
+@@ -0,0 +1,26 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++function packetBytes(b){const directory=b.readInt32LE(540),n=b.readInt32LE(directory),packets=new Map();
++ for(let section=0;section<n;section++){const entry=directory+4+92*section,start=b.readInt32LE(entry+84),end=start+b.readInt32LE(entry+88);let at=start;
++  while(at<end){const id=b[at],p=at+9,size=id===0||id===1?468+b.readInt32LE(p+464):id===8?24+b.readInt32LE(p+4):id===9?4+b.readInt32LE(p):({2:0,3:64,4:32,5:0,6:84,7:8})[id];assert(Number.isInteger(size)&&size>=0&&p+size<=end);
++   if(id===0||id===1){const seq=b.readUInt32LE(p+436),data=b.subarray(p+468,p+size);let list=packets.get(seq);if(!list)packets.set(seq,list=[]);list.push(data);}
++   at=p+size;if(id===5)break;
++  }
++ }return packets;
++}
++class Bits{constructor(data){this.data=data;this.bit=0;}read(n){assert(n>=0&&n<=32&&this.bit+n<=this.data.length*8,`bit overflow ${this.bit} + ${n} / ${this.data.length*8}`);let v=0;for(let i=0;i<n;i++){v+=((this.data[this.bit>>3]>>(this.bit&7))&1)*2**i;this.bit++;}return v;}peek(n){const p=this.bit,v=this.read(n);this.bit=p;return v;}signed(n){const sign=this.read(1),value=this.read(n-1);return sign?-value:value;}}
++
++for(const file of process.argv.slice(2)){
++ const raw=fs.readFileSync(file),packets=packetBytes(raw),r=new Replay(raw);while(!r.step(256)){};const meta=JSON.parse(r.metadata()),headers=JSON.parse(r.protocol_service_metadata(43));assert(headers.length>0);let total=0,displayed=0,omitted=0,checks=0;
++ for(const row of headers){assert(row.resourceReceiptAvailable);const first=JSON.parse(r.resource_receipt(row.resourceReceiptIndex,0,''));assert(first.available);assert.equal(first.time,row.time);assert.equal(first.declaredResources,row.resourceCount);assert.equal(first.retainedResources,row.resourceCount);
++  const rows=[...first.resources];for(let at=first.pageSize;at<first.retainedResources;at+=first.pageSize){const next=JSON.parse(r.resource_receipt(row.resourceReceiptIndex,at,''));assert.equal(next.offset,at);rows.push(...next.resources);}assert.equal(rows.length,first.retainedResources);
++  const off=first.packetPayloadOffset,len=first.packetPayloadBytes;assert.equal(len,row.payloadBytes);const matching=(packets.get(first.sourcePacketSequence)||[]).filter(b=>b[off-1]===43&&b.length>=off+len);assert(matching.length);const payload=matching[0].subarray(off,off+len);assert(matching.every(b=>payload.equals(b.subarray(off,off+len))), 'ambiguous original payload');const bits=new Bits(payload);const n=bits.read(12);assert.equal(n,rows.length);
++  const excludedByKind={};
++  for(let i=0;i<n;i++){const kind=bits.read(4),name=[];while(true){const b=bits.read(8);if(!b)break;name.push(b);}const index=bits.read(12),size=bits.read(24),flags=bits.read(3);if(flags&4)for(let k=0;k<16;k++)bits.read(8);const reserved=!!bits.read(1);if(reserved)for(let k=0;k<32;k++)bits.read(8);const e=rows[i];assert.equal(e.listIndex,i);assert.equal(e.resourceKind,kind);assert.equal(e.resourceIndex,index);assert.equal(e.downloadBytes,size);assert.equal(e.wireFlags,flags);assert.equal(e.nameBytes,name.length);assert.equal(e.customDigestPresent,!!(flags&4));assert.equal(e.reservedPresent,reserved);assert.equal(e.retainedByCore,!Buffer.from(name).toString('utf8').startsWith('gfx/temp/'));assert(!('md5'in e)&&!('reserved'in e));if(e.name!==null){assert.equal(e.name,Buffer.from(name).toString('utf8'));displayed++;}else{assert(e.nameExcluded);omitted++;let n=Buffer.from(name).toString('utf8');const ext=n.match(/\.[a-z0-9]+$/i)?.[0]??'';const key=kind+':'+ext+(n.includes('\\')?':backslash':'');excludedByKind[key]=(excludedByKind[key]||0)+1;}}
++  const present=!!bits.read(1);assert.equal(present,first.consistencyPresent);let last=0,count=0;if(present)while(bits.read(1)){const width=bits.read(1)?5:10,value=bits.read(width);last=width===5?last+value:value;const e=first.consistency[count++];assert(e);assert.equal(e.bitWidth,width);assert.equal(e.encodedValue,value);assert.equal(e.listIndex,last);assert.equal(e.withinDeclaredList,last<n);}assert.equal(count,first.consistencyCount);assert.equal(count,first.retainedConsistencyEntries);assert.equal(Math.ceil(bits.bit/8),len);checks+=count;total+=n;
++  const single=JSON.parse(r.resource_receipt(row.resourceReceiptIndex,0,'#0'));assert.equal(single.filteredResources,1);assert.equal(single.resources[0].listIndex,0);assert.equal(JSON.parse(r.resource_receipt(row.resourceReceiptIndex,0,'nonexistent-filter')).filteredResources,0);
++  console.log('omitted kinds and suffixes',excludedByKind);
++ }
++ assert.equal(total,meta.hltv?781:file.includes('kz')?882:837);assert.equal(checks,file.includes('kz')?62:0);assert.equal(displayed,meta.hltv?745:file.includes('kz')?830:793);assert.equal(displayed+omitted,total);assert.equal(JSON.parse(r.resource_receipt(999999,0,'')).available,false);
++ console.log('PASS independently parsed every resource-list entry and consistency index',file,{total,displayed,omitted,checks});r.free();
++}
 diff --git a/web/test-smoke-pixels-browser.mjs b/web/test-smoke-pixels-browser.mjs
 new file mode 100644
 index 0000000..ac9d18f
@@ -17571,10 +17917,10 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..e6e6c5e
+index 0000000..d35f1ed
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,110 @@
 +import init, { Replay, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,
@@ -17653,6 +17999,10 @@ index 0000000..e6e6c5e
 +      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
 +    }
 +    if(m.kind==="clientReceipt"&&decoder)self.postMessage({kind:"clientReceipt",request:m.request,...JSON.parse(decoder.protocol_client_receipt(m.index))});
++    if(m.kind==="resourceReceipt"&&decoder){
++      const result=typeof decoder.resource_receipt==="function"?JSON.parse(decoder.resource_receipt(m.index,m.offset,m.filter)):{available:false,reason:"Resource receipt API unavailable"};
++      self.postMessage({kind:"resourceReceipt",request:m.request,...result});
++    }
 +    if(m.kind==="baselineReceipt"&&decoder){
 +      const result=typeof decoder.baseline_receipt==="function"?JSON.parse(decoder.baseline_receipt(m.index,m.offset,m.filter)):{available:false,reason:"Baseline receipt API unavailable"};
 +      self.postMessage({kind:"baselineReceipt",request:m.request,...result});
@@ -17671,6 +18021,7 @@ index 0000000..e6e6c5e
 +    }
 +  } catch (e) {
 +    if(m.kind==="clientReceipt"){self.postMessage({kind:"clientReceipt",request:m.request,available:false,reason:"Original client packet could not be decoded."});return;}
++    if(m.kind==="resourceReceipt"){self.postMessage({kind:"resourceReceipt",request:m.request,available:false,reason:"Original resource-list receipt could not be decoded."});return;}
 +    if(m.kind==="baselineReceipt"){self.postMessage({kind:"baselineReceipt",request:m.request,available:false,reason:"Original baseline receipt could not be decoded."});return;}
 +    if(m.kind==="snapshot"){self.postMessage({kind:"snapshot",request:m.request,available:false,reason:"Stored entity snapshot could not be decoded."});return;}
 +    self.postMessage({

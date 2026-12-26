@@ -97,6 +97,14 @@
               <div class="snapshot-content"><div id="snapshotRows"></div><details id="snapshotSchemas" class="snapshot-entity" hidden><summary>Registered delta schema fields</summary><pre id="snapshotSchemaFields"></pre></details></div>
               <div class="protocol-pagination"><button id="snapshotPreviousPage" type="button">‹ Entities</button><button id="snapshotNextPage" type="button">Entities ›</button><button id="snapshotExport" type="button">Export JSON</button></div>
             </section>
+            <section id="protocolResourceView" hidden aria-label="Original resource list">
+              <div class="snapshot-toolbar"><button id="resourceBack" type="button">‹ Events</button></div>
+              <h3 id="resourceHeading"></h3><p id="resourceSource" class="protocol-field-note"></p>
+              <p class="protocol-field-note">Original list indices, resource types, sizes and flags. Validated names and recognized game-effect references are shown; arbitrary names, custom hashes and reserved contents remain omitted. Stock catalog presence is not proof of an exact historical asset. This view does not download assets.</p>
+              <div class="snapshot-filter"><label for="resourceFilter">Resource</label><input id="resourceFilter" type="search" placeholder="Name, type, index or #list index" maxlength="128" autocomplete="off"><span id="resourceSummary" role="status"></span></div>
+              <div class="snapshot-content"><div id="resourceRows"></div><details id="resourceConsistency" class="snapshot-entity" hidden><summary id="resourceConsistencyTitle">Original consistency entries</summary><pre id="resourceConsistencyFields"></pre></details></div>
+              <div class="protocol-pagination"><button id="resourcePrevious" type="button">‹ Resources</button><button id="resourceNext" type="button">Resources ›</button><button id="resourceExport" type="button">Export JSON</button></div>
+            </section>
           </dialog>
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>

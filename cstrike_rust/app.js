@@ -552,7 +552,7 @@ function clear() {
   rosterSignature = feedSignature = playerSignature = "";
   keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
   audio.setEvents([]);
-  audio.setCatalog(null);
+  audio.setCatalog(null);inspector.setCatalog(null);
   $("soundToggle").disabled = true;
   polys = [];
   radar.setMap();
@@ -631,6 +631,7 @@ function receive(m) {
     return;
   }
   if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
+  if(m.kind==="resourceReceipt"){inspector.receiveResource(m);return;}
   if(m.kind==="snapshot"||m.kind==="baselineReceipt"){inspector.receiveSnapshot(m);return;}
   if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
   if (m.kind === "loaded") {
@@ -743,7 +744,7 @@ async function loadStock(name, gen) {
       r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
     );
     if (gen !== generation) return;
-    audio.setCatalog(manifest);
+    audio.setCatalog(manifest);inspector.setCatalog(manifest);
     mapManifest = manifest;
     const plan=examplePlan,example=plan?.example;
     if(example?.bsp&&example.map===name&&plan.gen===gen){
