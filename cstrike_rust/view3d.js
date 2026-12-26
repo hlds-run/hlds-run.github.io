@@ -274,9 +274,10 @@ export async function createView(
   preference = "auto",
   threadPreference = "auto",
   samples = 4,
+  skyOverride = null,
 ) {
-  let sky = [];
-  if (manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
+  let sky = Array.isArray(skyOverride)&&skyOverride.length===6?skyOverride.map(bytes=>new Uint8Array(bytes)):[];
+  if (!sky.length && manifest && /^[a-z0-9_-]+$/i.test(skyName || "")) {
     try {
       sky = await Promise.all(
         ["rt", "bk", "lf", "ft", "up", "dn"].map((s) =>
