@@ -230,7 +230,7 @@ export function renderPlayerDetails(container, p) {
 }
 export function renderFollowDetails(container, p, stats) {
   if (!p) { if (container.dataset.followSignature) container.replaceChildren(); delete container.dataset.followSignature; return; }
-  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths]);
+  const signature = JSON.stringify([p.slot,p.health,p.account,p.weapon,p.flags,p.armor,p.helmet,p.clip,p.ammo,p.inventory,stats?.kills,stats?.deaths,p.location,p.statusIcons]);
   if (container.dataset.followSignature === signature) return;
   container.dataset.followSignature = signature;
   const hp = metric("Health", scalar(p.health), "follow-hp");
@@ -245,6 +245,12 @@ export function renderFollowDetails(container, p, stats) {
   measured.push(metric("Armor", "Armor "+scalar(p.armor), "armor"));
   measured.push(metric("Ammo", scalar(p.clip) + " / " + scalar(p.ammo), "ammo"));
   measured.push(metric("ADR", "ADR —", "armor"));
+  if(p.location)measured.push(metric("Last recorded location",p.location,"follow-location"));
+  for(const [name,icon] of Object.entries(p.statusIcons||{})){
+    const chip=metric("Recorded status "+name,name.replace(/_/g," "),"follow-status");
+    if(Array.isArray(icon.color)&&icon.color.length===3&&icon.color.every(Number.isInteger))chip.style.color="rgb("+icon.color.join(",")+")";
+    chip.title="Recorded status icon"+(icon.status===2?" (flashing)":"");measured.push(chip);
+  }
   container.replaceChildren(...measured);
 }
 export function appendKillWeapon(container, weapon, headshot) {

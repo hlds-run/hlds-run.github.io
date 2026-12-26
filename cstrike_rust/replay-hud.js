@@ -17,6 +17,8 @@ const blank = () => ({
   ammo: {},
   weaponList: {},
   progress: {},
+  locations:{},spectating:{},statusIcons:{},damageReceived:{},
+  timerShown:true,
   bomb: null,
   roundEnd: null,
 });
@@ -38,6 +40,8 @@ const clone = (s) => ({
   ammo: { ...s.ammo },
   weaponList: { ...s.weaponList },
   progress: { ...s.progress },
+  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},
+  timerShown:s.timerShown,
   bomb:s.bomb,
   roundEnd: s.roundEnd,
 });
@@ -56,7 +60,7 @@ function apply(s, e) {
   if(e.kind==="identity"){
     const old=s.identities[e.slot];
     if(old!==undefined&&old!==e.userId||!e.connected) {
-      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress"])delete s[field][e.slot];
+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","ammo","progress","locations","spectating","statusIcons","damageReceived"])delete s[field][e.slot];
     }
     s.identities[e.slot]=e.connected?e.userId:0;
   }
@@ -68,7 +72,7 @@ function apply(s, e) {
     const m = e.kind === "health" ? s.health : s.fov,
       value = e[e.kind];
     if (e.slot === 0) for (let i = 1; i <= 32; i++) m[i] = value;
-    else m[e.slot] = value;
+    else if(Number.isInteger(e.slot)&&e.slot>0)m[e.slot] = value;
   } else if (e.kind === "account") s.accounts[e.slot] = e.money;
   else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
   else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
@@ -81,11 +85,25 @@ function apply(s, e) {
       s.progress[e.slot]={time:e.time,start:e.time-elapsed,end:e.time+e.seconds-elapsed,total:e.seconds};
     }else delete s.progress[e.slot];
   }
-  else if(e.kind==="bombDrop") s.bomb=e;
+  else if(e.kind==="location"&&Number.isInteger(e.slot))s.locations[e.slot]=e.location;
+  else if(e.kind==="spectator"&&Number.isInteger(e.slot))s.spectating[e.slot]=e.spectating;
+  else if(e.kind==="showTimer")s.timerShown=true;
+  else if(e.kind==="hudReset"){s.timerShown=true;if(e.slot!=null)delete s.statusIcons[e.slot];}
+  else if(e.kind==="statusIcon"&&e.slot!=null){
+    const icons={...s.statusIcons[e.slot]};
+    if(e.status===0)delete icons[e.name];else {
+      if(!icons[e.name]&&Object.keys(icons).length>=4)delete icons[Object.keys(icons)[0]];
+      icons[e.name]={status:e.status,color:e.color};
+    }s.statusIcons[e.slot]=icons;
+  }
+  else if(e.kind==="damageReceived"&&e.slot!=null){
+    const d=s.damageReceived[e.slot]||{health:0,armor:0};s.damageReceived[e.slot]={health:d.health+e.healthTaken,armor:d.armor+e.armorTaken};
+  }
+  else if(e.kind==="bombDrop"){s.bomb=e;if(e.planted)s.timerShown=false;}
   else if(e.kind==="bombPickup") s.bomb=null;
-  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};}}
+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};}}
   else if(e.kind==="death"){
-    delete s.progress[e.victim];
+    delete s.progress[e.victim];delete s.statusIcons[e.victim];
     const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
     if(e.victim>0){const v=s.combat[e.victim]||empty;s.combat[e.victim]={...v,deaths:v.deaths+1,suicides:v.suicides+(e.killer===e.victim?1:0)};}
     if(e.killer>0&&e.killer!==e.victim){const k=s.combat[e.killer]||empty;const friendly=s.teams[e.killer]&&s.teams[e.killer]===s.teams[e.victim];s.combat[e.killer]={...k,kills:k.kills+1,headshots:k.headshots+(e.headshot?1:0),teamkills:k.teamkills+(friendly?1:0)};
