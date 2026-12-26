@@ -84,6 +84,20 @@ python3 -m http.server 8080 --directory web
 
 Open the development page in a normal browser. No backend is needed for replays.
 
+### Deploy a coherent static release
+
+After the above build and renderer split, run
+`node web/package-release.mjs /path/to/pages/cstrike_rust`.
+The packager copies the complete runtime (including decoder, renderer, worker modules,
+styles and icons) into one content-addressed `releases/<id>/` directory and updates
+the stable `index.html`. Relative module and asset URLs stay inside that release;
+example and Share links remain at the stable site URL. Publish the entire directory
+and index together. Do not remove older release directories or the legacy flat files
+while cached HTML or open tabs may still need them. Git reuses identical binary blobs;
+the browser downloads only the assets needed by the selected release and renderer.
+The source `web/` directory remains directly servable for development.
+
+
 ## Verification
 
 The public test fixture `navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem` from
