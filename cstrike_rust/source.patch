@@ -2152,10 +2152,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..93d1056
+index 0000000..8640c1b
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,1867 @@
+@@ -0,0 +1,1873 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2176,6 +2176,7 @@ index 0000000..93d1056
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
 +mod replay_inventory;
++mod replay_demo_file;
 +mod replay_protocol_service;
 +mod replay_surface_marks;
 +
@@ -2253,6 +2254,7 @@ index 0000000..93d1056
 +#[wasm_bindgen]
 +pub struct Replay {
 +    player: DemoPlayer,
++    demo_file_index: replay_demo_file::DemoFileIndex,
 +    map: String,
 +    clock: f64,
 +    steps: usize,
@@ -2269,6 +2271,7 @@ index 0000000..93d1056
 +    #[wasm_bindgen(constructor)]
 +    pub fn new(bytes: Vec<u8>) -> Result<Replay, JsValue> {
 +        let map = header(&bytes).map_err(|e| JsValue::from_str(&e))?;
++        let demo_file_index=replay_demo_file::DemoFileIndex::parse(&bytes);
 +        let sys = Sys::new(Box::new(LocalDemo(RefCell::new(Some(bytes)))));
 +        let mut player = DemoPlayer::new(sys);
 +        if !player.load_game("local.dem") {
@@ -2276,6 +2279,7 @@ index 0000000..93d1056
 +        }
 +        Ok(Self {
 +            player,
++            demo_file_index,
 +            map,
 +            clock: 0.,
 +            steps: 0,
@@ -2314,7 +2318,7 @@ index 0000000..93d1056
 +    pub fn metadata(&mut self) -> String {
 +        let start = self.player.start_time();
 +        let end = self.player.end_time();
-+        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32}).to_string()
++        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32,"demoContainer":self.demo_file_index.status()}).to_string()
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
 +    /// Recorded director metadata only; never execute commands or expose raw text/audio.
@@ -2360,9 +2364,11 @@ index 0000000..93d1056
 +        json!(rows).to_string()
 +    }
 +    pub fn protocol_inventory(&self) -> String {
-+        replay_inventory::inventory(&self.player.world).to_string()
++        let mut rows=replay_inventory::inventory(&self.player.world).as_array().cloned().unwrap_or_default();
++        rows.extend(self.demo_file_index.rows());json!(rows).to_string()
 +    }
 +    pub fn protocol_occurrences(&self,group:&str,id:&str,offset:usize)->String {
++        if group=="Demo record"{return self.demo_file_index.page(id,offset).to_string();}
 +        replay_inventory::occurrences(&self.player.world,group,id,offset).to_string()
 +    }
 +    /// Decode only recognized, recorded user messages. No server text or commands are executed.
@@ -4023,12 +4029,117 @@ index 0000000..93d1056
 +        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
 +    }
 +}
+diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
+new file mode 100644
+index 0000000..a72f3b1
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_demo_file.rs
+@@ -0,0 +1,99 @@
++//! Bounded inspection of the original DEM container, independent of world reset and
++//! network snapshot time. Nothing from the container is executed by the inspector.
++use gs_common::layout::{demo_header as h,demo_entry as d,demo_info as di,ref_params as rp};
++use serde_json::{json,Value};
++use std::collections::BTreeMap;
++use crate::{i32_at as i32v,f32_at as f32v};
++const INDEX_LIMIT:usize=200_000;
++const SCAN_LIMIT:usize=1_000_000;
++const PACKET_PREFIX:usize=di::SIZE+32;
++#[derive(Default)]
++struct Group{count:usize,first:Option<f32>,last:Option<f32>,records:Vec<Record>}
++struct Record{time:f32,frame:i32,section:usize,offset:usize,payload_bytes:usize,fields:Vec<u8>}
++#[derive(Default)]
++pub struct DemoFileIndex{groups:BTreeMap<u8,Group>,scanned:usize,indexed:usize,sections:usize,errors:usize,trailing:usize,unterminated:usize,limit:bool}
++fn read_len(b:&[u8],at:usize)->Option<usize>{usize::try_from(i32::from_le_bytes(b.get(at..at+4)?.try_into().ok()?)).ok()}
++fn fixed(b:&[u8],len:usize)->Option<&[u8]>{b.get(..len)}
++fn vector(b:&[u8],at:usize)->[f32;3]{[f32v(b,at),f32v(b,at+4),f32v(b,at+8)]}
++fn label(id:u8)->(&'static str,&'static str){match id{
++ 0=>("Sign-on packet","Partial"),1=>("Network packet","Partial"),2=>("Start time","Counted"),3=>("Console command","Excluded"),4=>("Client data","Partial"),5=>("End of section","Counted"),6=>("Local event","Counted"),7=>("Weapon animation","Partial"),8=>("Local sound","Partial"),9=>("Client-DLL data","Excluded"),_=>("Other demo record","Counted")}}
++impl DemoFileIndex{
++ pub fn parse(b:&[u8])->Self{
++  let mut out=Self::default();
++  let Some(dir)=read_len(b,h::DIRECTORY_OFFSET) else{return out};
++  let Some(n)=read_len(b,dir).filter(|n|(1..=1024).contains(n))else{return out};
++  out.sections=n;
++  let mut ranges=Vec::<(usize,usize)>::new();
++  for section in 0..n{
++   let at=dir+4+section*d::SIZE;
++   let Some(start)=read_len(b,at+d::OFFSET)else{out.errors+=1;continue};
++   let Some(len)=read_len(b,at+d::FILE_LENGTH)else{out.errors+=1;continue};
++   let Some(end)=start.checked_add(len).filter(|end|start>=h::SIZE&&*end<=dir&&*end<=b.len())else{out.errors+=1;continue};
++   if ranges.iter().any(|&(s,e)|start<e&&s<end){out.errors+=1;continue}ranges.push((start,end));
++   let mut pos=start;let mut terminated=false;
++   while pos<end{
++    if out.scanned>=SCAN_LIMIT{out.limit=true;return out}
++    let Some(header)=b.get(pos..end).and_then(|b|b.get(..9))else{out.errors+=1;break};
++    let id=header[0];let time=f32v(header,1);let frame=i32v(header,5);let rest=&b[pos+9..end];
++    let payload=match id{
++     0|1=>read_len(rest,di::SIZE+28).filter(|n|*n<=65536).and_then(|n|fixed(rest,PACKET_PREFIX+n)),
++     2|5=>fixed(rest,0),3=>fixed(rest,64),4=>fixed(rest,32),6=>fixed(rest,84),7=>fixed(rest,8),
++     8=>read_len(rest,4).and_then(|n|n.checked_add(24)).and_then(|n|fixed(rest,n)),
++     9=>read_len(rest,0).and_then(|n|n.checked_add(4)).and_then(|n|fixed(rest,n)),_=>None};
++    let Some(payload)=payload else{out.errors+=1;break};
++    out.scanned+=1;
++    let g=out.groups.entry(id).or_default();g.count+=1;
++    if time.is_finite(){g.first=Some(g.first.map_or(time,|v|v.min(time)));g.last=Some(g.last.map_or(time,|v|v.max(time)));}
++    if out.indexed<INDEX_LIMIT&&time.is_finite(){
++      // Only fixed numeric fields are retained. Skip command/buffer contents,
++      // local sample names, network payloads and serialized client pointers.
++      let mut fields=Vec::new();match id{
++       0|1=>{for (a,z) in [(0,4),(di::REF_PARAMS+rp::VIEWORG,di::REF_PARAMS+rp::VIEWANGLES+12),(di::REF_PARAMS+rp::SIMVEL,di::REF_PARAMS+rp::VIEWHEIGHT+12),(di::REF_PARAMS+rp::PUNCHANGLE,di::REF_PARAMS+rp::PUNCHANGLE+12),(di::VIEW,di::VIEWMODEL+4),(di::SIZE,PACKET_PREFIX)]{fields.extend_from_slice(&payload[a..z]);}},
++       4|6|7=>fields.extend_from_slice(payload),
++       8=>{fields.extend_from_slice(&payload[..8]);fields.extend_from_slice(&payload[payload.len()-16..]);},
++       9=>fields.extend_from_slice(&payload[..4]),_=>{}
++      }
++      g.records.push(Record{time,frame,section,offset:pos,payload_bytes:payload.len(),fields});out.indexed+=1;
++    }
++    pos+=9+payload.len();
++    if id==5{out.trailing+=end-pos;terminated=true;break}
++   }
++   if !terminated{out.unterminated+=1;}
++  }out
++ }
++ pub fn status(&self)->Value{json!({"sections":self.sections,"framedRecords":self.scanned,"indexedRecords":self.indexed,"framingErrors":self.errors,"trailingBytesAfterTerminator":self.trailing,"unterminatedSections":self.unterminated,"scanLimitReached":self.limit,"complete":self.errors==0&&self.unterminated==0&&!self.limit})}
++ pub fn rows(&self)->Vec<Value>{self.groups.iter().map(|(&id,g)|{let (name,coverage)=label(id);json!({"group":"Demo record","id":id.to_string(),"name":name,"coverage":coverage,"count":g.count,"first":g.first,"last":g.last,"indexed":g.records.len()})}).collect()}
++ pub fn page(&self,id:&str,offset:usize)->Value{
++  let Ok(id)=id.parse::<u8>()else{return json!({"count":0,"indexed":0,"times":[],"details":[]})};
++  let Some(g)=self.groups.get(&id)else{return json!({"count":0,"indexed":0,"times":[],"details":[]})};
++  let start=offset.min(g.records.len());let records=&g.records[start..(start+100).min(g.records.len())];
++  let times=records.iter().map(|r|r.time).collect::<Vec<_>>();let details=records.iter().map(|r|{
++    let mut fields=json!({"directoryEntry":r.section,"fileOffset":r.offset,"fileFrame":r.frame,"fileTime":r.time,"payloadBytes":r.payload_bytes});
++    let p=&r.fields;let data=match id{
++     0|1=>json!({"recordedInfoTime":f32v(p,0),"viewOrigin":vector(p,4),"viewAngles":vector(p,16),"simulationVelocity":vector(p,28),"simulationOrigin":vector(p,40),"viewHeight":vector(p,52),"punchAngle":vector(p,64),"viewModelOrigin":vector(p,76),"viewModelIndex":i32v(p,88),"incomingSequence":i32v(p,92),"sequenceFields":((0..7).map(|i|i32v(p,92+i*4)).collect::<Vec<_>>()),"networkPayloadBytes":i32v(p,120)}),
++     4=>json!({"origin":vector(p,0),"viewAngles":vector(p,12),"weaponInventoryBits":i32v(p,24)as u32,"fov":f32v(p,28)}),
++     6=>json!({"flags":i32v(p,0),"eventIndex":i32v(p,4),"delay":f32v(p,8),"arguments":{"flags":i32v(p,12),"entity":i32v(p,16),"origin":vector(p,20),"angles":vector(p,32),"velocity":vector(p,44),"ducking":i32v(p,56),"floatParameters":[f32v(p,60),f32v(p,64)],"integerParameters":[i32v(p,68),i32v(p,72)],"booleanParameters":[i32v(p,76),i32v(p,80)]}}),
++     7=>json!({"animation":i32v(p,0),"body":i32v(p,4)}),
++     8=>json!({"channel":i32v(p,0),"sampleNameBytes":i32v(p,4),"volume":f32v(p,8),"attenuation":f32v(p,12),"flags":i32v(p,16),"pitch":i32v(p,20),"resourceExcluded":true}),
++     3=>json!({"commandExcluded":true}),9=>json!({"bufferBytes":i32v(p,0),"bufferExcluded":true}),_=>json!({})};
++    fields.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
++    json!({"match":"indexedOccurrence","records":[{"fields":fields,"notes":["Exact DEM container file clock; not a network playback timestamp."]}],"count":1,"indexed":1,"omitted":0})
++  }).collect::<Vec<_>>();
++  json!({"count":g.count,"indexed":g.records.len(),"offset":start,"times":times,"details":details})
++ }
++}
++#[cfg(test)]
++mod tests{
++ use super::*;
++ fn put32(b:&mut [u8],at:usize,n:i32){b[at..at+4].copy_from_slice(&n.to_le_bytes());}
++ fn record(kind:u8,t:f32,frame:i32,bytes:&[u8])->Vec<u8>{let mut b=vec![kind];b.extend_from_slice(&t.to_le_bytes());b.extend_from_slice(&frame.to_le_bytes());b.extend_from_slice(bytes);b}
++ fn fixture(sections:&[Vec<u8>])->Vec<u8>{let mut b=vec![0;h::SIZE];let mut dir=Vec::new();for s in sections{let mut entry=vec![0;d::SIZE];put32(&mut entry,d::OFFSET,b.len()as i32);put32(&mut entry,d::FILE_LENGTH,s.len()as i32);dir.extend_from_slice(&entry);b.extend_from_slice(s);}let off=b.len();put32(&mut b,h::DIRECTORY_OFFSET,off as i32);b.extend_from_slice(&(sections.len()as i32).to_le_bytes());b.extend_from_slice(&dir);b}
++ #[test]fn file_clock_and_private_bytes(){
++  let mut a=record(7,1.,2,&[14,0,0,0,2,0,0,0]);a.extend(record(3,1.,3,&[b'X';64]));a.extend(record(5,2.,4,&[]));a.extend([0xff;3]);
++  let mut b=record(7,1.,5,&[8,0,0,0,0,0,0,0]);b.extend(record(5,2.,6,&[]));
++  let ix=DemoFileIndex::parse(&fixture(&[a,b]));assert_eq!(ix.status()["complete"],true);assert_eq!(ix.status()["trailingBytesAfterTerminator"],3);
++  let first=ix.page("7",0);let r=&first["details"];assert_eq!(r[0]["records"][0]["fields"]["animation"],14);assert_eq!(r[1]["records"][0]["fields"]["animation"],8);assert_eq!(r[1]["records"][0]["fields"]["directoryEntry"],1);
++  let cmd=ix.page("3",0).to_string();assert!(!cmd.contains("XXXX"));assert!(cmd.contains("commandExcluded"));
++ }
++ #[test]fn truncated_record_does_not_invent_fields(){let ix=DemoFileIndex::parse(&fixture(&[record(7,0.,0,&[1,2])]));assert_eq!(ix.status()["complete"],false);assert_eq!(ix.status()["framedRecords"],0);assert_eq!(ix.status()["framingErrors"],1);}
++}
 diff --git a/crates/cstrike-web/src/replay_inventory.rs b/crates/cstrike-web/src/replay_inventory.rs
 new file mode 100644
-index 0000000..c970aad
+index 0000000..a5ed148
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_inventory.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,136 @@
 +//! Metadata-only inspection of actual framed GoldSrc protocol messages.
 +//! The inventory only returns counts, indexed timing and occurrence ordinals; typed fields are separately decoded.
 +use gs_hltv::world::{ReplayMessageCount, World};
@@ -4121,17 +4232,6 @@ index 0000000..c970aad
 +    for (&id,c) in &world.replay_temp_counts {
 +        rows.push(row("Temp entity",&id.to_string(),temp_name(id),temp_coverage(id),c));
 +    }
-+    for (&id,c) in &world.replay_demo_counts {
-+        let (name,coverage)=match id {
-+            0=>("Sign-on packet","Partial"),1=>("Network packet","Partial"),
-+            2=>("Start time","Counted"),3=>("Console command","Excluded"),
-+            4=>("Client data","Partial"),5=>("End of section","Counted"),
-+            6=>("Local event","Counted"),7=>("Weapon animation","Partial"),
-+            8=>("Local sound","Partial"),9=>("Client-DLL data","Excluded"),
-+            _=>("Other demo record","Counted"),
-+        };
-+        rows.push(row("Demo record",&id.to_string(),name,coverage,c));
-+    }
 +    for (id,c) in director_counts(world){
 +        let name=if id==55{"svc_timescale"}else{usize::try_from(id).ok().and_then(|i|gs_hltv::director::NAMES.get(i).copied()).unwrap_or("Unknown director")};
 +        let coverage=if matches!(id,6|7|9|10){"Excluded"}else if matches!(id,1|2|3|4|8|11|12|14|15|55){"Partial"}else{"Counted"};
@@ -4143,7 +4243,6 @@ index 0000000..c970aad
 +    let director=if group=="Director"{director_counts(world)}else{Default::default()};
 +    let count=match group {
 +        "Director"=>id.parse::<i32>().ok().and_then(|n|director.get(&n)),
-+        "Demo record"=>id.parse::<u8>().ok().and_then(|n|world.replay_demo_counts.get(&n)),
 +        "Service"=>id.parse::<u8>().ok().and_then(|n|world.replay_service_counts.get(&n)),
 +        "User"=>world.replay_user_counts.iter().find(|((n,name),_)|user_key(*n,name)==id).map(|(_,c)|c),
 +        "Client event"=>id.parse::<u16>().ok().and_then(|n|world.replay_event_counts.get(&n)),
@@ -4577,6 +4676,12 @@ index 63911d4..6b40d25 100644
 -    tex.name = "-0200".to_owned();
 -    tex.data.is_some().then_some(tex)
 +    gs_formats::custom_logo::decal_texture(data)
+diff --git a/crates/gs-common/src/layout.rs b/crates/gs-common/src/layout.rs
+index 344bff0..aa7c08a 100644
+--- a/crates/gs-common/src/layout.rs
++++ b/crates/gs-common/src/layout.rs
+@@ -201,0 +202 @@ pub mod ref_params {
++    pub const PUNCHANGLE: usize = 0xA0;
 diff --git a/crates/gs-formats/src/custom_logo.rs b/crates/gs-formats/src/custom_logo.rs
 new file mode 100644
 index 0000000..a98ba1b
@@ -4699,37 +4804,13 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/server.rs b/crates/gs-hltv/src/server.rs
-index 2cef6ec..5e91efa 100644
+index 2cef6ec..ec6f04a 100644
 --- a/crates/gs-hltv/src/server.rs
 +++ b/crates/gs-hltv/src/server.rs
-@@ -314,0 +315,2 @@ impl Server {
-+                    #[cfg(feature = "browser-replay")]
-+                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -318,0 +321,2 @@ impl Server {
-+                    #[cfg(feature = "browser-replay")]
-+                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -336,0 +341,2 @@ impl Server {
-+                    #[cfg(feature = "browser-replay")]
-+                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -345,0 +352,2 @@ impl Server {
-+                        #[cfg(feature = "browser-replay")]
-+                        world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -351,0 +360,2 @@ impl Server {
-+                    #[cfg(feature = "browser-replay")]
-+                    world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -360,0 +371,2 @@ impl Server {
-+                #[cfg(feature = "browser-replay")]
-+                world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -384,0 +397,2 @@ impl Server {
-+                #[cfg(feature = "browser-replay")]
-+                world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -390,0 +405,2 @@ impl Server {
-+            #[cfg(feature = "browser-replay")]
-+            world.replay_demo_counts.entry(cmd).or_default().record(f32::NAN, &mut world.replay_count_budget);
-@@ -464,0 +481,2 @@ impl Server {
+@@ -464,0 +465,2 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            let payload_start=s.byte_pos();
-@@ -465,0 +484,29 @@ impl Server {
+@@ -465,0 +468,29 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if !s.overflowed {
 +                world.replay_service_counts.entry(cmd as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -4759,7 +4840,7 @@ index 2cef6ec..5e91efa 100644
 +                    if let Some(fields)=safe{world.replay_protocol_services.push(crate::world::ReplayServiceRecord{time:self.time,id:cmd as u8,fields,payload_bytes:bytes.len()});}
 +                }
 +            }
-@@ -494,0 +542,7 @@ impl Server {
+@@ -494,0 +526,7 @@ impl Server {
 +            #[cfg(feature = "browser-replay")]
 +            if keep && self.time.is_finite() {
 +                let space = 32_768usize.saturating_sub(world.replay_unframed_sounds.len());
@@ -4767,7 +4848,7 @@ index 2cef6ec..5e91efa 100644
 +                    self.frame.replay_sounds.drain(..).take(space)
 +                        .map(|(kind,bytes)| (self.time,kind,bytes)));
 +            }
-@@ -520,0 +575,11 @@ impl Server {
+@@ -520,0 +559,11 @@ impl Server {
 +    /// Keep a bounded, typed packet sidecar, rather than rescanning mixed opcode streams.
 +    #[cfg(feature = "browser-replay")]
 +    fn capture_sound(&mut self,world:&mut World, kind: u8, payload: &[u8],playback:bool) {
@@ -4779,10 +4860,10 @@ index 2cef6ec..5e91efa 100644
 +        }
 +    }
 +
-@@ -542,0 +608,2 @@ impl Server {
+@@ -542,0 +592,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                let (mut last_args,mut last_delay)=([0u8;72],0f32);
-@@ -544,9 +611,20 @@ impl Server {
+@@ -544,9 +595,20 @@ impl Server {
 -                    s.skip_bits(10);
 -                    if s.read_bit() {
 -                        s.skip_bits(11);
@@ -4812,33 +4893,33 @@ index 2cef6ec..5e91efa 100644
 +                                index,packet_index:packet,args:last_args,delay:last_delay
 +                            });
 +                        }
-@@ -553,0 +632,2 @@ impl Server {
+@@ -553,0 +616,2 @@ impl Server {
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(index,packet,args,delay);
-@@ -598,0 +679,2 @@ impl Server {
+@@ -598,0 +663,2 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed { self.capture_sound(world,6,&payload,true); }
-@@ -625,0 +708,2 @@ impl Server {
+@@ -625,0 +692,2 @@ impl Server {
 +                        #[cfg(feature = "browser-replay")]
 +                        world.replay_light_style(i,&style);
-@@ -642,0 +727,6 @@ impl Server {
+@@ -642,0 +711,6 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&(0..32).contains(&slot)&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192
 +                    && world.players.get(slot.max(0)as usize).is_some_and(|p|p.active&&(p.userid!=userid||info.is_empty()||info[0]==0))
 +                    && world.replay_custom_spray_history.iter().rev().find(|(_,id,_)|*id==slot+1).is_some_and(|(_,_,h)|h.is_some()){
 +                    world.replay_custom_spray_history.push((self.time,slot+1,None));
 +                }
-@@ -668,0 +759,2 @@ impl Server {
+@@ -668,0 +743,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(world,16,&(v as u16).to_le_bytes(),true); }
-@@ -674 +766,5 @@ impl Server {
+@@ -674 +750,5 @@ impl Server {
 -                    s.read_bits(24);
 +                    let slot=s.read_bits(5) as u8;let ping=s.read_bits(12) as u16;let loss=s.read_bits(7) as u8;
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed && world.replay_pings.len()<1_000_000 {world.replay_pings.push((self.time,slot+1,ping,loss));}
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=(slot,ping,loss);
-@@ -689,4 +785,10 @@ impl Server {
+@@ -689,4 +769,10 @@ impl Server {
 -                s.skip_bits(10);
 -                world.parse_event(s);
 -                if s.read_bit() {
@@ -4853,7 +4934,7 @@ index 2cef6ec..5e91efa 100644
 +                    if time.is_finite()&&world.replay_protocol_events.len()<200_000 {
 +                        world.replay_protocol_events.push(crate::world::ReplayEventRecord{time,packet_time:self.time,index,packet_index:None,args,delay:Some(delay),service:21});
 +                    }
-@@ -693,0 +796,7 @@ impl Server {
+@@ -693,0 +780,7 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if let Some(args)=args
 +                    && !s.overflowed && self.frame.replay_client_events.len()<256 {
@@ -4861,29 +4942,29 @@ index 2cef6ec..5e91efa 100644
 +                }
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(index,args,delay);
-@@ -738,0 +848,2 @@ impl Server {
+@@ -738,0 +832,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed { self.capture_sound(world,29,&p,matches!(self.state,7|8)); }
-@@ -766,0 +878,2 @@ impl Server {
+@@ -766,0 +862,2 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if (0..256).contains(&i) && !t.is_empty() && t.len()<=16 {world.replay_decal_names.insert(i,t.clone());}
-@@ -841 +954 @@ impl Server {
+@@ -841 +938 @@ impl Server {
 -                s.read_byte();
 +                let kind = s.read_byte();
-@@ -846,2 +959,4 @@ impl Server {
+@@ -846,2 +943,4 @@ impl Server {
 -                if flags & 4 != 0 {
 -                    s.skip_bytes(16);
 +                let digest=if flags&4!=0 {s.read_buf(16).and_then(|b|<[u8;16]>::try_from(b.as_slice()).ok())}else{None};
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&kind==3&&self.time.is_finite()&&world.replay_custom_spray_history.len()<8192{
 +                    world.replay_custom_spray_history.push((self.time,idx+1,digest));
-@@ -848,0 +964,2 @@ impl Server {
+@@ -848,0 +948,2 @@ impl Server {
 +                #[cfg(not(feature = "browser-replay"))]
 +                let _=(kind,digest);
-@@ -886 +1003 @@ impl Server {
+@@ -886 +987 @@ impl Server {
 -                    c.read_from_stream(s);
 +                    let valid=c.read_from_stream(s);
-@@ -887,0 +1005,10 @@ impl Server {
+@@ -887,0 +989,10 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if valid&&c.time.is_finite()&&c.data.len()+1==len&&world.replay_director_commands.len()<200_000 {
 +                        let mut record=c.clone();
@@ -4894,7 +4975,7 @@ index 2cef6ec..5e91efa 100644
 +                    }
 +                    #[cfg(not(feature = "browser-replay"))]
 +                    let _=valid;
-@@ -891,0 +1019,8 @@ impl Server {
+@@ -891,0 +1003,8 @@ impl Server {
 +                    #[cfg(feature = "browser-replay")]
 +                    if !s.overflowed&&len>0&&payload.len()==len+1&&self.time.is_finite()&&world.replay_director_commands.len()<200_000{
 +                        let kind=i32::from(payload[1]);
@@ -4903,12 +4984,12 @@ index 2cef6ec..5e91efa 100644
 +                            world.replay_director_commands.push(DirectorCmd{time:self.time,kind,data,index:0});
 +                        }
 +                    }
-@@ -921,0 +1057,4 @@ impl Server {
+@@ -921,0 +1041,4 @@ impl Server {
 +                #[cfg(feature = "browser-replay")]
 +                if !s.overflowed&&self.time.is_finite()&&v.is_finite()&&world.replay_timescales.len()<200_000{
 +                    world.replay_timescales.push((self.time,v));
 +                }
-@@ -1084,0 +1224,12 @@ impl Server {
+@@ -1084,0 +1208,12 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            world.replay_temp_counts.entry(ty as u8).or_default().record(self.time, &mut world.replay_count_budget);
@@ -4921,7 +5002,7 @@ index 2cef6ec..5e91efa 100644
 +            && world.replay_temps.len() < 200_000 && payload.len() <= 512 {
 +            world.replay_temps.push((self.time, payload.clone()));
 +        }
-@@ -1149,0 +1301,33 @@ impl Server {
+@@ -1149,0 +1285,33 @@ impl Server {
 +        #[cfg(feature = "browser-replay")]
 +        if !s.overflowed {
 +            let key = (cmd as u8, um.name);
@@ -4956,7 +5037,7 @@ index 2cef6ec..5e91efa 100644
 +        }
 +
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..8019859 100644
+index bd20619..4ee395f 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,66 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -5063,7 +5144,7 @@ index bd20619..8019859 100644
 +    }
 +}
 +
-@@ -144,0 +245,50 @@ pub struct World {
+@@ -144,0 +245,48 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -5090,8 +5171,6 @@ index bd20619..8019859 100644
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_count_budget: usize,
 +    #[cfg(feature = "browser-replay")]
-+    pub replay_demo_counts: std::collections::BTreeMap<u8, ReplayMessageCount>,
-+    #[cfg(feature = "browser-replay")]
 +    pub replay_director_commands: Vec<crate::director::DirectorCmd>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_timescales: Vec<(f32,f32)>,
@@ -5114,7 +5193,7 @@ index bd20619..8019859 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +352,49 @@ impl World {
+@@ -201,0 +350,47 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -5140,8 +5219,6 @@ index bd20619..8019859 100644
 +            #[cfg(feature = "browser-replay")]
 +            replay_count_budget: 1_000_000,
 +            #[cfg(feature = "browser-replay")]
-+            replay_demo_counts: Default::default(),
-+            #[cfg(feature = "browser-replay")]
 +            replay_director_commands: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_timescales: Vec::new(),
@@ -5164,7 +5241,7 @@ index bd20619..8019859 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +477,21 @@ impl World {
+@@ -277,0 +473,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
@@ -5176,7 +5253,6 @@ index bd20619..8019859 100644
 +            self.replay_event_counts.clear();
 +            self.replay_temp_counts.clear();
 +            self.replay_count_budget = 1_000_000;
-+            self.replay_demo_counts.clear();
 +            self.replay_director_commands.clear();self.replay_timescales.clear();
 +            self.replay_grenade_tracks.clear();self.replay_grenade_active.clear();self.replay_grenade_models.clear();
 +            self.replay_pings.clear();
@@ -5186,13 +5262,13 @@ index bd20619..8019859 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -434,0 +655,5 @@ impl World {
+@@ -434,0 +650,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +662,24 @@ impl World {
+@@ -436,0 +657,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -5217,7 +5293,7 @@ index bd20619..8019859 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +697,9 @@ impl World {
+@@ -447,0 +692,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -5227,7 +5303,7 @@ index bd20619..8019859 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +760,8 @@ impl World {
+@@ -502 +755,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -5237,7 +5313,7 @@ index bd20619..8019859 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +873,24 @@ impl World {
+@@ -607,0 +868,24 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_sounds = nf.replay_sounds.clone();
@@ -5262,7 +5338,7 @@ index bd20619..8019859 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +898,15 @@ impl World {
+@@ -608,0 +893,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -5278,7 +5354,7 @@ index bd20619..8019859 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +921,73 @@ impl World {
+@@ -616,0 +916,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -5352,7 +5428,7 @@ index bd20619..8019859 100644
 +        out
 +    }
 +
-@@ -754,7 +1131,8 @@ impl World {
+@@ -754,7 +1126,8 @@ impl World {
 -    /// `ParseEvent`: one event_args delta, discarded.
 -    pub fn parse_event(&mut self, s: &mut BitBuffer) {
 -        if let Some(d) = self.delta("event_t") {
@@ -5738,7 +5814,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..a6791bc
+index 0000000..7d0990b
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,152 @@
@@ -5865,7 +5941,7 @@ index 0000000..a6791bc
 +
 +### Event inspector
 +
-+Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records use a separate clock and are counted without seek timestamps. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
++Open **Events** after decoding a DEM to inspect the actual framed service messages, registered user messages, client event scripts, temporary entities and demo container records. Filter by name, category, opcode or playback coverage. Select a message to page through indexed network timestamps and seek to an individual occurrence. Counts include sign-on records and packets without entity snapshots; nested categories overlap. Coverage is partial where a playback path exists, not proof of exact visual parity. Demo container records are independently indexed in directory order, retaining the exact original file clock, frame number and byte offset. Their clock is separate from network playback and never used to seek. Expand records for recorded numeric local-camera, client-data, animation, local-event and sound metadata; network content, command text, sound sample names and opaque client-DLL buffers are never exported. The independent index covers up to 200,000 finite-time DEM records and scans up to 1,000,000 complete records within validated non-overlapping directory sections; incomplete framing, scan limits and bytes after a section terminator are explicitly marked; trailing bytes are not interpreted as records. No message payload text, voice, executable console commands or client-DLL data is exposed or executed. Timestamp indexing is capped at 200,000 per message type and 1,000,000 total; counts continue independently. Malformed/unrecognized framing can end decoding and is not included in successful message counts.
 +
 +### Recorded temporary effects
 +
@@ -9569,15 +9645,15 @@ index 0000000..23d4631
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
-index 0000000..a575212
+index 0000000..54d71ce
 --- /dev/null
 +++ b/web/replay-inspector.js
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,125 @@
 +const $=id=>document.getElementById(id);
 +const fmt=n=>Number(n||0).toLocaleString();
 +const clock=t=>{
-+  const ms=Math.max(0,Math.round(t*1000));
-+  return Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
++  const ms=Math.round(Math.abs(t)*1000);
++  return (t<0?"−":"")+Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0")+"."+String(ms%1000).padStart(3,"0");
 +};
 +export class ProtocolInspector {
 +  constructor(send,seek){
@@ -9606,7 +9682,8 @@ index 0000000..a575212
 +    $("protocolToggle").disabled=!rows.length;
 +    $("protocolGroup").value="";$("protocolFilter").value="";
 +    const indexed=rows.reduce((n,r)=>n+r.indexed,0),total=rows.reduce((n,r)=>n+r.count,0);
-+    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times";
++    const container=meta.demoContainer;
++    $("protocolSummary").textContent=fmt(rows.length)+" message types · "+fmt(total)+" framed records · "+fmt(indexed)+" indexed times"+(container&&!container.complete?" · DEM container partially indexed":"")+(container?.trailingBytesAfterTerminator?" · "+fmt(container.trailingBytesAfterTerminator)+" trailing bytes ignored":"");
 +  }
 +  render(){
 +    const filter=$("protocolFilter").value.toLowerCase(),group=$("protocolGroup").value;
@@ -9640,13 +9717,14 @@ index 0000000..a575212
 +    if(m.request!==this.request||!this.selected)return;
 +    const r=this.selected;this.offset=m.offset||0;
 +    const n=m.times?.length||0,decoded=(m.details||[]).filter(d=>d.records.length>0).length;
-+    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; index limit reached)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
++    $("protocolOccurrenceSummary").textContent=n?fmt(this.offset+1)+"–"+fmt(this.offset+n)+" of "+fmt(m.indexed)+" indexed"+(m.indexed<m.count?" ("+fmt(m.count)+" counted; partial timestamp index)":"")+" · fields "+decoded+"/"+n:"No indexed timestamps.";
 +    const frag=document.createDocumentFragment(),occurrences=[];
 +    for(const [i,t] of (m.times||[]).entries()){
 +      const row=document.createElement("div"),button=document.createElement("button");button.type="button";row.className="protocol-occurrence";
 +      const fileClock=r.group==="Demo record";
 +      const inRange=!fileClock&&Number.isFinite(t)&&t>=this.meta.start&&t<=this.meta.end;
-+      const label=fileClock&&Number.isFinite(t)?"File "+clock(t):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
++      const section=m.details?.[i]?.records?.[0]?.fields?.directoryEntry;
++      const label=fileClock&&Number.isFinite(t)?"File "+clock(t)+(Number.isInteger(section)?" · Section "+section:""):inRange?clock(t-this.meta.start):"Sign-on / outside playback";
 +      button.textContent="#"+fmt(this.offset+i+1)+" · "+label;
 +      button.disabled=!inRange;
 +      button.onclick=()=>{this.dialog.close();this.seek(t);};
@@ -12634,6 +12712,44 @@ index 0000000..9e09328
 +  assert.deepEqual(errors,[]);
 +  console.log("PASS actual corpse and brass messages",backend,{corpse:corpse.length,brass:brass.length,renderable:direct.length});
 +}finally{await browser.close();decoder.free();}
+diff --git a/web/test-demo-file-recording.mjs b/web/test-demo-file-recording.mjs
+new file mode 100644
+index 0000000..b58ff89
+--- /dev/null
++++ b/web/test-demo-file-recording.mjs
+@@ -0,0 +1,32 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++function rawRecords(b){
++ const offset=b.readInt32LE(540),sections=b.readInt32LE(offset),records=new Map();let trailing=0;
++ for(let section=0;section<sections;section++){
++  const entry=offset+4+92*section,start=b.readInt32LE(entry+84),end=start+b.readInt32LE(entry+88);let at=start;
++  while(at<end){const id=b[at],time=b.readFloatLE(at+1),frame=b.readInt32LE(at+5),p=at+9;
++   const size=id===0||id===1?468+b.readInt32LE(p+464):id===8?24+b.readInt32LE(p+4):id===9?4+b.readInt32LE(p):({2:0,3:64,4:32,5:0,6:84,7:8})[id];
++   assert(Number.isInteger(size)&&size>=0&&p+size<=end);let rows=records.get(id);if(!rows)records.set(id,rows=[]);rows.push({at,time,frame,section,size,p});at=p+size;
++   if(id===5){trailing+=end-at;break;}
++  }
++ }return {records,trailing,sections};
++}
++for(const file of process.argv.slice(2)){
++ const bytes=fs.readFileSync(file),raw=rawRecords(bytes),r=new Replay(bytes);while(!r.step(256)){}
++ const info=JSON.parse(r.metadata()).demoContainer,rows=JSON.parse(r.protocol_inventory()).filter(e=>e.group==='Demo record');assert(info.complete);assert.equal(info.trailingBytesAfterTerminator,raw.trailing);assert.equal(info.sections,raw.sections);assert.equal(info.framedRecords,[...raw.records.values()].reduce((n,x)=>n+x.length,0));assert.equal(rows.length,raw.records.size);
++ let checked=0;
++ for(const row of rows){const id=Number(row.id),expected=raw.records.get(id);assert.equal(row.count,expected.length);assert.equal(row.indexed,expected.length);
++  for(let offset=0;offset<row.indexed;offset+=100){const page=JSON.parse(r.protocol_occurrences(row.group,row.id,offset));assert.equal(page.offset,offset);assert.equal(page.indexed,row.indexed);
++    for(let i=0;i<page.times.length;i++){const source=expected[offset+i],f=page.details[i].records[0].fields;assert.equal(page.times[i],source.time);assert.equal(f.fileTime,source.time);assert.equal(f.fileFrame,source.frame);assert.equal(f.directoryEntry,source.section);assert.equal(f.fileOffset,source.at);assert.equal(f.payloadBytes,source.size);assert.equal(page.details[i].match,'indexedOccurrence');
++      if(id===0||id===1){assert.equal(f.incomingSequence,bytes.readInt32LE(source.p+436));assert.equal(f.networkPayloadBytes,bytes.readInt32LE(source.p+464));assert.deepEqual(f.viewAngles,[0,1,2].map(j=>bytes.readFloatLE(source.p+16+j*4)));}
++      if(id===4)assert.equal(f.fov,bytes.readFloatLE(source.p+28));
++      if(id===6)assert.equal(f.eventIndex,bytes.readInt32LE(source.p+4));
++      if(id===7){assert.equal(f.animation,bytes.readInt32LE(source.p));assert.equal(f.body,bytes.readInt32LE(source.p+4));}
++      if(id===8){assert(f.resourceExcluded);assert.equal(f.channel,bytes.readInt32LE(source.p));assert.equal(f.pitch,bytes.readInt32LE(source.p+source.size-4));assert(!('sample' in f));}
++      if(id===3){assert(f.commandExcluded);assert(!('command' in f));}
++      if(id===9){assert(f.bufferExcluded);assert.equal(f.bufferBytes,bytes.readInt32LE(source.p));assert(!('buffer' in f));}
++      checked++;
++    }
++  }
++ }assert.equal(checked,info.indexedRecords);console.log('PASS independently compared every indexed file record',file,info);r.free();
++}
 diff --git a/web/test-director-browser.mjs b/web/test-director-browser.mjs
 new file mode 100644
 index 0000000..a28680d
@@ -12995,17 +13111,18 @@ index 0000000..fc9d683
 +console.log("PASS seek-stable recorded HUD metadata, recipient-local damage and reload isolation");
 diff --git a/web/test-inspector-browser.mjs b/web/test-inspector-browser.mjs
 new file mode 100644
-index 0000000..08a2895
+index 0000000..f68abb4
 --- /dev/null
 +++ b/web/test-inspector-browser.mjs
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +import {chromium} from "playwright";
 +import assert from "node:assert/strict";
++import fs from "node:fs/promises";
 +const {REPLAY_DEM,REPLAY_POV,REPLAY_URL}=process.env;
 +assert(REPLAY_DEM);
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:["--no-sandbox"]});
 +try{
-+  const page=await browser.newPage({viewport:{width:1440,height:900}});
++  const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
 +  const errors=[];page.on("pageerror",e=>errors.push(e.message));
 +  // Inspector is independent of assets and 3D rendering.
 +  await page.route("**/stock-assets/v1/**",r=>r.fulfill({status:404}));
@@ -13042,8 +13159,15 @@ index 0000000..08a2895
 +    assert(await page.locator("#protocolRows tr").count()>0);
 +    assert.equal(await page.locator("#protocolFilter").inputValue(),"");
 +    await page.getByRole("button",{name:/Weapon animation/}).click();
-+    await page.waitForFunction(()=>document.querySelector("#protocolOccurrenceSummary").textContent==="No indexed timestamps.");
++    await page.waitForFunction(()=>document.querySelector("#protocolOccurrenceSummary").textContent.includes("of"));
 +    assert.equal(await page.locator("#protocolNext").isDisabled(),true);
++    assert(await page.locator(".protocol-occurrence>button").first().isDisabled());
++    assert((await page.locator(".protocol-occurrence>button").first().innerText()).includes("File"));
++    await page.locator(".protocol-occurrence summary").first().click();
++    const animation=JSON.parse(await page.locator(".protocol-occurrence pre").first().textContent());assert.equal(animation.animation,14);assert.equal(animation.body,2);assert.equal(animation.directoryEntry,1);
++    await page.screenshot({path:"/tmp/replay-demo-file-mobile.png"});
++    const pending=page.waitForEvent("download");await page.locator("#protocolExport").click();const downloaded=await pending;
++    const json=JSON.parse(await fs.readFile(await downloaded.path(),"utf8"));assert.equal(json.occurrences[0].clock,"demoFile");assert.equal(json.occurrences[0].seekable,false);assert.deepEqual(json.occurrences[0].records[0].fields,animation);
 +  }
 +  assert.deepEqual(errors,[]);
 +  console.log("PASS: actual HLTV inventory, paging, seek, mobile, new POV reset, no browser errors");
@@ -15210,7 +15334,7 @@ index 0000000..b92b94c
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..5acca18
+index 0000000..ca6e83f
 --- /dev/null
 +++ b/web/worker.js
 @@ -0,0 +1,74 @@
@@ -15270,7 +15394,7 @@ index 0000000..5acca18
 +    if(m.kind==="protocolOccurrences"&&decoder){
 +      const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
 +      fieldsFor(m.group,m.id);
-+      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:fieldsIndex.details(m.group,m.id,page)});
++      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
 +    }
 +    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
 +    if (m.kind === "map") {

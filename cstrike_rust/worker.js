@@ -54,7 +54,7 @@ self.onmessage = async ({ data: m }) => {
     if(m.kind==="protocolOccurrences"&&decoder){
       const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
       fieldsFor(m.group,m.id);
-      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:fieldsIndex.details(m.group,m.id,page)});
+      self.postMessage({kind:"protocolOccurrences",request:m.request,...page,details:page.details??fieldsIndex.details(m.group,m.id,page)});
     }
     if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
     if (m.kind === "map") {
