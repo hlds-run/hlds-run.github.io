@@ -8,7 +8,7 @@ const clock=t=>{
 export class ProtocolInspector {
   constructor(send,seek,currentTime){
     this.send=send;this.seek=seek;this.dialog=$("protocolDialog");this.request=0;this.clientReceiptRequest=0;this.clientReceiptPending=new Map();
-    this.snapshot=new SnapshotInspector(send,seek,currentTime,(active)=>this.snapshotMode(active));
+    this.snapshot=new SnapshotInspector(send,seek,currentTime,(active,mode)=>this.snapshotMode(active,mode));
     $("protocolToggle").onclick=()=>{if(this.rows.length){this.snapshot.leave();this.dialog.showModal();this.render();}};
     $("protocolClose").onclick=()=>this.dialog.close();
     $("protocolGroup").onchange=$("protocolFilter").oninput=()=>this.render();
@@ -115,6 +115,9 @@ export class ProtocolInspector {
           const body=document.createElement("div"),pre=document.createElement("pre");body.className="protocol-field-record";
           if(detail.records.length>1){const heading=document.createElement("strong");heading.textContent="Decoded record "+(j+1);body.append(heading);}
           pre.textContent=JSON.stringify(record.fields,null,2);body.append(pre);
+          if(Number.isInteger(record.fields?.baselineReceiptIndex)&&record.fields.baselineReceiptAvailable){
+            const open=document.createElement("button");open.type="button";open.className="baseline-receipt-open";open.textContent="Inspect original baseline entities";open.onclick=()=>this.snapshot.openBaseline(record.fields.baselineReceiptIndex);body.append(open);
+          }
           if(Number.isInteger(record.fields?.clientReceiptIndex)&&record.fields.clientReceiptAvailable){
             const open=document.createElement("button"),receipt=document.createElement("div");open.type="button";open.className="client-receipt-open";open.textContent="Inspect original client / weapon delta";receipt.className="client-receipt-result";receipt.hidden=true;
             open.onclick=()=>{
@@ -141,9 +144,9 @@ export class ProtocolInspector {
     $("protocolNext").disabled=this.offset+n>=m.indexed;
     $("protocolExport").disabled=!n;
   }
-  snapshotMode(active){
-    $("protocolTitle").textContent=active?"Entity snapshot":"Event inspector";
-    for(const id of ["protocolSummary","protocolNote","protocolFilters","protocolBody"])$(id).hidden=active;
+  snapshotMode(active,mode){
+    $("protocolTitle").textContent=active?(mode==="baseline"?"Original baseline":"Entity snapshot"):"Event inspector";
+    for(const id of ["protocolSummary","protocolCoverage","protocolNote","protocolFilters","protocolBody"])if($(id))$(id).hidden=active;
     $("protocolSnapshotView").hidden=!active;
   }
   receiveSnapshot(m){this.snapshot.receive(m);}
