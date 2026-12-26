@@ -1,4 +1,4 @@
-import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph} from "./replay-ui.js";
+import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 import {DirectorTimeline} from "./replay-director.js";
 import {examples,findExample,fetchPinned} from "./replay-examples.js";
 import { ProtocolInspector } from "./replay-inspector.js";
@@ -503,8 +503,24 @@ function clock(t) {
   );
 }
 function status(s) {
-  $("status").textContent = s;
+  $("status").textContent = s;$("status").title=s;
 }
+function setExamplesExpanded(expanded){
+  $("examplesSection").dataset.expanded=String(expanded);$("examplesToggle").setAttribute("aria-expanded",String(expanded));$("examplesToggle").textContent=expanded?"Hide examples ▴":"Examples ▾";
+}
+function setToolbarExpanded(expanded){
+  $("replayToolbar").dataset.expanded=String(expanded);$("mobileMore").setAttribute("aria-expanded",String(expanded));$("mobileMore").textContent=expanded?"Less ▴":"More ▾";
+  if(!expanded)for(const id of ["lighting","audioSettings"]){$(id).open=false;}
+}
+function setPlayerReady(ready){
+  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);
+}
+function setReplayHeader(meta,events=[]){
+  const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
+  if(mode==="pov"){$("povMap").textContent=meta.map;$("povElapsed").textContent="00:00";$("povDuration").textContent="/ "+clock(meta.end-meta.start);}
+}
+$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
+$("mobileMore").onclick=()=>setToolbarExpanded($("replayToolbar").dataset.expanded!=="true");
 function stop() {
   audio.stop(time);
   playing = false;
@@ -515,6 +531,7 @@ function clear() {
   reset3d();
   stop();
   meta = null;
+  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
   frame = null;
   events = [];
   effectAssets = [];
@@ -622,7 +639,7 @@ function receive(m) {
     $("sprayStatus").textContent=spraySummary();
     updateSprayControls();
     events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-    timeline = new HudTimeline(events);
+    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);setPlayerReady(true);
     director=new DirectorTimeline(m.directorEvents||[]);
     $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
     clientIndex = eventIndex(m.clientEvents || []);
@@ -823,7 +840,9 @@ function updateHUD() {
     state.timerShown===false?(state.bomb?.planted?"C4":"—:—"):roundEnd !== null ? clock(roundEnd - now) : "—:—",
   );
   const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
-  setText("roundNumber",completed===null?"Round —":"Round "+(completed+((roundEnd!==null&&roundEnd>now)||state.bomb?.planted?1:0)));
+  const activeRound=(roundEnd!==null&&roundEnd>now)||state.bomb?.planted;
+  setText("roundNumber",completed===null||completed===0&&!activeRound?"Round —":"Round "+(completed+(activeRound?1:0)));
+  if($("viewer").dataset.headerMode==="pov"){setText("povElapsed",clock(now-meta.start));setText("povDuration","/ "+clock(meta.end-meta.start));}
   const visible = new Map();
   for (const p of players) {
     p.team = teams[p.slot] || "UNKNOWN";
@@ -867,6 +886,7 @@ function updateHUD() {
       };
     })
     .sort((a, b) => a.slot - b.slot);
+  $("viewer").dataset.soloPov=String(!meta.hltv&&!!frame.pov&&allRows.length===1&&allRows[0].slot===frame.pov.slot);
   const rows=allRows.filter(p=>["TERRORIST","CT"].includes(p.team));
   scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
   keySlots=assignObserverKeys(rows);
@@ -1293,10 +1313,20 @@ $("reset").onclick = () => {
   updateHUD();
   draw();
 };
-$("fullscreen").onclick = () =>
-  document.fullscreenElement
-    ? document.exitFullscreen()
-    : $("viewer").requestFullscreen?.();
+let fullscreenPending=false;
+function setImmersive(enabled){
+  $("viewer").classList.toggle("immersive",enabled);document.body.classList.toggle("replay-immersive",enabled);
+  setControl($("fullscreen"),enabled?"exitFullscreen":"fullscreen",enabled?"Exit immersive view":"Fullscreen","F");
+  draw();if(meta)shortcutToggle("Immersive view",enabled);
+}
+$("fullscreen").onclick=async()=>{
+  const viewer=$("viewer");if(fullscreenPending)return;
+  if(viewer.classList.contains("immersive")){setImmersive(false);return;}
+  if(document.fullscreenElement){try{await document.exitFullscreen();}catch{}return;}
+  fullscreenPending=true;
+  try{if(typeof viewer.requestFullscreen==="function"){try{await viewer.requestFullscreen();if(document.fullscreenElement===viewer)return;}catch{}}setImmersive(true);}
+  finally{fullscreenPending=false;}
+};
 function updateScoreboard(){
   const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
   const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||(b.kills??-1)-(a.kills??-1)||a.slot-b.slot);
@@ -1335,7 +1365,7 @@ function showScoreboard(){
 if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 const shortcuts=[
- ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / auto follow"]
+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 ];
 $("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -1360,6 +1390,7 @@ document.addEventListener("keydown", (e) => {
   if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
   if(key==="escape"){
     if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
+    if($("viewer").classList.contains("immersive")){e.preventDefault();setImmersive(false);return;}
     if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
     return;
   }

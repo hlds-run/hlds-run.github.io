@@ -63,6 +63,14 @@ export function setControl(element, name, label, keys = "") {
   else element.removeAttribute("aria-keyshortcuts");
   element.replaceChildren(symbol(name), textNode(label, "sr-only"));
 }
+// Local recordings without match evidence (practice/KZ, for example) have a
+// recorded POV clock, not a fictional competitive round or team score.
+export function replayHeaderMode(meta,events=[]){
+  if(!meta||meta.hltv!==false)return "match";
+  if(events.some(e=>(e.kind==="score"&&["CT","TERRORIST"].includes(e.team)&&e.score>0)||(e.kind==="roundOutcome"&&["CT","TERRORIST"].includes(e.result))))return "match";
+  const teams=new Set(events.filter(e=>e.kind==="team").map(e=>e.team));
+  return teams.has("CT")&&teams.has("TERRORIST")?"match":"pov";
+}
 export function installReplayControls() {
   const $ = (id) => document.getElementById(id);
   const controls = {
