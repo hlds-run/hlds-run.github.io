@@ -482,14 +482,14 @@ index d162e0e..7c5189b 100644
 @@ -7,0 +8 @@ pub mod events;
 +mod fire_choices;
 diff --git a/crates/cstrike-game/src/game/scene.rs b/crates/cstrike-game/src/game/scene.rs
-index bc75c5b..91dcc20 100644
+index bc75c5b..55eaa05 100644
 --- a/crates/cstrike-game/src/game/scene.rs
 +++ b/crates/cstrike-game/src/game/scene.rs
 @@ -913,0 +914 @@ impl Running {
 +                    replay_xray: Vec::new(),
 @@ -977 +978 @@ impl Running {
 -            scene: Scene { brushes, studios, sprites, shadows, transparent, particles, effects: effect_batches, normal, only_client_draw, dlights, overlay, layers: claims.layers, skip_world: claims.world, hdr: claims.hdr },
-+            scene: Scene { brushes, studios, replay_xray:Vec::new(), sprites, shadows, transparent, particles, effects: effect_batches, normal, only_client_draw, dlights, overlay, layers: claims.layers, skip_world: claims.world, hdr: claims.hdr },
++            scene: Scene { brushes, studios, replay_xray:Vec::new(), replay_smoke:Vec::new(), sprites, shadows, transparent, particles, effects: effect_batches, normal, only_client_draw, dlights, overlay, layers: claims.layers, skip_world: claims.world, hdr: claims.hdr },
 diff --git a/crates/cstrike-web-render/Cargo.toml b/crates/cstrike-web-render/Cargo.toml
 new file mode 100644
 index 0000000..a86662e
@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..438e12a
+index 0000000..7a5dbd4
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1174 @@
+@@ -0,0 +1,1176 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1199,6 +1199,7 @@ index 0000000..438e12a
 +        }
 +        self.scene.studios.clear();
 +        self.scene.replay_xray.clear();
++        self.scene.replay_smoke.clear();
 +        self.scene.sprites.clear();
 +        self.scene.effects.clear();
 +        self.scene.particles.clear();
@@ -1670,6 +1671,7 @@ index 0000000..438e12a
 +        self.camera_pose["localShells"]=replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time,recorded_pov&&alive,self.right_hand);
 +        self.camera_pose["recordedCorpses"]=replay_effects::recorded_corpses(&self.models,&self.renderer,&mut self.scene,&frame,&view,sky_color,sky_vec);
 +        self.camera_pose["effectMarkers"] = replay_effects::effects(&self.sprites,&mut self.scene,&self.spatial,&frame,view.time);
++        self.camera_pose["smokeOccluders"]=serde_json::json!(self.scene.replay_smoke.len());
 +        self.camera_pose["effectStreakVertices"] = serde_json::json!(replay_effects::streaks(self.tracer_dot, &mut self.scene, &frame, &view, w, h));
 +        self.camera_pose["recordedTentEffects"] = replay_effects::recorded_tents(&self.sprites,&self.models,&self.renderer,&mut self.scene,&self.spatial,&frame,&view,w,h,sky_color,sky_vec);
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
@@ -1712,10 +1714,10 @@ index 0000000..438e12a
 +}
 diff --git a/crates/cstrike-web-render/src/replay_effects.rs b/crates/cstrike-web-render/src/replay_effects.rs
 new file mode 100644
-index 0000000..e74d521
+index 0000000..9b19cf0
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/replay_effects.rs
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,515 @@
 +//! Recorded transient effects and spectator-only projected bounds.
 +use super::{err,vec3};
 +use glam::Vec3;
@@ -1760,7 +1762,16 @@ index 0000000..e74d521
 +        if age<0.||age>=life{return;}
 +        let size=200.+age*if inside{1.5}else{3.};
 +        let alpha=190./255.*((life-age)/5.).clamp(0.,1.);
-+        sprite(scene,handle,(i%s.frames.len().max(1).min(2))as f32,clipped(world,origin,at),size/s.max_width.max(1)as f32,RenderMode::TransAlpha,alpha,[165;3]);
++        let center=clipped(world,origin,at);
++        let before=scene.sprites.len();
++        sprite(scene,handle,(i%s.frames.len().max(1).min(2))as f32,center,size/s.max_width.max(1)as f32,RenderMode::TransAlpha,alpha,[165;3]);
++        // Use the very same visible puffs, size, collision-clipped origin and
++        // fade. The sphere describes the dense part of the reconstructed billboard,
++        // not an opaque rectangle or a grenade with an unlimited lifetime.
++        if scene.sprites.len()>before && alpha>0.15 && !scene.replay_xray.is_empty(){
++            let radius=size*0.42*(alpha/(190./255.)).sqrt();
++            scene.replay_smoke.push(center.extend(radius).to_array());
++        }
 +    };
 +    for i in 0..18{
 +        let yaw=if i<16{(i%8)as f32*45.}else if i==16{45.}else{270.};
@@ -7419,35 +7430,37 @@ index 882d68a..78862ca 100644
 @@ -16,0 +17 @@ mod renderer;
 +mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..716e1c0 100644
+index de4c4b4..5e6d701 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
-@@ -32,0 +33,2 @@ pub struct Scene {
+@@ -32,0 +33,4 @@ pub struct Scene {
 +    /// Offline replay only: indices of posed player studio draws and team colors.
 +    pub replay_xray: Vec<(usize,[f32;4])>,
-@@ -682,0 +685 @@ pub struct Renderer {
++    /// Offline replay only: reconstructed smoke puff center and effective radius.
++    pub replay_smoke: Vec<[f32;4]>,
+@@ -682,0 +687 @@ pub struct Renderer {
 +    replay_outline: Option<crate::replay_outline::ReplayOutline>,
-@@ -862,0 +866 @@ impl Renderer {
+@@ -862,0 +868 @@ impl Renderer {
 +            replay_outline:None,
-@@ -1131 +1135 @@ impl Renderer {
+@@ -1131 +1137 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1154 +1158 @@ impl Renderer {
+@@ -1154 +1160 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1326,0 +1331,5 @@ impl Renderer {
+@@ -1326,0 +1333,5 @@ impl Renderer {
 +    /// Rebuild the recorded decal state after a replay seek; unlike the client
 +    /// round reset, this clears permanent geometry too before restoring it.
 +    pub fn clear_replay_decals(&mut self) {self.decals.clear();}
 +    pub fn decal_polygon_count(&self)->usize {self.decals.polygons().count()}
 +
-@@ -1635 +1644 @@ impl Renderer {
+@@ -1635 +1646 @@ impl Renderer {
 -                params: [view.time as f32, 0.0, view.zfar, 0.0],
 +                params: [view.time as f32, view.shadow_lift.clamp(0.0, 1.0), view.zfar, 0.0],
-@@ -1642 +1651 @@ impl Renderer {
+@@ -1642 +1653 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1703,0 +1713,19 @@ impl Renderer {
+@@ -1703,0 +1715,19 @@ impl Renderer {
 +        // Reuse the already skinned triangles, with a flat team tint rather
 +        // than guessed 2D bounds. Far-to-near keeps overlapping silhouettes stable.
 +        let mut xray=scene.replay_xray.clone();
@@ -7467,24 +7480,27 @@ index de4c4b4..716e1c0 100644
 +        }
 +        let xray_range=append_range(&mut geo.vertices,&xray_vertices);
 +        let draw_outline=rect.is_none()&&!xray_range.is_empty();
-@@ -1728 +1756 @@ impl Renderer {
+@@ -1728 +1758 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1762 +1790 @@ impl Renderer {
+@@ -1762 +1792 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1764,0 +1793,4 @@ impl Renderer {
+@@ -1764,0 +1795,7 @@ impl Renderer {
 +        let replay_mask_active=draw_outline&&!backdrop&&!layered;
 +        if replay_mask_active&&self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
 +            self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
 +        }
-@@ -1790 +1822 @@ impl Renderer {
++        if replay_mask_active {
++            if let Some(outline)=&self.replay_outline { outline.set_smoke(&self.queue,view.origin.to_array(),&scene.replay_smoke); }
++        }
+@@ -1790 +1827 @@ impl Renderer {
 -            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
 +            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into), None);
-@@ -1810 +1842 @@ impl Renderer {
+@@ -1810 +1847 @@ impl Renderer {
 -                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
 +                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
-@@ -1820 +1852,7 @@ impl Renderer {
+@@ -1820 +1857,7 @@ impl Renderer {
 -                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None);
 +                let replay_mask=if replay_mask_active {
 +                    self.replay_outline.as_ref().zip(self.studio.vertices.as_ref()).map(|(outline,vertices)| ReplayMaskPass {
@@ -7493,27 +7509,27 @@ index de4c4b4..716e1c0 100644
 +                    })
 +                }else{None};
 +                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None, replay_mask.as_ref());
-@@ -1882,0 +1921,6 @@ impl Renderer {
+@@ -1882,0 +1926,6 @@ impl Renderer {
 +        if replay_mask_active {
 +            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){
 +                outline.draw_visible(&mut encoder,&depth,vertices,xray_range);
 +                outline.composite(&mut encoder,target);
 +            }
 +        }
-@@ -1897 +1941 @@ impl Renderer {
+@@ -1897 +1946 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -1924 +1968 @@ impl Renderer {
+@@ -1924 +1973 @@ impl Renderer {
 -    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
 +    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>, replay_mask: Option<&ReplayMaskPass>) {
-@@ -1987,0 +2032,22 @@ impl Renderer {
+@@ -1987,0 +2037,22 @@ impl Renderer {
 +        }
 +        // Capture the occluded mesh only against map geometry. If we wait
 +        // until after the studio passes, back-facing/overlapping parts of a
 +        // visible player's own mesh incorrectly pass the Greater depth test.
 +        if let Some(mask)=replay_mask {
 +            drop(pass.take());
-+            mask.outline.draw_hidden(encoder,mask.depth,mask.vertices,mask.range.clone());
++            mask.outline.draw_hidden(encoder,mask.depth,mask.vertices,mask.range.clone(),!scene.replay_smoke.is_empty());
 +            let mut resumed=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{
 +                label:Some("replay opaque players after world-hidden mask"),
 +                color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:mask.color,depth_slice:None,resolve_target:mask.resolve,
@@ -7529,7 +7545,7 @@ index de4c4b4..716e1c0 100644
 +        }
 +        {
 +            let pass=pass!();
-@@ -2188,0 +2255,9 @@ struct LightPass<'a> {
+@@ -2188,0 +2260,9 @@ struct LightPass<'a> {
 +struct ReplayMaskPass<'a> {
 +    outline: &'a crate::replay_outline::ReplayOutline,
 +    vertices: &'a wgpu::Buffer,
@@ -7539,13 +7555,13 @@ index de4c4b4..716e1c0 100644
 +    resolve: Option<&'a wgpu::TextureView>,
 +}
 +
-@@ -2260,0 +2336,3 @@ pub(crate) struct Upload<'a> {
+@@ -2260,0 +2341,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2340 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2345 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2347,8 @@ impl Upload<'_> {
+@@ -2267,0 +2352,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -7556,13 +7572,13 @@ index de4c4b4..716e1c0 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
 new file mode 100644
-index 0000000..6d4fb69
+index 0000000..bc912e7
 --- /dev/null
 +++ b/crates/gs-render/src/replay_outline.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,136 @@
 +//! Offline replay-only outline compositing. Capture *world/brush* occlusion
 +//! before submitting any players, so a model cannot occlude its own triangles.
-+//! Then suppress all visible player pixels before compositing the thin contour.
++//! Include reconstructed smoke occlusion, then suppress unobscured player pixels.
 +use crate::studio::StudioVertex;
 +use std::{mem::size_of,num::NonZeroU64,ops::Range};
 +const MASK:wgpu::TextureFormat=wgpu::TextureFormat::Rgba8Unorm;
@@ -7570,9 +7586,28 @@ index 0000000..6d4fb69
 +const SHADER:&str=r#"
 +@group(0) @binding(0) var<uniform> transform:mat4x4<f32>;
 +struct Input{@location(0) pos:vec3<f32>,@location(1) uv:vec2<f32>,@location(2) color:vec4<f32>};
-+struct Output{@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>};
-+@vertex fn mask_vs(v:Input)->Output {var o:Output;o.pos=transform*vec4<f32>(v.pos,1.);o.color=v.color;return o;}
++struct Output{@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>,@location(1) world:vec3<f32>};
++struct Smoke { eye_count:vec4<f32>, puffs:array<vec4<f32>,256> };
++@group(0) @binding(1) var<uniform> smoke:Smoke;
++fn smoke_hidden(world:vec3<f32>)->bool {
++ // Test the finite camera-to-fragment segment, not the infinite sight ray.
++ // A player in front of the smoke is not hidden; an actor in the volume is.
++ let delta=world-smoke.eye_count.xyz;
++ let len2=dot(delta,delta);
++ if len2<0.0001{return false;}
++ for(var i=0u;i<u32(smoke.eye_count.w);i++){
++   let puff=smoke.puffs[i];
++   let offset=puff.xyz-smoke.eye_count.xyz;
++   let t=clamp(dot(offset,delta)/len2,0.,1.);
++   let diff=offset-delta*t;
++   if dot(diff,diff)<puff.w*puff.w{return true;}
++ }
++ return false;
++}
++@vertex fn mask_vs(v:Input)->Output {var o:Output;o.pos=transform*vec4<f32>(v.pos,1.);o.color=v.color;o.world=v.pos;return o;}
 +@fragment fn mask_fs(v:Output)->@location(0) vec4<f32>{return vec4<f32>(v.color.rgb,1.);}
++@fragment fn smoke_fs(v:Output)->@location(0) vec4<f32>{if !smoke_hidden(v.world){discard;}return vec4<f32>(v.color.rgb,1.);}
++@fragment fn visible_fs(v:Output)->@location(0) vec4<f32>{if smoke_hidden(v.world){discard;}return vec4<f32>(v.color.rgb,1.);}
 +"#;
 +const OUTLINE:&str=r#"
 +@group(0) @binding(0) var mask:texture_2d<f32>;
@@ -7605,6 +7640,7 @@ index 0000000..6d4fb69
 +    visible:wgpu::TextureView,visible_msaa:Option<wgpu::TextureView>,
 +    mask_pipeline:wgpu::RenderPipeline,mask_group:wgpu::BindGroup,
 +    visible_pipeline:wgpu::RenderPipeline,visible_group:wgpu::BindGroup,
++    smoke_pipeline:wgpu::RenderPipeline,smoke_group:wgpu::BindGroup,smoke_buffer:wgpu::Buffer,
 +    composite:wgpu::RenderPipeline,composite_group:wgpu::BindGroup,
 +}
 +impl ReplayOutline {
@@ -7616,38 +7652,57 @@ index 0000000..6d4fb69
 +        let visible_msaa=(samples>1).then(||texture(samples,wgpu::TextureUsages::RENDER_ATTACHMENT));
 +        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline mask"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
 +        let attributes=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4];
-+        let pipeline=|label,compare,bias|device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
++        let pipeline=|label,compare,bias,fragment|device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
 +            label:Some(label),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("mask_vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:size_of::<StudioVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&attributes})]},
 +            primitive:wgpu::PrimitiveState{front_face:wgpu::FrontFace::Cw,cull_mode:Some(wgpu::Face::Back),..Default::default()},
 +            depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:Some(false),depth_compare:Some(compare),stencil:Default::default(),bias}),
-+            multisample:wgpu::MultisampleState{count:samples,..Default::default()},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("mask_fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:MASK,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
-+        let mask_pipeline=pipeline("replay world-hidden mask",wgpu::CompareFunction::Greater,wgpu::DepthBiasState::default());
-+        let visible_pipeline=pipeline("replay visible-player mask",wgpu::CompareFunction::LessEqual,wgpu::DepthBiasState{constant:-1,slope_scale:0.0,clamp:0.0});
-+        let group=|p:&wgpu::RenderPipeline|device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&p.get_bind_group_layout(0),entries:&[wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:frame,offset:0,size:NonZeroU64::new(64)})}]});
-+        let mask_group=group(&mask_pipeline);
-+        let visible_group=group(&visible_pipeline);
++            multisample:wgpu::MultisampleState{count:samples,..Default::default()},fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some(fragment),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:MASK,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
++        let mask_pipeline=pipeline("replay world-hidden mask",wgpu::CompareFunction::Greater,wgpu::DepthBiasState::default(),"mask_fs");
++        let visible_pipeline=pipeline("replay visible-player mask",wgpu::CompareFunction::LessEqual,wgpu::DepthBiasState{constant:-1,slope_scale:0.0,clamp:0.0},"visible_fs");
++        let smoke_pipeline=pipeline("replay smoke-hidden mask",wgpu::CompareFunction::Always,wgpu::DepthBiasState::default(),"smoke_fs");
++        let smoke_buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("replay smoke puffs"),size:257*16,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
++        let group=|p:&wgpu::RenderPipeline,with_smoke:bool|{
++            let mut entries=vec![wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding{buffer:frame,offset:0,size:NonZeroU64::new(64)})}];
++            if with_smoke{entries.push(wgpu::BindGroupEntry{binding:1,resource:smoke_buffer.as_entire_binding()});}
++            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&p.get_bind_group_layout(0),entries:&entries})
++        };
++        let mask_group=group(&mask_pipeline,false);
++        let visible_group=group(&visible_pipeline,true);
++        let smoke_group=group(&smoke_pipeline,true);
 +        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline edge"),source:wgpu::ShaderSource::Wgsl(OUTLINE.into())});
 +        let composite=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("replay contour composition"),layout:None,vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},primitive:Default::default(),depth_stencil:None,multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:Some(wgpu::BlendState::ALPHA_BLENDING),write_mask:wgpu::ColorWrites::ALL})]}),multiview_mask:None,cache:None});
 +        let composite_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay outline textures"),layout:&composite.get_bind_group_layout(0),entries:&[
 +            wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&mask)},
 +            wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&visible)},
 +        ]});
-+        Self{size,samples,mask,msaa,visible,visible_msaa,mask_pipeline,mask_group,visible_pipeline,visible_group,composite,composite_group}
++        Self{size,samples,mask,msaa,visible,visible_msaa,mask_pipeline,mask_group,visible_pipeline,visible_group,smoke_pipeline,smoke_group,smoke_buffer,composite,composite_group}
 +    }
 +    pub(crate) fn matches(&self,size:(u32,u32),samples:u32)->bool {self.size==size&&self.samples==samples}
++    pub(crate) fn set_smoke(&self,queue:&wgpu::Queue,eye:[f32;3],puffs:&[[f32;4]]){
++        let count=puffs.len().min(256);
++        let header=[eye[0],eye[1],eye[2],count as f32];
++        queue.write_buffer(&self.smoke_buffer,0,bytemuck::cast_slice(&header));
++        if count>0{queue.write_buffer(&self.smoke_buffer,16,bytemuck::cast_slice(&puffs[..count]));}
++    }
 +    /// The depth attachment contains only the world and opaque brush models.
-+    pub(crate) fn draw_hidden(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
-+        self.draw_mask(encoder,depth,vertices,range,false);
++    pub(crate) fn draw_hidden(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>,smoke:bool){
++        self.draw_mask(encoder,depth,vertices,range.clone(),0);
++        if smoke {self.draw_mask(encoder,depth,vertices,range,2);}
 +    }
 +    /// The depth attachment now also contains visible players. Mask their
 +    /// pixels, including overlapping players, to preserve the original image.
 +    pub(crate) fn draw_visible(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>){
-+        self.draw_mask(encoder,depth,vertices,range,true);
++        self.draw_mask(encoder,depth,vertices,range,1);
 +    }
-+    fn draw_mask(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>,visible:bool){
-+        let (mask,msaa,pipeline,group)=if visible{(&self.visible,&self.visible_msaa,&self.visible_pipeline,&self.visible_group)}else{(&self.mask,&self.msaa,&self.mask_pipeline,&self.mask_group)};
++    fn draw_mask(&self,encoder:&mut wgpu::CommandEncoder,depth:&wgpu::TextureView,vertices:&wgpu::Buffer,range:Range<u32>,kind:u8){
++        let visible=kind==1;
++        let (mask,msaa,pipeline,group)=match kind{
++            1=>(&self.visible,&self.visible_msaa,&self.visible_pipeline,&self.visible_group),
++            2=>(&self.mask,&self.msaa,&self.smoke_pipeline,&self.smoke_group),
++            _=>(&self.mask,&self.msaa,&self.mask_pipeline,&self.mask_group),
++        };
 +        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(if visible{"visible player mask"}else{"world-hidden player mask"}),
-+            color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:msaa.as_ref().unwrap_or(mask),depth_slice:None,resolve_target:msaa.as_ref().map(|_|mask),ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],
++            color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:msaa.as_ref().unwrap_or(mask),depth_slice:None,resolve_target:msaa.as_ref().map(|_|mask),ops:wgpu::Operations{load:if kind==2{wgpu::LoadOp::Load}else{wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)},store:wgpu::StoreOp::Store}})],
 +            depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),
 +            timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
 +        pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[]);pass.set_vertex_buffer(0,vertices.slice(..));pass.draw(range,0..1);
@@ -7683,10 +7738,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..395cbbe
+index 0000000..08cce1e
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,315 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7977,12 +8032,37 @@ index 0000000..395cbbe
 +FPS limit defaults to **Off**; 30/60/120 remain optional, locally persisted
 +browser settings. The actual frame rate is still limited by the browser's
 +refresh scheduling, device and renderer.
++
++### Smoke-aware observer X-ray
++
++In offline replays, dense reconstructed grenade smoke now occludes the posed player silhouette in addition to BSP geometry. Per-fragment finite sight segments test the same collision-clipped, fading smoke puffs as the effect renderer; unobscured pixels remain unhighlighted. The cloud volume is an approximation of the client particle effect, not an exact recorded particle simulation. Name labels include assigned observer keys (1–5, 6–0) when available.
++
++### Match timeline, statistics and render scheduling
++
++The observer timeline uses numbered score-backed round spans, recorded team colors for kills,
++and orange C4 plant markers. The striped planted phase ends at the recorded round outcome or
++restart (or at the recording boundary if incomplete). Repeated planted HUD messages during an
++intermission do not create new countdowns. A post-outcome plant is marked without a countdown.
++Unscored knife/warmup outcomes are not competitive round numbers.
++
++The scoreboard places numbered scored rounds between team rows. Armor and clip use recorded
++recipient-local evidence when available; ADR requires attacker-attributed damage. Observed HP
++lost is a distinct received-health statistic, not ADR or inferred attacker attribution.
++
++Playback retains the default FPS Off setting. A ready 3D renderer now applies one-frame-ahead
++backpressure to the decoder; manual seek and pause retain exact clock requests. Paused playback
++has no recurring animation heartbeat. Unchanged DOM details and render dimensions are reused.
++
++The overview and compact radar use one vector C4 pictogram for carried, dropped, and planted
++states; a planted marker pulses from the recorded replay clock, without a separate animation
++loop. World bomb models and explicit HUD bomb markers are merged into one marker, and repeated
++plant reports retain the initial timestamp instead of restarting the pulse.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..5e9bcb5
+index 0000000..4fd1629
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1604 @@
+@@ -0,0 +1,1695 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -7993,6 +8073,8 @@ index 0000000..5e9bcb5
 +import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
 +import {
 +  HudTimeline,
++  bombPlantMarkers,
++  replayTimelineSegments,
 +  eventIndex,
 +  latestEvent,
 +  drawClassicAim,
@@ -8076,6 +8158,8 @@ index 0000000..5e9bcb5
 +  req = 0,
 +  drawnReq = 0,
 +  requestedTime = NaN,
++  urgentFrame = false,
++  playbackTick = null,
 +  last = 0,
 +  timer;
 +let mapBytes,
@@ -8092,7 +8176,11 @@ index 0000000..5e9bcb5
 +  modelLoading = false,
 +  drawing3d = null,
 +  renderDirty = false,
-+  drawScheduled = false;
++  drawScheduled = false,
++  submittedFrame = null,
++  renderSize = null,
++  renderScaleDpr = 0,
++  submittedSize = null;
 +function updateSprayControls(){
 +  const slot=Number($("sprayPlayer").value);
 +  const ready=!!view3d&&matchMapCrc;
@@ -8133,6 +8221,7 @@ index 0000000..5e9bcb5
 +  view3d = null;
 +  drawing3d = null;
 +  renderDirty = false;
++  submittedFrame = renderSize = submittedSize = null;
 +  delete $("view3d").dataset.renderedModels;
 +  delete $("view3d").dataset.replayFrameTime;
 +  delete $("view3d").dataset.viewAnimation;
@@ -8184,6 +8273,7 @@ index 0000000..5e9bcb5
 +}
 +function setMode3d(value) {
 +  mode3d = value;
++  renderSize = null;
 +  $("view3d").hidden = !value;
 +  $("canvas").hidden = value;
 +  $("view2").setAttribute("aria-pressed", String(!value));
@@ -8197,13 +8287,15 @@ index 0000000..5e9bcb5
 +  applyHudMode();
 +  setControl($("reset"), value ? "target" : "users", value ? (meta?.hltv === false ? "Recorded POV" : "Auto follow") : "All players", "Escape");
 +  draw();
++  if (!value && playing && requestedTime !== time) request();
 +}
 +function resize3d() {
-+  const c = $("canvas3d");
++  const c = $("canvas3d"), dpr = devicePixelRatio || 1;
++  if (renderSize && renderScaleDpr === dpr) return renderSize;
 +  const width = Math.max(1, c.clientWidth), height = Math.max(1, c.clientHeight);
 +  // One uniform render scale: independent width/height clamps stretch the
 +  // image on ultrawide monitors and when the fullscreen overlay reduces height.
-+  const scale = Math.min(devicePixelRatio || 1, 1.5, 1920 / width, 1080 / height);
++  const scale = Math.min(dpr, 1.5, 1920 / width, 1080 / height);
 +  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
 +  if (view3d?.thread !== "worker") {
 +    if (c.width !== w) c.width = w;
@@ -8211,7 +8303,8 @@ index 0000000..5e9bcb5
 +  }
 +  $("view3d").dataset.renderWidth = String(w);
 +  $("view3d").dataset.renderHeight = String(h);
-+  return { width: w, height: h };
++  renderScaleDpr = dpr;
++  return renderSize = { width: w, height: h };
 +}
 +async function open3d(forcedThread) {
 +  if (!mapBytes || !meta || preparing3d) return;
@@ -8378,19 +8471,19 @@ index 0000000..5e9bcb5
 +    target=director.playerAt(now,players);
 +    selected=directorView?0:target??0;
 +    chase=!!directorView||director.chaseAt(now);
-+    $("chase").setAttribute("aria-pressed",String(chase));
++    if($("chase").getAttribute("aria-pressed")!==String(chase))$("chase").setAttribute("aria-pressed",String(chase));
 +    name=directorView?(directorView.source==="recordedDirectorCut"?"Recorded camera":"Recorded waypoint path"):
 +      target!==null?(players.find(p=>p.slot===target)?.name||("Player "+target)):(state.event?"Recorded target unavailable · auto follow":"Waiting for recorded target · auto follow");
 +  }else directorView=null;
 +  const scale=directorRate?state.scale:1;
-+  controls.dataset.directorTarget=target==null?"":String(target);
-+  controls.dataset.directorEvent=state.event?.kind||"";
-+  controls.dataset.recordedScale=String(state.scale);
-+  controls.dataset.effectiveRate=String(speed*scale);
-+  controls.dataset.spectators=state.spectators==null?"":String(state.spectators);
-+  controls.textContent=[state.event?state.event.kind:"No recorded target",state.spectators==null?null:state.spectators.toLocaleString()+" recorded spectators",director.scales.length?"Recorded rate "+state.scale+"×":null].filter(Boolean).join(" · ");
-+  banner.hidden=!(directorEnabled||directorRate&&state.scale!==1);
-+  banner.textContent=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
++  const data={directorTarget:target==null?"":String(target),directorEvent:state.event?.kind||"",recordedScale:String(state.scale),effectiveRate:String(speed*scale),spectators:state.spectators==null?"":String(state.spectators)};
++  for(const [key,value] of Object.entries(data))if(controls.dataset[key]!==value)controls.dataset[key]=value;
++  const detail=[state.event?state.event.kind:"No recorded target",state.spectators==null?null:state.spectators.toLocaleString()+" recorded spectators",director.scales.length?"Recorded rate "+state.scale+"×":null].filter(Boolean).join(" · ");
++  if(controls.textContent!==detail)controls.textContent=detail;
++  const hidden=!(directorEnabled||directorRate&&state.scale!==1);
++  if(banner.hidden!==hidden)banner.hidden=hidden;
++  const title=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
++  if(banner.textContent!==title)banner.textContent=title;
 +}
 +async function render3d() {
 +  if (!view3d || !mode3d || !frame) return;
@@ -8405,7 +8498,12 @@ index 0000000..5e9bcb5
 +    third = chase||!!recordedDirector;
 +  const chosen = observedTarget(snapshot, slot, third);
 +  const size = resize3d();
-+  $("noFrame").hidden = !!chosen;
++  // Release the waiting snapshot when it is actually consumed. The decoder
++  // may prepare one more while the GPU is busy, not an unbounded stream of
++  // intermediary snapshots which will never be shown.
++  submittedFrame = snapshot;
++  if (playing && requestedTime !== time) request();
++  if ($("noFrame").hidden !== !!chosen) $("noFrame").hidden = !!chosen;
 +  if (!chosen) {
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
@@ -8413,6 +8511,10 @@ index 0000000..5e9bcb5
 +    return;
 +  }
 +  const hudState=timeline.at(snapshot.time);
++  // Timeline maps may advance while awaiting a worker render. Snapshot just
++  // the overlay data needed by this submitted frame before that await.
++  const bomb=hudState.bomb, trailTeams={...hudState.teams},
++    actionProgress=third?null:progressAt(hudState,chosen.slot,snapshot.time);
 +  const localVisual=localVisualAt(hudState,meta,chosen,third);
 +  const nvgLight=localNightVisionLight(localVisual,snapshot);
 +  const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot&&!third
@@ -8424,9 +8526,10 @@ index 0000000..5e9bcb5
 +      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
 +      slot,
 +      third,
-+      size,
++      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
 +    );
 +    if (view3d !== instance || !mode3d) return;
++    submittedSize=size;
 +    $("view3d").dataset.renderedModels = String(count);
 +    $("view3d").dataset.replayFrameTime = String(snapshot.time);
 +    $("view3d").dataset.renderMs = String(ms);
@@ -8439,13 +8542,12 @@ index 0000000..5e9bcb5
 +    }
 +    if(camera?.knifeView&&animation&&!camera.recorded){renderData.viewAnimationSource=camera.knifeView.source;renderData.viewAnimationEventTime=String(camera.knifeView.time);}
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
-+    const bomb=hudState.bomb;
-+    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
++    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
 +      radar.draw($("radarCanvas"), radarActors(snapshot), chosen.slot, true, {
 +        origin: chosen.pov&&snapshot.pov?.viewEntity===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
 +        angles: chosen.angles,
-+      },markers,snapshot.entities||[]);
++      },markers,snapshot.entities||[],snapshot.time);
 +    const hud=$("hudAim");
 +    drawClassicAim(hud,chosen,size,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic");
 +    delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
@@ -8453,11 +8555,12 @@ index 0000000..5e9bcb5
 +    drawFlash(hud,displayedFlash,chosen,third);
 +    $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
 +    if(hudMode!=="clean"){
-+      drawGrenadeTrails(hud,camera,hudState.teams,grenadeTrailsEnabled);
++      drawGrenadeTrails(hud,camera,trailTeams,grenadeTrailsEnabled);
 +      drawXray(hud,camera,snapshot.players||[],xrayEnabled);
-+      if(!third)drawActionProgress(hud,progressAt(hudState,chosen.slot,snapshot.time));
++      if(!third)drawActionProgress(hud,actionProgress);
 +    }
-+    $("cameraInfo").textContent=(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
++    const cameraLabel=(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
++    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
 +  } catch (e) {
 +    if (view3d === instance) {
 +      setMode3d(false);
@@ -8490,9 +8593,12 @@ index 0000000..5e9bcb5
 +  }
 +}
 +function schedule3d() {
++  if (!mode3d || !view3d || !frame) return;
++  if (drawing3d) { renderDirty = true; return; }
 +  if (drawScheduled) return;
 +  drawScheduled = true;
 +  const next = (now) => {
++    if (!mode3d || !view3d || !frame) { drawScheduled = false; return; }
 +    if (
 +      playing &&
 +      fpsLimit &&
@@ -8557,6 +8663,10 @@ index 0000000..5e9bcb5
 +  previewBuffering=false;
 +  audio.stop(time);
 +  playing = false;
++  if(playbackTick!==null){cancelAnimationFrame(playbackTick);playbackTick=null;}
++  // Present the exact paused clock even if the last playback sample was
++  // coalesced under render backpressure.
++  if(meta&&frame&&requestedTime!==time)request();
 +  setControl($("play"), "play", "Play", "Space");
 +}
 +function clear() {
@@ -8591,6 +8701,8 @@ index 0000000..5e9bcb5
 +  radar.setMap();
 +  selected = 0;
 +  pending = false;
++  urgentFrame = false;
++  requestedTime = NaN;
 +  manualMap = false;
 +  $("markers").replaceChildren();
 +  $("rosterT").replaceChildren();
@@ -8728,36 +8840,69 @@ index 0000000..5e9bcb5
 +        " recorded entity frames · " +
 +        (meta.hltv ? "HLTV" : "POV"),
 +    );
-+    const f = document.createDocumentFragment();
-+    for (const e of events.filter((e) => e.kind === "death"&&e.time>=meta.start&&e.time<=meta.end)) {
++    const f = document.createDocumentFragment(),rail=$("markers");
++    const percent=t=>100*(t-meta.start)/Math.max(.001,meta.end-meta.start)+"%";
++    const span=(start,end)=>100*(end-start)/Math.max(.001,meta.end-meta.start)+"%";
++    const roundSpans=replayTimelineSegments(timeline,meta.start,meta.end);
++    rail.dataset.segmented=String(roundSpans.length>0);
++    for(const round of roundSpans){
++      const segment=document.createElement("span");
++      segment.className="timeline-round";
++      segment.dataset.result=round.result||"unknown";
++      segment.style.left=percent(round.start);segment.style.width=span(round.start,round.end);
++      segment.title=(round.number===null?"Unscored round":"Round "+round.number)+(round.result?" · "+round.result:" · In progress or incomplete");
++      const label=document.createElement("span");label.className="timeline-round-label";label.textContent=round.number===null?"–":String(round.number);segment.append(label);
++      f.append(segment);
++    }
++    const plants=bombPlantMarkers(events,timeline.rounds);
++    for(const e of plants){
++      if(e.time<meta.start||e.time>meta.end)continue;
++      const recordedEnd=timeline.rounds.find(r=>r.time>=e.time)?.time;
++      // A restart is also a real end to the countdown. Never invent a fuse length.
++      const restart=events.find(r=>r.kind==="roundOutcome"&&r.result==="RESTART"&&r.time>=e.time)?.time;
++      const nextPlant=plants.find(r=>r.time>e.time)?.time;
++      const end=Math.min(meta.end,recordedEnd??Infinity,restart??Infinity,nextPlant??Infinity);
++      if(!e.postRound&&end>e.time){
++        const shade=document.createElement("span");shade.className="timeline-bomb-phase";
++        shade.style.left=percent(e.time);shade.style.width=span(e.time,end);shade.title="Bomb planted · "+clock(e.time-meta.start);
++        f.append(shade);
++      }
++    }
++    for (const e of timeline.deaths.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
-+      mark.className = "marker";
-+      mark.style.left =
-+        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
++      mark.className = "marker kill-marker";
++      mark.dataset.team=timeline.at(e.time).teams[e.killer]||"UNKNOWN";
++      mark.style.left=percent(e.time);mark.title="Kill · "+clock(e.time-meta.start);
 +      f.append(mark);
 +    }
-+    for (const e of timeline.rounds.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
++    if(!roundSpans.length)for (const e of timeline.rounds.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
-+      mark.className = "marker round-marker";
-+      mark.style.left =
-+        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
-+      mark.title = e.result + " · " + clock(e.time - meta.start);
-+      f.append(mark);
++      mark.className = "marker round-marker";mark.style.left=percent(e.time);
++      mark.title = e.result + " · " + clock(e.time - meta.start);f.append(mark);
 +    }
 +    for(const e of [...director.scales.filter((e,i,a)=>i===0||e.scale!==a[i-1].scale),...director.targets.filter(e=>["CAMERA","CAMPATH","WAYPOINTS"].includes(e.kind))]){
 +      if(e.time<meta.start||e.time>meta.end)continue;
 +      const mark=document.createElement("span");mark.className="marker director-marker";
-+      mark.style.left=(100*(e.time-meta.start)/(meta.end-meta.start))+"%";
++      mark.style.left=percent(e.time);
 +      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
 +      f.append(mark);
 +    }
-+    $("markers").replaceChildren(f);
++    for(const e of plants){
++      if(e.time<meta.start||e.time>meta.end)continue;
++      const mark=document.createElement("button");mark.type="button";mark.className="marker bomb-marker";
++      mark.style.left=percent(e.time);
++      mark.title="Bomb planted"+(e.postRound?" (after round outcome)":"")+" · "+clock(e.time-meta.start);
++      mark.setAttribute("aria-label",mark.title);mark.dataset.time=String(e.time);
++      mark.addEventListener("click",()=>{stop();seek(e.time);});
++      f.append(mark);
++    }
++    rail.replaceChildren(f);
 +    if(upgrading){
 +      // Do not reload the player or jump back to time zero. Ignore any
 +      // queued prefix frame and rebuild the exact final map-dependent index.
 +      frame=null;pending=false;drawnReq=req+1;
 +      if(!partial&&mapBytes&&polys.length){const bytes=mapBytes.slice(0);worker.postMessage({kind:"map",bytes,source:manualMap?"local":sample?.bsp?"example":"stock"},[bytes]);}
-+      if(resume){playing=true;last=performance.now();setControl($("play"),"pause","Pause","Space");}
++      if(resume){playing=true;last=performance.now();setControl($("play"),"pause","Pause","Space");ensurePlaybackTick();}
 +    }
 +    seek(time);
 +    if(!upgrading)loadStock(meta.map, generation);
@@ -8807,7 +8952,7 @@ index 0000000..5e9bcb5
 +        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){if(plan.autoplay!==false&&!playing)toggle();if(plan.slotUnavailable)shortcutNotice("Player unavailable at this time · auto follow");if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
 +      }
 +    }
-+    if (requestedTime !== time) request();
++    if (urgentFrame || requestedTime !== time) request();
 +  }
 +}
 +async function loadStock(name, gen) {
@@ -8858,6 +9003,11 @@ index 0000000..5e9bcb5
 +}
 +function request() {
 +  if (!meta || pending) return;
++  // Manual seeks, pause and map invalidations remain exact. Backpressure
++  // applies only to intermediate playback samples on a ready 3D renderer.
++  if (!urgentFrame && playing && mode3d && view3d && frame && submittedFrame!==frame) return;
++  if (!urgentFrame && frame && requestedTime===time) return;
++  urgentFrame = false;
 +  pending = true;
 +  requestedTime = time;
 +  worker.postMessage({ kind: "frame", time, request: ++req });
@@ -8866,13 +9016,14 @@ index 0000000..5e9bcb5
 +  if (!meta) return;
 +  time = Math.max(meta.start, Math.min(meta.end, t));
 +  if(!continuous){
++    urgentFrame = true;
 +    audio.stop(time);
-+    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";}
++    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
 +  }
-+  $("seek").value = time;
-+  $("time").textContent =
-+    clock(time - meta.start) + " / " + clock(meta.end - meta.start);
-+  $("clock").textContent = clock(time - meta.start);
++  if(Number($("seek").value)!==time)$("seek").value = time;
++  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start);
++  if($("time").textContent!==label)$("time").textContent=label;
++  if($("clock").textContent!==elapsed)$("clock").textContent=elapsed;
 +  request();
 +}
 +function applyHudMode() {
@@ -8963,12 +9114,13 @@ index 0000000..5e9bcb5
 +        deaths: stats[p.slot]?.deaths ?? null,
 +        combat:state.combat[p.slot]??null,
 +        network:state.network[p.slot]??null,
-+        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,
++        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,observedHealthLoss:state.observedHealthLoss[p.slot]??null,
 +        identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
 +      };
 +    })
 +    .sort((a, b) => a.slot - b.slot);
-+  $("viewer").dataset.soloPov=String(!meta.hltv&&!!frame.pov&&allRows.length===1&&allRows[0].slot===frame.pov.slot);
++  const soloPov=String(!meta.hltv&&!!frame.pov&&allRows.length===1&&allRows[0].slot===frame.pov.slot);
++  if($("viewer").dataset.soloPov!==soloPov)$("viewer").dataset.soloPov=soloPov;
 +  const rows=allRows.filter(p=>["TERRORIST","CT"].includes(p.team));
 +  scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
 +  keySlots=assignObserverKeys(rows);
@@ -8980,10 +9132,10 @@ index 0000000..5e9bcb5
 +  for(const [team,id] of [["CT","aliveCT"],["TERRORIST","aliveT"]]){
 +    const members=rows.filter(p=>p.team===team);
 +    const values=members.map(alive);
-+    if($(id))$(id).textContent=values.some(v=>v===null)?"—":String(values.filter(Boolean).length);
++    if($(id))setText(id,values.some(v=>v===null)?"—":values.filter(Boolean).length);
 +  }
 +  updateScoreboard();
-+  const signature = JSON.stringify([selected, rows]);
++  const signature = JSON.stringify([selected, rows.map(p=>[p.slot,p.team,p.name,p.flags,p.visible,p.health,p.hotkey,p.location,p.spectating,p.weapon,p.activeSource,p.armor>0,p.helmet,p.inventory,Number(p.flashAlpha)>10,p.account,p.kills,p.deaths])]);
 +  if (signature !== rosterSignature) {
 +    rosterSignature = signature;
 +    for (const [team, id] of [
@@ -9054,13 +9206,13 @@ index 0000000..5e9bcb5
 +      }),
 +    );
 +  }
-+  $("classicPlayer").value = String(selected);
++  if($("classicPlayer").value!==String(selected))$("classicPlayer").value = String(selected);
 +  const followed = observedTarget(frame, selected, chase);
 +  const localOnly =
 +    frame.pov &&
 +    (!selected || selected === frame.pov.slot) &&
 +    !visible.has(frame.pov.slot);
-+  $("chase").disabled = !!localOnly;
++  if($("chase").disabled!==!!localOnly)$("chase").disabled = !!localOnly;
 +  if (localOnly) {
 +    chase = false;
 +    $("chase").setAttribute("aria-pressed", "false");
@@ -9114,7 +9266,7 @@ index 0000000..5e9bcb5
 +    return;
 +  }
 +  const bomb=frame?timeline.at(frame.time).bomb:null;
-+  radar.draw(canvas, radarActors(frame), selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])],frame?.entities||[]);
++  radar.draw(canvas, radarActors(frame), selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
 +}
 +function updateAudioListener() {
 +  const p = observedTarget(frame, selected, chase) || frame?.players?.[0];
@@ -9143,8 +9295,13 @@ index 0000000..5e9bcb5
 +  const token=++audioWarmGeneration;audioWarming=audio.enabled;
 +  if(audioWarming)void audio.warmStart(time).catch(()=>{}).finally(()=>{if(token===audioWarmGeneration){audioWarming=false;last=performance.now();}});
 +  last = performance.now();
++  ensurePlaybackTick();
++}
++function ensurePlaybackTick(){
++  if(playing&&playbackTick===null)playbackTick=requestAnimationFrame(tick);
 +}
 +function tick(t) {
++  playbackTick=null;
 +  if (playing && meta && !audioWarming) {
 +    const dt = Math.min(0.25, (t - last) / 1000);
 +    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
@@ -9159,7 +9316,7 @@ index 0000000..5e9bcb5
 +    }
 +  }
 +  last = t;
-+  requestAnimationFrame(tick);
++  ensurePlaybackTick();
 +}
 +function jump(direction, round = false) {
 +  if (!meta) return;
@@ -9472,31 +9629,45 @@ index 0000000..5e9bcb5
 +  try{if(typeof viewer.requestFullscreen==="function"){try{await viewer.requestFullscreen();if(document.fullscreenElement===viewer)return;}catch{}}setImmersive(true);}
 +  finally{fullscreenPending=false;}
 +};
++const scoreboardRoundCache=new WeakMap();
 +function updateScoreboard(){
 +  const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
 +  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||(b.kills??-1)-(a.kills??-1)||a.slot-b.slot);
 +  const s=scoreboardState||{},opponents=rows.filter(p=>p.team==="TERRORIST"),weapons=[...new Set(rows.flatMap(p=>Object.keys(s.weaponKills?.[p.identity]||{})))].sort((a,b)=>rows.reduce((n,p)=>n+(s.weaponKills?.[p.identity]?.[b]||0)-(s.weaponKills?.[p.identity]?.[a]||0),0)).slice(0,12);
-+  const lastRestart=timeline.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=time)?.time??-Infinity;
-+  const roundHistory=timeline.rounds.filter(r=>r.time<=time&&r.time>lastRestart);
-+  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory.length,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-+  const columns={match:["Player","HP","Equipment","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
++  let roundData=scoreboardRoundCache.get(timeline);
++  if(!roundData){roundData={segments:replayTimelineSegments(timeline,meta.start,meta.end).filter(r=>r.result&&r.number!=null),restarts:timeline.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time)};scoreboardRoundCache.set(timeline,roundData);}
++  const lastRestart=roundData.restarts.findLast(t=>t<=time)??-Infinity;
++  const roundHistory=roundData.segments.filter(r=>r.end<=time&&r.end>lastRestart);
++  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
++  const columns={match:["Player","HP","Armor","Equipment","Clip","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Observed HP lost","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
 +  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
-+  $("scoreboardHint").textContent={match:"K/D uses recorded ScoreInfo frags and deaths. — means unavailable; no inferred damage or full inventory.",combat:"Recorded death events, recipient-local damage received and last reported location. ADR still needs attacker-attributed damage data.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:"Only recorded equipment and account data; held weapon is not a full inventory."}[scoreboardTab];
-+  const rounds=$("scoreboardRounds");rounds.replaceChildren(...roundHistory.map((r,i)=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(i+1);b.title=`Recorded round ${i+1} · ${r.result}`;b.onclick=()=>seek(r.time);return b;}));
++  const missing=meta?.hltv
++    ?"This HLTV recording does not identify per-player armor, magazine counts, or damage dealt. — means not recorded."
++    :"Armor and clip are available only for the recorded POV when transmitted. ADR requires attacker-attributed damage, which these messages do not provide.";
++  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports. ADR requires attacker-attributed damage.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
++  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.title=`Recorded round ${r.number} · ${r.result}`;b.onclick=()=>seek(r.end);return b;}));
 +  const playerRow=p=>{
 +    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
 +    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
 +    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
-+    const data=scoreboardTab==="match"?[label,p.health??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—",p.clip??"—",p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:"Clip not recorded";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
++    const weaponName=p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—";
++    const noMagazine=["knife","hegrenade","flashbang","smokegrenade","c4"].includes(weaponName)||p.clipSource&&p.clip===null;
++    const clipLabel=p.clip??(noMagazine?"N/A":"—");
++    const data=scoreboardTab==="match"?[label,p.health??"—",p.armor??"—",weaponName,clipLabel,cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.observedHealthLoss??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",weaponName,clipLabel,p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
++    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
 +    return row;
 +  };
 +  const grouped=[];
++  const roundRow=document.createElement("tr"),roundCell=document.createElement("td");
++  roundRow.className="scoreboard-round-row";roundCell.colSpan=columns.length;roundCell.append(rounds);roundRow.append(roundCell);
++  let roundsPlaced=false;
 +  for(const [team,name] of [["CT","Counter-Terrorists"],["TERRORIST","Terrorists"],["UNKNOWN","Unassigned"]]){
 +    if(scoreboardTab==="duels"&&team!=="CT")continue;
 +    const members=rows.filter(p=>team==="UNKNOWN"?!["CT","TERRORIST"].includes(p.team):p.team===team);if(!members.length)continue;
 +    const row=document.createElement("tr"),th=document.createElement("th");row.className="scoreboard-team "+(team==="CT"?"ct":team==="TERRORIST"?"t":"");th.colSpan=columns.length;const score=document.createElement("strong");score.textContent=s.scores?.[team]??"—";th.append(score,document.createTextNode("  "+name));row.append(th);grouped.push(row,...members.map(playerRow));
++    if(team==="CT"&&roundHistory.length){grouped.push(roundRow);roundsPlaced=true;}
 +  }
++  if(!roundsPlaced&&roundHistory.length)grouped.push(roundRow);
 +  target.replaceChildren(...grouped);
 +}
 +for(const tab of document.querySelectorAll("[data-score-tab]"))tab.addEventListener("click",()=>{scoreboardPinned=true;scoreboardTab=tab.dataset.scoreTab;for(const b of document.querySelectorAll("[data-score-tab]"))b.setAttribute("aria-selected",String(b===tab));scoreboardSignature="";showScoreboard();});
@@ -9570,6 +9741,7 @@ index 0000000..5e9bcb5
 +document.addEventListener("fullscreenchange",()=>{fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 +new ResizeObserver(draw).observe(canvas);
 +new ResizeObserver(() => {
++  renderSize = null;
 +  if (mode3d) schedule3d();
 +}).observe($("view3d"));
 +document.addEventListener("dragover", (e) => {
@@ -9584,7 +9756,6 @@ index 0000000..5e9bcb5
 +  if (document.hidden && playing) stop();
 +});
 +restart();
-+requestAnimationFrame(tick);
 +
 +installExamples();
 diff --git a/web/bench-decode.mjs b/web/bench-decode.mjs
@@ -9663,10 +9834,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..3267a68
+index 0000000..abb39d2
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,353 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9741,7 +9912,6 @@ index 0000000..3267a68
 +              <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
 +              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Score</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Details</button><button type="button" data-score-tab="duels" role="tab" aria-selected="false">Duels</button><button type="button" data-score-tab="weapons" role="tab" aria-selected="false">Weapons</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button><button type="button" id="scoreboardClose" aria-label="Close scoreboard">×</button></div>
 +              <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
-+              <div id="scoreboardRounds" class="scoreboard-rounds" aria-label="Recorded round outcomes"></div>
 +              <div class="scoreboard-scroll"><table>
 +                <thead><tr id="scoreboardColumns"></tr></thead>
 +                <tbody id="scoreboardRows"></tbody>
@@ -9780,7 +9950,7 @@ index 0000000..3267a68
 +          <div id="empty">Open a demo to watch recorded players.</div>
 +        </div>
 +        <div class="controls">
-+          <div id="markers" aria-label="Recorded kill markers"></div>
++          <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
 +          <input
 +            id="seek"
 +            type="range"
@@ -11694,10 +11864,10 @@ index 0000000..cdf2321
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..0faabbb
+index 0000000..8901be8
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,646 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -11718,9 +11888,10 @@ index 0000000..0faabbb
 +  ammo: {},
 +  weaponList: {},
 +  progress: {},
-+  locations:{},spectating:{},statusIcons:{},damageReceived:{},localVisuals:{},
++  locations:{},spectating:{},statusIcons:{},damageReceived:{},observedHealthLoss:{},healthLossBaseline:{},localVisuals:{},
 +  timerShown:true,
 +  bomb: null,
++  lastPlant:null,bombRoundEnd:-Infinity,
 +  roundEnd: null,
 +});
 +const clone = (s) => ({
@@ -11742,14 +11913,14 @@ index 0000000..0faabbb
 +  ammo: { ...s.ammo },
 +  weaponList: { ...s.weaponList },
 +  progress: { ...s.progress },
-+  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},localVisuals:{...s.localVisuals},
++  locations:{...s.locations},spectating:{...s.spectating},statusIcons:{...s.statusIcons},damageReceived:{...s.damageReceived},observedHealthLoss:{...s.observedHealthLoss},healthLossBaseline:{...s.healthLossBaseline},localVisuals:{...s.localVisuals},
 +  timerShown:s.timerShown,
-+  bomb:s.bomb,
++  bomb:s.bomb,lastPlant:s.lastPlant,bombRoundEnd:s.bombRoundEnd,
 +  roundEnd: s.roundEnd,
 +});
 +const byTime = (a, b) => a.time - b.time;
 +const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
-+function clearEquipment(s,slot){for(const k of ["activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo"])delete s[k][slot];}
++function clearEquipment(s,slot){for(const k of ["activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","armor"])delete s[k][slot];}
 +const validId=id=>Number.isInteger(id)&&id>=0&&id<=31;
 +const validHudId=id=>Number.isInteger(id)&&id>=0&&id<=255;
 +
@@ -11767,7 +11938,7 @@ index 0000000..0faabbb
 +  if(e.kind==="identity"){
 +    const old=s.identities[e.slot];
 +    if(old!==undefined&&old!==e.userId||!e.connected) {
-+      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived","localVisuals"])delete s[field][e.slot];
++      for(const field of ["teams","stats","combat","network","health","accounts","fov","attrs","armor","activeWeapons","localActiveWeapons","localWeaponData","localInventory","ammo","progress","locations","spectating","statusIcons","damageReceived","observedHealthLoss","healthLossBaseline","localVisuals"])delete s[field][e.slot];
 +    }
 +    s.identities[e.slot]=e.connected?e.userId:0;
 +  }
@@ -11778,8 +11949,21 @@ index 0000000..0faabbb
 +  else if (e.kind === "health" || e.kind === "fov") {
 +    const m = e.kind === "health" ? s.health : s.fov,
 +      value = e[e.kind];
-+    if (e.slot === 0) for (let i = 1; i <= 32; i++) m[i] = value;
-+    else if(Number.isInteger(e.slot)&&e.slot>0)m[e.slot] = value;
++    if (e.slot === 0) {
++      // Broadcast health resets may establish a new HUD value, but are not
++      // individual observations of anyone taking damage.
++      for (let i = 1; i <= 32; i++) m[i] = value;
++      if(e.kind==="health")s.healthLossBaseline={};
++    } else if(Number.isInteger(e.slot)&&e.slot>0){
++      if(e.kind==="health"&&Number.isFinite(value)&&value>=0){
++        const previous=s.healthLossBaseline[e.slot];
++        if(previous!==undefined){
++          s.observedHealthLoss[e.slot]=(s.observedHealthLoss[e.slot]??0)+Math.max(0,previous-value);
++        }
++        s.healthLossBaseline[e.slot]=value;
++      }
++      m[e.slot] = value;
++    }
 +  } else if (e.kind === "account") s.accounts[e.slot] = e.money;
 +  else if (e.kind === "attributes") s.attrs[e.slot] = e.flags;
 +  else if(e.kind==="armor"&&e.slot!=null)s.armor[e.slot]=e.armor;
@@ -11844,9 +12028,18 @@ index 0000000..0faabbb
 +  else if(e.kind==="damageReceived"&&e.slot!=null){
 +    const d=s.damageReceived[e.slot]||{health:0,armor:0};s.damageReceived[e.slot]={health:d.health+e.healthTaken,armor:d.armor+e.armorTaken};
 +  }
-+  else if(e.kind==="bombDrop"){s.bomb=e;if(e.planted)s.timerShown=false;}
++  else if(e.kind==="bombDrop"){
++    if(e.planted){
++      const same=s.lastPlant&&e.origin?.every((v,i)=>v===s.lastPlant.origin?.[i]);
++      // Preserve the actual start through repeated HLTV state messages; do
++      // not revive the resolved bomb during the post-round HUD broadcasts.
++      if(same&&s.bombRoundEnd>=s.lastPlant.time&&e.time-s.bombRoundEnd<=6)return;
++      if(!(same&&s.bomb?.planted)){s.lastPlant=e;s.bomb=e;}
++      s.timerShown=false;
++    }else s.bomb=e;
++  }
 +  else if(e.kind==="bombPickup") s.bomb=null;
-+  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.statusIcons={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
++  else if(e.kind==="roundOutcome"){s.progress={};s.bomb=null;s.bombRoundEnd=e.time;s.roundEnd=null;s.timerShown=true;if(e.result==="RESTART"){s.combat={};s.duels={};s.weaponKills={};s.damageReceived={};s.observedHealthLoss={};s.healthLossBaseline={};s.statusIcons={};s.armor={};s.activeWeapons={};s.localActiveWeapons={};s.localWeaponData={};s.localInventory={};s.ammo={};}}
 +  else if(e.kind==="death"){
 +    delete s.progress[e.victim];delete s.statusIcons[e.victim];clearEquipment(s,e.victim);
 +    const empty={kills:0,deaths:0,headshots:0,teamkills:0,suicides:0};
@@ -11859,6 +12052,72 @@ index 0000000..0faabbb
 +
 +  else if (e.kind === "roundTime" && e.seconds >= 0)
 +    s.roundEnd = e.time + e.seconds;
++}
++// GoldSrc BombDrop's planted byte is the explicit transition from carried/dropped
++// C4 to planted C4. Repeated HUD messages do not start a new countdown.
++export function bombPlantMarkers(events,rounds=[]){
++  let planted=false,lastPlant=null,lastEnd=-Infinity,roundIndex=0;const markers=[];
++  for(const e of events){
++    while(roundIndex<rounds.length&&rounds[roundIndex].time<=e.time){
++      lastEnd=rounds[roundIndex++].time;planted=false;
++    }
++    if(e.kind==="roundOutcome"){lastEnd=e.time;planted=false;continue;}
++    if(e.kind==="bombPickup"){planted=false;continue;}
++    if(e.kind!=="bombDrop")continue;
++    if(e.planted&&!planted&&Number.isFinite(e.time)){
++      // HLTV can rebroadcast the old planted origin during the end-of-round
++      // intermission, alternating it with BombPickup. These are not new plants.
++      const duplicate=lastPlant&&lastEnd>=lastPlant.time&&e.time-lastEnd<=6&&e.origin?.every((v,i)=>v===lastPlant.origin?.[i]);
++      if(duplicate)continue;
++      lastPlant={time:e.time,origin:e.origin,postRound:e.time-lastEnd<=6};markers.push(lastPlant);
++    }
++    planted=!!e.planted;
++  }
++  return markers;
++}
++// Round spans use recorded outcome boundaries and score changes. In Fastcup a
++// pre-match knife/warmup can emit a win without incrementing the team score;
++// keep it unnumbered rather than shifting every competitive round number.
++export function replayTimelineSegments(timeline,start,end){
++  const restarts=timeline.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time);
++  let previous=start,number=0,epoch=-Infinity,scoreIndex=0,lastTotal=null;
++  const scores={},segments=[],scoreEvents=timeline.events.filter(e=>e.kind==="score");
++  const liveStarts=[],clockStarts=[];let priorClock=null,freeze=null;
++  for(const e of timeline.events){
++    if(e.kind!=="roundTime"||!Number.isFinite(e.seconds))continue;
++    if(priorClock&&e.seconds>priorClock.seconds+2){
++      clockStarts.push(e.time);
++      if(e.seconds<=30)freeze=e.time;
++      if(e.seconds>=45){liveStarts.push({time:e.time,freeze:freeze!==null&&e.time-freeze<=30?freeze:e.time});freeze=null;}
++    }
++    priorClock=e;
++  }
++  for(const outcome of timeline.rounds){
++    if(outcome.time<start||outcome.time>end)continue;
++    const restart=restarts.findLast(t=>t<=outcome.time);
++    if(restart!==undefined&&restart>epoch){previous=Math.max(previous,restart);epoch=restart;number=0;lastTotal=null;}
++    while(scoreIndex<scoreEvents.length&&scoreEvents[scoreIndex].time<=outcome.time+.1){
++      const e=scoreEvents[scoreIndex++];scores[e.team]=e.score;
++    }
++    const total=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)?scores.CT+scores.TERRORIST:null;
++    const scored=total===null||total>0&&(lastTotal===null||total>lastTotal);
++    const firstStart=timeline.roundStarts.find(r=>r.time>=previous&&r.time<=outcome.time);
++    let from=number===0&&firstStart?firstStart.time:previous;
++    if(scored&&segments.at(-1)?.number===null){
++      const live=liveStarts.findLast(r=>r.time>=previous&&r.time<=outcome.time);
++      if(live)from=Math.max(from,live.freeze);
++    }
++    if(outcome.time<=from)continue;
++    const roundNumber=scored?(total===null?number+1:total):null;
++    if(roundNumber!==null)number=roundNumber;
++    segments.push({start:from,end:outcome.time,number:roundNumber,result:outcome.result});
++    previous=outcome.time;if(total!==null)lastTotal=total;
++  }
++  const restart=restarts.findLast(t=>t<=end);
++  if(restart!==undefined&&restart>epoch){previous=Math.max(previous,restart);number=0;}
++  const next=clockStarts.find(t=>t>previous&&t<end);
++  if(segments.length&&next!==undefined)segments.push({start:number?previous:next,end,number:number+1,result:null});
++  return segments;
 +}
 +export class HudTimeline {
 +  constructor(events = []) {
@@ -12499,10 +12758,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-overlays.js b/web/replay-overlays.js
 new file mode 100644
-index 0000000..4b576d3
+index 0000000..dcc0957
 --- /dev/null
 +++ b/web/replay-overlays.js
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,53 @@
 +// HUD overlays are driven by decoded replay state, never by a live server.
 +export function drawActionProgress(canvas,bar){
 +  if(!bar)return;
@@ -12534,13 +12793,14 @@ index 0000000..4b576d3
 +    const p=players.find(p=>p.slot===a.slot);if(!p)continue;
 +    const x=(a.min[0]+a.max[0])*w*.5,y=a.min[1]*h;
 +    if(![x,y].every(Number.isFinite)||typeof p.name!=="string"||!p.name)continue;
++    const label=/^[0-9]$/.test(p.hotkey??"")?`${p.hotkey} · ${p.name}`:p.name;
 +    const font=Math.max(10,12*scale);c.font=`600 ${font}px system-ui`;c.textAlign="center";c.textBaseline="bottom";
 +    const maxWidth=Math.min(w-8*scale,Math.max((a.max[0]-a.min[0])*w*2,160*scale));
-+    const half=Math.min(c.measureText(p.name).width,maxWidth)*.5+3*scale;
++    const half=Math.min(c.measureText(label).width,maxWidth)*.5+3*scale;
 +    const labelX=Math.max(half,Math.min(w-half,x)),labelY=Math.max(font+3*scale,y-3*scale);
 +    c.fillStyle=p.team==="CT"?"#bbd9f2":p.team==="TERRORIST"?"#f0d291":"#d5e0e9";
 +    c.strokeStyle="#131820";c.lineWidth=2.5*scale;c.lineJoin="round";
-+    c.strokeText(p.name,labelX,labelY,maxWidth);c.fillText(p.name,labelX,labelY,maxWidth);drawn++;
++    c.strokeText(label,labelX,labelY,maxWidth);c.fillText(label,labelX,labelY,maxWidth);drawn++;
 +  }
 +  c.restore();canvas.dataset.xrayActors=String(drawn);
 +}
@@ -12656,10 +12916,10 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..a202317
+index 0000000..267c595
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,373 @@
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
 + // In the recorded player's own view, use the same predicted position for
 + // both overview modes; the camera cone must not point from another location.
@@ -12671,6 +12931,31 @@ index 0000000..a202317
 +  const local={...actor,slot:pov.slot,name:actor?.name||identity?.name||"Recorded POV",origin:pov.simulationOrigin,angles:pov.angles,
 +    health:pov.health??actor?.health,solid:pov.health>0?2:actor?.solid};
 +  return actor?players.map(p=>p===actor?local:p):[local,...players];
++}
++// A compact vector C4 pictogram stays legible at radar size. The planted
++// pulse follows replay time (including seeks and playback speed), not a second
++// animation loop, so paused frames remain still.
++export function bombPulse(elapsed){
++  const t=Number.isFinite(elapsed)?Math.max(0,elapsed):0;
++  return .5+.5*Math.cos(t*2*Math.PI/1.1);
++}
++export function drawRadarBomb(c,x,y,size,state,elapsed=0){
++  const planted=state==="planted",pulse=planted?bombPulse(elapsed):0;
++  c.save();c.translate(x,y);
++  if(planted){
++    c.globalAlpha=.35+.55*pulse;c.strokeStyle="#ff594d";c.lineWidth=1.6;
++    c.beginPath();c.arc(0,0,size*(.85+.45*(1-pulse)),0,Math.PI*2);c.stroke();
++    c.globalAlpha=.8;c.fillStyle="#401d22";c.beginPath();c.arc(0,0,size*.68,0,Math.PI*2);c.fill();
++    c.globalAlpha=1;
++  }
++  c.scale(size/16,size/16);
++  c.fillStyle=planted?"#ff7666":"#edb45b";c.strokeStyle="#111923";c.lineWidth=1.4;c.lineJoin="round";
++  // Case, loops/wires and keypad. No letter shorthand or competing labels.
++  c.beginPath();if(c.roundRect)c.roundRect(-6,-5,12,12,2);else c.rect(-6,-5,12,12);c.fill();c.stroke();
++  c.strokeStyle=planted?"#ffc4ac":"#f8d48b";c.lineWidth=1.7;c.beginPath();c.moveTo(-4,-5);c.lineTo(-4,-8);c.lineTo(1,-8);c.lineTo(3,-5);c.stroke();
++  c.fillStyle="#282b31";c.fillRect(-3,-2,6,2.4);
++  for(let col=0;col<2;col++)for(let row=0;row<2;row++)c.fillRect(-2.8+3.1*col,1.3+2.6*row,2.5,1.8);
++  c.restore();
 +}
 +// One immutable static raster per map/viewport size. Playback updates only an
 +// image blit and the recorded actors, not thousands of BSP face paths each frame.
@@ -12871,7 +13156,7 @@ index 0000000..a202317
 +    this.rasters++;
 +    return image;
 +  }
-+  draw(canvas, players, selected, compact = false, camera = null, effects = [], entities = []) {
++  draw(canvas, players, selected, compact = false, camera = null, effects = [], entities = [], time = 0) {
 +    const ratio = Math.min(2, devicePixelRatio || 1),
 +      w = canvas.clientWidth,
 +      h = canvas.clientHeight;
@@ -12908,24 +13193,26 @@ index 0000000..a202317
 +    }
 +    // Utility markers use only positions/resources present in the recording.
 +    const utilityStyle={bomb:"#ffb64a",smokeGrenade:"#aab6c9",smoke:"#aab6c9",flash:"#fff1a0",explosion:"#ff8155",hegrenade:"#ff8155",flashbang:"#fff1a0",smokegrenade:"#aab6c9"};
++    const bomb=effects.findLast(e=>e.kind==="bomb"&&e.origin?.slice(0,2).every(Number.isFinite));
++    const carried=players.some(p=>p.flags!=null&&(p.flags&2)&&!(p.flags&1)&&p.health!==0&&p.solid!==0);
++    let worldBomb=null;
 +    for(const e of entities){
 +      const name=/^models\/w_(flashbang|hegrenade|smokegrenade|backpack|c4)\.mdl$/i.exec(e.model||"")?.[1]?.toLowerCase();
 +      if(!name||!e.origin?.slice(0,2).every(Number.isFinite))continue;
++      if(name==="backpack"||name==="c4"){
++        if(!bomb&&!carried&&!worldBomb)worldBomb=e;continue;
++      }
 +      const [x,y]=project(e.origin);
 +      c.fillStyle=utilityStyle[name]||"#ffb64a";
 +      c.strokeStyle="#0a111b";c.lineWidth=1;
 +      c.beginPath();c.arc(x,y,compact?3:5,0,Math.PI*2);c.fill();c.stroke();
-+      if(name==="backpack"||name==="c4"){
-+        c.font="bold "+(compact?8:11)+"px system-ui";c.fillText("C4",x+5,y-5);
-+      }
 +    }
 +    for(const effect of effects){
-+      if(!utilityStyle[effect.kind]||!effect.origin?.slice(0,2).every(Number.isFinite))continue;
++      if(effect.kind==="bomb"||!utilityStyle[effect.kind]||!effect.origin?.slice(0,2).every(Number.isFinite))continue;
 +      const [x,y]=project(effect.origin);
 +      c.beginPath();c.arc(x,y,(effect.kind==="smoke"||effect.kind==="smokeGrenade")?(compact?13:24):(compact?5:10),0,Math.PI*2);
 +      c.fillStyle=utilityStyle[effect.kind]+"55";c.fill();
 +      c.strokeStyle=utilityStyle[effect.kind];c.lineWidth=1.5;c.stroke();
-+      if(effect.kind==="bomb"){c.fillStyle="#ffb64a";c.font="bold "+(compact?9:13)+"px system-ui";c.fillText(effect.planted?"PLANTED":"C4",x,y-8);}
 +    }
 +    for (const p of players) {
 +      if (!p.origin?.slice(0, 2).every(Number.isFinite)) continue;
@@ -12973,11 +13260,8 @@ index 0000000..a202317
 +        c.textBaseline = "middle";
 +        c.fillText(String(p.hotkey ?? p.slot), x, y);
 +      }
-+      if(p.flags!==null&&(p.flags&2)){
-+        c.fillStyle="#ffb64a";c.strokeStyle="#111923";c.lineWidth=1;
-+        const bx=x+radius+2,by=y-radius-3;
-+        c.fillRect(bx-4,by-3,8,6);c.strokeRect(bx-4,by-3,8,6);
-+        c.font="bold "+(compact?6:8)+"px system-ui";c.fillStyle="#111923";c.fillText("C",bx,by);
++      if(!dead&&!bomb&&p.flags!=null&&(p.flags&2)){
++        drawRadarBomb(c,x+radius+4,y-radius-4,compact?13:17,"carried");
 +      }
 +      if(Number(p.flashAlpha)>10){
 +        c.beginPath();c.arc(x,y,radius+4,0,Math.PI*2);
@@ -12990,6 +13274,16 @@ index 0000000..a202317
 +      }
 +    }
 +    c.globalAlpha = 1;
++    const ground=bomb||worldBomb;
++    if(ground){
++      const [x,y]=project(ground.origin),state=bomb?.planted?"planted":"dropped";
++      drawRadarBomb(c,x,y,compact?16:22,state,time-(ground.time??time));
++      canvas.dataset.bomb=state;
++      if(state==="planted")canvas.dataset.bombPulse=bombPulse(time-(ground.time??time)).toFixed(3);
++      else delete canvas.dataset.bombPulse;
++    }else{
++      canvas.dataset.bomb=carried?"carried":"none";delete canvas.dataset.bombPulse;
++    }
 +    canvas.dataset.staticRasters = String(this.rasters);
 +    canvas.dataset.players = String(players.length);
 +    canvas.dataset.sites = String(this.sites.length);
@@ -13155,10 +13449,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..8e51fbe
+index 0000000..03ed296
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,293 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -13382,6 +13676,12 @@ index 0000000..8e51fbe
 +  return result;
 +}
 +export function renderPlayerDetails(container, p) {
++  // A replay's flash alpha and combat/network metadata can change every
++  // sample while the actual roster icons and metrics remain identical.
++  // Cache only visible state, preserving exact displayed values.
++  const signature=JSON.stringify([p.weapon,p.flags,p.health===0,p.activeSource,p.armor>0,p.helmet,p.inventory,Number(p.flashAlpha)>10,p.account,p.kills,p.deaths]);
++  if(container.dataset.playerDetailSignature===signature)return;
++  container.dataset.playerDetailSignature=signature;
 +  const equip = textNode("", "equipment");
 +  const dead = (Number.isInteger(p.flags) && (p.flags & 1) !== 0) || p.health === 0;
 +  if (dead) {
@@ -13584,10 +13884,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..fd0f960
+index 0000000..2ba34ae
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1709 @@
+@@ -0,0 +1,1730 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -15035,6 +15335,8 @@ index 0000000..fd0f960
 +.scoreboard-tabs button{min-height:0;height:27px;padding:3px 10px;}
 +.scoreboard-hint{padding:3px 8px;line-height:1.2;}
 +.scoreboard-rounds{padding:3px 8px;gap:3px;min-height:18px;}
++.scoreboard .scoreboard-round-row td{padding:0;max-width:none;overflow:visible;text-overflow:clip;}
++.scoreboard-rounds{flex-wrap:wrap;}
 +.scoreboard-rounds button{min-height:18px;height:20px;min-width:20px;padding:1px 5px;font-size:10px;}
 +.scoreboard-rounds button.ct{background:#294f72;color:#d7efff;}.scoreboard-rounds button.t{background:#775820;color:#fff4d7;}
 +.scoreboard th,.scoreboard td{padding:3px 8px;font-size:12px;line-height:1.25;}
@@ -15106,6 +15408,22 @@ index 0000000..fd0f960
 +.director-indicator[hidden]{display:none;}
 +
 +.marker.director-marker{background:#83b9e8;width:3px;opacity:.85;}
++/* Timeline: recorded round spans, team-colored frags and planted C4 interval. */
++#markers[data-segmented="true"]{height:44px;margin-block:5px 0;background:#192433;border-radius:4px;}
++.timeline-round{position:absolute;inset-block:0;box-sizing:border-box;overflow:hidden;border-right:2px solid #121821;background:#283344;border-bottom:3px solid #64748b;container-type:inline-size;}
++.timeline-round[data-result="CT"]{background:#263b50;border-bottom-color:#75acd5;}
++.timeline-round[data-result="TERRORIST"]{background:#463c2b;border-bottom-color:#caa147;}
++.timeline-round-label{display:block;color:#d4dce6;padding:1px 3px;font-size:14px;line-height:17px;font-weight:700;white-space:nowrap;overflow:hidden;}
++@container(max-width:16px){.timeline-round-label{visibility:hidden}}
++.timeline-bomb-phase{position:absolute;z-index:1;inset-block:0 3px;pointer-events:none;background:repeating-linear-gradient(135deg,#dc4d3c85 0 5px,#3c1b2880 5px 10px);}
++#markers[data-segmented="true"] .kill-marker{z-index:2;top:auto;bottom:6px;height:16px;width:3px;opacity:.95;}
++.kill-marker[data-team="CT"]{background:#82b5df;}
++.kill-marker[data-team="TERRORIST"]{background:#d7ad52;}
++#markers[data-segmented="true"] .director-marker{top:auto;bottom:0;height:4px;z-index:3;}
++button.marker.bomb-marker{z-index:4;min-height:0;width:11px;height:11px;padding:0;top:-3px;background:#ff923f;border:2px solid #151a22;border-radius:3px;transform:translateX(-50%) rotate(45deg);cursor:pointer;}
++#markers[data-segmented="true"] button.marker.bomb-marker{width:14px;height:14px;top:-6px;}
++
++button.marker.bomb-marker:hover,button.marker.bomb-marker:focus-visible{background:#fff1a0;outline:2px solid #fff1a0;outline-offset:1px;}
 +
 +.follow-location,.follow-status{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
 +
@@ -15206,6 +15524,9 @@ index 0000000..fd0f960
 +  #replayMain[data-replay-ready="true"] .viewer{border-radius:8px;}
 +  #replayMain[data-replay-ready="true"] .controls{padding:4px 5px 6px;}
 +  #replayMain[data-replay-ready="true"] #markers{height:10px;}
++  #replayMain[data-replay-ready="true"] #markers[data-segmented="true"]{height:30px;}
++  #markers[data-segmented="true"] .kill-marker{height:11px;}
++  .timeline-round-label{font-size:11px;line-height:13px;}
 +  #replayMain[data-replay-ready="true"] .toolbar{gap:3px;margin-top:3px;}
 +  #replayMain[data-replay-ready="true"] .toolbar>*{order:15;}
 +  #replayMain[data-replay-ready="true"] #play{order:1;}
@@ -15898,6 +16219,41 @@ index 0000000..9ddc06b
 + assert.equal(ordinary,meta.hltv?58:file.includes('kz')?146:101);assert.equal(instances,0);assert.equal(JSON.parse(r.baseline_receipt(999999,0,'')).available,false);
 + console.log('PASS independently parsed original baseline packet header, masks and numeric values',file,{ordinary,instances,numeric,excluded});r.free();
 +}
+diff --git a/web/test-bomb-markers.mjs b/web/test-bomb-markers.mjs
+new file mode 100644
+index 0000000..df84f8a
+--- /dev/null
++++ b/web/test-bomb-markers.mjs
+@@ -0,0 +1,29 @@
++import assert from "node:assert/strict";
++import {bombPlantMarkers} from "./replay-hud.js";
++const events=[
++ {time:2,kind:"bombDrop",planted:false},
++ {time:3,kind:"bombPickup"},
++ {time:8,kind:"bombDrop",planted:true,origin:[1,2,3]},
++ {time:8.1,kind:"bombDrop",planted:true,origin:[1,2,3]},
++ {time:9,kind:"bombDrop",planted:true,origin:[1,2,3]},
++ {time:20,kind:"roundOutcome",result:"CT"},
++ {time:22,kind:"bombDrop",planted:true,origin:[1,2,3]},
++ {time:22,kind:"bombPickup"},
++ {time:90,kind:"bombDrop",planted:true,origin:[3,2,1]}
++];
++assert.deepEqual(bombPlantMarkers(events).map(e=>e.time),[8,90]);
++console.log("PASS exact recorded planted transition, duplicates suppressed, next round preserved");
++import {replayTimelineSegments} from "./replay-hud.js";
++const timeline={events:[{time:100,kind:"roundOutcome",result:"RESTART"},{time:159,kind:"roundTime",seconds:1},{time:160,kind:"roundTime",seconds:90}],roundStarts:[{time:5},{time:25},{time:110},{time:160}],rounds:[{time:20,result:"CT"},{time:70,result:"TERRORIST"},{time:150,result:"CT"}]};
++assert.deepEqual(replayTimelineSegments(timeline,0,180),[
++ {start:5,end:20,number:1,result:"CT"},{start:20,end:70,number:2,result:"TERRORIST"},{start:110,end:150,number:1,result:"CT"},{start:150,end:180,number:2,result:null}
++]);
++
++import {HudTimeline} from "./replay-hud.js";
++import {bombPulse} from "./replay-radar.js";
++const hud=new HudTimeline(events);
++assert.equal(hud.at(9).bomb.time,8);
++assert.equal(hud.at(22.5).bomb,null);
++assert.equal(hud.at(91).bomb.time,90);
++assert.equal(hud.at(9).bomb.time,8);
++assert(bombPulse(0)>bombPulse(.55));
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
 index 0000000..53d3755
@@ -18613,6 +18969,45 @@ index 0000000..690b8c4
 + await page.locator('#chase').click();await page.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='none');
 + assert.deepEqual(errors,[]);console.log('PASS',gl?'gl':'gpu','recorded fire camera motion, disable, deterministic seek, chase unaffected');
 +}finally{await browser.close()}
+diff --git a/web/test-radar-bomb-browser.mjs b/web/test-radar-bomb-browser.mjs
+new file mode 100644
+index 0000000..ce630a9
+--- /dev/null
++++ b/web/test-radar-bomb-browser.mjs
+@@ -0,0 +1,33 @@
++import fs from "node:fs/promises";import assert from "node:assert/strict";import {chromium} from "playwright";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route(root+"**",async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+name).catch(()=>null);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:name==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==="load")this.addEventListener("message",e=>{if(e.data.kind==="loaded")window.replayMessages.push(e.data.kind)});return post.call(this,m,...a);};});
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++ await page.waitForFunction(()=>window.replayMessages.includes("loaded")&&!document.querySelector("#protocolToggle").disabled,null,{timeout:180000});
++ const seek=async(t,id,state)=>{await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForFunction(({id,state})=>document.querySelector(id).dataset.bomb===state,{id,state},{timeout:20000});};
++ await seek(1200,"#canvas","carried");
++ await page.locator("#canvas").screenshot({path:"/tmp/fastcup-radar-carried.png"});
++ await seek(1291.3,"#canvas","planted");
++ const pulse=await page.locator("#canvas").getAttribute("data-bomb-pulse");
++ await page.locator("#canvas").screenshot({path:"/tmp/fastcup-radar-planted.png"});
++ await seek(1291.7,"#canvas","planted");
++ await page.waitForFunction(p=>document.querySelector("#canvas").dataset.bombPulse!==p,pulse);
++ await seek(1316.5,"#canvas","none");
++ await seek(1291.3,"#canvas","planted");
++ await page.locator("#view3").click();
++ await page.waitForFunction(()=>document.querySelector("#radarCanvas").dataset.bomb==="planted",null,{timeout:90000});
++ const mini=page.locator("#radarCanvas");await mini.screenshot({path:"/tmp/fastcup-radar-mini-planted.png"});
++ await seek(1200,"#radarCanvas","carried");await mini.screenshot({path:"/tmp/fastcup-radar-mini-carried.png"});
++ await page.locator("#xrayToggle").click();
++ await page.waitForFunction(()=>Number(document.querySelector("#hudAim").dataset.xrayActors)>0,null,{timeout:30000});
++ // Capture real text drawn by the app's overlay, using the assigned roster keys.
++ await page.evaluate(()=>{window.xrayNames=[];const c=document.querySelector("#hudAim").getContext("2d");const orig=c.fillText.bind(c);c.fillText=(label,...args)=>{if(/^\d · /.test(label))window.xrayNames.push(label);orig(label,...args)};});
++ await seek(1200.1,"#radarCanvas","carried");
++ await page.waitForFunction(()=>window.xrayNames.length>0,null,{timeout:30000});
++ const labels=await page.evaluate(()=>window.xrayNames);console.log("Xray numbered labels",labels);
++ assert(labels.every(x=>/^\d · /.test(x)));
++ assert.deepEqual(errors,[]);console.log("PASS actual Fastcup radar carried/plant/pulse/defuse, 2D and compact 3D, numbered xray labels");
++}finally{await browser.close();}
 diff --git a/web/test-recorded-tents-browser.mjs b/web/test-recorded-tents-browser.mjs
 new file mode 100644
 index 0000000..090b475
@@ -18837,6 +19232,130 @@ index 0000000..c13039f
 +  await assert.rejects(packageRelease(built,out));
 +  console.log('PASS deterministic release, changed content changes ID, old assets preserved, collision rejected');
 +} finally {await rm(scratch,{recursive:true,force:true});}
+diff --git a/web/test-render-perf-browser.mjs b/web/test-render-perf-browser.mjs
+new file mode 100644
+index 0000000..935c4a2
+--- /dev/null
++++ b/web/test-render-perf-browser.mjs
+@@ -0,0 +1,118 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_ASSETS}=process.env;
++const root=process.env.REPLAY_URL??"http://127.0.0.1:8782/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++const manifest=await fs.readFile(REPLAY_CATALOG);
++const output=[];
++try{
++ for(const name of (process.env.PERF_CASES??"baseline,opt").split(",")){
++  const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
++  page.on("pageerror",e=>errors.push(String(e.message)));
++  page.on("console",e=>{if(e.type()==="error"&&!e.text().includes("404"))console.log("console",name,e.text())});
++  await page.addInitScript(()=>{
++    const counts=window.replayPerf={raf:0,frame:0,render:0,rosterChanges:0,rosterDetails:0};
++    window.replayPerfDelay=0;
++    const originalRAF=window.requestAnimationFrame.bind(window);
++    window.requestAnimationFrame=cb=>originalRAF(t=>{counts.raf++;cb(t)});
++    const post=Worker.prototype.postMessage;
++    Worker.prototype.postMessage=function(m,...args){if(m.kind==="frame"||m.kind==="render")counts[m.kind]++;if(m.kind==="render")this.replayPerfRenderer=true;return post.call(this,m,...args)};
++    // A separate overload case delays only render acknowledgments to emulate
++    // a saturated rendering backend. It is not a native performance measurement.
++    const handler=Object.getOwnPropertyDescriptor(Worker.prototype,"onmessage");
++    if(handler?.set)Object.defineProperty(Worker.prototype,"onmessage",{...handler,set(fn){
++      handler.set.call(this,e=>{
++        if(this.replayPerfRenderer&&e.data?.result?.camera&&window.replayPerfDelay)
++          setTimeout(()=>fn.call(this,e),window.replayPerfDelay);
++        else fn.call(this,e);
++      });
++    }});
++    const observe=()=>{
++      const targets=[document.querySelector("#rosterCT"),document.querySelector("#rosterT")].filter(Boolean);
++      const observer=new MutationObserver(records=>{
++        for(const m of records){
++          if(m.type==="childList"){counts.rosterChanges++;if(m.target.classList?.contains("detail"))counts.rosterDetails++}
++        }
++      });for(const target of targets)observer.observe(target,{subtree:true,childList:true});
++    };
++    document.addEventListener("DOMContentLoaded",observe,{once:true});
++  });
++  await page.route("**/stock-assets/v1/**",async r=>{
++    const f=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];
++    let b; if(f==="manifest.json")b=manifest;else if(!f.includes("..")&&!f.startsWith("sound/"))try{b=await fs.readFile(REPLAY_ASSETS+"/"+f)}catch{}
++    return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:f==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});
++  });
++  await page.goto(root+name+"/");
++  assert.equal(await page.locator("#fpsLimit").inputValue(),"0");
++  await page.locator("#demo").setInputFiles(REPLAY_DEM);
++  await page.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:90000});
++  async function seek(t){await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},t)}
++  await seek(100);
++  await page.locator("#view3").click();
++  await page.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>2,{}, {timeout:60000});
++  await page.waitForTimeout(1200);
++  const backend=await page.locator("#view3d").getAttribute("data-backend"),thread=await page.locator("#view3d").getAttribute("data-thread");
++  assert.equal(thread,"worker");
++  await page.locator("#soundToggle").evaluate(e=>{if(e.getAttribute("aria-pressed")==="true")e.click()});
++  await page.locator(".player[data-slot='7']").click();
++  await page.waitForTimeout(800);
++  const img=await page.locator("#canvas3d").screenshot();
++  const camera=await page.locator("#view3d").getAttribute("data-camera-pose");
++  if(name==="baseline"){await fs.writeFile("/tmp/perf-baseline.png",img);await fs.writeFile("/tmp/perf-baseline-camera.json",camera);}
++  else{
++    assert.equal(camera,await fs.readFile("/tmp/perf-baseline-camera.json","utf8"),"exact paused camera/pose diagnostics");
++    await fs.writeFile("/tmp/perf-opt.png",img);
++    const images=[await fs.readFile("/tmp/perf-baseline.png"),img].map(b=>b.toString("base64"));
++    const diff=await page.evaluate(async images=>{
++      const pixels=async encoded=>{const image=new Image();image.src="data:image/png;base64,"+encoded;await image.decode();const canvas=new OffscreenCanvas(image.width,image.height),ctx=canvas.getContext("2d");ctx.drawImage(image,0,0);return ctx.getImageData(0,0,image.width,image.height).data};
++      const [a,b]=await Promise.all(images.map(pixels));let changed=0,max=0;
++      if(a.length!==b.length)throw Error("Frame size changed");
++      for(let i=0;i<a.length;i+=4){const d=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]));if(d)changed++;max=Math.max(max,d);}
++      return {changed,max,pixels:a.length/4};
++    },images);
++    console.log("paused framebuffer comparison",JSON.stringify(diff));
++    assert(diff.max<=3&&diff.changed<=diff.pixels*.01,"same paused 3D framebuffer, within software GPU rounding");
++  }
++  const cdp=await page.context().newCDPSession(page);await cdp.send("Performance.enable");
++  const count=async()=>await page.evaluate(()=>({...replayPerf,time:Number(document.querySelector("#seek").value),renderTime:Number(document.querySelector("#view3d").dataset.replayFrameTime)}));
++  const metrics=async()=>Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(x=>[x.name,x.value]));
++  for(const {fps,delay} of [{fps:0,delay:0},{fps:30,delay:0},{fps:0,delay:100}]){
++    await page.evaluate(delay=>{window.replayPerfDelay=delay},delay);
++    await page.locator("#fpsLimit").evaluate((e,fps)=>{e.value=String(fps);e.dispatchEvent(new Event("change"))},fps);
++    await seek(100);
++    await page.waitForFunction(()=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-100)<0.001);
++    await page.waitForTimeout(700);
++    const before=await count(),m0=await metrics();
++    await page.locator("#play").click();
++    await page.waitForTimeout(5000);
++    await page.locator("#play").click();
++    await page.waitForTimeout(600);
++    const after=await count(),m1=await metrics();
++    const d=Object.fromEntries(Object.keys(before).map(k=>[k,after[k]-before[k]]));
++    const r={name,fps,delay,backend,thread,...d,taskMs:Math.round(1000*(m1.TaskDuration-m0.TaskDuration)),scriptMs:Math.round(1000*(m1.ScriptDuration-m0.ScriptDuration)),layoutMs:Math.round(1000*(m1.LayoutDuration-m0.LayoutDuration)),pausedGap:Math.abs(after.renderTime-after.time)};
++    console.log(JSON.stringify(r));output.push(r);
++    assert(r.time>=3.5&&r.time<=7.5,"playback must continue at real recorded clock rate");
++    assert(r.pausedGap<0.002,"exact paused final snapshot");
++    const idleBefore=await count(); await page.waitForTimeout(1200);const idleAfter=await count();
++    const idle={name,fps,delay,idleRaf:idleAfter.raf-idleBefore.raf,idleFrame:idleAfter.frame-idleBefore.frame,idleRender:idleAfter.render-idleBefore.render};
++    console.log(JSON.stringify(idle));output.push(idle);
++    assert.equal(idle.idleFrame,0); assert.equal(idle.idleRender,0);
++    if(name==="opt"){assert(idle.idleRaf<=1,"paused playback must not spin an animation clock");assert(r.frame<=r.render+3,"at most one queued visual sample, plus final exact seek");}
++  }
++  await page.evaluate(()=>{window.replayPerfDelay=0});
++  await seek(161.7);
++  await page.waitForFunction(()=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-161.7)<0.002);
++  await page.locator("#view2").click();
++  await seek(100);
++  await page.locator("#play").click();
++  await page.waitForTimeout(500);
++  await page.locator("#play").click();
++  assert(Number(await page.locator("#seek").inputValue())>100.3,"2D playback remains responsive");
++  await page.locator("#view3").click();
++  await page.waitForFunction(()=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-Number(document.querySelector("#seek").value))<0.002);
++  assert.deepEqual(errors,[]);
++  await page.close();
++ }
++}finally{await browser.close()}
++await fs.writeFile("/tmp/perf-bench-results.json",JSON.stringify(output,null,2));
 diff --git a/web/test-render-worker.mjs b/web/test-render-worker.mjs
 new file mode 100644
 index 0000000..c073e18
@@ -19155,6 +19674,82 @@ index 0000000..68542c5
 + assert.equal(total,meta.hltv?781:file.includes('kz')?882:837);assert.equal(checks,file.includes('kz')?62:0);assert.equal(displayed,meta.hltv?745:file.includes('kz')?830:793);assert.equal(displayed+omitted,total);assert.equal(JSON.parse(r.resource_receipt(999999,0,'')).available,false);
 + console.log('PASS independently parsed every resource-list entry and consistency index',file,{total,displayed,omitted,checks});r.free();
 +}
+diff --git a/web/test-scoreboard-fastcup-browser.mjs b/web/test-scoreboard-fastcup-browser.mjs
+new file mode 100644
+index 0000000..06cb01b
+--- /dev/null
++++ b/web/test-scoreboard-fastcup-browser.mjs
+@@ -0,0 +1,41 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import {chromium} from 'playwright';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++ await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==='load')this.addEventListener('message',e=>{const d=e.data;if(d.kind==='preview'||d.kind==='loaded')window.replayMessages.push({kind:d.kind,meta:d.meta,at:performance.now()})});return post.call(this,m,...a);};});
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator('#demo').setInputFiles(process.env.REPLAY_DEM);
++ await page.waitForFunction(()=>window.replayMessages.some(x=>x.kind==='loaded')&&!document.querySelector('#protocolToggle').disabled,null,{timeout:180000});
++ await page.locator('#seek').evaluate(e=>{e.step='any';e.value=1200;e.dispatchEvent(new Event('input',{bubbles:true}));});
++ await page.waitForFunction(()=>document.querySelectorAll('.player').length===10&&Number(document.querySelector('#scoreCT').textContent)>0,null,{timeout:30000});
++ await page.locator('#scoreboardToggle').click();
++ const columns=await page.locator('#scoreboardColumns th').allTextContents();
++ assert(columns.includes('Armor')&&columns.includes('Clip')&&columns.includes('ADR'));
++ assert.match(await page.locator('#scoreboardHint').innerText(),/does not identify per-player armor, magazine counts, or damage dealt/i);
++ const structure=await page.locator('#scoreboardRows tr').evaluateAll(rows=>rows.map(r=>r.className));
++ assert.deepEqual(structure,['scoreboard-team ct',...Array(5).fill('scoreboard-player-row ct'),'scoreboard-round-row','scoreboard-team t',...Array(5).fill('scoreboard-player-row t')]);
++ assert.deepEqual(await page.locator('#scoreboardRounds button').allTextContents(),['1','2'],'unscored knife/warmup is not an official round');
++ const cells=await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll(rows=>rows.map(r=>Array.from(r.cells,c=>({text:c.textContent,title:c.title}))));
++ for(const row of cells){
++  assert.equal(row[columns.indexOf('Armor')].text,'—');
++  assert.equal(row[columns.indexOf('ADR')].text,'—');
++  assert(['—','N/A'].includes(row[columns.indexOf('Clip')].text));
++ }
++ const layout=await page.locator('.scoreboard-scroll').evaluate(e=>({scroll:e.scrollHeight,client:e.clientHeight,width:e.clientWidth,scrollWidth:e.scrollWidth}));
++ console.log('desktop layout',layout,'rounds',await page.locator('#scoreboardRounds button').count());
++ assert(layout.scroll<=layout.client+1);assert(layout.scrollWidth<=layout.width+1);
++ await page.screenshot({path:'/tmp/scoreboard-fastcup-score.png'});
++ await page.locator('[data-score-tab="combat"]').click();
++ const detail=await page.locator('#scoreboardColumns th').allTextContents(),idx=detail.indexOf('Observed HP lost');
++ assert(idx>=0);
++ const observed=await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll((rows,i)=>rows.map(r=>r.cells[i].textContent),idx);
++ assert(observed.some(n=>Number(n)>0));assert.match(await page.locator('#scoreboardHint').innerText(),/not damage dealt/);
++ console.log('Observed HP lost',observed);
++ await page.locator('[data-score-tab="match"]').click();
++ await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/scoreboard-fastcup-mobile.png'});
++ assert(await page.locator('#scoreboardRounds').count());assert(await page.locator('.scoreboard-scroll').evaluate(e=>e.scrollWidth>=e.clientWidth));
++ assert.deepEqual(errors,[]);console.log('PASS actual Fastcup scoreboard, round strip placement, missing stat semantics, observed HP loss, desktop/mobile layout');
++}finally{await browser.close();}
+diff --git a/web/test-scoreboard-health-loss.mjs b/web/test-scoreboard-health-loss.mjs
+new file mode 100644
+index 0000000..1167878
+--- /dev/null
++++ b/web/test-scoreboard-health-loss.mjs
+@@ -0,0 +1,23 @@
++import assert from 'node:assert/strict';
++import {HudTimeline,equipmentAt} from './replay-hud.js';
++const h=(time,slot,health)=>({time,kind:"health",slot,health});
++const t=new HudTimeline([
++  {time:0,kind:"identity",slot:2,userId:10,connected:true},
++  h(1,2,100),h(2,2,79),h(2,2,79),h(3,2,0),h(4,2,100),h(5,2,45),
++  {time:5,kind:"armor",slot:2,armor:76}, {time:6,kind:"death",victim:2,killer:1},
++  h(7,0,100),h(8,2,22),h(9,2,17), // first after global reset is a baseline, not a loss
++  ...Array.from({length:300},(_,i)=>({time:10+i*.01,kind:"ping",slot:2,ping:30,loss:0})),
++  {time:14,kind:"roundOutcome",result:"RESTART"},h(15,2,100),h(16,2,70),
++  {time:17,kind:"identity",slot:2,userId:12,connected:true},h(18,2,100),h(19,2,96),
++]);
++assert.equal(t.at(1).observedHealthLoss[2],undefined);
++assert.equal(t.at(5).observedHealthLoss[2],155);
++assert.equal(equipmentAt(t.at(5),2).armor,76);
++assert.equal(equipmentAt(t.at(6),2).armor,null,"no stale armor on dead player");
++assert.equal(t.at(13).observedHealthLoss[2],160);
++assert.equal(t.at(14).observedHealthLoss[2],undefined);
++assert.equal(t.at(16).observedHealthLoss[2],30);
++assert.equal(t.at(19).observedHealthLoss[2],4);
++assert.equal(t.at(5).observedHealthLoss[2],155,"rewind stable");
++assert.equal(t.at(13).observedHealthLoss[2],160,"checkpoint replay stable");
++console.log('PASS observed health loss (not attributed damage), dedup, respawn, reset, reconnect, checkpoint and stale armor clear');
 diff --git a/web/test-smoke-pixels-browser.mjs b/web/test-smoke-pixels-browser.mjs
 new file mode 100644
 index 0000000..ac9d18f
@@ -19587,6 +20182,39 @@ index 0000000..543c9e4
 +}
 +console.log("PASS checksum-gated estimated static surface marks",summary,"active samples",n);
 +replay.free();
+diff --git a/web/test-timeline-browser.mjs b/web/test-timeline-browser.mjs
+new file mode 100644
+index 0000000..abc7f3b
+--- /dev/null
++++ b/web/test-timeline-browser.mjs
+@@ -0,0 +1,27 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {execFileSync} from "node:child_process";
++const {REPLAY_DEM,REPLAY_CATALOG,REPLAY_ASSETS}=process.env;
++const expected=JSON.parse(execFileSync(process.execPath,["--input-type=module","-e",`import fs from 'node:fs'; import {initSync,Replay} from './web/pkg/cstrike_web.js'; import {bombPlantMarkers,HudTimeline,replayTimelineSegments} from './web/replay-hud.js'; initSync({module:fs.readFileSync('./web/pkg/cstrike_web_bg.wasm')}); let r=new Replay(fs.readFileSync(process.env.REPLAY_DEM));while(!r.step(256)){};let ev=JSON.parse(r.events()),meta=JSON.parse(r.metadata());console.log(JSON.stringify({plants:bombPlantMarkers(ev,new HudTimeline(ev).rounds),rounds:replayTimelineSegments(new HudTimeline(ev),meta.start,meta.end),start:meta.start,end:meta.end}));r.free();`],{encoding:"utf8"}));
++assert(expected.plants.length>0&&expected.rounds.length>0);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++try {
++ for(const width of (process.env.WIDTHS||"1440,390").split(",").map(Number)){
++  const page=await browser.newPage({viewport:{width,height:width<500?740:900},hasTouch:width<500});const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route("**/stock-assets/v1/**",async r=>{let p=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];let b=await fs.readFile(p==="manifest.json"?REPLAY_CATALOG:REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++  await page.goto(process.env.REPLAY_URL||"http://127.0.0.1:8782/");
++  await page.locator("#demo").setInputFiles(REPLAY_DEM);
++  await page.waitForFunction(n=>document.querySelectorAll(".bomb-marker").length===n,expected.plants.length,{timeout:90000});
++  assert.equal(await page.locator(".timeline-round").count(),expected.rounds.length);
++  assert.equal(await page.locator(".timeline-bomb-phase").count(),expected.plants.filter(p=>!p.postRound).length);
++  const marker=page.locator(".bomb-marker").first(),time=Number(await marker.getAttribute("data-time"));
++  assert.equal(time,expected.plants[0].time);assert.match(await marker.getAttribute("aria-label"),/^Bomb planted/);
++  await marker.click();await page.waitForFunction(t=>Math.abs(Number(document.querySelector("#seek").value)-t)<.11,time);
++  await page.locator(".controls").screenshot({path:"/tmp/replay-timeline-"+width+".png"});
++  const dimensions=await page.locator("#markers").boundingBox();assert(dimensions.height>=30&&dimensions.width>200);
++  assert.deepEqual(errors,[]);
++  console.log("PASS segmented timeline",width,"rounds",expected.rounds.length,"bomb plants",expected.plants.length,"seek",time);
++  await page.close();
++ }
++}finally{await browser.close();}
 diff --git a/web/test-utility-browser.mjs b/web/test-utility-browser.mjs
 new file mode 100644
 index 0000000..64316f5
@@ -19895,7 +20523,7 @@ index 0000000..38f24cb
 +}
 diff --git a/web/test-xray-labels.mjs b/web/test-xray-labels.mjs
 new file mode 100644
-index 0000000..3d0da75
+index 0000000..116718f
 --- /dev/null
 +++ b/web/test-xray-labels.mjs
 @@ -0,0 +1,8 @@
@@ -19903,10 +20531,67 @@ index 0000000..3d0da75
 +const drawn=[],strokes=[],ctx={save(){},restore(){},measureText(s){return {width:s.length*8}},strokeText(...args){strokes.push(args)},fillText(...args){drawn.push(args)}};
 +const canvas={width:1280,height:720,dataset:{},getContext:()=>ctx};
 +const actors=[{slot:1,min:[.1,.2],max:[.2,.3],occluded:false},{slot:2,min:[.4,.5],max:[.5,.7],occluded:true},{slot:3,min:[.6,.7],max:[.7,.8],occluded:false},{slot:4,min:[0,0],max:[.03,.4],occluded:false}];
-+const players=[{slot:1,name:'Visible',team:'CT'},{slot:2,name:'Hidden',team:'TERRORIST'},{slot:3,name:'Unsubmitted'},{slot:4,name:'Very long name on edge'}];
-+drawXray(canvas,{actors,xrayModels:[1,2,4]},players,true);assert.deepEqual(drawn.map(d=>d[0]),['Visible','Hidden','Very long name on edge']);assert.deepEqual(strokes,drawn);assert.equal(canvas.dataset.xrayActors,'3');assert(drawn[2][1]>30&&drawn[2][2]>=12);
++const players=[{slot:1,name:'Visible',team:'CT',hotkey:'1'},{slot:2,name:'Hidden',team:'TERRORIST',hotkey:'0'},{slot:3,name:'Unsubmitted'},{slot:4,name:'Very long name on edge'}];
++drawXray(canvas,{actors,xrayModels:[1,2,4]},players,true);assert.deepEqual(drawn.map(d=>d[0]),['1 · Visible','0 · Hidden','Very long name on edge']);assert.deepEqual(strokes,drawn);assert.equal(canvas.dataset.xrayActors,'3');assert(drawn[2][1]>30&&drawn[2][2]>=12);
 +drawn.length=0;drawXray(canvas,{actors,xrayModels:[1,2,4]},players,false);assert.equal(drawn.length,0);
 +console.log('PASS visible and hidden actor labels, no unsubmitted or disabled label, edge clipping');
+diff --git a/web/test-xray-smoke-browser.mjs b/web/test-xray-smoke-browser.mjs
+new file mode 100644
+index 0000000..3b39233
+--- /dev/null
++++ b/web/test-xray-smoke-browser.mjs
+@@ -0,0 +1,51 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFileSync} from 'node:child_process';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',url=process.env.REPLAY_URL||'http://127.0.0.1:8782/',backend=process.env.BACKEND||'webgpu';
++const data=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',`import fs from 'node:fs'; import {initSync,Replay} from './web/pkg/cstrike_web.js';initSync({module:fs.readFileSync('./web/pkg/cstrike_web_bg.wasm')});let r=new Replay(fs.readFileSync(process.env.REPLAY_DEM));while(!r.step(256)){};let f=JSON.parse(r.frame(161.7));console.log(JSON.stringify({smoke:f.effects.find(e=>e.kind==='smokeGrenade'),player:f.players.find(p=>p.slot===10)}));r.free();`],{encoding:'utf8'}));
++assert(data.smoke&&data.player);
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++try {
++ const page=await browser.newPage({viewport:{width:830,height:530}}),errors=[];page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});page.on('console',e=>{if(e.type()==='error')console.log('CONSOLE',e.text())});
++ await page.route(url.replace(/\/$/,'')+'/smoke-test',r=>r.fulfill({body:'<!doctype html><canvas id="canvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>',contentType:'text/html'}));
++ await page.route(root+'**',async r=>{
++  const name=r.request().url().slice(root.length),file=name==='manifest.json'?process.env.REPLAY_CATALOG:process.env.REPLAY_ASSETS+'/'+name;
++  const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});
++ });
++ await page.goto(url.replace(/\/$/,'')+'/smoke-test');
++ await page.evaluate(async({data,root,backend})=>{
++   const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());
++   const view=await api.createView(document.querySelector('#canvas'),'de_dust2',bsp,wad,null,manifest,backend,'main');
++   const p={...data.player,angles:[0,90,0],weapon:null,health:100,team:"CT",fov:90};
++   const actor={...p,slot:11,team:"TERRORIST",model:"leet",name:"Test actor",gaitsequence:0,sequence:0,frame:0,angles:[0,270,0]};
++   if(view.backend!==backend)throw Error("Expected "+backend+", got "+view.backend);
++   await view.loadModels([p,actor],[],()=>true,[data.smoke]);
++   window.drawSmoke=(targetY,smokeY,on,age=1)=>{
++     const smoke={...data.smoke,origin:[p.origin[0],smokeY,data.smoke.origin[2]]};
++     return view.render({time:smoke.time+age,players:[p,{...actor,origin:[p.origin[0],targetY,p.origin[2]]}],effects:smokeY===null?[]:[smoke],entities:[],replayBob:false,replayXray:on},p.slot,false);
++   };
++ },{data,root,backend});
++ const test=async(targetY,smokeY,age=1)=>{
++   const off=await page.evaluate(a=>window.drawSmoke(...a),[targetY,smokeY,false,age]);const before=await page.locator('#canvas').screenshot();
++   const on=await page.evaluate(a=>window.drawSmoke(...a),[targetY,smokeY,true,age]);const after=await page.locator('#canvas').screenshot();
++   const changed=await page.evaluate(async ([a,b])=>{
++     async function load(x){const img=new Image();img.src='data:image/png;base64,'+x;await img.decode();const c=new OffscreenCanvas(img.width,img.height),ctx=c.getContext('2d');ctx.drawImage(img,0,0);return ctx.getImageData(0,0,c.width,c.height).data;}
++     const [x,y]=await Promise.all([load(a),load(b)]);let changed=0,orange=0;for(let i=0;i<x.length;i+=4){if(Math.abs(x[i]-y[i])+Math.abs(x[i+1]-y[i+1])+Math.abs(x[i+2]-y[i+2])>30){changed++;if(y[i]>y[i+2]+45&&y[i+1]>y[i+2]+30)orange++;}}return {changed,orange};
++   },[before.toString('base64'),after.toString('base64')]);
++   console.log({targetY,smokeY,age,occluders:on.camera.smokeOccluders,actors:on.camera.actors,changed});
++   await fs.writeFile('/tmp/xray-smoke-'+backend+'-'+targetY+'-'+smokeY+'-'+age+'-on.png',after);
++   return {off,on,changed};
++ };
++ const clear=await test(1520,null);
++ const front=await test(1520,1730);
++ const inside=await test(1520,1520);
++ const through=await test(1520,1470);
++ const expired=await test(1520,1520,31);
++ for(const result of [clear,front,inside,through,expired]){
++   assert.equal(result.on.camera.actors[0].occluded,false,'BSP alone must not obstruct the fixture');
++   assert.deepEqual(result.on.camera.xrayModels,[11]);
++ }
++ for(const result of [clear,front,expired])assert(result.changed.changed<=8,'unobstructed model must remain unchanged');
++ for(const result of [inside,through]){assert(result.on.camera.smokeOccluders>0);assert(result.changed.orange>200,'smoke must reveal the posed player contour');}
++ assert.equal(expired.on.camera.smokeOccluders,0);
++ console.log('PASS clear, in front of smoke, in smoke, through smoke, expired smoke',backend);
++ assert.deepEqual(errors,[]);
++}finally{await browser.close()}
 diff --git a/web/test-xray-visible-browser.mjs b/web/test-xray-visible-browser.mjs
 new file mode 100644
 index 0000000..7a29349

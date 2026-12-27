@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/e00c6ea4d9a1da4396d41d54/style.css" />
+    <link rel="stylesheet" href="./releases/d69790efbb89b3a5c2ef0d26/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -72,7 +72,6 @@
               <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
               <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Score</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Details</button><button type="button" data-score-tab="duels" role="tab" aria-selected="false">Duels</button><button type="button" data-score-tab="weapons" role="tab" aria-selected="false">Weapons</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button><button type="button" id="scoreboardClose" aria-label="Close scoreboard">×</button></div>
               <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
-              <div id="scoreboardRounds" class="scoreboard-rounds" aria-label="Recorded round outcomes"></div>
               <div class="scoreboard-scroll"><table>
                 <thead><tr id="scoreboardColumns"></tr></thead>
                 <tbody id="scoreboardRows"></tbody>
@@ -111,7 +110,7 @@
           <div id="empty">Open a demo to watch recorded players.</div>
         </div>
         <div class="controls">
-          <div id="markers" aria-label="Recorded kill markers"></div>
+          <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
           <input
             id="seek"
             type="range"
@@ -349,6 +348,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/e00c6ea4d9a1da4396d41d54/app.js"></script>
+    <script type="module" src="./releases/d69790efbb89b3a5c2ef0d26/app.js"></script>
   </body>
 </html>
