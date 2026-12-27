@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/b1fd64190f339d0dc2f022ea/style.css" />
+    <link rel="stylesheet" href="./releases/7e7c716abdb0fe80236f6704/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -160,6 +160,10 @@
             <details id="observerSettings">
               <summary>Observer</summary>
               <div class="settings-popover">
+                <label title="Optional precomputed 4× map textures; never runs AI during playback.">HD Textures <select id="hdTextures" aria-label="HD textures" disabled><option value="original" selected>Original</option><option value="hd">HD (4×)</option></select></label>
+                <small id="hdTexturesStatus" class="muted" role="status">Open a checksum-matching map in 3D.</small>
+                <label class="file secondary" title="Local, optional HD pack. Never uploaded."><span>Choose local texture pack (.hdpack)</span><input id="hdTextureFile" type="file" accept=".hdpack" /></label>
+                <button id="hdTextureClear" type="button" disabled>Use built-in texture pack</button>
               <div class="director-controls">
                 <label title="Follow recorded director target changes or camera cuts; player choice overrides it."><span>Follow director</span><input id="directorFollow" type="checkbox" disabled /></label>
                 <label title="Apply recorded svc_timescale in addition to the selected playback speed."><span>Recorded slow motion</span><input id="directorTimescale" type="checkbox" disabled /></label>
@@ -321,7 +325,14 @@
                   aria-label="Sound volume"
               /></label>
               <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
-              <small>Original stock effects at the device rate. Enhanced clarity balances the existing footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
+              <small>Effects play at the device rate. Enhanced clarity balances footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
+              <label>HD Sounds <select id="hdSoundSource" aria-label="Sound asset source"><option value="original" selected>Original</option><option value="local" disabled>Local HD pack</option></select></label>
+              <div class="local-resource-buttons"><button type="button" id="hdSoundFolderButton">Import folder</button><button type="button" id="hdSoundFilesButton">Import WAVs</button></div>
+              <input type="file" id="hdSoundFolder" webkitdirectory multiple hidden aria-label="Choose local sound pack folder" />
+              <input type="file" id="hdSoundFiles" accept=".wav,audio/wav" multiple hidden aria-label="Choose local sound effect WAV files" />
+              <small>Use your own compatible stock-named, mono PCM16 WAV effects (32–96 kHz). Missing files fall back to original. Local only, no upload. Music and ambience are not imported.</small>
+              <small id="hdSoundPackStatus" role="status">No local pack imported.</small>
+              <button type="button" id="hdSoundClear" disabled>Remove local pack</button>
               <small id="soundStatus" role="status">Open a demo</small>
                           </div>
             </details>
@@ -351,6 +362,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/b1fd64190f339d0dc2f022ea/app.js"></script>
+    <script type="module" src="./releases/7e7c716abdb0fe80236f6704/app.js"></script>
   </body>
 </html>
