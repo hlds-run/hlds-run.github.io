@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..7a5dbd4
+index 0000000..97d34da
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1176 @@
+@@ -0,0 +1,1203 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1094,10 +1094,18 @@ index 0000000..7a5dbd4
 +            && local["slot"].as_u64().is_some_and(|id| slot == 0 || id == u64::from(slot))
 +            && vec3(&local["origin"]).is_some()
 +            && vec3(&local["angles"]).is_some();
-+        let fallback_target = serde_json::json!({"slot":local["slot"],"origin":local["origin"],
++        // An in-eye spectator sees another player's eyes while the recorded
++        // refdef viewentity may still be the original recording client.
++        // Explicit null denotes a non-player camera, not an unknown fallback.
++        let camera_player = if local.get("cameraPlayer").is_some() {
++            local["cameraPlayer"].as_u64().filter(|v|*v>0)
++        } else {
++            local["viewEntity"].as_u64().filter(|v|*v>0).or_else(||local["slot"].as_u64())
++        };
++        let fallback_target = serde_json::json!({"slot":local["cameraPlayer"].as_u64().or_else(||local["slot"].as_u64()),"origin":local["origin"],
 +            "angles":local["angles"],"health":local["health"],"solid":2});
 +        let target = if director_pose.is_some(){&director_target} else if recorded_pov {
-+            players.iter().find(|p| p["slot"] == local["slot"]).unwrap_or(&fallback_target)
++            players.iter().find(|p| camera_player.is_some() && p["slot"].as_u64()==camera_player).unwrap_or(&fallback_target)
 +        } else if slot == 0 {
 +            match players.first() { Some(p)=>p, None=>return Ok(0) }
 +        } else {
@@ -1105,7 +1113,11 @@ index 0000000..7a5dbd4
 +        };
 +        let origin = vec3(&target["origin"]).ok_or_else(|| err("Missing player origin"))?;
 +        let angles = vec3(&target["angles"]).unwrap_or([0.; 3]);
-+        let alive = if recorded_pov { local["health"].as_i64().is_none_or(|h|h>0) }
++        let spectator_eye=recorded_pov&&camera_player.is_some()&&camera_player!=local["slot"].as_u64();
++        let alive = if spectator_eye {
++            // The recorder may be dead; the observed camera's player is alive.
++            target["health"].as_i64().is_none_or(|h|h>0) && target["solid"].as_i64().is_none_or(|solid|solid!=0)
++        } else if recorded_pov { local["health"].as_i64().is_none_or(|h|h>0) }
 +            else { target["solid"].as_i64().is_none_or(|solid|solid!=0) };
 +        let height = if !alive {-8.} else if target["hull"].as_i64()==Some(1) {12.} else {17.};
 +        let mut origin = Vec3::from(origin) + Vec3::Z*height;
@@ -1197,6 +1209,11 @@ index 0000000..7a5dbd4
 +        if director_pose.is_some(){
 +            self.camera_pose["directorSource"]=director["source"].clone();
 +        }
++        let target_slot=if third_person{None}else if recorded_pov{camera_player}else{target["slot"].as_u64()};
++        self.camera_pose["firstPersonPlayer"]=serde_json::json!(target_slot);
++        self.camera_pose["firstPersonPlayerSource"]=if recorded_pov{local["cameraPlayerSource"].clone()}else{serde_json::json!("selectedPlayer")};
++        let mut hidden_attached=Vec::new();
++        let mut rendered_players=Vec::new();
 +        self.scene.studios.clear();
 +        self.scene.replay_xray.clear();
 +        self.scene.replay_smoke.clear();
@@ -1210,6 +1227,13 @@ index 0000000..7a5dbd4
 +                let Some(name) = p["model"].as_str() else {
 +                    continue;
 +                };
++                // Keep dropped weapons, flying grenades and other owned
++                // entities; suppress only world weapon models actually attached
++                // to the player whose eyes supply this first-person camera.
++                if target_slot.is_some_and(|id|p["owner"].as_u64()==Some(id)||p["aiment"].as_u64()==Some(id))
++                    && name.to_ascii_lowercase().starts_with("models/p_") {
++                    hidden_attached.push(p["slot"].clone());continue;
++                }
 +                let (Some(pos), Some(angles)) = (vec3(&p["origin"]), vec3(&p["angles"])) else {
 +                    continue;
 +                };
@@ -1319,7 +1343,7 @@ index 0000000..7a5dbd4
 +                }
 +            }
 +        }
-+        let target_slot = if recorded_pov { local["viewEntity"].as_u64().filter(|v|*v>0).or_else(||local["slot"].as_u64()) } else { target["slot"].as_u64() };
++
 +        let mut xray_slots=Vec::new();
 +        let mut knife_actors=Vec::new();
 +        for p in players {
@@ -1327,7 +1351,7 @@ index 0000000..7a5dbd4
 +            // the same dead player entity over its corpse when its packet pose remains.
 +            let dead=p["solid"].as_i64()==Some(0)||p["health"].as_i64().is_some_and(|h|h<=0);
 +            if dead&&frame["corpses"].as_array().is_some_and(|rows|rows.iter().any(|e|e["slot"]==p["slot"]&&e["model"].as_str().is_some_and(|n|self.models.contains_key(n)))){continue;}
-+            if !third_person && p["slot"].as_u64() == target_slot {
++            if target_slot.is_some() && p["slot"].as_u64() == target_slot {
 +                continue;
 +            }
 +            let Some(name) = p["model"].as_str() else {
@@ -1475,6 +1499,7 @@ index 0000000..7a5dbd4
 +                for i in xray_first..=self.scene.studios.len(){self.scene.replay_xray.push((i,color));}
 +                if let Some(slot)=p["slot"].as_u64(){xray_slots.push(slot);}
 +            }
++            rendered_players.push(p["slot"].clone());
 +            self.scene.studios.push(StudioDraw {
 +                model: *handle,
 +                bones: pose.bones,
@@ -1491,6 +1516,8 @@ index 0000000..7a5dbd4
 +            });
 +        }
 +        self.camera_pose["knifeActors"]=serde_json::json!(knife_actors);
++        self.camera_pose["renderedPlayers"]=serde_json::json!(rendered_players);
++        self.camera_pose["hiddenAttachedWeapons"]=serde_json::json!(hidden_attached);
 +        let vm_name = if recorded_pov {
 +            local["viewModel"].as_str().map(str::to_owned)
 +        } else {
@@ -1501,7 +1528,7 @@ index 0000000..7a5dbd4
 +            ["v_awp","v_scout","v_g3sg1","v_sg550"].iter().any(|w|n.contains(w)) && view.fov<=89.
 +        });
 +        let eligible = if recorded_pov {
-+            alive && local["intermission"].as_bool()!=Some(true) && local["viewModelIndex"].as_i64().is_some_and(|v|v>0)
++            alive && camera_player.is_some() && local["intermission"].as_bool()!=Some(true) && local["viewModelIndex"].as_i64().is_some_and(|v|v>0)
 +        } else { alive && target["health"].as_f64()!=Some(0.) };
 +        if !third_person && eligible && !scoped_weapon {
 +            if let Some((weapon,(model,handle))) = vm_name.as_deref()
@@ -1668,7 +1695,7 @@ index 0000000..7a5dbd4
 +        self.camera_pose["estimatedDecalPolygons"]=serde_json::json!(self.estimated_decal_polygons);
 +        let w = self.canvas.width().max(1);
 +        let h = self.canvas.height().max(1);
-+        self.camera_pose["localShells"]=replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time,recorded_pov&&alive,self.right_hand);
++        self.camera_pose["localShells"]=replay_effects::shells(&self.models,&mut self.scene,&self.spatial,&frame,view.time,recorded_pov&&alive&&!spectator_eye,self.right_hand);
 +        self.camera_pose["recordedCorpses"]=replay_effects::recorded_corpses(&self.models,&self.renderer,&mut self.scene,&frame,&view,sky_color,sky_vec);
 +        self.camera_pose["effectMarkers"] = replay_effects::effects(&self.sprites,&mut self.scene,&self.spatial,&frame,view.time);
 +        self.camera_pose["smokeOccluders"]=serde_json::json!(self.scene.replay_smoke.len());
@@ -2264,10 +2291,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..5f2c3f1
+index 0000000..2d0a8f5
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2107 @@
+@@ -0,0 +1,2242 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2337,6 +2364,85 @@ index 0000000..5f2c3f1
 +}
 +fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 +    a + ((b - a + 180.).rem_euclid(360.) - 180.) * t
++}
++// GoldSrc clientdata iuser1 is OBS_* mode, iuser2 the observed player.
++// The refdef viewentity normally remains the recording client's entity even
++// in OBS_IN_EYE. Keep that raw field; identify the world model separately.
++fn replay_pov_camera_player(
++    local_slot:i32, view_entity:i32, max_clients:i32, observer_mode:Option<i32>,
++    observer_target:Option<i32>, spectator:bool, intermission:bool, health:i32,
++    view_model:Option<&str>, view:[f32;3], players:&[Value],
++)->(Option<i32>, &'static str) {
++    let valid=|id:i32|id>=1&&id<=max_clients;
++    if intermission {return (None,"intermission");}
++    if observer_mode==Some(4) {
++        if let Some(id)=observer_target.filter(|id|valid(*id)&&*id!=local_slot) {
++            return (Some(id),"recordedObserverTarget");
++        }
++    } else if observer_mode.is_some_and(|mode|(1..=6).contains(&mode)) {
++        // Chase, roaming and map cameras are not inside their target's body.
++        return (None,"recordedObserverCamera");
++    }
++    if valid(view_entity)&&view_entity!=local_slot {
++        return (Some(view_entity),"recordedViewEntity");
++    }
++    // Old/sparse recordings can lack an observer target. A recorded viewmodel,
++    // a dead/spectating recorder and exactly one plausible player's eye in
++    // the refdef are strong evidence; never hide a merely nearby teammate.
++    let dead=players.iter().find(|p|p["slot"].as_i64()==Some(i64::from(local_slot)))
++        .is_some_and(|p|p["solid"].as_i64()==Some(0));
++    if (spectator||observer_mode==Some(4)||health<=0||dead) && view_model.is_some() {
++        let expected_weapon=view_model.and_then(|m|m.strip_prefix("models/v_")).map(|m|format!("models/p_{m}"));
++        let mut matched=players.iter().filter_map(|p| {
++            let id=i32::try_from(p["slot"].as_i64()?).ok()?;
++            if !valid(id)||id==local_slot||p["solid"].as_i64()!=Some(2)&&p["solid"].as_i64()!=Some(3)
++                ||p["health"].as_i64().is_some_and(|h|h<=0) {return None;}
++            // Match the packet player's carried weapon when it is available.
++            if let (Some(a),Some(b))=(expected_weapon.as_deref(),p["weapon"].as_str()) {
++                if !a.eq_ignore_ascii_case(b){return None;}
++            }
++            let o=p["origin"].as_array()?;
++            let [x,y,z]=[o.first()?.as_f64()? as f32,o.get(1)?.as_f64()? as f32,o.get(2)?.as_f64()? as f32];
++            let h=if p["hull"].as_i64()==Some(1){12.}else{17.};
++            (((x-view[0]).powi(2)+(y-view[1]).powi(2))<=10.*10.&&(z+h-view[2]).abs()<=10.).then_some(id)
++        });
++        if let Some(id)=matched.next() {
++            if matched.next().is_none(){return (Some(id),"estimatedObserverEye");}
++        }
++        // If a non-own camera is known but its target is absent or ambiguous,
++        // keep all world actors rather than guessing which player to remove.
++        if spectator||observer_mode==Some(4)||health<=0 {return (None,"unresolvedObserverCamera");}
++    }
++    if spectator||observer_mode==Some(4){return (None,"unresolvedObserverCamera");}
++    if valid(view_entity){return (Some(view_entity),"recordedViewEntity");}
++    if view_entity<=0&&valid(local_slot){return (Some(local_slot),"recordedLocalPlayer");}
++    (None,"recordedExternalCamera")
++}
++type PovCameraSignature=(i32,bool,bool,i32,Option<i32>,Option<i32>);
++fn replay_pov_camera_continuous(a:PovCameraSignature,b:PovCameraSignature)->bool {
++    let (ea,sa,ia,ha,ma,ta)=a;
++    let (eb,sb,ib,hb,mb,tb)=b;
++    if ea!=eb||sa!=sb||ia!=ib{return false;}
++    // Sparse clientdata is not a camera cut during an ordinary living POV.
++    if !sa&&ha>0&&hb>0&&ma.is_none_or(|m|m==0)&&mb.is_none_or(|m|m==0){return true;}
++    if ma!=mb||ta!=tb{return false;}
++    if ma==Some(4){return ta.is_some();}
++    if sa&&(ma.is_none()||ma==Some(0)){return false;}
++    if !sa&&ma.is_none_or(|m|m==0) && (ha<=0||hb<=0){return false;}
++    true
++}
++fn replay_recorded_usercmd(info:&[u8])->Option<Value>{
++    use gs_common::layout::usercmd as u;
++    let start=di::REF_PARAMS+rp::SIZE;
++    let cmd=info.get(start..start+u::SIZE)?;
++    let msec=cmd[u::MSEC];
++    // HLTV placeholders and empty startup commands do not establish input.
++    if msec==0{return None;}
++    let movement=[f32_at(cmd,u::FORWARDMOVE),f32_at(cmd,u::SIDEMOVE),f32_at(cmd,u::UPMOVE)];
++    let angles=xyz(cmd,u::VIEWANGLES)?;
++    if !movement.iter().all(|n|n.is_finite()&&n.abs()<1e5){return None;}
++    Some(json!({"msec":msec,"buttons":u16::from_le_bytes([cmd[u::BUTTONS],cmd[u::BUTTONS+1]]),"movement":movement,
++        "angles":angles,"impulse":cmd[u::IMPULSE],"weaponSelect":cmd[u::WEAPONSELECT],"source":"recordedUsercmd"}))
 +}
 +const MAX_DEM_BYTES:usize=1024*1024*1024;
 +const MAX_DECODE_STEPS:usize=2_000_000;
@@ -2529,6 +2635,12 @@ index 0000000..5f2c3f1
 +        for (t,scale) in &world.replay_timescales{rows.push(json!({"time":t,"kind":"TIMESCALE","source":"svc_timescale","scale":scale}));}
 +        rows.sort_by(|a,b|a["time"].as_f64().unwrap_or_default().total_cmp(&b["time"].as_f64().unwrap_or_default()));
 +        json!(rows).to_string()
++    }
++    /// Privacy-screened, typed assignments in the original DEM file clock.
++    /// These are observed commands, not a reconstruction of client config.
++    pub fn recorded_settings(&self)->String {
++        if self.player.world.is_hltv {return json!({"changes":[],"matched":0,"consoleRecords":0,"complete":true}).to_string();}
++        self.demo_file_index.recorded_settings().to_string()
 +    }
 +    pub fn protocol_inventory(&self) -> String {
 +        let mut rows=replay_inventory::inventory(&self.player.world).as_array().cloned().unwrap_or_default();
@@ -3257,7 +3369,7 @@ index 0000000..5f2c3f1
 +            let (origin,angles)=transform(&entity[..])?;
 +            let angles=angles?;
 +            Some(json!({"slot":slot,"model":model,"origin":origin,"angles":angles,
-+                "owner":i32_at(entity,e::OWNER),"mode":i32_at(entity,e::RENDERMODE),"renderfx":i32_at(entity,e::RENDERFX),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
++                "owner":i32_at(entity,e::OWNER),"aiment":i32_at(entity,e::AIMENT),"mode":i32_at(entity,e::RENDERMODE),"renderfx":i32_at(entity,e::RENDERFX),"amount":i32_at(entity,e::RENDERAMT),"color":&entity[e::RENDERCOLOR..e::RENDERCOLOR+3],
 +                "scale":f32_at(entity,e::SCALE),"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),
 +                "body":i32_at(entity,e::BODY),"skin":i16::from_le_bytes([entity[e::SKIN],entity[e::SKIN+1]]),"velocity":xyz(entity,e::VELOCITY),"solid":i16::from_le_bytes([entity[e::SOLID],entity[e::SOLID+1]])}))
 +        }).collect();
@@ -3278,14 +3390,29 @@ index 0000000..5f2c3f1
 +            // ref_params_t offsets match gs-client/src/demo.rs::RefParamsRaw.
 +            let health=i32_at(&info[..],di::REF_PARAMS+0x8c);
 +            let intermission=i32_at(&info[..],di::REF_PARAMS+0x44)!=0;
++            let spectator=i32_at(&info[..],di::REF_PARAMS+0x4c)!=0;
 +            let water=i32_at(&info[..],di::REF_PARAMS+0x54);
 +            let view_entity=i32_at(&info[..],di::REF_PARAMS+0xb0);
++            let mut client=[0u8;gs_hltv::world::CLIENTDATA_SIZE];
++            let has_client=world.client_data(id,&mut client);
++            let observer_mode=has_client.then(||i32_at(&client,cd::IUSER)).filter(|n|(0..=6).contains(n));
++            let observer_target=has_client.then(||i32_at(&client,cd::IUSER+4)).filter(|n|*n>=1&&*n<=world.max_clients);
++            let camera_signature=(view_entity,spectator,intermission,health,observer_mode,observer_target);
++            let continuous=|next_id:usize,n:&[u8]| {
++                let mut next_client=[0u8;gs_hltv::world::CLIENTDATA_SIZE];
++                let next_has_client=world.client_data(next_id,&mut next_client);
++                let next_mode=next_has_client.then(||i32_at(&next_client,cd::IUSER)).filter(|n|(0..=6).contains(n));
++                let next_target=next_has_client.then(||i32_at(&next_client,cd::IUSER+4)).filter(|n|*n>=1&&*n<=world.max_clients);
++                replay_pov_camera_continuous(camera_signature,(i32_at(n,di::REF_PARAMS+0xb0),i32_at(n,di::REF_PARAMS+0x4c)!=0,
++                    i32_at(n,di::REF_PARAMS+0x44)!=0,i32_at(n,di::REF_PARAMS+0x8c),next_mode,next_target))
++            };
 +            let mut view=a;let mut aim=angles;let mut weapon_origin=gun;let mut simulation_origin=xyz(&info[..],di::REF_PARAMS+rp::SIMORG);
 +            if let Some((_,alpha))=next.as_ref()
-+                && let Some(n)=self.frame_index.get(split).and_then(|(_,id)|world.frame(*id)).and_then(|f|f.demo_info.as_ref())
++                && let Some((_,next_id))=self.frame_index.get(split)
++                && let Some(n)=world.frame(*next_id).and_then(|f|f.demo_info.as_ref())
 +                && let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWORG)
 +                && safe_displacement(a,b)
-+                && intermission==(i32_at(&n[..],di::REF_PARAMS+0x44)!=0) {
++                && continuous(*next_id,&n[..]) {
 +                view=std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha);
 +                if let Some(a)=simulation_origin && let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::SIMORG) && safe_displacement(a,b){
 +                    simulation_origin=Some(std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha));
@@ -3293,13 +3420,13 @@ index 0000000..5f2c3f1
 +                if let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWANGLES){aim=std::array::from_fn(|i|lerp_angle(angles[i],b[i],*alpha));}
 +                if vm==i32_at(&n[..],di::VIEWMODEL) && let Some(b)=xyz(&n[..],di::VIEW){weapon_origin=std::array::from_fn(|i|gun[i]+(b[i]-gun[i])*alpha);}
 +            }
-+            let mut client=[0u8;gs_hltv::world::CLIENTDATA_SIZE];
-+            let has_client=world.client_data(id,&mut client);
++            let model_name=(vm>0).then(||world.replay_model_name(vm).map(cstr)).flatten();
++            let (camera_player,camera_player_source)=replay_pov_camera_player(world.player_num+1,view_entity,world.max_clients,observer_mode,observer_target,spectator,intermission,health,model_name.as_deref(),view,&players);
 +            let local_fov=self.pov_fovs.partition_point(|(t,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_fovs.get(i)).map(|(_,f)|*f);
 +            let fov=local_fov.or_else(||has_client.then(||f32_at(&client,cd::FOV)).filter(|n|n.is_finite()&&(1.0..179.0).contains(n)));
 +            let anim=self.pov_animations.partition_point(|(t,_,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i)).filter(|(_,_,_,model)|*model==vm||*model==0);
-+            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"origin":view,"simulationOrigin":simulation_origin,"angles":aim,"gunOrigin":weapon_origin,
-+                "viewModel":world.replay_model_name(vm).map(cstr),"viewModelIndex":vm,"health":health,"intermission":intermission,
++            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"cameraPlayer":camera_player,"cameraPlayerSource":camera_player_source,"observerMode":observer_mode,"observerTarget":observer_target,"spectator":spectator,"usercmd":replay_recorded_usercmd(&info[..]),"origin":view,"simulationOrigin":simulation_origin,"angles":aim,"gunOrigin":weapon_origin,
++                "viewModel":model_name,"viewModelIndex":vm,"health":health,"intermission":intermission,
 +                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
 +                "punchAngle":has_client.then(||xyz(&client,cd::PUNCHANGLE)).flatten(),"weaponId":has_client.then(||i32_at(&client,cd::M_ID)),"weapons":has_client.then(||i32_at(&client,cd::WEAPONS) as u32)}))
@@ -4255,6 +4382,41 @@ index 0000000..5f2c3f1
 +
 +#[cfg(test)]
 +mod tests {
++    #[test]
++    fn replay_pov_camera_cut_does_not_interpolate_adjacent_targets() {
++        let own=(1,false,false,100,Some(0),None);
++        let eye2=(1,true,false,0,Some(4),Some(2));
++        let eye3=(1,true,false,0,Some(4),Some(3));
++        assert!(replay_pov_camera_continuous(own,own));
++        assert!(replay_pov_camera_continuous(own,(1,false,false,100,None,None)));
++        assert!(replay_pov_camera_continuous(eye2,eye2));
++        assert!(!replay_pov_camera_continuous(eye2,eye3));
++        assert!(!replay_pov_camera_continuous(own,eye2));
++        assert!(!replay_pov_camera_continuous(own,(3,false,false,100,Some(0),None)));
++        assert!(!replay_pov_camera_continuous(eye2,(1,true,false,0,Some(4),None)));
++        assert!(!replay_pov_camera_continuous((1,true,false,0,None,None),(1,true,false,0,None,None)));
++    }
++    #[test]
++    fn replay_pov_camera_player_uses_observer_identity_not_recorder() {
++        let players=vec![
++            json!({"slot":1,"origin":[100.,100.,0.],"solid":0}),
++            json!({"slot":2,"origin":[0.,0.,0.],"solid":3,"weapon":"models/p_ak47.mdl","hull":0}),
++            json!({"slot":3,"origin":[150.,150.,0.],"solid":3,"weapon":"models/p_ak47.mdl"}),
++        ];
++        let camera=|mode,target,spectator,intermission,health,view_entity,view,actors:&[Value]|
++            replay_pov_camera_player(1,view_entity,32,mode,target,spectator,intermission,health,Some("models/v_ak47.mdl"),view,actors);
++        assert_eq!(camera(Some(4),Some(2),true,false,0,1,[0.,0.,17.],&players),(Some(2),"recordedObserverTarget"));
++        assert_eq!(camera(Some(4),Some(3),true,false,0,1,[150.,150.,17.],&players),(Some(3),"recordedObserverTarget"));
++        assert_eq!(camera(Some(1),Some(2),true,false,0,1,[0.,0.,17.],&players),(None,"recordedObserverCamera"));
++        assert_eq!(camera(None,None,true,false,0,1,[0.,0.,17.],&players),(Some(2),"estimatedObserverEye"));
++        let mut ambiguous=players.clone();ambiguous[2]["origin"]=json!([0.,0.,0.]);
++        assert_eq!(camera(None,None,true,false,0,1,[0.,0.,17.],&ambiguous),(None,"unresolvedObserverCamera"));
++        assert_eq!(camera(Some(0),None,false,false,100,1,[100.,100.,17.],&players),(Some(1),"recordedViewEntity"));
++        assert_eq!(camera(Some(0),None,false,false,100,3,[150.,150.,17.],&players),(Some(3),"recordedViewEntity"));
++        assert_eq!(camera(Some(4),Some(2),true,true,0,1,[0.,0.,17.],&players),(None,"intermission"));
++        assert_eq!(camera(Some(4),Some(32),true,false,0,1,[0.,0.,17.],&players),(Some(32),"recordedObserverTarget"));
++    }
++
 +    use super::*;
 +    #[test]
 +    fn typed_hud_metadata_never_fabricates_hltv_recipient(){
@@ -4377,10 +4539,10 @@ index 0000000..5f2c3f1
 +}
 diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
 new file mode 100644
-index 0000000..dc46735
+index 0000000..b02e054
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_demo_file.rs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,174 @@
 +//! Bounded inspection of the original DEM container, independent of world reset and
 +//! network snapshot time. Nothing from the container is executed by the inspector.
 +use gs_common::layout::{demo_header as h,demo_entry as d,demo_info as di,ref_params as rp};
@@ -4389,17 +4551,50 @@ index 0000000..dc46735
 +use crate::{i32_at as i32v,f32_at as f32v};
 +const INDEX_LIMIT:usize=200_000;
 +const SCAN_LIMIT:usize=1_000_000;
++const SETTINGS_LIMIT:usize=4096;
 +const PACKET_PREFIX:usize=di::SIZE+32;
 +#[derive(Default)]
 +struct Group{count:usize,first:Option<f32>,last:Option<f32>,records:Vec<Record>}
 +struct Record{time:f32,frame:i32,section:usize,offset:usize,payload_bytes:usize,fields:Vec<u8>}
 +#[derive(Default)]
-+pub struct DemoFileIndex{groups:BTreeMap<u8,Group>,scanned:usize,indexed:usize,sections:usize,errors:usize,trailing:usize,unterminated:usize,limit:bool,playback_packets:Vec<(u32,[u8;12])>}
++pub struct DemoFileIndex{groups:BTreeMap<u8,Group>,scanned:usize,indexed:usize,sections:usize,errors:usize,trailing:usize,unterminated:usize,limit:bool,playback_packets:Vec<(u32,[u8;12])>,settings:Vec<Value>,settings_total:usize}
 +fn read_len(b:&[u8],at:usize)->Option<usize>{usize::try_from(i32::from_le_bytes(b.get(at..at+4)?.try_into().ok()?)).ok()}
 +fn fixed(b:&[u8],len:usize)->Option<&[u8]>{b.get(..len)}
 +fn vector(b:&[u8],at:usize)->[f32;3]{[f32v(b,at),f32v(b,at+4),f32v(b,at+8)]}
 +fn label(id:u8)->(&'static str,&'static str){match id{
 + 0=>("Sign-on packet","Partial"),1=>("Network packet","Partial"),2=>("Start time","Partial"),3=>("Console command","Excluded"),4=>("Client data","Partial"),5=>("End of section","Partial"),6=>("Local event","Partial"),7=>("Weapon animation","Partial"),8=>("Local sound","Partial"),9=>("Client-DLL data","Excluded"),_=>("Other demo record","Counted")}}
++// Type only a single allowlisted client cvar assignment. Do not retain or
++// execute arbitrary console text, aliases, binds, chat, userinfo, addresses,
++// tokens, or chained commands. The resulting value is evidence of a recorded
++// command, not proof the engine accepted it nor a config snapshot.
++fn recorded_setting(bytes:&[u8])->Option<(&'static str,Value)>{
++ let text=std::str::from_utf8(bytes.split(|b|*b==0).next()?).ok()?.trim();
++ if text.contains([';','\n','\r','\\'])||!text.is_ascii(){return None;}
++ let (name,value)=text.split_once(char::is_whitespace)?;
++ let value=value.trim();
++ let value=if let Some(inner)=value.strip_prefix('"'){inner.strip_suffix('"')?}else{value};
++ if value.contains('"'){return None;}
++ let name=name.to_ascii_lowercase();
++ let (key,kind)=match name.as_str(){
++  "cl_righthand"=>("cl_righthand",0),"cl_crosshair_translucent"=>("cl_crosshair_translucent",0),
++  "cl_dynamiccrosshair"=>("cl_dynamiccrosshair",0),"crosshair"=>("crosshair",0),
++  "cl_lw"=>("cl_lw",0),"cl_lc"=>("cl_lc",0),"cl_minmodels"=>("cl_minmodels",0),
++  "m_filter"=>("m_filter",0),"m_rawinput"=>("m_rawinput",0),
++  "hud_fastswitch"=>("hud_fastswitch",0),"hud_draw"=>("hud_draw",0),
++  "cl_crosshair_size"=>("cl_crosshair_size",1),"cl_crosshair_color"=>("cl_crosshair_color",2),
++  "cl_bob"=>("cl_bob",3),"cl_bobcycle"=>("cl_bobcycle",3),"cl_bobup"=>("cl_bobup",3),
++  "sensitivity"=>("sensitivity",3),"zoom_sensitivity_ratio"=>("zoom_sensitivity_ratio",3),
++  "m_pitch"=>("m_pitch",3),"m_yaw"=>("m_yaw",3),"viewsize"=>("viewsize",3),
++  "fps_max"=>("fps_max",3),"cl_cmdrate"=>("cl_cmdrate",3),"cl_updaterate"=>("cl_updaterate",3),
++  "ex_interp"=>("ex_interp",3),_=>return None};
++ let value=match kind{
++  0=>{let num=value.parse::<u8>().ok()?;if num>1{return None;}json!(num)},
++  1=>match value.to_ascii_lowercase().as_str(){"auto"=>json!("auto"),"small"=>json!("small"),"medium"=>json!("medium"),"large"=>json!("large"),_=>return None},
++  2=>{let rgb=value.split_whitespace().map(str::parse::<u8>).collect::<Result<Vec<_>,_>>().ok()?;if rgb.len()!=3{return None;}json!(rgb)},
++  _=>{let num=value.parse::<f64>().ok()?;if !num.is_finite()||num.abs()>10_000.{return None;}json!(num)}
++ };
++ Some((key,value))
++}
 +impl DemoFileIndex{
 + pub fn parse(b:&[u8])->Self{
 +  let mut out=Self::default();
@@ -4426,6 +4621,10 @@ index 0000000..dc46735
 +     9=>read_len(rest,0).and_then(|n|n.checked_add(4)).and_then(|n|fixed(rest,n)),_=>None};
 +    let Some(payload)=payload else{out.errors+=1;break};
 +    out.scanned+=1;
++    if id==3&&time.is_finite(){if let Some((name,value))=recorded_setting(payload){
++      out.settings_total+=1;
++      if out.settings.len()<SETTINGS_LIMIT{out.settings.push(json!({"name":name,"value":value,"fileTime":time,"fileFrame":frame,"source":"recordedDemoConsoleCommand"}));}
++    }}
 +    // The first real network packets in the Playback directory identify the
 +    // recorded start independently of the server's pre-existing game clock.
 +    if playback&&id==1&&time.is_finite()&&time>=0.&&out.playback_packets.len()<512 {
@@ -4462,6 +4661,7 @@ index 0000000..dc46735
 +  }}map
 + }
 + pub(crate) fn playback_packets(&self)->&[(u32,[u8;12])]{&self.playback_packets}
++ pub fn recorded_settings(&self)->Value{json!({"changes":self.settings,"matched":self.settings_total,"consoleRecords":self.groups.get(&3).map_or(0,|g|g.count),"complete":self.errors==0&&self.unterminated==0&&!self.limit&&self.settings.len()==self.settings_total})}
 + pub fn status(&self)->Value{json!({"sections":self.sections,"framedRecords":self.scanned,"indexedRecords":self.indexed,"framingErrors":self.errors,"trailingBytesAfterTerminator":self.trailing,"unterminatedSections":self.unterminated,"scanLimitReached":self.limit,"complete":self.errors==0&&self.unterminated==0&&!self.limit})}
 + pub fn rows(&self)->Vec<Value>{self.groups.iter().map(|(&id,g)|{let (name,coverage)=label(id);json!({"group":"Demo record","id":id.to_string(),"name":name,"coverage":coverage,"count":g.count,"first":g.first,"last":g.last,"indexed":g.records.len()})}).collect()}
 + pub fn page(&self,id:&str,offset:usize)->Value{
@@ -4489,6 +4689,12 @@ index 0000000..dc46735
 + fn put32(b:&mut [u8],at:usize,n:i32){b[at..at+4].copy_from_slice(&n.to_le_bytes());}
 + fn record(kind:u8,t:f32,frame:i32,bytes:&[u8])->Vec<u8>{let mut b=vec![kind];b.extend_from_slice(&t.to_le_bytes());b.extend_from_slice(&frame.to_le_bytes());b.extend_from_slice(bytes);b}
 + fn fixture(sections:&[Vec<u8>])->Vec<u8>{let mut b=vec![0;h::SIZE];let mut dir=Vec::new();for s in sections{let mut entry=vec![0;d::SIZE];put32(&mut entry,d::OFFSET,b.len()as i32);put32(&mut entry,d::FILE_LENGTH,s.len()as i32);dir.extend_from_slice(&entry);b.extend_from_slice(s);}let off=b.len();put32(&mut b,h::DIRECTORY_OFFSET,off as i32);b.extend_from_slice(&(sections.len()as i32).to_le_bytes());b.extend_from_slice(&dir);b}
++ #[test]fn recorded_settings_accept_only_typed_allowlist(){
++  assert_eq!(recorded_setting(b"cl_righthand 0\0"),Some(("cl_righthand",json!(0))));
++  assert_eq!(recorded_setting(b"cl_crosshair_color \"12 34 56\"\0"),Some(("cl_crosshair_color",json!([12,34,56]))));
++  assert_eq!(recorded_setting(b"cl_bob 0.01"),Some(("cl_bob",json!(0.01))));
++  for invalid in [b"cl_righthand 2".as_slice(),b"cl_bob NaN",b"cl_bob 1;password secret",b"cl_crosshair_color \"12 34 token\"",b"cl_crosshair_size large\nconnect hidden",b"bind x \"secret\"",b"password hidden"]{assert!(recorded_setting(invalid).is_none());}
++ }
 + #[test]fn file_clock_and_private_bytes(){
 +  let mut a=record(7,1.,2,&[14,0,0,0,2,0,0,0]);a.extend(record(3,1.,3,&[b'X';64]));a.extend(record(5,2.,4,&[]));a.extend([0xff;3]);
 +  let mut b=record(7,1.,5,&[8,0,0,0,0,0,0,0]);b.extend(record(5,2.,6,&[]));
@@ -8065,11 +8271,12 @@ index 0000000..bd54809
 +On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..c9770f1
+index 0000000..8a03fe2
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1712 @@
-+import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
+@@ -0,0 +1,1797 @@
++import {updateRecordedSettings} from "./replay-recorded-settings.js";
++import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
@@ -8091,12 +8298,15 @@ index 0000000..c9770f1
 +  localVisualAt,
 +  localNightVisionLight,
 +  localPredictionPose,
++  recordedCameraPlayer,
++  resolveHltvFollow,
 +  knifeCueIndex,
 +  knifeViewEvent,
 +} from "./replay-hud.js";
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
++const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"));
 +const radar = new ReplayRadar();
 +// Match the compact layout and touch-first devices, independent of pixel density.
 +const compactRadarLayout = matchMedia("(max-width: 700px), (max-width: 1000px) and (max-height: 480px), (pointer: coarse)");
@@ -8124,6 +8334,7 @@ index 0000000..c9770f1
 +let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
 +let exampleFetch=null, examplePlan=null, exampleSky=null;
 +let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false,directorTouched=false;
++let recordedSettingsEvidence=null;
 +let worker,
 +  generation = 0,
 +  meta,
@@ -8170,6 +8381,44 @@ index 0000000..c9770f1
 +  playbackTick = null,
 +  last = 0,
 +  timer;
++// Intentional taps are distinct; held-key repeats are generated only when
++// the previous stored snapshot has actually been presented.
++let stepKey=null,stepDirection=0,stepAfter=0,stepRaf=null,stepEpoch=0;
++const stepTaps=[];
++function releaseFrameStep(key=null){
++  if(key!==null&&key!==stepKey)return;
++  stepKey=null;stepDirection=0;
++}
++function cancelFrameStep(){
++  releaseFrameStep();stepTaps.length=0;stepEpoch++;
++  if(stepRaf!==null){cancelAnimationFrame(stepRaf);stepRaf=null;}
++}
++function pumpFrameStep(now){
++  stepRaf=null;
++  if(!meta||playing||(!stepTaps.length&&!stepDirection))return;
++  // Never enqueue OS autorepeats, parallel decodes or unpresented snapshots.
++  if(!pending&&!drawing3d&&(!mode3d||!drawScheduled)){
++    const direction=stepTaps.shift()||(now>=stepAfter?stepDirection:0);
++    if(direction){
++      pending=true;
++      urgentFrame=false;
++      worker.postMessage({kind:"step",time,direction,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end});
++    }
++  }
++  scheduleFrameStep();
++}
++function scheduleFrameStep(){
++  if(stepRaf===null&&(stepTaps.length||stepDirection))stepRaf=requestAnimationFrame(pumpFrameStep);
++}
++function startFrameStep(key,direction){
++  if(!meta||stepKey===key)return;
++  if(playing||previewBuffering)stop();
++  stepKey=key;stepDirection=direction;stepAfter=performance.now()+200;
++  // A real press is retained even if the decoder or GPU is currently busy.
++  stepTaps.push(direction);
++  shortcutNotice(direction<0?"Previous frame":"Next frame");
++  scheduleFrameStep();
++}
 +let mapBytes,
 +  mapWad,
 +  mapSky,
@@ -8442,22 +8691,25 @@ index 0000000..c9770f1
 +    Array.isArray(local.origin) &&
 +    Array.isArray(local.angles)
 +  ) {
-+    const actor = snapshot.players?.find((p) => p.slot === local.slot);
-+    const identity = snapshot.roster?.find((p) => p.slot === local.slot);
++    const cameraSlot=recordedCameraPlayer(local);
++    const actor = snapshot.players?.find((p) => p.slot === cameraSlot);
++    const identity = snapshot.roster?.find((p) => p.slot === cameraSlot);
++    const own=cameraSlot===local.slot;
 +    return {
 +      ...actor,
-+      slot: local.slot,
-+      name: actor?.name || identity?.name || "Recorded POV",
++      slot: cameraSlot??0,
++      name: actor?.name || identity?.name || (own?"Recorded POV":"Recorded spectator camera"),
 +      origin: local.origin,
 +      angles: local.angles,
-+      health: local.health ?? actor?.health ?? null,
-+      weapon: local.viewModel?.replace(/^models\/v_/, "models/p_") || null,
-+      viewModel: local.viewModel,
++      health: own?(local.health ?? actor?.health ?? null):(actor?.health??null),
++      weapon: cameraSlot?local.viewModel?.replace(/^models\/v_/, "models/p_") || actor?.weapon || null:null,
++      viewModel: cameraSlot?local.viewModel:null,
 +      fov: local.fov ?? actor?.fov ?? 90,
-+      solid: local.health > 0 ? 2 : 0,
++      solid: own?(local.health > 0 ? 2 : 0):(actor?.solid??(cameraSlot?2:0)),
 +      pov: true,
 +    };
 +  }
++  if(meta?.hltv&&snapshot)return resolveHltvFollow(snapshot,slot,timeline.at(snapshot.time).teams,third);
 +  return slot
 +    ? snapshot?.players?.find((p) => p.slot === slot)
 +    : snapshot?.players?.[0];
@@ -8518,6 +8770,12 @@ index 0000000..c9770f1
 +  if (playing && requestedTime !== time) request();
 +  if ($("noFrame").hidden !== !!chosen) $("noFrame").hidden = !!chosen;
 +  if (!chosen) {
++    // The old framebuffer must not be presented as the newly selected time.
++    // The opaque no-frame cover remains until a recorded camera is available.
++    delete $("view3d").dataset.cameraPose;
++    delete $("view3d").dataset.viewAnimation;
++    delete $("view3d").dataset.renderedModels;
++    delete $("view3d").dataset.replayFrameTime;
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
 +    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true);
@@ -8537,7 +8795,7 @@ index 0000000..c9770f1
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
 +      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
-+      slot,
++      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
 +    );
@@ -8558,7 +8816,7 @@ index 0000000..c9770f1
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
 +      radar.draw($("radarCanvas"), radarActors(snapshot), chosen.slot, true, {
-+        origin: chosen.pov&&snapshot.pov?.viewEntity===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
++        origin: chosen.pov&&chosen.slot===snapshot.pov?.slot&&recordedCameraPlayer(snapshot.pov)===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
 +        angles: chosen.angles,
 +      },markers,snapshot.entities||[],snapshot.time);
 +    const hud=$("hudAim");
@@ -8683,6 +8941,9 @@ index 0000000..c9770f1
 +  setControl($("play"), "play", "Play", "Space");
 +}
 +function clear() {
++  cancelFrameStep();
++  recordedSettingsEvidence=null;
++  updateRecordedSettings(null,null,null,null);
 +  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
 +  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
@@ -8718,6 +8979,7 @@ index 0000000..c9770f1
 +  requestedTime = NaN;
 +  manualMap = false;
 +  $("markers").replaceChildren();
++  timelineZoom.setBounds(0,0);
 +  $("rosterT").replaceChildren();
 +  $("rosterCT").replaceChildren();
 +  $("feed").replaceChildren();
@@ -8787,7 +9049,7 @@ index 0000000..c9770f1
 +    return;
 +  }
 +  if (m.kind === "error") {
-+    if (m.operation === "frame") pending = false;
++    if (m.operation === "frame"||m.operation==="step") {pending=false;cancelFrameStep();}
 +    if (m.operation === "load") {
 +      if(previewActive){clear();previewActive=false;}
 +      clearTimeout(timer);
@@ -8803,6 +9065,8 @@ index 0000000..c9770f1
 +  if(m.kind==="snapshot"||m.kind==="baselineReceipt"){inspector.receiveSnapshot(m);return;}
 +  if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
 +  if (m.kind === "loaded"||m.kind==="preview") {
++    cancelFrameStep();
++    recordedSettingsEvidence=m.recordedSettings??null;
 +    const partial=m.kind==="preview",upgrading=previewActive,oldTime=time,oldSelected=selected;
 +    const resume=upgrading&&previewBuffering;
 +    previewActive=partial;previewBuffering=false;
@@ -8844,7 +9108,9 @@ index 0000000..c9770f1
 +    $("soundToggle").disabled = false;
 +    for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
 +    $("seek").min = meta.start;
++    $("seek").step = "any";
 +    $("seek").max = meta.end;
++    timelineZoom.setBounds(meta.start,meta.end,upgrading);
 +    $("seek").value = time;
 +    $("mapname").textContent = meta.map;
 +    $("empty").hidden = true;
@@ -8863,8 +9129,11 @@ index 0000000..c9770f1
 +      segment.className="timeline-round";
 +      segment.dataset.result=round.result||"unknown";
 +      segment.style.left=percent(round.start);segment.style.width=span(round.start,round.end);
-+      segment.title=(round.number===null?"Unscored round":"Round "+round.number)+(round.result?" · "+round.result:" · In progress or incomplete");
-+      const label=document.createElement("span");label.className="timeline-round-label";label.textContent=round.number===null?"–":String(round.number);segment.append(label);
++      segment.dataset.reason=round.reason??"pending";segment.title=roundOutcomeTitle(round);
++      segment.setAttribute("role","img");segment.setAttribute("aria-label",segment.title);
++      const label=document.createElement("span");label.className="timeline-round-label";label.textContent=round.number===null?"–":String(round.number);
++      if(round.result)label.append(roundOutcomeGlyph(round.reason));
++      segment.append(label);
 +      f.append(segment);
 +    }
 +    const plants=bombPlantMarkers(events,timeline.rounds);
@@ -8935,9 +9204,18 @@ index 0000000..c9770f1
 +    );
 +    return;
 +  }
-+  if(m.kind==="step"){if(meta){stop();seek(m.time);}return;}
 +  if (m.kind === "frame") {
++    if(m.stepEpoch!==undefined&&m.stepEpoch!==stepEpoch){
++      // A seek/play/load superseded this operation. Do not move its clock.
++      if(m.request===req){pending=false;request();}
++      return;
++    }
 +    pending = false;
++    if(m.stepEpoch!==undefined){
++      if(m.stepTime===time&&stepDirection===m.stepDirection&&!stepTaps.length)releaseFrameStep();
++      time=requestedTime=m.stepTime;
++      updateReplayClock();
++    }
 +    if (m.request >= drawnReq) {
 +      drawnReq = m.request;
 +      const changed = !frame || frame.time !== m.frame.time;
@@ -9022,17 +9300,22 @@ index 0000000..c9770f1
 +}
 +function seek(t, continuous = false) {
 +  if (!meta) return;
++  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
 +  if(!continuous){
 +    urgentFrame = true;
 +    audio.stop(time);
 +    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
 +  }
++  updateReplayClock(continuous);
++  request();
++}
++function updateReplayClock(continuous=false){
 +  if(Number($("seek").value)!==time)$("seek").value = time;
++  timelineZoom.playhead(time,continuous);
 +  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start);
 +  if($("time").textContent!==label)$("time").textContent=label;
 +  if($("clock").textContent!==elapsed)$("clock").textContent=elapsed;
-+  request();
 +}
 +function effectiveRadarSize() {
 +  return radarSize === "auto" ? (compactRadarLayout.matches ? "off" : "small") : radarSize;
@@ -9115,11 +9398,11 @@ index 0000000..c9770f1
 +        visible: !!v || frame.pov?.slot===p.slot,
 +        health:
 +          health[p.slot] ??
-+          (frame.pov?.slot === p.slot ? frame.pov.health : null) ??
++          (frame.pov?.slot === p.slot && recordedCameraPlayer(frame.pov)===p.slot ? frame.pov.health : null) ??
 +          null,
 +        account: accounts[p.slot] ?? null,
 +        flags: attrs[p.slot] ?? null,
-+        weapon: equipment.activeSource==="clientdata_t"&&equipment.weaponId===0?null:(frame.pov?.slot===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? equipment.weaponName ?? null,
++        weapon: equipment.activeSource==="clientdata_t"&&equipment.weaponId===0?null:(frame.pov?.slot===p.slot && recordedCameraPlayer(frame.pov)===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? equipment.weaponName ?? null,
 +        ...equipment,
 +        flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
 +        kills: stats[p.slot]?.kills ?? null,
@@ -9140,6 +9423,9 @@ index 0000000..c9770f1
 +  updateSprayRoster(scoreboardAllRows);
 +  for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
 +  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
++  const followed = observedTarget(frame, selected, chase);
++  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
++  const displayedSlot=followed?.slot??0;
 +  const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
 +  for(const [team,id] of [["CT","aliveCT"],["TERRORIST","aliveT"]]){
 +    const members=rows.filter(p=>p.team===team);
@@ -9147,7 +9433,7 @@ index 0000000..c9770f1
 +    if($(id))setText(id,values.some(v=>v===null)?"—":values.filter(Boolean).length);
 +  }
 +  updateScoreboard();
-+  const signature = JSON.stringify([selected, rows.map(p=>[p.slot,p.team,p.name,p.flags,p.visible,p.health,p.hotkey,p.location,p.spectating,p.weapon,p.activeSource,p.armor>0,p.helmet,p.inventory,Number(p.flashAlpha)>10,p.account,p.kills,p.deaths])]);
++  const signature = JSON.stringify([displayedSlot, rows.map(p=>[p.slot,p.team,p.name,p.flags,p.visible,p.health,p.hotkey,p.location,p.spectating,p.weapon,p.activeSource,p.armor>0,p.helmet,p.inventory,Number(p.flashAlpha)>10,p.account,p.kills,p.deaths])]);
 +  if (signature !== rosterSignature) {
 +    rosterSignature = signature;
 +    for (const [team, id] of [
@@ -9173,7 +9459,7 @@ index 0000000..c9770f1
 +        }
 +        b.className =
 +          "player" +
-+          (p.slot === selected ? " selected" : "") +
++          (p.slot === displayedSlot ? " selected" : "") +
 +          (p.flags !== null && p.flags & 1 ? " absent" : "") +
 +          (!p.visible ? " not-recorded" : "");
 +        b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
@@ -9218,8 +9504,8 @@ index 0000000..c9770f1
 +      }),
 +    );
 +  }
-+  if($("classicPlayer").value!==String(selected))$("classicPlayer").value = String(selected);
-+  const followed = observedTarget(frame, selected, chase);
++  const displaySelection=selected?displayedSlot:0;
++  if($("classicPlayer").value!==String(displaySelection))$("classicPlayer").value = String(displaySelection);
 +  const localOnly =
 +    frame.pov &&
 +    (!selected || selected === frame.pov.slot) &&
@@ -9278,10 +9564,10 @@ index 0000000..c9770f1
 +    return;
 +  }
 +  const bomb=frame?timeline.at(frame.time).bomb:null;
-+  radar.draw(canvas, radarActors(frame), selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
++  radar.draw(canvas, radarActors(frame), observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
 +}
 +function updateAudioListener() {
-+  const p = observedTarget(frame, selected, chase) || frame?.players?.[0];
++  const p = observedTarget(frame, selected, chase);
 +  const positions = new Map(
 +    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
 +      e.slot,
@@ -9292,6 +9578,7 @@ index 0000000..c9770f1
 +}
 +function toggle() {
 +  if (!meta) return;
++  cancelFrameStep();
 +  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
 +  if (playing) {
 +    stop();
@@ -9668,7 +9955,7 @@ index 0000000..c9770f1
 +    ?"This HLTV recording does not identify per-player armor, magazine counts, or damage dealt. — means not recorded."
 +    :"Armor and clip are available only for the recorded POV when transmitted. ADR requires attacker-attributed damage, which these messages do not provide.";
 +  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports. ADR requires attacker-attributed damage.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
-+  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.title=`Recorded round ${r.number} · ${r.result}`;b.onclick=()=>seek(r.end);return b;}));
++  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.append(roundOutcomeGlyph(r.reason));b.dataset.reason=r.reason??"unknown";b.title=roundOutcomeTitle(r);b.setAttribute("aria-label",b.title);b.onclick=()=>seek(r.end);return b;}));
 +  const playerRow=p=>{
 +    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
 +    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
@@ -9704,7 +9991,7 @@ index 0000000..c9770f1
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame (hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -9737,7 +10024,11 @@ index 0000000..c9770f1
 +  if(e.code==="Space"){e.preventDefault();if(!e.repeat){toggle();shortcutNotice(playing?"Play":"Paused");}return;}
 +  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();const delta=(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1);seek(time+delta);shortcutNotice((delta>0?"+":"−")+Math.abs(delta)+" s");return;}
 +  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));shortcutNotice(key==="j"?"−15 s":"+15 s");return;}
-+  if(key===","||key==="."){e.preventDefault();stop();worker.postMessage({kind:"step",time,direction:key===","?-1:1});shortcutNotice(key===","?"Previous frame":"Next frame");return;}
++  if(key===","||key==="."||!e.shiftKey&&["Comma","Period"].includes(e.code)){
++    // Physical comma/period are Б/Ю on a Russian keyboard. B stays radar;
++    // Shift+comma/period still selects playback speed on English layouts.
++    e.preventDefault();if(!e.repeat)startFrameStep(e.code||key,e.code==="Comma"||key===","?-1:1);return;
++  }
 +  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);shortcutNotice("Speed "+speed+"×");return;}
 +  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);playerNotice();return;}
 +  if(key==="[") {e.preventDefault();jump(-1,true);shortcutNotice("Previous round");return;}
@@ -9759,8 +10050,8 @@ index 0000000..c9770f1
 +    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible)){choosePlayer(slot);playerNotice();}else shortcutNotice("Player unavailable");
 +  }
 +});
-+document.addEventListener("keyup",e=>{if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
-+window.addEventListener("blur",()=>{scoreboardHeld=false;showScoreboard();});
++document.addEventListener("keyup",e=>{releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
++window.addEventListener("blur",()=>{releaseFrameStep();scoreboardHeld=false;showScoreboard();});
 +document.addEventListener("fullscreenchange",()=>{fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 +new ResizeObserver(draw).observe(canvas);
 +new ResizeObserver(() => {
@@ -9776,7 +10067,7 @@ index 0000000..c9770f1
 +  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
 +});
 +document.addEventListener("visibilitychange", () => {
-+  if (document.hidden && playing) stop();
++  if (document.hidden){releaseFrameStep();if(playing)stop();}
 +});
 +restart();
 +
@@ -9857,10 +10148,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f8456de
+index 0000000..c2f55f9
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,363 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9977,17 +10268,22 @@ index 0000000..f8456de
 +          <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
 +        </div>
 +        <div class="controls">
-+          <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
-+          <input
-+            id="seek"
-+            type="range"
-+            min="0"
-+            max="0"
-+            step=".1"
-+            value="0"
-+            aria-label="Replay timeline"
-+            disabled
-+          />
++          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
++          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Wheel or pinch to zoom, horizontal scroll to pan. Plus, minus, or zero to reset." title="Wheel or pinch to zoom · Horizontal scroll to pan · Double-click to reset">
++            <div id="timelineContent">
++              <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
++              <input
++                id="seek"
++                type="range"
++                min="0"
++                max="0"
++                step=".1"
++                value="0"
++                aria-label="Replay timeline"
++                disabled
++              />
++            </div>
++          </div>
 +          <div class="toolbar" id="replayToolbar" data-expanded="true">
 +            <button id="play" disabled>▶ Play</button
 +            ><button id="prev" disabled aria-label="Previous kill">
@@ -10186,7 +10482,7 @@ index 0000000..f8456de
 +                  aria-label="Sound volume"
 +              /></label>
 +              <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
-+              <small>Stock effects; output uses the device’s native rate.</small>
++              <small>Original stock effects at the device rate. Enhanced clarity balances the existing footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
 +              <small id="soundStatus" role="status">Open a demo</small>
 +                          </div>
 +            </details>
@@ -10221,7 +10517,7 @@ index 0000000..f8456de
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..2b565a0
+index 0000000..823c0ff
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -10234,7 +10530,7 @@ index 0000000..2b565a0
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js',
++  'replay-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js',
 +  'replay-ui.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -10347,10 +10643,10 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..161ef93
+index 0000000..572f4d8
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1440 @@
 +// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -10914,6 +11210,41 @@ index 0000000..161ef93
 +  input.connect(filter);
 +  return {output:filter,filter};
 +}
++// Footsteps and ladder contact in the stock archive are mostly 11025 Hz,
++// 8-bit and unusually dark. Their useful midrange is below the mix-wide
++// 2600 Hz shelf. Use a gentle, linear, movement-only tonal balance; leave
++// shots, explosions and the original source samples unchanged.
++export function isMovementEffect(path){
++  return isEffectPath(path)&&/^sound\/player\/pl_(?:step|ladder|dirt|duct|grate|metal|tile|slosh|wade|snow|swim|jump)\d*\.wav$/.test(path);
++}
++export function movementMix(context,destination,profile){
++  if(typeof context.createBiquadFilter!=="function")return null;
++  const input=context.createGain(),low=context.createBiquadFilter(),presence=context.createBiquadFilter();
++  low.type="lowshelf";low.frequency.value=320;
++  presence.type="peaking";presence.frequency.value=1500;presence.Q.value=.75;
++  input.connect(low);low.connect(presence);presence.connect(destination);
++  const parameters=()=>profile==="enhanced"?[Math.pow(10,1/20),-2,3.5]:[1,0,0];
++  const set=(next,smooth=false)=>{
++    profile=next;const values=parameters(),params=[input.gain,low.gain,presence.gain];
++    for(let i=0;i<params.length;i++){
++      if(smooth&&typeof params[i].setTargetAtTime==="function")params[i].setTargetAtTime(values[i],context.currentTime,.025);
++      else params[i].value=values[i];
++    }
++  };
++  set(profile);
++  return {input,low,presence,set};
++}
++// GoldSrc dephases two copies of a dynamic sample that start together
++// (S_StartDynamicSound). Client RNG is absent from DEMs. A stable 0–100 ms
++// source offset for an additional *audible remote* movement cue prevents
++// coherent stacking; retain the exact event onset, pitch and own-camera attack.
++export function movementPhaseOffset(event,duration){
++  if(!Number.isFinite(duration)||duration<=.02)return 0;
++  const key=[event.path,event.time,event.entity,event.channel].join(":");
++  let hash=2166136261;
++  for(let i=0;i<key.length;i++)hash=Math.imul(hash^key.charCodeAt(i),16777619)>>>0;
++  return Math.min((hash%1103)/11025,Math.max(0,duration-.02));
++}
 +// A transparent soft peak guard: identity through ±0.9 and a smooth
 +// bounded knee above it. Unlike DynamicsCompressor, this adds no automatic
 +// makeup gain or look-ahead delay. The headroom scaling is internal to the
@@ -11166,6 +11497,7 @@ index 0000000..161ef93
 +    this.outputLimiter = false;
 +    this.profile="enhanced";
 +    this.clarity=null;
++    this.movement=null;
 +    this.resampler=null;this.resamplePending=new Map();this.resampleId=0;this.resamplerUnavailable=false;
 +    this.rawCache=new Map();this.rawPending=new Map();this.rawBytes=0;
 +    this.counters = this.newCounters();
@@ -11290,6 +11622,7 @@ index 0000000..161ef93
 +      // Use the device's actual sample rate, not a forced low-rate mixer.
 +      // Gentle presence EQ is optional and applied before peak protection.
 +      const quality=qualityFilter(this.context,this.master,this.profile);this.clarity=quality.filter;
++      this.movement=movementMix(this.context,this.master,this.profile);
 +      this.outputLimiter=connectPeakGuard(this.context,quality.output,this.context.destination);
 +    }
 +    try {
@@ -11311,13 +11644,21 @@ index 0000000..161ef93
 +  setQuality(profile){
 +    this.profile=profile==="classic"?"classic":"enhanced";
 +    if(this.clarity)this.clarity.gain.setTargetAtTime(this.profile==="enhanced"?2:0,this.context.currentTime,.025);
++    this.movement?.set(this.profile,true);
 +    if(this.listener)this.updateListener(this.listener,this.positions);
 +    this.notify();
 +  }
 +  async getRaw(path){
 +    if(this.rawCache.has(path)){const item=this.rawCache.get(path);this.rawCache.delete(path);this.rawCache.set(path,item);return item;}
 +    if(this.rawPending.has(path))return this.rawPending.get(path);
-+    if(this.failed.has(path)||!this.has(path)||this.rawPending.size>=MAX_PRELOAD)return null;
++    if(this.failed.has(path)||!this.has(path))return null;
++    // A previous seek's prefetch may occupy the entire raw queue. Waiting for
++    // a slot keeps the same concurrency limit without treating a temporary
++    // backlog as a missing WAV (especially audible on very short steps).
++    if(this.rawPending.size>=MAX_PRELOAD){
++      await Promise.race(this.rawPending.values());
++      return this.getRaw(path);
++    }
 +    const expected=this.manifest.files[path].bytes;
 +    const promise=(async()=>{
 +      try{
@@ -11632,10 +11973,22 @@ index 0000000..161ef93
 +      this.counters.inaudible++;
 +      return;
 +    }
-+    const at = Math.max(now, due),
++    const at = Math.max(now, due),movement=isMovementEffect(e.path);
++    // Compare actual audible voices, not merely packet duplicates: do not
++    // dephase an isolated cue if another copy was spatially inaudible.
++    let phaseOffset=0;
++    if(movement&&!loop&&!e.static&&e.entity!==this.listener?.slot&&lag<=.015&&
++       [...this.voices].some(v=>!v.event.static&&v.event.path===e.path&&v.event.time===e.time&&v.endAt>at)){
++      phaseOffset=movementPhaseOffset(e,sample.buffer.duration-offset);
++      // Retain full event duration when a recorded replacement is already
++      // imminent. Never use an offset to erase the remaining short cue.
++      if(Number.isFinite(cutoff))phaseOffset=Math.min(phaseOffset,Math.max(0,(cutoff-at)*rate-.02));
++      offset+=phaseOffset;
++    }
++    const naturalEnd=loop?Infinity:at+(sample.buffer.duration-offset)/rate,
 +      end = Math.min(
 +        cutoff,
-+        loop ? Infinity : at + (sample.buffer.duration - offset) / rate,
++        naturalEnd,
 +      );
 +    const active = [...this.voices].filter(
 +      (v) => !v.event.static && v.startAt <= at && v.endAt > at,
@@ -11672,15 +12025,32 @@ index 0000000..161ef93
 +    }
 +    left.gain.value = leftGain;
 +    right.gain.value = rightGain;
-+    source.connect(left);
-+    source.connect(right);
++    // Tiny ramps only on an already late/dephased movement attack or a
++    // recorded channel replacement. Suppress discontinuity clicks without
++    // shifting the timestamp, inventing a transient or extending the cue.
++    let envelope=null,output=source;
++    if(movement&&this.profile==="enhanced"&&(offset>0||end<naturalEnd)&&end>at){
++      const shape=this.context.createGain();
++      if(typeof shape.gain.linearRampToValueAtTime==="function"){
++        const fadeIn=offset>0?Math.min(.0015,(end-at)/3):0;
++        const fadeOut=end<naturalEnd?Math.min(.002,(end-at)/3):0;
++        shape.gain.setValueAtTime(fadeIn?0:1,at);
++        if(fadeIn)shape.gain.linearRampToValueAtTime(1,at+fadeIn);
++        if(fadeOut){shape.gain.setValueAtTime(1,end-fadeOut);shape.gain.linearRampToValueAtTime(0,end);}
++        source.connect(shape);output=envelope=shape;
++      }
++    }
++    output.connect(left);
++    output.connect(right);
 +    left.connect(merge, 0, 0);
 +    right.connect(merge, 0, 1);
-+    merge.connect(this.master);
++    merge.connect(movement&&this.movement?this.movement.input:this.master);
 +    const v = {
 +      source,
 +      left,
 +      right,
++      envelope,
++      phaseOffset,
 +      key,
 +      event: { ...e },
 +      bits: sample.bits,
@@ -11693,6 +12063,7 @@ index 0000000..161ef93
 +    source.onended = () => {
 +      try {
 +        source.disconnect();
++        envelope?.disconnect();
 +        left.disconnect();
 +        right.disconnect();
 +        merge.disconnect();
@@ -11979,10 +12350,10 @@ index 0000000..1dd6a4d
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..ed7f7b8
+index 0000000..aba50a2
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,721 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -12190,6 +12561,45 @@ index 0000000..ed7f7b8
 +  }
 +  return markers;
 +}
++// Only a recorded outcome token can identify the objective/reason. Generic
++// team wins need independent elimination evidence; score-only wins stay unknown.
++const roundReasonByToken={
++  "#Target_Bombed":"bomb-exploded","#Bomb_Defused":"bomb-defused","#Target_Saved":"time-expired",
++  "#All_Hostages_Rescued":"hostages-rescued","#Hostages_Not_Rescued":"hostages-not-rescued",
++  "#VIP_Escaped":"vip-escaped","#VIP_Assassinated":"vip-killed",
++  "#Terrorists_Escaped":"terrorists-escaped","#CTs_PreventEscape":"escape-prevented",
++  "#Terrorists_Not_Escaped":"escape-failed","#Round_Draw":"draw"
++};
++function roundOutcomeReason(timeline,outcome,start){
++  const messages=outcome.messages||[];
++  const specific=new Set(messages.flatMap(m=>roundReasonByToken[m.token]?[roundReasonByToken[m.token]]:[]));
++  if(specific.size===1)return specific.values().next().value;
++  if(specific.size>1||typeof timeline.peek!=="function")return "unknown";
++  const generic=messages.find(m=>m.token===(outcome.result==="CT"?"#CTs_Win":outcome.result==="TERRORIST"?"#Terrorists_Win":null));
++  if(!generic)return "unknown";
++  const time=generic.time,opponent=outcome.result==="CT"?"TERRORIST":"CT";
++  // A custom game may send the stock generic win token for any cause. Require
++  // a final opposing DeathMsg near it, and every recorded opposing player dead.
++  // Each member also needs a death this round or a recent explicit dead flag;
++  // stale warmup/round flags on their own must not create an elimination icon.
++  const at=time+.25,state=timeline.peek(at),losers=Object.entries(state.teams).filter(([,team])=>team===opponent).map(([slot])=>Number(slot));
++  if(!losers.length)return "unknown";
++  const deaths=timeline.deaths||[];
++  const first=upper(deaths,start-1e-6),last=upper(deaths,at);
++  const killed=new Set();let finalDeath=false;
++  for(let i=first;i<last;i++){
++    const d=deaths[i];if(!losers.includes(d.victim))continue;
++    killed.add(d.victim);if(d.time>=time-1)finalDeath=true;
++  }
++  if(!finalDeath)return "unknown";
++  const events=timeline.events,a=upper(events,time-2),b=upper(events,at),recentFlags=new Map();
++  for(let i=a;i<b;i++){const e=events[i];if(e.kind==="attributes"&&losers.includes(e.slot))recentFlags.set(e.slot,e.flags);}
++  const confirmed=losers.every(slot=>{
++    const f=state.attrs[slot],dead=Number.isInteger(f)?(f&1)!==0:state.health[slot]===0;
++    return dead&&(killed.has(slot)||(recentFlags.get(slot)&1)!==0);
++  });
++  return confirmed?"elimination":"unknown";
++}
 +// Round spans use recorded outcome boundaries and score changes. In Fastcup a
 +// pre-match knife/warmup can emit a win without incrementing the team score;
 +// keep it unnumbered rather than shifting every competitive round number.
@@ -12225,13 +12635,13 @@ index 0000000..ed7f7b8
 +    if(outcome.time<=from)continue;
 +    const roundNumber=scored?(total===null?number+1:total):null;
 +    if(roundNumber!==null)number=roundNumber;
-+    segments.push({start:from,end:outcome.time,number:roundNumber,result:outcome.result});
++    segments.push({start:from,end:outcome.time,number:roundNumber,result:outcome.result,reason:roundOutcomeReason(timeline,outcome,from)});
 +    previous=outcome.time;if(total!==null)lastTotal=total;
 +  }
 +  const restart=restarts.findLast(t=>t<=end);
 +  if(restart!==undefined&&restart>epoch){previous=Math.max(previous,restart);number=0;}
 +  const next=clockStarts.find(t=>t>previous&&t<end);
-+  if(segments.length&&next!==undefined)segments.push({start:number?previous:next,end,number:number+1,result:null});
++  if(segments.length&&next!==undefined)segments.push({start:number?previous:next,end,number:number+1,result:null,reason:null});
 +  return segments;
 +}
 +export class HudTimeline {
@@ -12249,20 +12659,13 @@ index 0000000..ed7f7b8
 +    this.state = blank();
 +    this.index = 0;
 +    this.rounds = [];
-+    const last = {},
-+      lastOutcome = {};
++    const last = {},lastOutcome = {},messageOutcomes=[];
 +    for (const e of this.events) {
 +      if (e.kind === "roundOutcome" && e.result !== "RESTART") {
-+        if (
-+          lastOutcome[e.result] === undefined ||
-+          e.time - lastOutcome[e.result] >= 2
-+        )
-+          this.rounds.push({
-+            time: e.time,
-+            result: e.result,
-+            source: "message",
-+          });
-+        lastOutcome[e.result] = e.time;
++        if(typeof e.token==="string")messageOutcomes.push({time:e.time,result:e.result,token:e.token});
++        if(lastOutcome[e.result]===undefined||e.time-lastOutcome[e.result]>=2)
++          this.rounds.push({time:e.time,result:e.result,source:"message"});
++        lastOutcome[e.result]=e.time;
 +      } else if (e.kind === "score") {
 +        if (
 +          last[e.team] !== undefined &&
@@ -12286,6 +12689,12 @@ index 0000000..ed7f7b8
 +          .slice(Math.max(0, i - 3), i)
 +          .some((p) => p.result === r.result && r.time - p.time < 2),
 +    );
++    // Keep the existing round boundaries and numbering. Attach exact message
++    // evidence even when a score update was the earlier retained boundary.
++    for(const r of this.rounds){
++      const first=upper(messageOutcomes,r.time-2),last=upper(messageOutcomes,r.time+2-1e-6);
++      r.messages=messageOutcomes.slice(first,last).filter(m=>m.result===r.result);
++    }
 +    this.roundStarts=[];
 +    const boundaries=[this.events[0]?.time??0,...this.rounds.map(r=>r.time),...this.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time)].sort((a,b)=>a-b);
 +    for(let i=0;i<boundaries.length;i++){
@@ -12293,6 +12702,14 @@ index 0000000..ed7f7b8
 +      const start=this.events.find(e=>e.kind==="roundTime"&&e.seconds>0&&e.time>=a&&e.time<b);
 +      if(start&&!this.roundStarts.some(t=>Math.abs(t.time-start.time)<2))this.roundStarts.push({time:start.time});
 +    }
++  }
++  // Read a historical state without moving the playback cursor or mutating
++  // any map referenced by the currently displayed HUD/scoreboard.
++  peek(now) {
++    const target=upper(this.events,now),block=Math.floor(target/this.block);
++    const state=clone(this.checkpoints[block]);
++    for(let i=block*this.block;i<target;i++)apply(state,this.events[i]);
++    return state;
 +  }
 +  at(now) {
 +    const target = upper(this.events, now);
@@ -12484,10 +12901,31 @@ index 0000000..ed7f7b8
 +// shot, so replaying the previous recorded idle forever misses that motion.
 +// This is a render-only selection: the original refdef and decoded frame are
 +// untouched. A later/equal direct recorded animation is authoritative.
++// Raw viewEntity is the original refdef value. Decoded cameraPlayer identifies
++// the actual in-eye actor; explicit null means an observer/non-player camera.
++// HLTV has no continuous client spectator camera. Keep the requested slot
++// as the seek/share anchor, but do not place a first-person view on a dead
++// or absent player's world model. Follow a recorded live teammate first.
++export function resolveHltvFollow(snapshot,slot,teams={},third=false){
++  const players=snapshot?.players||[];
++  const wanted=slot?players.find(p=>p.slot===slot):players[0];
++  if(third)return wanted;
++  const alive=p=>p&&Array.isArray(p.origin)&&Array.isArray(p.angles)&&
++    (Number.isFinite(p.solid)?p.solid!==0:!(p.flags&1)&&p.health!==0);
++  if(alive(wanted))return wanted;
++  const team=teams[slot]??wanted?.team;
++  const same=team==="CT"||team==="TERRORIST"?players.find(p=>alive(p)&&(teams[p.slot]??p.team)===team):null;
++  return same??players.find(alive);
++}
++export function recordedCameraPlayer(pov){
++  if(!pov)return null;
++  if(Object.hasOwn(pov,"cameraPlayer"))return Number.isInteger(pov.cameraPlayer)&&pov.cameraPlayer>0?pov.cameraPlayer:null;
++  return Number.isInteger(pov.viewEntity)&&pov.viewEntity>0?pov.viewEntity:pov.slot??null;
++}
 +export function localPredictionPose(pov,event,now){
 +  const original={pov,source:Number.isFinite(pov?.weaponAnimationTime)?"recordedWeaponAnimation":"recordedClientData",eventTime:null};
 +  if(!pov||pov.intermission||Number.isFinite(pov.health)&&pov.health<=0||
-+    Number.isInteger(pov.viewEntity)&&pov.viewEntity>0&&pov.viewEntity!==pov.slot||
++    recordedCameraPlayer(pov)!==pov.slot||
 +    !event||event.source!=="recordedLocalPrediction"||event.slot!==pov.slot||!Number.isFinite(now)||!Number.isFinite(event.time)||event.time>now||
 +    !Number.isInteger(event.sequence)||event.sequence<0||event.sequence>127||!Number.isInteger(event.body)||event.body<0||event.body>255||
 +    typeof event.weapon!=="string"||String(pov.viewModel??"").toLowerCase()!==`models/v_${event.weapon}.mdl`)return original;
@@ -13046,16 +13484,17 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..526360b
+index 0000000..8bcf130
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,374 @@
++import {recordedCameraPlayer} from "./replay-hud.js";
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
 + // In the recorded player's own view, use the same predicted position for
 + // both overview modes; the camera cone must not point from another location.
 +export function radarActors(snapshot){
 +  const players=snapshot?.players||[],pov=snapshot?.pov;
-+  if(!pov||pov.intermission||pov.viewEntity!==pov.slot||
++  if(!pov||pov.intermission||recordedCameraPlayer(pov)!==pov.slot||
 +     !pov.simulationOrigin?.every(Number.isFinite)||pov.simulationOrigin.length!==3)return players;
 +  const actor=players.find(p=>p.slot===pov.slot),identity=snapshot.roster?.find(p=>p.slot===pov.slot);
 +  const local={...actor,slot:pov.slot,name:actor?.name||identity?.name||"Recorded POV",origin:pov.simulationOrigin,angles:pov.angles,
@@ -13423,6 +13862,87 @@ index 0000000..526360b
 +    canvas.dataset.utility=String(effects.length);
 +  }
 +}
+diff --git a/web/replay-recorded-settings.js b/web/replay-recorded-settings.js
+new file mode 100644
+index 0000000..b3a3473
+--- /dev/null
++++ b/web/replay-recorded-settings.js
+@@ -0,0 +1,75 @@
++// Recorded client settings are not the viewer's settings. A DEM command is
++// evidence of an assignment request, not a proof of the initial/active cvar.
++const SETTINGS=[
++ ["cl_righthand","Weapon hand"],["cl_crosshair_size","Crosshair size"],
++ ["cl_crosshair_color","Crosshair color"],["cl_crosshair_translucent","Crosshair translucency"],
++ ["cl_dynamiccrosshair","Dynamic crosshair"],["crosshair","Crosshair"],
++ ["cl_bob","Weapon bob"],["cl_bobcycle","Bob cycle"],["cl_bobup","Bob up"],
++ ["sensitivity","Mouse sensitivity"],["zoom_sensitivity_ratio","Zoom sensitivity ratio"],
++ ["m_pitch","Mouse pitch"],["m_yaw","Mouse yaw"],["m_filter","Mouse filter"],["m_rawinput","Raw mouse input"],
++ ["cl_lw","Local weapon prediction"],["cl_lc","Lag compensation"],["cl_minmodels","Minimal player models"],
++ ["viewsize","View size"],["hud_fastswitch","Fast weapon switch"],["hud_draw","HUD enabled"],
++ ["fps_max","FPS limit"],["cl_cmdrate","Command rate"],["cl_updaterate","Update rate"],["ex_interp","Interpolation"],
++];
++const ACTIONS=["Attack","Jump","Duck","Forward","Back","Use","Cancel","Turn left","Turn right","Move left","Move right","Secondary attack","Run","Reload","Alt 1","Scoreboard"];
++export function recordedSettingsView(meta,recorded,frame,chosen,fov=null){
++ const local=frame?.pov, recorder=meta?.localSlot;
++ const hltv=meta?.hltv===true, known=new Map();
++ if(!hltv&&meta)for(const e of recorded?.changes||[])if(SETTINGS.some(([key])=>key===e.name))known.set(e.name,e);
++ const rows=SETTINGS.map(([key,label])=>{
++  const e=known.get(key);let value=e?.value;
++  if(key==="cl_righthand"&&(value===0||value===1))value=value===1?"Right":"Left";
++  else if(Array.isArray(value))value=value.join(" ");
++  return {key,label,value:e?String(value):"Not recorded",time:e?.fileTime??null};
++ });
++ // Usercmd describes only the original recording client. Do not attribute
++ // its button bits to another observed player, physical keyboard or binds.
++ const cmd=!hltv&&chosen?.pov&&chosen.slot===recorder&&local?.slot===recorder?local.usercmd:null;
++ const actions=cmd&&Number.isInteger(cmd.buttons)?ACTIONS.filter((_,i)=>cmd.buttons&(1<<i)):null;
++ const viewFov=chosen?.pov&&Number.isFinite(local?.fov)?local.fov:Number.isFinite(fov)?fov:null;
++ return {loaded:!!meta,hltv,recorder:recorder??null,rows,changes:recorded?.matched??0,consoleRecords:recorded?.consoleRecords??0,
++   complete:recorded?.complete??false,actions,movement:cmd?.movement??null,commandMsec:cmd?.msec??null,viewFov,
++   cameraAngles:chosen?.pov&&Array.isArray(local?.angles)?local.angles:null};
++}
++let panel=null, body=null, latest=null, dynamic=null, staticKey="", dynamicSignature="";
++function appendText(parent,tag,text){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n;}
++function draw(){
++ if(!panel?.open||!latest)return;
++ const data=recordedSettingsView(...latest);
++ const key=JSON.stringify([data.loaded,data.hltv,data.recorder,data.rows,data.changes,data.consoleRecords,data.complete]);
++ if(key!==staticKey){
++  staticKey=key;dynamicSignature="";body.replaceChildren();
++  if(!data.loaded){appendText(body,"p","Load a demo to inspect its recorded settings.");return;}
++  appendText(body,"p",data.hltv?"HLTV does not contain individual player client settings.":"Recording client's settings · slot "+(data.recorder??"unknown")+". Not the viewer or observed teammate's settings.");
++  appendText(body,"small","Exact recorded cvar assignments only. Initial values and command acceptance are not recorded. Values below are the last assignment found in the file, not a timed config snapshot.");
++  const dl=document.createElement("dl");dl.style.margin="8px 0";dl.style.display="grid";dl.style.gridTemplateColumns="minmax(0,1fr) minmax(0,1fr)";dl.style.gap="4px 8px";
++  for(const r of data.rows){
++   const dt=appendText(dl,"dt",r.label);dt.title=r.key;
++   const dd=appendText(dl,"dd",r.value);dd.style.margin="0";dd.style.textAlign="right";
++   dd.dataset.cvar=r.key;if(r.time!==null)dd.title="Recorded file time "+r.time.toFixed(3)+" s";
++  }
++  body.append(dl);
++  appendText(body,"small",data.hltv?"Visual cvars remain unknown; manual observer controls are independent.":data.changes+" validated assignments among "+data.consoleRecords+" console records."+(data.complete?"":" Scan or settings index incomplete."));
++  appendText(body,"h4","Current recorded camera / input");
++  dynamic=document.createElement("div");body.append(dynamic);
++  appendText(body,"small","Recorded action flags are not physical keys, binds or mouse sensitivity.");
++ }
++ if(!data.loaded)return;
++ const sig=JSON.stringify([data.viewFov,data.cameraAngles,data.actions,data.movement]);
++ if(sig===dynamicSignature)return;dynamicSignature=sig;
++ dynamic.replaceChildren();
++ const f=appendText(dynamic,"p","FOV: "+(data.viewFov===null?"Not recorded":data.viewFov.toFixed(1)+"°"));f.dataset.recordedFov=data.viewFov??"unknown";
++ if(data.cameraAngles)appendText(dynamic,"p","View pitch / yaw: "+data.cameraAngles.slice(0,2).map(v=>v.toFixed(1)+"°").join(" / "));
++ const a=appendText(dynamic,"p","Actions: "+(data.actions===null?"Not available for this camera":data.actions.join(" · ")||"None"));a.dataset.recordedActions=data.actions?.join(",")??"unknown";
++ if(data.movement&&data.movement.every(Number.isFinite))appendText(dynamic,"p","Forward / side / up: "+data.movement.map(v=>v.toFixed(0)).join(" / ")+" units/s");
++}
++export function updateRecordedSettings(meta,recorded,frame,chosen,fov=null){
++ if(!panel){
++  const parent=document.querySelector("#observerSettings .observer-advanced");if(!parent)return;
++  panel=document.createElement("details");panel.id="recordedSettings";panel.style.margin="6px 0";
++  appendText(panel,"summary","Recorded settings");body=document.createElement("div");body.style.fontSize="12px";body.style.padding="6px 0";panel.append(body);
++  panel.addEventListener("toggle",draw);parent.prepend(panel);
++ }
++ latest=[meta,recorded,frame,chosen,fov];
++ draw();
++}
 diff --git a/web/replay-resource-inspector.js b/web/replay-resource-inspector.js
 new file mode 100644
 index 0000000..7f1d0a7
@@ -13579,10 +14099,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..03ed296
+index 0000000..41475fc
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,414 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -13614,6 +14134,19 @@ index 0000000..03ed296
 +  help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 1 1 5 2.3c-1.4 1-2.1 1.4-2.1 3.2m0 3h.01"/>',
 +  skull: '<path d="M5 11a7 7 0 1 1 14 0c0 3-1.6 4.9-4 5.7V20H9v-3.3C6.6 15.9 5 14 5 11zM10 20v-2m4 2v-2"/><circle cx="9" cy="11" r="1.3" fill="currentColor"/><circle cx="15" cy="11" r="1.3" fill="currentColor"/>',
 +  heart: '<path d="M12 20 4.8 12.8A5.2 5.2 0 0 1 12 5.5a5.2 5.2 0 0 1 7.2 7.3z"/>',
++  // Original compact round-result pictograms. They use the team's chip color;
++  // titles/aria labels preserve the reason even when a narrow rail hides art.
++  roundExplosion: '<path d="m12 2 2.2 6.1L21 5l-3.1 6.8L23 14l-7 1.7L17 22l-5-4-5 4 1-6.3L1 14l5.1-2.2L3 5l6.8 3.1z"/>',
++  roundDefuse: '<circle cx="6" cy="17" r="3"/><circle cx="18" cy="17" r="3"/><path d="m8 15 11-12M16 15 5 3M10.5 10 13.5 10"/>',
++  roundTime: '<circle cx="12" cy="13" r="8"/><path d="M12 8v5l3 2M9 2h6m-3 0v3"/>',
++  roundRescue: '<circle cx="7" cy="6" r="3"/><path d="M2 20v-3a5 5 0 0 1 10 0v3m2-7 3 3 5-6"/>',
++  roundRescueFailed: '<circle cx="7" cy="6" r="3"/><path d="M2 20v-3a5 5 0 0 1 10 0v3m3-8 6 6m0-6-6 6"/>',
++  roundVipEscape: '<circle cx="8" cy="5" r="3"/><path d="M3 20v-5a5 5 0 0 1 10 0v5m1-8h8m-3-3 3 3-3 3"/>',
++  roundVipKilled: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/>',
++  roundEscape: '<path d="M2 3h12v18H2zM8 12h14m-4-4 4 4-4 4"/>',
++  roundEscapeFailed: '<path d="M2 3h12v18H2zM17 9l5 6m0-6-5 6"/>',
++  roundDraw: '<path d="M5 9h14M5 15h14"/>',
++  roundUnknown: '<path d="M5 22V3h14l-3 4 3 4H5"/>',
 +  speed: '<path d="M4.1 19a10 10 0 1 1 15.8 0H4.1zm7.9-4 4-6"/><circle cx="12" cy="15" r="1.5" fill="currentColor"/>',
 +};
 +function symbol(name, cls = "ui-icon") {
@@ -13629,6 +14162,29 @@ index 0000000..03ed296
 +  svg.setAttribute("stroke-linejoin", "round");
 +  svg.innerHTML = shapes[name];
 +  return svg;
++}
++const roundResultIcons={
++  elimination:["skull","Elimination (all recorded opponents dead)"],
++  "bomb-exploded":["roundExplosion","Bomb exploded"],
++  "bomb-defused":["roundDefuse","Bomb defused"],
++  "time-expired":["roundTime","Time expired (target saved)"],
++  "hostages-rescued":["roundRescue","Hostages rescued"],
++  "hostages-not-rescued":["roundRescueFailed","Hostages not rescued"],
++  "vip-escaped":["roundVipEscape","VIP escaped"],
++  "vip-killed":["roundVipKilled","VIP assassinated"],
++  "terrorists-escaped":["roundEscape","Terrorists escaped"],
++  "escape-prevented":["roundEscapeFailed","Escape prevented"],
++  "escape-failed":["roundTime","Terrorists did not escape"],
++  draw:["roundDraw","Round draw"],
++  unknown:["roundUnknown","Win reason not recorded"]
++};
++export function roundOutcomeGlyph(reason){
++  return symbol((roundResultIcons[reason]||roundResultIcons.unknown)[0],"round-outcome-icon");
++}
++export function roundOutcomeTitle(round){
++  const who=round.result==="CT"?"Counter-Terrorists":round.result==="TERRORIST"?"Terrorists":round.result==="DRAW"?"Draw":round.result;
++  const number=round.number==null?"Unscored round":"Round "+round.number;
++  return round.result?number+" · "+who+" · "+(roundResultIcons[round.reason]||roundResultIcons.unknown)[1]:number+" · In progress or incomplete";
 +}
 +function textNode(label, cls) {
 +  const el = document.createElement("span");
@@ -13876,6 +14432,91 @@ index 0000000..03ed296
 +    container.title = "Headshot";
 +  }
 +}
++
++// A scrollable, scaled rail keeps the native range's absolute replay clock
++// and every recorded event aligned. Zooming or panning never seeks playback.
++export class TimelineZoom {
++  constructor(viewport,content,info,label,resetButton){
++    Object.assign(this,{viewport,content,info,label,resetButton,start:0,end:0,scale:1,lastTime:null,gesture:null});
++    this.width=viewport.clientWidth||1;
++    viewport.addEventListener("wheel",e=>this.wheel(e),{passive:false});
++    // Safari on macOS exposes trackpad pinch as GestureEvent; Chromium
++    // represents it as a ctrl+wheel stream handled by wheel().
++    viewport.addEventListener("gesturestart",e=>{if(!this.active)return;e.preventDefault();this.gesture={scale:this.scale,x:this.pointer(e)};},{passive:false});
++    viewport.addEventListener("gesturechange",e=>{if(!this.gesture)return;e.preventDefault();this.zoomAt(this.gesture.scale*e.scale,this.gesture.x);},{passive:false});
++    viewport.addEventListener("gestureend",e=>{if(!this.gesture)return;e.preventDefault();this.gesture=null;},{passive:false});
++    viewport.addEventListener("dblclick",e=>{if(!e.target.closest("button,input"))this.reset();});
++    viewport.addEventListener("keydown",e=>{
++      if(e.target!==viewport||!this.active)return;
++      if(["+","=","-","_","0"].includes(e.key)){
++        e.preventDefault();e.stopPropagation();
++        if(e.key==="0")this.reset();else this.zoomAt(this.scale*(e.key==="-"||e.key==="_"?1/1.5:1.5),this.viewport.clientWidth/2);
++      }else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
++        e.preventDefault();e.stopPropagation();viewport.scrollLeft+=(e.key==="ArrowLeft"?-1:1)*viewport.clientWidth*.3;
++      }
++    });
++    resetButton.addEventListener("click",()=>this.reset());
++    this.resizeObserver=new ResizeObserver(()=>{
++      const w=viewport.clientWidth;if(!w||w===this.width)return;
++      const fraction=(viewport.scrollLeft+this.width/2)/(this.width*this.scale);
++      this.width=w;viewport.scrollLeft=fraction*w*this.scale-w/2;
++    });
++    this.resizeObserver.observe(viewport);
++    this.update();
++  }
++  get active(){return this.end>this.start;}
++  get maximum(){return Math.max(1,Math.min(256,(this.end-this.start)/5));}
++  pointer(e){const r=this.viewport.getBoundingClientRect();return Math.max(0,Math.min(r.width,Number.isFinite(e.clientX)?e.clientX-r.left:r.width/2));}
++  update(){
++    this.content.style.width=(100*this.scale)+"%";
++    this.viewport.dataset.zoom=this.scale.toFixed(3);
++    this.info.hidden=this.scale<=1.00001;
++    const visible=(this.end-this.start)/this.scale;
++    this.label.textContent=this.scale.toFixed(this.scale<10?1:0)+"× · "+(visible>=60?Math.floor(visible/60)+"m "+Math.round(visible%60)+"s":visible.toFixed(1)+"s")+" visible";
++  }
++  setBounds(start,end,preserve=false){
++    const w=this.viewport.clientWidth||this.width||1,oldDuration=this.end-this.start;
++    const centre=this.start+oldDuration*(this.viewport.scrollLeft+w/2)/(w*this.scale),visible=oldDuration/this.scale;
++    this.start=start;this.end=end;this.lastTime=null;
++    this.scale=preserve&&this.scale>1&&visible>0?Math.max(1,Math.min(this.maximum,(end-start)/visible)):1;
++    this.update();
++    this.viewport.scrollLeft=this.scale>1&&end>start?(centre-start)/(end-start)*w*this.scale-w/2:0;
++  }
++  zoomAt(scale,x){
++    if(!this.active||!Number.isFinite(scale))return;
++    const w=this.viewport.clientWidth;if(!w)return;
++    const anchor=(this.viewport.scrollLeft+x)/(w*this.scale);
++    this.scale=Math.max(1,Math.min(this.maximum,scale));
++    if(this.scale<1.005)this.scale=1;
++    this.update();
++    this.viewport.scrollLeft=anchor*w*this.scale-x;
++  }
++  wheel(e){
++    if(!this.active)return;
++    const w=this.viewport.clientWidth||1,unit=e.deltaMode===1?16:e.deltaMode===2?w:1;
++    const dx=e.deltaX*unit,dy=e.deltaY*unit;
++    if(!dx&&!dy)return;
++    e.preventDefault();
++    // Two-finger horizontal swipes and Shift+wheel pan the enlarged timeline.
++    // Ctrl+wheel is Chromium's trackpad pinch; ordinary vertical wheel zooms.
++    if(!e.ctrlKey&&(e.shiftKey||Math.abs(dx)>Math.abs(dy))){
++      this.viewport.scrollLeft+=e.shiftKey?(dx||dy):dx;return;
++    }
++    this.zoomAt(this.scale*Math.exp(Math.max(-2,Math.min(2,-dy*.0035))),this.pointer(e));
++  }
++  reset(){this.scale=1;this.update();this.viewport.scrollLeft=0;}
++  playhead(time,continuous=false){
++    if(!this.active||this.scale<=1){this.lastTime=time;return;}
++    const v=this.viewport,w=v.clientWidth;if(!w)return;
++    const x=t=>(t-this.start)/(this.end-this.start)*w*this.scale;
++    const previous=this.lastTime==null?null:x(this.lastTime),pos=x(time),left=v.scrollLeft,right=left+w;
++    this.lastTime=time;
++    // Explicit seeks reveal the requested frame. During playback only
++    // follow a playhead already in view, allowing users to inspect elsewhere.
++    if((!continuous||previous!=null&&previous>=left-1&&previous<=right+1)&&(pos<left||pos>right))
++      v.scrollLeft=pos-w*(continuous?.2:.5);
++  }
++}
 diff --git a/web/replay-upload.js b/web/replay-upload.js
 new file mode 100644
 index 0000000..8af1e4d
@@ -14014,10 +14655,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..b0c0ab1
+index 0000000..83637a6
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1957 @@
+@@ -0,0 +1,1974 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -14425,7 +15066,7 @@ index 0000000..b0c0ab1
 +  inset: 0;
 +  display: grid;
 +  place-items: center;
-+  background: #111b26dd;
++  background: #111b26;
 +  color: #e3eaf3;
 +}
 +.view-switch {
@@ -15456,7 +16097,8 @@ index 0000000..b0c0ab1
 +.scoreboard-rounds{padding:3px 8px;gap:3px;min-height:18px;}
 +.scoreboard .scoreboard-round-row td{padding:0;max-width:none;overflow:visible;text-overflow:clip;}
 +.scoreboard-rounds{flex-wrap:wrap;}
-+.scoreboard-rounds button{min-height:18px;height:20px;min-width:20px;padding:1px 5px;font-size:10px;}
++.scoreboard-rounds button{display:inline-flex;align-items:center;gap:3px;min-height:18px;height:20px;min-width:20px;padding:1px 5px;font-size:10px;}
++.round-outcome-icon{display:inline-block;width:12px;height:12px;flex:none;vertical-align:middle;}
 +.scoreboard-rounds button.ct{background:#294f72;color:#d7efff;}.scoreboard-rounds button.t{background:#775820;color:#fff4d7;}
 +.scoreboard th,.scoreboard td{padding:3px 8px;font-size:12px;line-height:1.25;}
 +.scoreboard th{font-size:10px;}.scoreboard-team th{height:25px;padding:2px 8px;}.scoreboard-team strong{font-size:19px;}
@@ -15536,8 +16178,13 @@ index 0000000..b0c0ab1
 +.timeline-round{position:absolute;inset-block:0;box-sizing:border-box;overflow:hidden;border-right:2px solid #121821;background:#283344;border-bottom:3px solid #64748b;container-type:inline-size;}
 +.timeline-round[data-result="CT"]{background:#263b50;border-bottom-color:#75acd5;}
 +.timeline-round[data-result="TERRORIST"]{background:#463c2b;border-bottom-color:#caa147;}
-+.timeline-round-label{display:block;color:#d4dce6;padding:1px 3px;font-size:14px;line-height:17px;font-weight:700;white-space:nowrap;overflow:hidden;}
++.timeline-round-label{display:flex;align-items:center;gap:3px;color:#d4dce6;padding:1px 3px;font-size:14px;line-height:17px;font-weight:700;white-space:nowrap;overflow:hidden;}
++/* Short segments keep the round number; icon only fits when both are legible. */
++.timeline-round-label .round-outcome-icon{width:13px;height:13px;}
++@container(max-width:36px){.timeline-round-label .round-outcome-icon{display:none}}
 +@container(max-width:16px){.timeline-round-label{visibility:hidden}}
++@media(max-width:700px){.timeline-round-label .round-outcome-icon{width:10px;height:10px}.scoreboard-rounds button{gap:2px}.scoreboard-rounds .round-outcome-icon{width:10px;height:10px}}
++
 +#markers button.timeline-bomb-phase{position:absolute;z-index:1;inset-block:0 3px;min-height:0;padding:0;border:0;border-radius:0;background:repeating-linear-gradient(135deg,#dc4d3c85 0 5px,#3c1b2880 5px 10px);cursor:pointer;}
 +#markers button.timeline-bomb-phase:hover,#markers button.timeline-bomb-phase:focus-visible{outline:2px solid #ffc096;outline-offset:-2px;z-index:2;}
 +#markers[data-segmented="true"] .kill-marker{z-index:2;top:auto;bottom:6px;height:16px;width:3px;opacity:.95;}
@@ -15975,6 +16622,17 @@ index 0000000..b0c0ab1
 +  #viewer:not(:is(:fullscreen,.immersive)) .player .detail { display:none; }
 +  #viewer:not(:is(:fullscreen,.immersive)) .player .name { line-height:19px; }
 +}
++
++/* Timeline zoom: one scrollable canvas keeps the native time slider and all
++   event markers on the same absolute scale; horizontal trackpad panning
++   doesn't expand the surrounding player or fullscreen viewport. */
++#timelineViewport{min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#50687e #172330;}
++#timelineContent{width:100%;min-width:100%;box-sizing:border-box;}
++#timelineViewport:focus-visible{outline:2px solid #8ce5ad;outline-offset:1px;}
++.timeline-zoom-info{display:flex;align-items:center;justify-content:flex-end;gap:8px;font-size:10px;color:#aebed2;line-height:1.3;}
++.timeline-zoom-info[hidden]{display:none;}
++.timeline-zoom-info button{min-height:20px;height:20px;border-radius:4px;padding:1px 6px;font-size:10px;line-height:1;}
++#timelineViewport #seek{display:block;}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..1542a2c
@@ -16578,7 +17236,7 @@ index 0000000..9ddc06b
 +}
 diff --git a/web/test-bomb-markers.mjs b/web/test-bomb-markers.mjs
 new file mode 100644
-index 0000000..df84f8a
+index 0000000..22e5678
 --- /dev/null
 +++ b/web/test-bomb-markers.mjs
 @@ -0,0 +1,29 @@
@@ -16600,7 +17258,7 @@ index 0000000..df84f8a
 +import {replayTimelineSegments} from "./replay-hud.js";
 +const timeline={events:[{time:100,kind:"roundOutcome",result:"RESTART"},{time:159,kind:"roundTime",seconds:1},{time:160,kind:"roundTime",seconds:90}],roundStarts:[{time:5},{time:25},{time:110},{time:160}],rounds:[{time:20,result:"CT"},{time:70,result:"TERRORIST"},{time:150,result:"CT"}]};
 +assert.deepEqual(replayTimelineSegments(timeline,0,180),[
-+ {start:5,end:20,number:1,result:"CT"},{start:20,end:70,number:2,result:"TERRORIST"},{start:110,end:150,number:1,result:"CT"},{start:150,end:180,number:2,result:null}
++ {start:5,end:20,number:1,result:"CT",reason:"unknown"},{start:20,end:70,number:2,result:"TERRORIST",reason:"unknown"},{start:110,end:150,number:1,result:"CT",reason:"unknown"},{start:150,end:180,number:2,result:null,reason:null}
 +]);
 +
 +import {HudTimeline} from "./replay-hud.js";
@@ -17412,6 +18070,94 @@ index 0000000..349341d
 + await page.locator('#fpsLimit').evaluate(e=>{e.value='0';e.dispatchEvent(new Event('change',{bubbles:true}));});
 + await page.reload();assert.equal(await page.locator('#fpsLimit').inputValue(),'0');
 + assert.deepEqual(errors,[]);console.log('PASS actual 175 MiB recording, default native director, seek and autoplay target cuts, manual override, 3D/mobile, unlimited FPS default and local persistence');
++}finally{await browser.close()}
+diff --git a/web/test-frame-step-browser.mjs b/web/test-frame-step-browser.mjs
+new file mode 100644
+index 0000000..c66449c
+--- /dev/null
++++ b/web/test-frame-step-browser.mjs
+@@ -0,0 +1,82 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox"]});
++const catalog=await fs.readFile(process.env.REPLAY_CATALOG);
++const page=await browser.newPage({viewport:{width:1280,height:800}});
++const errors=[];page.on("pageerror",e=>errors.push(String(e.message)));
++try{
++ await page.addInitScript(()=>{
++   window.trace={steps:[],renders:[],frames:[],maxOutstanding:0,outstanding:0,delay:0,decodeDelay:0};
++   const post=Worker.prototype.postMessage;
++   Worker.prototype.postMessage=function(m,...args){
++     if(m.kind==="step"){trace.steps.push({time:m.time,dir:m.direction,at:performance.now()});trace.outstanding++;trace.maxOutstanding=Math.max(trace.maxOutstanding,trace.outstanding);}
++     if(m.kind==="render"){this.renderer=true;trace.renders.push(performance.now());}
++     return post.call(this,m,...args);
++   };
++   const h=Object.getOwnPropertyDescriptor(Worker.prototype,"onmessage");
++   Object.defineProperty(Worker.prototype,"onmessage",{...h,set(fn){h.set.call(this,e=>{
++     const done=()=>{if(e.data.stepEpoch!==undefined){trace.outstanding--;trace.frames.push({time:e.data.stepTime,at:performance.now(),dir:e.data.stepDirection});}fn.call(this,e);};
++     if(e.data.stepEpoch!==undefined&&trace.decodeDelay)setTimeout(done,trace.decodeDelay);else if(this.renderer&&e.data?.result?.camera&&trace.delay)setTimeout(done,trace.delay);else done();
++   });}});
++ });
++ await page.route("**/stock-assets/v1/**",async r=>{
++   const f=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];let b;
++   if(f==="manifest.json")b=catalog;else if(!f.includes("..")&&!f.startsWith("sound/"))try{b=await fs.readFile(process.env.REPLAY_ASSETS+"/"+f)}catch{}
++   return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:f==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});
++ });
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++ await page.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:90000});
++ const w=async()=>page.waitForFunction(()=>trace.outstanding===0);
++ const state=()=>page.evaluate(()=>({n:trace.steps.length,frames:[...trace.frames],max:trace.maxOutstanding,t:Number(document.querySelector("#seek").value),render:Number(document.querySelector("#view3d").dataset.replayFrameTime),playing:document.querySelector("#play").getAttribute("aria-label")}));
++ await page.locator("#seek").evaluate(e=>{e.value="100";e.dispatchEvent(new Event("input",{bubbles:true}));});
++ await page.waitForTimeout(500);
++ for(const mode of ["2D","3D"]){
++   if(mode==="3D"){await page.locator("#view3").click();await page.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>2,{}, {timeout:60000});await page.waitForTimeout(1200);}
++   const a=await state();
++   await page.keyboard.press(".");await page.waitForTimeout(350);await w();const b=await state();
++   assert.equal(b.n,a.n+1);assert(b.t>a.t);assert(Math.abs(b.t-b.frames.at(-1).time)<1e-8);
++   await page.keyboard.press(".");await page.waitForTimeout(350);const c=await state();assert.equal(c.n,b.n+1);
++   await page.keyboard.press(",");await page.waitForTimeout(350);const d=await state();assert.equal(d.n,c.n+1);assert(Math.abs(d.t-b.t)<1e-8,"reverse one exact stored frame");
++   const russianStart=await state();
++   await page.evaluate(()=>{
++     document.dispatchEvent(new KeyboardEvent("keydown",{key:"ю",code:"Period",bubbles:true}));
++     document.dispatchEvent(new KeyboardEvent("keyup",{key:"ю",code:"Period",bubbles:true}));
++   });
++   await page.waitForTimeout(350);const russianNext=await state();
++   assert.equal(russianNext.n,russianStart.n+1);assert(russianNext.t>russianStart.t);
++   const stats=[];
++   for(const [key,delay] of [[".",0],[",",mode==="3D"?100:0]]){
++     await page.evaluate(v=>trace.delay=v,delay);
++     const old=await state();await page.keyboard.down(key);
++     // Simulate operating-system repeated keydown events. These must not queue.
++     for(let i=0;i<20;i++){await page.keyboard.down(key);await page.waitForTimeout(28);}
++     await page.waitForTimeout(650);await page.keyboard.up(key);
++     await page.waitForTimeout(350);await w();const next=await state();
++     assert(next.n-old.n>=4,"hold must advance repeatedly");
++     const times=next.frames.slice(old.frames.length).map(x=>x.time);
++     assert(times.every((t,i)=>!i||(key==="."?t>times[i-1]:t<times[i-1])));
++     assert.equal(next.max,1,"only one step request outstanding");
++     await page.waitForTimeout(300);assert.equal((await state()).n,next.n,"release stops hold");
++     if(mode==="3D")assert(Math.abs(next.render-next.t)<0.00002,"last frame presented");
++     stats.push({key,delay,steps:next.n-old.n,first:times[0],last:times.at(-1),maxOutstanding:next.max});
++   }
++   await page.evaluate(()=>{trace.delay=0;trace.decodeDelay=250});
++   const beforeSeek=await state();
++   await page.keyboard.down(".");
++   await page.waitForFunction(n=>trace.steps.length>n,beforeSeek.n);
++   await page.keyboard.up(".");
++   await page.locator("#seek").evaluate(e=>{e.value="120";e.dispatchEvent(new Event("input",{bubbles:true}));});
++   await page.waitForTimeout(800);
++   assert(Math.abs((await state()).t-120)<1e-8,"manual seek supersedes pending step");
++   if(mode==="3D")assert(Math.abs((await state()).render-120)<0.00002);
++   await page.evaluate(()=>trace.decodeDelay=0);
++   await page.locator("#soundToggle").evaluate(e=>{if(e.getAttribute("aria-pressed")==="true")e.click()});
++   await page.locator("#play").click();await page.waitForTimeout(350);
++   await page.keyboard.press(".");await page.waitForTimeout(500);const paused=await state();
++   assert.equal(paused.playing,"Play");await page.waitForTimeout(250);assert.equal((await state()).t,paused.t);
++   console.log(JSON.stringify({mode,tap:b.t,reverse:d.t,stats,paused:paused.t}));
++ }
++ assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
 diff --git a/web/test-fullscreen-idle-browser.mjs b/web/test-fullscreen-idle-browser.mjs
 new file mode 100644
@@ -18738,6 +19484,60 @@ index 0000000..82dcc4a
 + assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
 +await fs.writeFile("/tmp/mobile-layout-results.json",JSON.stringify(out,null,2));
+diff --git a/web/test-movement-audio.mjs b/web/test-movement-audio.mjs
+new file mode 100644
+index 0000000..2ffdfb6
+--- /dev/null
++++ b/web/test-movement-audio.mjs
+@@ -0,0 +1,48 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import {ReplayAudio,isMovementEffect,movementMix,movementPhaseOffset,readWavInfo} from "./replay-audio.js";
++const step="sound/player/pl_step1.wav",other="sound/player/pl_step2.wav",ladder="sound/player/pl_ladder3.wav",explosion="sound/weapons/explode3.wav";
++assert(isMovementEffect(step)&&isMovementEffect(ladder)&&!isMovementEffect(explosion)&&!isMovementEffect("sound/player/unknown.wav"));
++const makeParam=()=>({value:0,events:[],setValueAtTime(v,t){this.events.push(["set",v,t]);},setTargetAtTime(v,t,d){this.events.push(["target",v,t,d]);},linearRampToValueAtTime(v,t){this.events.push(["ramp",v,t]);}});
++const node=()=>({destinations:[],connect(dest){this.destinations.push(dest);},disconnect(){}}),gain=()=>({...node(),gain:makeParam()});
++const mock={currentTime:10,createGain:gain,createBiquadFilter:()=>({...node(),gain:makeParam(),frequency:makeParam(),Q:makeParam()})};
++const target=node(),mix=movementMix(mock,target,"enhanced");
++assert.equal(mix.low.type,"lowshelf");assert.equal(mix.low.frequency.value,320);assert.equal(mix.low.gain.value,-2);
++assert.equal(mix.presence.type,"peaking");assert.equal(mix.presence.frequency.value,1500);assert.equal(mix.presence.gain.value,3.5);
++assert.equal(mix.input.gain.value,Math.pow(10,1/20));
++assert.deepEqual(mix.input.destinations,[mix.low]);assert.deepEqual(mix.low.destinations,[mix.presence]);assert.deepEqual(mix.presence.destinations,[target]);
++mix.set("classic");assert.deepEqual([mix.input.gain.value,mix.low.gain.value,mix.presence.gain.value],[1,0,0]);
++const base={kind:"sound",time:1,entity:2,channel:4,origin:[0,0,0],path:step,volume:.5,attenuation:.8,pitch:100,flags:3,static:false};
++const replay=new ReplayAudio();replay.setEvents([base,{...base,entity:3},{...base,entity:9},{...base,time:1.02,path:other}],1);
++replay.manifest={files:{[step]:{bytes:100},[other]:{bytes:100}}};replay.countAvailable();
++const started=[];
++replay.context={...mock,state:"running",sampleRate:48000,createBufferSource(){let s={...node(),playbackRate:makeParam(),start(at,offset){this.at=at;this.offset=offset;started.push(this);},stop(at){this.stopAt=at;}};return s;},createChannelMerger:node};
++replay.master=gain();replay.movement=movementMix(replay.context,replay.master,"enhanced");
++replay.updateListener({slot:9,origin:[0,0,0],angles:[0,0,0]},new Map());
++for(const path of [step,other])replay.cache.set(path,{buffer:{duration:.266,sampleRate:48000},bits:8,loop:null,cost:10});
++replay.schedule(1.02,1,1);
++assert.equal(started.length,4);
++const voices=[...replay.voices],own=voices.find(v=>v.event.entity===9),remote=voices.find(v=>v.event.entity===3);
++assert.equal(own.phaseOffset,0);assert.equal(own.source.offset,0);assert.equal(remote.phaseOffset,movementPhaseOffset({...base,entity:3},.266));assert(remote.phaseOffset>0&&remote.phaseOffset<=.1);
++assert.equal(remote.source.at,10);assert.equal(remote.source.playbackRate.value,1);
++assert.equal(voices[0].source.stopAt,10.02);
++const cutoff=voices[0].envelope.gain.events;assert(cutoff.some(e=>e[0]==="ramp"&&e[1]===0&&e[2]===10.02));
++assert.equal(own.envelope,null,"on-time own-camera attack is unmodified");
++assert(remote.envelope.gain.events.some(e=>e[0]==="ramp"&&e[1]===1&&Math.abs(e[2]-10.0015)<1e-8));
++// Saturated raw prefetch must wait, not report a valid short cue missing.
++if(process.env.REPLAY_ASSETS){
++  const b=fs.readFileSync(process.env.REPLAY_ASSETS+"/"+ladder),wav=b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength);
++  assert.equal(readWavInfo(wav).rate,11025);
++  const backlog=new ReplayAudio();backlog.manifest={files:{[ladder]:{bytes:wav.byteLength}}};
++  let release,fetches=0;const deferred=new Promise(r=>release=r);
++  for(let i=0;i<6;i++)backlog.rawPending.set("pending"+i,deferred);
++  const previous=globalThis.fetch;
++  globalThis.fetch=async()=>{fetches++;return {ok:true,arrayBuffer:async()=>wav};};
++  try{
++    const waiting=backlog.getRaw(ladder);
++    await new Promise(r=>setImmediate(r));assert.equal(fetches,0);
++    backlog.rawPending.delete("pending0");release(null);
++    const raw=await waiting;assert(raw&&raw.info.rate===11025);assert.equal(fetches,1);
++  }finally{globalThis.fetch=previous;}
++}
++console.log("PASS movement mix neutral/classic, actual event onset/pitch, own attack, simultaneous remote phase, exact cutoff ramp, bounded raw queue");
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -19182,6 +19982,91 @@ index 0000000..3d1efc7
 + console.log('POV exact camera and gun origin',time,actual,await page.locator('#view3d').getAttribute('data-view-animation'),'samples',await page.locator('#view3d').getAttribute('data-samples'));assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
 + await page.locator('#canvas3d').screenshot({path:(process.env.REPLAY_SCREENSHOTS||'/tmp')+'/pov-crossfire-'+(gl?'gl':'gpu')+'.png'});
 +}finally{await browser.close()}
+diff --git a/web/test-pov-spectator-browser.mjs b/web/test-pov-spectator-browser.mjs
+new file mode 100644
+index 0000000..d96ba3b
+--- /dev/null
++++ b/web/test-pov-spectator-browser.mjs
+@@ -0,0 +1,79 @@
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++const backend=process.env.BACKEND||'webgpu',base=process.env.REPLAY_URL||'http://127.0.0.1:8781/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const assets=process.env.REPLAY_ASSETS;assert(assets);
++const DEM=process.env.REPLAY_DEM||'/tmp/scoreboard-train.dem';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:(process.env.CHROMIUM_FLAGS||'').split(' ').filter(Boolean)});
++const errors=[];
++async function setup(){
++ const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{
++  const name=r.request().url().slice(root.length),body=await fs.readFile(name==='manifest.json'?(process.env.REPLAY_CATALOG||assets+'/manifest.json'):assets+'/'+name).catch(()=>null);
++  return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});
++ });
++ return page;
++}
++try{
++ // Actual matching Fastcup HLTV match: upload through the user's entry point;
++ // the user may have a separate client POV recording of the same match.
++ const page=await setup();
++ await page.goto(base);
++ await page.locator('#demo').setInputFiles(DEM);
++ await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});
++ await page.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ const seek=async t=>page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++ const pose=()=>page.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose||'null'));
++ async function at(t,expected){
++  await seek(t);
++  await page.waitForFunction(([t,id])=>{const e=document.querySelector('#view3d'),p=JSON.parse(e.dataset.cameraPose||'null');return Math.abs(+e.dataset.replayFrameTime-t)<.03&&p?.firstPersonPlayer===id&&p.renderedPlayers?.length>=1;},[t,expected],{timeout:60000});
++  const p=await pose();assert(!p.renderedPlayers.includes(expected));assert(!p.xrayModels.includes(expected));assert(!p.actors.some(x=>x.slot===expected));
++  assert.equal(await page.locator('.player.selected').getAttribute('data-slot'),String(expected));
++  return p;
++ }
++ await seek(1351.5);
++ await page.locator('.player[data-slot="1"]:not([disabled])').click();
++ await page.locator('#view3').click();
++ await at(1351.5,1);
++ assert.equal(await page.locator('#view3d').getAttribute('data-backend'),backend);
++ // The actual teammate is determined by timeline and packet ordering, not a hardcoded name.
++ await seek(1352);
++ await page.waitForFunction(()=>{const e=document.querySelector('#view3d'),p=JSON.parse(e.dataset.cameraPose||'null');return Math.abs(+e.dataset.replayFrameTime-1352)<.03&&p?.firstPersonPlayer>1&&p.renderedPlayers?.length>=1;},null,{timeout:60000});
++ const after=await pose(),target=after.firstPersonPlayer;
++ await at(1352,target);await at(1355,target);await at(1356,target);
++ assert.notEqual(await page.locator('#observedName').textContent(),'HAHAMILOTEX');
++ await page.screenshot({path:'/tmp/pov-follow-after-death-'+backend+'.png'});
++ await at(1351.5,1); // seek reversal restores the originally selected player
++ await page.close();
++
++ // Synthetic typed native POV snapshot with distinct recorder, observer target,
++ // and a second observer target. Exercise the exact production renderer
++ // entry point on stock Train and check actual model submissions, not just labels.
++ const render=await setup();
++ await render.route(base.replace(/\/$/,'')+'/spectator-fixture',r=>r.fulfill({body:'<!doctype html><canvas id="canvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>',contentType:'text/html'}));
++ await render.goto(base.replace(/\/$/,'')+'/spectator-fixture');
++ const fixture=await render.evaluate(async({root,backend})=>{
++  const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_train.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_train.wad').then(r=>r.arrayBuffer());
++  const view=await api.createView(document.querySelector('#canvas'),'de_train',bsp,wad,null,manifest,backend,'main');
++  const actor=(slot,origin,solid=3)=>({slot,origin,angles:[0,0,0],model:'guerilla',weapon:'models/p_ak47.mdl',solid,health:solid?100:0,team:'TERRORIST',sequence:0,frame:0});
++  const a=actor(1,[-105,270,-188],0),b=actor(2,[-44,450,-188]),c=actor(3,[8,490,-188]);
++  const entities=[{slot:40,owner:2,model:'models/p_ak47.mdl',origin:b.origin,angles:b.angles},{slot:41,owner:3,aiment:3,model:'models/p_ak47.mdl',origin:c.origin,angles:c.angles},{slot:42,owner:2,model:'models/w_ak47.mdl',origin:b.origin,angles:b.angles}];
++  await view.loadModels([a,b,c,{viewModel:'models/v_ak47.mdl'}],entities,()=>true);
++  const frame=(target,mode=4)=>{
++   const p=target===2?b:c;
++   const origin=[p.origin[0],p.origin[1],p.origin[2]+17],angles=[0,0,0];
++   return {time:10+target,players:[a,b,c],entities,effects:[],replayXray:true,pov:{slot:1,viewEntity:1,cameraPlayer:mode===4?target:null,cameraPlayerSource:mode===4?'recordedObserverTarget':'recordedObserverCamera',observerMode:mode,observerTarget:target,origin,angles,gunOrigin:origin,health:0,intermission:false,viewModel:'models/v_ak47.mdl',viewModelIndex:1,weaponAnimation:0,weaponAnimationTime:10,fov:90}};
++  };
++  return {a:await view.render(frame(2),1,false),b:await view.render(frame(3),1,false),chase:await view.render(frame(2),2,true),roaming:await view.render(frame(2,3),1,false)};
++ },{root,backend});
++ for(const [result,target,attachment] of [[fixture.a,2,40],[fixture.b,3,41]]){
++  assert.equal(result.camera.recorded,true);assert.equal(result.camera.firstPersonPlayer,target);
++  assert(result.camera.renderedPlayers.includes(1));assert(result.camera.renderedPlayers.includes(target===2?3:2));assert(!result.camera.renderedPlayers.includes(target));
++  assert(!result.camera.xrayModels.includes(target));assert(!result.camera.actors.some(x=>x.slot===target));
++  assert.deepEqual(result.camera.hiddenAttachedWeapons,[attachment]);assert(result.animation);assert(result.camera.gunOrigin);
++ }
++ assert.equal(fixture.chase.camera.firstPersonPlayer,null);assert(fixture.chase.camera.renderedPlayers.includes(2));assert.deepEqual(fixture.chase.camera.hiddenAttachedWeapons,[]);
++ assert.equal(fixture.roaming.camera.firstPersonPlayer,null);assert(fixture.roaming.camera.renderedPlayers.includes(2));assert.equal(fixture.roaming.animation,null);
++ assert.deepEqual(errors,[]);
++ console.log('PASS actual HLTV death/absence/rewind and synthetic native in-eye target switch, world model/weapon suppression, chase/roaming',backend,target);
++}finally{await browser.close();}
 diff --git a/web/test-pov-start-radar-browser.mjs b/web/test-pov-start-radar-browser.mjs
 new file mode 100644
 index 0000000..f4f86b0
@@ -19595,6 +20480,91 @@ index 0000000..8ed536f
 +  await p.close();
 + }
 +}finally{await b.close()}
+diff --git a/web/test-recorded-settings-browser.mjs b/web/test-recorded-settings-browser.mjs
+new file mode 100644
+index 0000000..8200abf
+--- /dev/null
++++ b/web/test-recorded-settings-browser.mjs
+@@ -0,0 +1,59 @@
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {chromium} from '/opt/codex/runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs';
++const ROOT=process.env.REPLAY_URL||'http://127.0.0.1:8799/',ASSETS=process.env.REPLAY_ASSETS||'/tmp/round-outcome-assets',WEB=process.env.REPLAY_WEB||'/tmp/pov-audio-web';
++const base='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/tmp/auto-radar-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args:['--no-sandbox','--disable-dev-shm-usage']});
++const errors=[];
++async function open(file,synthetic=false){
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route(base+'**',async r=>{
++  const name=r.request().url().slice(base.length),body=await fs.readFile(ASSETS+'/'+name).catch(()=>null);
++  return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});
++ });
++ if(synthetic)await page.route('**/worker.js',async r=>{
++  const original=await fs.readFile(WEB+'/worker.js','utf8');
++  // Explicit synthetic typed actor, not a purported player from the original recording.
++  const patch=`const send=self.postMessage.bind(self);self.postMessage=(m,...rest)=>{if((m.kind==="loaded"||m.kind==="preview")&&m.meta.localSlot===1)m.events.push({time:m.meta.start,kind:"team",slot:2,team:"CT"});if(m.kind==="frame"&&m.frame.pov){const p=m.frame.players.find(x=>x.slot===1)||{origin:m.frame.pov.simulationOrigin||m.frame.pov.origin,angles:m.frame.pov.angles,solid:3,model:"gign"};m.frame.players=m.frame.players.filter(x=>x.slot!==2);m.frame.players.push({...p,slot:2,name:"Synthetic teammate",solid:3});m.frame.roster=(m.frame.roster||[]).filter(x=>x.slot!==2);m.frame.roster.push({slot:2,name:"Synthetic teammate"});}return send(m,...rest);};\n`;
++  await r.fulfill({contentType:'application/javascript',body:patch+original});
++ });
++ await page.goto(ROOT);
++ await page.locator('#demo').setInputFiles(file);
++ await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!!document.querySelector('#recordedSettings'),null,{timeout:120000});
++ await page.locator('#observerSettings > summary').click();
++ await page.locator('#recordedSettings > summary').click();
++ return page;
++}
++async function seek(page,t){await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);}
++async function unknowns(page){
++ for(const name of ['cl_righthand','cl_crosshair_size','cl_crosshair_color','cl_crosshair_translucent','cl_bob'])assert.equal(await page.locator('[data-cvar="'+name+'"]').textContent(),'Not recorded');
++}
++try{
++ const ak='/tmp/cvar-audit-ak.dem',hltv='/tmp/auto-radar-test.dem';
++ let p=await open(ak);
++ await seek(p,1391.4485107421842);
++ await p.waitForFunction(()=>document.querySelector('[data-recorded-actions]')?.dataset.recordedActions.split(',').includes('Attack'),null,{timeout:30000});
++ await unknowns(p);
++ assert.equal(await p.locator('[data-recorded-fov]').getAttribute('data-recorded-fov'),'90');
++ const actual=await p.locator('[data-recorded-actions]').textContent();
++ assert(actual.includes('Attack')&&actual.includes('Forward'));
++ assert((await p.locator('#recordedSettings').textContent()).includes('0 validated assignments among 383 console records'));
++ await p.screenshot({path:'/tmp/recorded-settings-ak-actual.png'});
++ await p.close();
++ p=await open(hltv);
++ await unknowns(p);
++ assert.equal(await p.locator('[data-recorded-actions]').getAttribute('data-recorded-actions'),'unknown');
++ assert((await p.locator('#recordedSettings').textContent()).includes('HLTV does not contain individual player client settings'));
++ await p.screenshot({path:'/tmp/recorded-settings-hltv-actual.png'});
++ await p.close();
++ p=await open(ak,true);
++ await seek(p,1391.4485107421842);
++ await p.waitForFunction(()=>document.querySelector('[data-recorded-actions]')?.dataset.recordedActions.split(',').includes('Attack'),null,{timeout:30000});
++ await p.locator('.player[data-slot="2"]').click({force:true});
++ await p.waitForFunction(()=>document.querySelector('[data-recorded-actions]')?.dataset.recordedActions==='unknown'&&document.querySelector('#observedName')?.textContent==='Synthetic teammate',null,{timeout:30000});
++ await unknowns(p);
++ await p.screenshot({path:'/tmp/recorded-settings-synthetic-teammate.png'});
++ assert.deepEqual(errors,[]);
++ console.log('PASS real AK POV FOV 90 / '+actual+', unknown visual cvars; real Dust II HLTV no local client settings or actions; synthetic remote selection not attributed to recorder; no JS errors.');
++}finally{await browser.close();}
+diff --git a/web/test-recorded-settings.mjs b/web/test-recorded-settings.mjs
+new file mode 100644
+index 0000000..8c177f0
+--- /dev/null
++++ b/web/test-recorded-settings.mjs
+@@ -0,0 +1,14 @@
++import assert from "node:assert/strict";
++import {recordedSettingsView} from "./replay-recorded-settings.js";
++const meta={hltv:false,localSlot:1},frame={pov:{slot:1,fov:90,angles:[2,3,4],usercmd:{buttons:(1<<1)|(1<<10),movement:[0,400,0],msec:10}}};
++const evidence={changes:[{name:"cl_righthand",value:0,fileTime:1},{name:"cl_crosshair_color",value:[12,34,56],fileTime:2},{name:"cl_righthand",value:1,fileTime:3}],matched:3,consoleRecords:12,complete:true};
++let p=recordedSettingsView(meta,evidence,frame,{slot:1,pov:true});
++assert.equal(p.rows.find(r=>r.key==="cl_righthand").value,"Right");
++assert.equal(p.rows.find(r=>r.key==="cl_crosshair_color").value,"12 34 56");
++assert.equal(p.rows.find(r=>r.key==="cl_bob").value,"Not recorded");
++assert.deepEqual(p.actions,["Jump","Move right"]);assert.equal(p.viewFov,90);
++assert.equal(recordedSettingsView(meta,evidence,frame,{slot:2,pov:true}).actions,null);
++assert.equal(recordedSettingsView({...meta,hltv:true},evidence,frame,{slot:1,pov:true}).rows[0].value,"Not recorded");
++assert.equal(recordedSettingsView({hltv:true},null,null,{slot:3},null).viewFov,null);
++assert.equal(recordedSettingsView({hltv:true},null,null,{slot:3},40).viewFov,40);
++console.log("PASS typed recorded settings and input: unknown stays unknown, HLTV excluded, no input attribution to another player");
 diff --git a/web/test-recorded-tents-browser.mjs b/web/test-recorded-tents-browser.mjs
 new file mode 100644
 index 0000000..090b475
@@ -20261,6 +21231,114 @@ index 0000000..68542c5
 + assert.equal(total,meta.hltv?781:file.includes('kz')?882:837);assert.equal(checks,file.includes('kz')?62:0);assert.equal(displayed,meta.hltv?745:file.includes('kz')?830:793);assert.equal(displayed+omitted,total);assert.equal(JSON.parse(r.resource_receipt(999999,0,'')).available,false);
 + console.log('PASS independently parsed every resource-list entry and consistency index',file,{total,displayed,omitted,checks});r.free();
 +}
+diff --git a/web/test-round-outcome-browser.mjs b/web/test-round-outcome-browser.mjs
+new file mode 100644
+index 0000000..bafee18
+--- /dev/null
++++ b/web/test-round-outcome-browser.mjs
+@@ -0,0 +1,50 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {HudTimeline,replayTimelineSegments} from "./replay-hud.js";
++import {roundOutcomeTitle} from "./replay-ui.js";
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++try {
++ for(const [name,file] of [["fastcup",process.env.REPLAY_FASTCUP],["dust2",process.env.REPLAY_DUST2]]){
++  assert(file);
++  const replay=new Replay(await fs.readFile(file));while(!replay.step(1024)){};const meta=JSON.parse(replay.metadata()),tl=new HudTimeline(JSON.parse(replay.events())),expected=replayTimelineSegments(tl,meta.start,meta.end);replay.free();
++  const reasons=Object.fromEntries([...new Set(expected.map(x=>x.reason??"pending"))].map(k=>[k,expected.filter(x=>(x.reason??"pending")===k).length]));
++  if(name==="fastcup")assert.deepEqual(reasons,{unknown:1,elimination:32,"bomb-defused":2});
++  else assert.deepEqual(reasons,{elimination:30,unknown:4,"bomb-defused":3,"bomb-exploded":2,draw:1,"time-expired":1,pending:1});
++  const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async route=>{const path=route.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+path).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:path==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++  await page.addInitScript(()=>{window.replayMessages=[];const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==="load")this.addEventListener("message",e=>{const d=e.data;if(d.kind==="loaded")window.replayMessages.push(d.kind);});return post.call(this,m,...a);};});
++  await page.goto(process.env.REPLAY_URL);
++  await page.locator("#demo").setInputFiles(file);
++  await page.waitForFunction(n=>window.replayMessages.includes("loaded")&&document.querySelectorAll(".timeline-round").length===n,expected.length,{timeout:180000});
++  const rail=await page.locator(".timeline-round").evaluateAll(rows=>rows.map(r=>({reason:r.dataset.reason,title:r.title,aria:r.getAttribute("aria-label"),text:r.textContent,icon:!!r.querySelector("svg"),result:r.dataset.result})));
++  assert.deepEqual(rail,expected.map(r=>({reason:r.reason??"pending",title:roundOutcomeTitle(r),aria:roundOutcomeTitle(r),text:r.number===null?"–":String(r.number),icon:!!r.result,result:r.result||"unknown"})));
++  const last=expected.filter(r=>r.result&&r.number!=null).at(-1);assert(last);
++  await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},last.end+.1);
++  // Opening score at the selected time must not mutate the visible roster/HP.
++  await page.waitForFunction(()=>document.querySelectorAll(".player").length>=5,null,{timeout:30000}).catch(()=>{});
++  const before=await page.locator("#scoreCT,#scoreT").allTextContents();
++  await page.locator("#scoreboardToggle").click();
++  const chips=await page.locator("#scoreboardRounds button").evaluateAll(rows=>rows.map(r=>({reason:r.dataset.reason,text:r.textContent,title:r.title,aria:r.getAttribute("aria-label"),icon:!!r.querySelector("svg"),className:r.className})));
++  const restart=tl.events.findLast(e=>e.kind==="roundOutcome"&&e.result==="RESTART"&&e.time<=last.end+.1)?.time??-Infinity;
++  assert.deepEqual(chips,expected.filter(r=>r.result&&r.number!=null&&r.end<=last.end+.1&&r.end>restart).map(r=>({reason:r.reason,text:String(r.number),title:roundOutcomeTitle(r),aria:roundOutcomeTitle(r),icon:true,className:r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw"})));
++  assert.deepEqual(await page.locator("#scoreCT,#scoreT").allTextContents(),before);
++  await page.locator("#scoreboard").screenshot({path:"/tmp/round-outcome-"+name+"-scoreboard-desktop.png"});
++  await page.locator("#scoreboardClose").click();
++  await page.locator(".controls").screenshot({path:"/tmp/round-outcome-"+name+"-timeline-desktop.png"});
++  const visibleWide=await page.locator(".timeline-round .round-outcome-icon").evaluateAll(icons=>icons.filter(svg=>getComputedStyle(svg).display!=="none"&&getComputedStyle(svg.parentElement).visibility!=="hidden").length);
++  assert(visibleWide>0,"at least one wide interval displays an icon");
++  await page.setViewportSize({width:390,height:844});
++  const narrow=await page.locator(".timeline-round").evaluateAll(rows=>rows.filter(r=>r.clientWidth<=36&&r.querySelector("svg")).map(r=>getComputedStyle(r.querySelector("svg")).display));
++  assert(narrow.length>0&&narrow.every(x=>x==="none"),"narrow segments must hide the glyph");
++  await page.locator(".controls").screenshot({path:"/tmp/round-outcome-"+name+"-timeline-mobile.png"});
++  await page.locator("#scoreboardToggle").click();assert.equal(await page.locator("#scoreboardRounds svg").count(),chips.length);
++  await page.locator("#scoreboard").screenshot({path:"/tmp/round-outcome-"+name+"-scoreboard-mobile.png"});
++  assert.deepEqual(errors,[]);
++  console.log("PASS",name,meta.frames,"timeline and scoreboard reason parity",reasons,"desktop visible glyphs",visibleWide,"mobile hidden glyphs",narrow.length);
++  await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-round-outcome-reasons.mjs b/web/test-round-outcome-reasons.mjs
+new file mode 100644
+index 0000000..de97cec
+--- /dev/null
++++ b/web/test-round-outcome-reasons.mjs
+@@ -0,0 +1,46 @@
++import assert from "node:assert/strict";
++import {HudTimeline,replayTimelineSegments} from "./replay-hud.js";
++import {roundOutcomeTitle} from "./replay-ui.js";
++
++const event=(time,kind,fields={})=>({time,kind,...fields});
++const e=[event(0,"score",{team:"CT",score:0}),event(0,"score",{team:"TERRORIST",score:0}),
++...[[1,"CT"],[2,"TERRORIST"],[3,"TERRORIST"]].flatMap(([slot,team])=>[event(0,"identity",{slot,userId:slot,connected:true}),event(0,"team",{slot,team}),event(0,"attributes",{slot,flags:0})])];
++let n=0,scoreCT=0,scoreT=0;
++function round(token,result,reason,evidence=[]){
++  n++;const start=(n-1)*100,end=start+99;
++  e.push(event(start+1,"roundTime",{seconds:90}),...evidence.map(([offset,kind,fields])=>event(start+offset,kind,fields)));
++  if(result==="CT")e.push(event(end,"score",{team:result,score:++scoreCT}));
++  if(result==="TERRORIST")e.push(event(end,"score",{team:result,score:++scoreT}));
++  // A score update can precede the informative token by a fraction of a packet.
++  if(token)e.push(event(end+.05,"roundOutcome",{result,token}));
++  return reason;
++}
++const expected=[
++ round("#CTs_Win","CT","elimination",[[10,"death",{killer:1,victim:2}],[10,"attributes",{slot:2,flags:1}],[99,"death",{killer:1,victim:3}],[99,"attributes",{slot:3,flags:1}]]),
++ round("#CTs_Win","CT","unknown",[[2,"attributes",{slot:2,flags:0}],[2,"attributes",{slot:3,flags:0}]]),
++ round("#Bomb_Defused","CT","bomb-defused"),
++ round("#Target_Bombed","TERRORIST","bomb-exploded"),
++ round("#Target_Saved","CT","time-expired"),
++ round("#All_Hostages_Rescued","CT","hostages-rescued"),
++ round("#Hostages_Not_Rescued","TERRORIST","hostages-not-rescued"),
++ round("#VIP_Escaped","CT","vip-escaped"),
++ round("#VIP_Assassinated","TERRORIST","vip-killed"),
++ round("#Terrorists_Escaped","TERRORIST","terrorists-escaped"),
++ round("#CTs_PreventEscape","CT","escape-prevented"),
++ round("#Terrorists_Not_Escaped","CT","escape-failed"),
++ round(null,"CT","unknown"),
++ round("#Round_Draw","DRAW","draw"),
++ round("#CTs_Win","CT","unknown",[[2,"attributes",{slot:2,flags:0}],[2,"attributes",{slot:3,flags:0}],[99,"death",{victim:3,killer:1}],[99,"attributes",{slot:3,flags:1}]]),
++ round("#CTs_Win","CT","unknown",[[2,"attributes",{slot:2,flags:1}],[2,"attributes",{slot:3,flags:0}],[99,"death",{victim:3,killer:1}],[99,"attributes",{slot:3,flags:1}]]),
++ // Contradictory specific tokens should never silently select one.
++ round("#Bomb_Defused","CT","unknown",[[99.1,"roundOutcome",{result:"CT",token:"#Target_Saved"}]]),
++];
++const timeline=new HudTimeline(e);
++const current=timeline.at(3),before=JSON.stringify(current),index=timeline.index,ref=timeline.state;
++const segments=replayTimelineSegments(timeline,0,n*100);
++assert.deepEqual(segments.map(r=>r.reason),expected);
++assert.equal(timeline.index,index);assert.strictEqual(timeline.state,ref);assert.equal(JSON.stringify(current),before);
++assert.match(roundOutcomeTitle({number:7,result:"CT",reason:"bomb-defused"}),/Round 7.*Counter-Terrorists.*Bomb defused/);
++assert.match(roundOutcomeTitle({number:8,result:"TERRORIST",reason:"unknown"}),/reason not recorded/i);
++assert.match(roundOutcomeTitle({number:9,result:null}),/Incomplete/i);
++console.log("PASS explicit outcome tokens, duplicated score/message reasons, fully corroborated elimination, incomplete/stale/contradictory evidence unknown, and pure historical state read");
 diff --git a/web/test-scoreboard-fastcup-browser.mjs b/web/test-scoreboard-fastcup-browser.mjs
 new file mode 100644
 index 0000000..06cb01b
@@ -20462,6 +21540,38 @@ index 0000000..6d175d7
 + assert.equal(JSON.parse(r.snapshot_entities(999999999,0,'')).available,false);assert.equal(JSON.parse(r.snapshot_at(Number.NaN,0,'')).available,false);
 + console.log('PASS source packet provenance, schema-limited entity fields, stored clock and lazy paging',file,{frames:checked,sourceValid,matched,adjusted,entityChecked,renderPlayersCompared:compared});r.free();
 +}
+diff --git a/web/test-spectator-target.mjs b/web/test-spectator-target.mjs
+new file mode 100644
+index 0000000..d976dcc
+--- /dev/null
++++ b/web/test-spectator-target.mjs
+@@ -0,0 +1,26 @@
++import assert from "node:assert/strict";
++import {recordedCameraPlayer,resolveHltvFollow,localPredictionPose} from "./replay-hud.js";
++import {radarActors} from "./replay-radar.js";
++const actor=(slot,team,solid=3)=>({slot,team,solid,origin:[slot*100,0,0],angles:[0,0,0],weapon:"models/p_ak47.mdl"});
++const one=actor(1,"TERRORIST"),two=actor(2,"CT"),three=actor(3,"TERRORIST"),four=actor(4,"TERRORIST");
++const teams={1:"TERRORIST",2:"CT",3:"TERRORIST",4:"TERRORIST"};
++const frame={players:[one,two,three,four]};
++assert.strictEqual(resolveHltvFollow(frame,1,teams),one);
++const died={players:[{...one,solid:0,health:1},two,three,four]};
++assert.strictEqual(resolveHltvFollow(died,1,teams),three); // packet death beats stale HP
++assert.strictEqual(resolveHltvFollow({...died,players:[two,three,four]},1,teams),three);
++assert.strictEqual(resolveHltvFollow({...died,players:[two,four]},1,teams),four);
++assert.strictEqual(resolveHltvFollow({...died,players:[two]},1,teams),two);
++assert.strictEqual(resolveHltvFollow(died,1,teams,true),died.players[0]); // explicit chase
++assert.strictEqual(resolveHltvFollow({players:[two]},1,teams,true),undefined);
++assert.strictEqual(resolveHltvFollow({players:[{...one,solid:0}]},1,teams),undefined);
++assert.strictEqual(resolveHltvFollow(frame,1,teams),one); // rewind retains anchor
++const pov={slot:1,viewEntity:1,cameraPlayer:3,observerMode:4,observerTarget:3,origin:[300,0,17],angles:[0,0,0],
++  health:0,viewModel:"models/v_ak47.mdl",simulationOrigin:[100,0,0]};
++assert.equal(recordedCameraPlayer(pov),3);
++assert.equal(recordedCameraPlayer({...pov,cameraPlayer:4}),4);
++assert.equal(recordedCameraPlayer({...pov,cameraPlayer:null}),null);
++assert.equal(recordedCameraPlayer({slot:1,viewEntity:1}),1);
++assert.strictEqual(radarActors({...frame,pov}),frame.players); // do not move corpse to the target camera
++assert.equal(localPredictionPose({...pov,health:100},{source:"recordedLocalPrediction",slot:1,weapon:"ak47",sequence:3,body:0,time:1},1.1).eventTime,null);
++console.log("PASS deterministic recorded POV owner, no stale recorder prediction/radar, HLTV alive target/death/absence/rewind and explicit chase");
 diff --git a/web/test-spray-browser.mjs b/web/test-spray-browser.mjs
 new file mode 100644
 index 0000000..795d8f3
@@ -20800,6 +21910,67 @@ index 0000000..519fa33
 +  const dimensions=await page.locator("#markers").boundingBox();assert(dimensions.height>=30&&dimensions.width>200);
 +  assert.deepEqual(errors,[]);
 +  console.log("PASS segmented timeline",width,"rounds",expected.rounds.length,"bomb plants",expected.plants.length,"seek",time);
++  await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-timeline-zoom-browser.mjs b/web/test-timeline-zoom-browser.mjs
+new file mode 100644
+index 0000000..95a277a
+--- /dev/null
++++ b/web/test-timeline-zoom-browser.mjs
+@@ -0,0 +1,55 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:(process.env.CHROMIUM_FLAGS||"").split(" ").filter(Boolean)});
++const base=process.env.REPLAY_URL||"http://127.0.0.1:8782/";
++const layout=page=>page.evaluate(()=>{
++ const v=document.querySelector("#timelineViewport"),c=document.querySelector("#timelineContent"),r=document.querySelector("#seek");
++ return {scale:+v.dataset.zoom,w:v.clientWidth,scroll:v.scrollLeft,scrollWidth:v.scrollWidth,content:c.getBoundingClientRect().width,time:+r.value,min:+r.min,max:+r.max,docWidth:document.documentElement.scrollWidth,viewport:innerWidth};
++});
++const fraction=(s,x)=>(s.scroll+x)/s.content;
++const close=(a,b,tol)=>assert(Math.abs(a-b)<tol,JSON.stringify({a,b,tol}));
++try{
++ for(const [w,h,dpr] of [[1440,900,1],[390,844,3],[844,390,3]]){
++  const page=await browser.newPage({viewport:{width:w,height:h},hasTouch:w<1000,isMobile:w<1000,deviceScaleFactor:dpr});
++  const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.goto(new URL("?example=navi-fx-dust2&paused=1",base).href);
++  await page.waitForFunction(()=>document.querySelectorAll(".timeline-round").length>20&&document.querySelector("#seek").max>1000);
++  const el=page.locator("#timelineViewport");await el.scrollIntoViewIfNeeded();
++  const box=await el.boundingBox(),x=box.width*.64,initial=await layout(page);
++  assert.equal(initial.scale,1);
++  if(w>=1000){await page.mouse.move(box.x+x,box.y+Math.min(8,box.height/2));await page.mouse.wheel(0,-550);}else await el.dispatchEvent("wheel",{deltaY:-550,deltaX:0,clientX:box.x+x,bubbles:true,cancelable:true});
++  await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>2);
++  const z=await layout(page);close(fraction(initial,x),fraction(z,x),.003);assert.equal(z.time,initial.time);assert(z.scrollWidth>z.w*2);
++  assert(z.docWidth<=z.viewport+1);
++  // Chromium trackpad pinch is a ctrl+wheel. Safari gesture events also
++  // preserve the same cursor anchor; exercise each event path.
++  await el.dispatchEvent("wheel",{ctrlKey:true,deltaY:-110,deltaX:0,clientX:box.x+x,bubbles:true,cancelable:true});
++  const pinch=await layout(page);assert(pinch.scale>z.scale);close(fraction(pinch,x),fraction(z,x),.004);assert.equal(pinch.time,z.time);
++  await el.evaluate((v,clientX)=>{
++   for(const [type,scale] of [["gesturestart",1],["gesturechange",1.3],["gestureend",1.3]]){
++    const e=new Event(type,{bubbles:true,cancelable:true});Object.assign(e,{scale,clientX});v.dispatchEvent(e);
++   }
++  },box.x+x);
++  const gesture=await layout(page);assert(gesture.scale>pinch.scale);close(fraction(gesture,x),fraction(pinch,x),.004);
++  await el.dispatchEvent("wheel",{deltaX:70,deltaY:1,bubbles:true,cancelable:true,clientX:box.x+x});
++  const pan=await layout(page);close(pan.scroll,gesture.scroll+70,2);assert.equal(pan.time,initial.time);
++  // Use native range within visible window; its absolute min/max never change.
++  assert.equal(pan.min,initial.min);assert.equal(pan.max,initial.max);
++  await el.scrollIntoViewIfNeeded();
++  const slider=await page.locator("#seek").boundingBox(),vbox=await el.boundingBox();
++  const px=vbox.x+vbox.width*.45,py=slider.y+slider.height/2;
++  console.log("seek geometry",w,{slider,vbox,px,py,hit:await page.evaluate(([x,y])=>document.elementFromPoint(x,y)?.id,[px,py])});
++  if(w>=1000)await page.mouse.click(px,py);else await page.touchscreen.tap(px,py);
++  await page.waitForTimeout(100);
++  const sought=await layout(page);
++  const expected=initial.min+fraction(pan,vbox.width*.45)*(initial.max-initial.min);
++  close(sought.time,expected,Math.max(3,(initial.max-initial.min)/pan.content*16));
++  await page.locator("#timelineZoomReset").click();let reset=await layout(page);assert.equal(reset.scale,1);assert.equal(reset.scroll,0);
++  if(w>=1000){await el.focus();await page.keyboard.press("+");assert((await layout(page)).scale>1);
++  await page.keyboard.press("0");assert.equal((await layout(page)).scale,1);}
++  assert.equal(await page.locator(".bomb-marker").count(),0);
++  assert.deepEqual(errors,[]);
++  console.log("PASS zoom anchor, wheel, ctrl-wheel, Safari gesture event, pan, exact clock, native seek, reset",w,h,dpr);
 +  await page.close();
 + }
 +}finally{await browser.close();}
@@ -21707,10 +22878,10 @@ index 0000000..05c03f7
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..e616723
+index 0000000..8e4d07d
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,136 @@
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
@@ -21745,6 +22916,7 @@ index 0000000..e616723
 +        wireSummary:kind==="loaded"?JSON.parse(decoder.wire_summary()):null,
 +        effectAssets:JSON.parse(decoder.effect_assets()),sprayInventory:JSON.parse(decoder.spray_inventory()),
 +        directorEvents:JSON.parse(decoder.director_events()),
++        recordedSettings:typeof decoder.recorded_settings==="function"?JSON.parse(decoder.recorded_settings()):null,
 +      });
 +      // Short cooperative slices leave the worker responsive to frame and map
 +      // requests while the sequential GoldSrc delta chain is still decoding.
@@ -21821,7 +22993,12 @@ index 0000000..e616723
 +      const result=Number.isInteger(m.seq)?(m.mode==="wire"?decoder.snapshot_wire(m.seq,m.offset,m.filter):decoder.snapshot_entities(m.seq,m.offset,m.filter)):decoder.snapshot_at(m.at,m.offset,m.filter);
 +      self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
 +    }
-+    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:Math.min(previewEnd??Infinity,decoder.adjacent_frame_time(m.time,m.direction))});
++    if(m.kind==="step"&&decoder){
++      const end=Math.min(m.end,previewEnd??Infinity);
++      const time=Math.max(m.start,Math.min(end,decoder.adjacent_frame_time(m.time,m.direction)));
++      if(decoding&&previewEnd!==null&&time>=previewEnd-4)wantsMorePreview=true;
++      self.postMessage({kind:"frame",frame:JSON.parse(decoder.frame(time)),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
++    }
 +    if (m.kind === "map") {
 +      const bytes = new Uint8Array(m.bytes);
 +      const map = JSON.parse(map_geometry_with_samples(bytes,decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0));
