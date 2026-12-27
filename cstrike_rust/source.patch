@@ -7615,10 +7615,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1b2530c
+index 0000000..fe1059e
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,255 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7854,12 +7854,32 @@ index 0000000..1b2530c
 +validate final outputs across interleaved preview queries and prefix extensions.
 +The browser test uses real fixture packets and also tests a deliberately
 +slowed decode loop for deterministic interaction, cancellation and extension.
++
++
++### Enhanced sound effects
++
++Sound settings default to **Enhanced clarity**. The approved original mono
++stock effects are decoded to floating-point PCM, resampled in a dedicated
++worker to the audio device's actual sample rate using a normalized polyphase
++windowed-sinc filter, and mixed with continuous spatial gains rather than the
++legacy 8-bit channel-volume staircase. A gentle 2 dB high shelf adds presence
++without changing the original playback pitch or synthesizing missing detail.
++**Classic mix** restores the original-style spatial gain steps and neutral EQ
++for comparison. The peak guard remains transparent below its knee.
++
++Approved raw effect bytes are prefetched before the first audio gesture and
++while paused or seeking. Playback waits at most 450 ms for imminent cues on a
++cold start; the recorded pitch, channel replacement, timing, loop metadata
++and volume remain intact. Playback never fetches music, voice, or arbitrary
++demo paths. Source files still have their original limits (e.g. 11,025 Hz/8-bit
++steps and spray; 22,050 Hz/8- or 16-bit gunshots); resampling cannot recover
++frequencies or quantization detail absent from the source.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..b6b7258
+index 0000000..fbd00e4
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1572 @@
+@@ -0,0 +1,1578 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -7898,6 +7918,7 @@ index 0000000..b6b7258
 +      (s.failed?" · "+s.failed+" missing":"")+(sourceRates?" · original "+sourceRates+" kHz":"")+(rate?" · "+rate:"")
 +    : "No recorded effects";
 +  label.title=(s.sourceFormats||[]).map(f=>f.count+" samples: "+f.rate+" Hz, "+f.bits+" bit, "+f.channels+" channel(s)").join("\n");
++  label.dataset.profile=s.profile||"enhanced";label.dataset.outputRate=String(s.outputSampleRate||0);
 +  label.dataset.events = String(s.events);
 +  label.dataset.available = String(s.available);
 +  label.dataset.started = String(s.started);
@@ -7940,6 +7961,8 @@ index 0000000..b6b7258
 +  selected = 0,
 +  time = 0,
 +  playing = false,
++  audioWarming=false,
++  audioWarmGeneration=0,
 +  previewActive = false,
 +  previewBuffering = false,
 +  speed = 1,
@@ -8421,6 +8444,7 @@ index 0000000..b6b7258
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
 +$("mobileMore").onclick=()=>setToolbarExpanded($("replayToolbar").dataset.expanded!=="true");
 +function stop() {
++  audioWarmGeneration++;audioWarming=false;
 +  previewBuffering=false;
 +  audio.stop(time);
 +  playing = false;
@@ -8993,17 +9017,18 @@ index 0000000..b6b7258
 +    return;
 +  }
 +  playing = true;
-+  void audio.unlock();
 +  updateAudioListener();
 +  if (playing && time >= meta.end) {
 +    if(previewActive){playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
 +    seek(meta.start);
 +  }
 +  setControl($("play"), playing ? "pause" : "play", playing ? "Pause" : "Play", "Space");
++  const token=++audioWarmGeneration;audioWarming=audio.enabled;
++  if(audioWarming)void audio.warmStart(time).catch(()=>{}).finally(()=>{if(token===audioWarmGeneration){audioWarming=false;last=performance.now();}});
 +  last = performance.now();
 +}
 +function tick(t) {
-+  if (playing && meta) {
++  if (playing && meta && !audioWarming) {
 +    const dt = Math.min(0.25, (t - last) / 1000);
 +    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
 +    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
@@ -9201,6 +9226,7 @@ index 0000000..b6b7258
 +};
 +$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
 +$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
++$("soundQuality").onchange=e=>audio.setQuality(e.target.value);
 +$("prev").onclick = () => jump(-1);
 +$("next").onclick = () => jump(1);
 +$("prevRound").onclick = () => jump(-1, true);
@@ -9508,10 +9534,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..3c52911
+index 0000000..acc910c
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,353 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9831,6 +9857,8 @@ index 0000000..3c52911
 +                  id="soundVolume"
 +                  aria-label="Sound volume"
 +              /></label>
++              <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
++              <small>Stock effects; output uses the device’s native rate.</small>
 +              <small id="soundStatus" role="status">Open a demo</small>
 +                          </div>
 +            </details>
@@ -9991,10 +10019,10 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..96cae6d
+index 0000000..161ef93
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1365 @@
 +// Recorded game effects only. Never fetch arbitrary demo URLs, radio, music or voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -10490,6 +10518,8 @@ index 0000000..96cae6d
 +const MAX_VOICES = 64;
 +const MAX_DYNAMIC_VOICES = 32;
 +const MAX_CACHE_BYTES = 48 * 1024 * 1024;
++const MAX_RAW_BYTES = 8 * 1024 * 1024;
++const MAX_PRELOAD = 6;
 +export function isEffectPath(path) {
 +  return (
 +    typeof path === "string" &&
@@ -10540,6 +10570,21 @@ index 0000000..96cae6d
 +export function pcmGain(gain, bits) {
 +  const value = Math.floor(Math.max(0, gain) * 255 + 1e-8);
 +  return bits === 8 ? (Math.min(255, value) & ~7) / 256 : value / 256;
++}
++// A clean floating-point mix keeps the exact stock waveform and removes
++// the additional vintage 8-bit channel-volume staircase. Classic mode retains
++// the original quantized/clamped mixer response for direct comparison.
++export function effectGain(gain,bits,profile="enhanced"){
++  if(profile==="classic")return pcmGain(gain,bits);
++  const v=Number.isFinite(gain)?Math.max(0,gain):0;
++  return bits===8?Math.min(1,v):Math.min(2,v);
++}
++export function qualityFilter(context,input,profile){
++  if(typeof context.createBiquadFilter!=="function")return {output:input,filter:null};
++  const filter=context.createBiquadFilter();
++  filter.type="highshelf";filter.frequency.value=2600;filter.gain.value=profile==="enhanced"?2:0;
++  input.connect(filter);
++  return {output:filter,filter};
 +}
 +// A transparent soft peak guard: identity through ±0.9 and a smooth
 +// bounded knee above it. Unlike DynamicsCompressor, this adds no automatic
@@ -10716,6 +10761,71 @@ index 0000000..96cae6d
 +          ];
 +  return { rate, bits, channels, loop: seconds };
 +}
++// Original mono PCM only. No generated harmonics, pitch shifts, sample
++// replacements, or source bandwidth claims. Treat nonstandard files as errors.
++export function stockPcm(bytes){
++  const info=readWavInfo(bytes);if(!info)return null;
++  const d=new DataView(bytes),stride=info.bits/8;
++  for(let p=12;p+8<=d.byteLength;){
++    const id=d.getUint32(p,false),size=d.getUint32(p+4,true),at=p+8;
++    if(size>d.byteLength-at)return null;
++    if(id===0x64617461){
++      if(!size||size%stride||size/stride>info.rate*30)return null;
++      const samples=new Float32Array(size/stride);
++      for(let i=0;i<samples.length;i++)samples[i]=info.bits===8?(d.getUint8(at+i)-128)/128:d.getInt16(at+i*2,true)/32768;
++      return {info,samples};
++    }
++    p=at+size+(size&1);
++  }
++  return null;
++}
++const kernels=new Map();
++const PHASES=512,RADIUS=24,TAPS=RADIUS*2;
++function kernelFor(from,to){
++  const key=from+":"+to;let bank=kernels.get(key);if(bank)return bank;
++  // Windowed-sinc anti-imaging/anti-aliasing; normalize each fractional phase
++  // so a constant signal remains constant and no extra gain is introduced.
++  const cutoff=Math.min(1,to/from)*.96;
++  bank=new Float32Array((PHASES+1)*TAPS);
++  for(let phase=0;phase<=PHASES;phase++){
++    const frac=phase/PHASES;let sum=0;
++    for(let i=0;i<TAPS;i++){
++      const x=i-RADIUS+1-frac,z=Math.PI*x*cutoff;
++      const window=Math.abs(x)>=RADIUS?0:.42+.5*Math.cos(Math.PI*x/RADIUS)+.08*Math.cos(2*Math.PI*x/RADIUS);
++      const weight=(Math.abs(z)<1e-10?cutoff:Math.sin(z)/(Math.PI*x))*window;
++      bank[phase*TAPS+i]=weight;sum+=weight;
++    }
++    for(let i=0;i<TAPS;i++)bank[phase*TAPS+i]/=sum;
++  }
++  if(kernels.size>=12)kernels.delete(kernels.keys().next().value);
++  kernels.set(key,bank);return bank;
++}
++export function resamplePcm(samples,from,to){
++  if(!(samples instanceof Float32Array)||!samples.length||!Number.isInteger(from)||!Number.isInteger(to)||from<1000||to<1000||from>192000||to>192000)throw Error("Invalid effect sample rate");
++  if(from===to)return samples;
++  const length=Math.max(1,Math.round(samples.length*to/from));
++  if(length>to*30+1)throw Error("Effect duration exceeds budget");
++  const out=new Float32Array(length),bank=kernelFor(from,to);
++  for(let n=0;n<length;n++){
++    const at=n*from/to,base=Math.floor(at),phase=Math.round((at-base)*PHASES),offset=phase*TAPS;
++    let v=0;
++    for(let i=0;i<TAPS;i++){const j=base+i-RADIUS+1;if(j>=0&&j<samples.length)v+=samples[j]*bank[offset+i];}
++    out[n]=v;
++  }
++  return out;
++}
++// The same immutable module runs in a dedicated audio conversion worker.
++// A platform-native decode remains the fallback if workers are unavailable.
++if(typeof DedicatedWorkerGlobalScope!=="undefined"&&globalThis instanceof DedicatedWorkerGlobalScope){
++  self.onmessage=({data:m})=>{
++    if(m.kind!=="stockPcm")return;
++    try{
++      const pcm=stockPcm(m.bytes);if(!pcm)throw Error("Unsupported stock PCM");
++      const samples=resamplePcm(pcm.samples,pcm.info.rate,m.rate);
++      self.postMessage({id:m.id,samples},[samples.buffer]);
++    }catch(e){self.postMessage({id:m.id,error:String(e?.message||e)});}
++  };
++}
 +export class ReplayAudio {
 +  constructor(report = () => {}) {
 +    this.report = report;
@@ -10726,6 +10836,10 @@ index 0000000..96cae6d
 +    this.formats = new Map();
 +    this.effectPaths = new Set();
 +    this.outputLimiter = false;
++    this.profile="enhanced";
++    this.clarity=null;
++    this.resampler=null;this.resamplePending=new Map();this.resampleId=0;this.resamplerUnavailable=false;
++    this.rawCache=new Map();this.rawPending=new Map();this.rawBytes=0;
 +    this.counters = this.newCounters();
 +    this.time = 0;
 +    this.manifest = null;
@@ -10823,6 +10937,8 @@ index 0000000..96cae6d
 +        ...new Set([...this.cache.values()].map((s) => s.buffer.sampleRate)),
 +      ],
 +      outputLimiter: this.outputLimiter,
++      profile:this.profile,preloaded:this.rawCache.size,
++      highQualityResampling:!!this.resampler&&!this.resamplerUnavailable,
 +      skipped: { ...this.counters },
 +      loaded: this.cache.size,
 +      active: this.voices.size,
@@ -10840,17 +10956,13 @@ index 0000000..96cae6d
 +        this.notify();
 +        return;
 +      }
-+      this.context = new Context();
++      try{this.context=new Context({latencyHint:"interactive"});}catch{this.context=new Context();}
 +      this.master = this.context.createGain();
 +      this.master.gain.value = this.volume;
-+      // Keep stock PCM unmodified and let WebAudio resample to the actual
-+      // output context rate. Peak-only protection on the stereo master avoids
-+      // the harsh digital clipping of many concurrent full-volume effects.
-+      this.outputLimiter = connectPeakGuard(
-+        this.context,
-+        this.master,
-+        this.context.destination,
-+      );
++      // Use the device's actual sample rate, not a forced low-rate mixer.
++      // Gentle presence EQ is optional and applied before peak protection.
++      const quality=qualityFilter(this.context,this.master,this.profile);this.clarity=quality.filter;
++      this.outputLimiter=connectPeakGuard(this.context,quality.output,this.context.destination);
 +    }
 +    try {
 +      await this.context.resume();
@@ -10868,6 +10980,72 @@ index 0000000..96cae6d
 +    this.volume = Math.max(0, Math.min(1, volume));
 +    if (this.master) this.master.gain.value = this.volume;
 +  }
++  setQuality(profile){
++    this.profile=profile==="classic"?"classic":"enhanced";
++    if(this.clarity)this.clarity.gain.setTargetAtTime(this.profile==="enhanced"?2:0,this.context.currentTime,.025);
++    if(this.listener)this.updateListener(this.listener,this.positions);
++    this.notify();
++  }
++  async getRaw(path){
++    if(this.rawCache.has(path)){const item=this.rawCache.get(path);this.rawCache.delete(path);this.rawCache.set(path,item);return item;}
++    if(this.rawPending.has(path))return this.rawPending.get(path);
++    if(this.failed.has(path)||!this.has(path)||this.rawPending.size>=MAX_PRELOAD)return null;
++    const expected=this.manifest.files[path].bytes;
++    const promise=(async()=>{
++      try{
++        const r=await fetch(ROOT+path);if(!r.ok)throw Error("Unavailable");
++        const bytes=await r.arrayBuffer();if(bytes.byteLength!==expected)throw Error("Unexpected size");
++        const info=readWavInfo(bytes);if(!info)throw Error("Unexpected stock PCM format");
++        while(this.rawBytes+bytes.byteLength>MAX_RAW_BYTES&&this.rawCache.size){
++          const oldest=this.rawCache.keys().next().value;this.rawBytes-=this.rawCache.get(oldest).bytes.byteLength;this.rawCache.delete(oldest);
++        }
++        const item={bytes,info};this.rawCache.set(path,item);this.rawBytes+=bytes.byteLength;return item;
++      }catch{this.failed.add(path);return null;}
++      finally{this.rawPending.delete(path);this.notify();}
++    })();
++    this.rawPending.set(path,promise);return promise;
++  }
++  disableResampler(){
++    this.resamplerUnavailable=true;
++    this.resampler?.terminate();this.resampler=null;
++    for(const entry of this.resamplePending.values()){clearTimeout(entry.timer);entry.reject(Error("Audio worker unavailable"));}
++    this.resamplePending.clear();
++  }
++  async convertPcm(raw){
++    // Retain original data for a platform decode fallback. The transferred
++    // worker copy is bounded by the effect-size limit and never music/voice.
++    if(!this.resamplerUnavailable&&typeof Worker==="function"&&typeof this.context.createBuffer==="function"){
++      try{
++        if(!this.resampler){
++          this.resampler=new Worker(new URL("./replay-audio.js",import.meta.url),{type:"module"});
++          this.resampler.onmessage=({data:m})=>{const entry=this.resamplePending.get(m.id);if(!entry)return;clearTimeout(entry.timer);this.resamplePending.delete(m.id);m.error?entry.reject(Error(m.error)):entry.resolve(m.samples);};
++          this.resampler.onerror=()=>this.disableResampler();
++        }
++        const samples=await new Promise((resolve,reject)=>{
++          const id=++this.resampleId,bytes=raw.bytes.slice(0);
++          const timer=setTimeout(()=>{this.resamplePending.delete(id);reject(Error("Audio conversion timed out"));},10000);
++          this.resamplePending.set(id,{resolve,reject,timer});
++          try{this.resampler.postMessage({kind:"stockPcm",id,bytes,rate:this.context.sampleRate},[bytes]);}
++          catch(e){clearTimeout(timer);this.resamplePending.delete(id);reject(e);}
++        });
++        if(!(samples instanceof Float32Array)||!samples.length)throw Error("Invalid resampled audio");
++        const buffer=this.context.createBuffer(1,samples.length,this.context.sampleRate);buffer.copyToChannel(samples,0);return buffer;
++      }catch{this.disableResampler();}
++    }
++    return this.context.decodeAudioData(raw.bytes.slice(0));
++  }
++  async warmStart(time){
++    if(!this.enabled)return;
++    const ready=(async()=>{
++      await this.unlock();if(!this.context||!this.manifest)return;
++      const paths=new Set();
++      for(let i=lowerBound(this.events,time);i<this.events.length&&this.events[i].time<time+.6&&paths.size<MAX_PRELOAD;i++){
++        const path=this.events[i].path;if(this.has(path))paths.add(path);
++      }
++      await Promise.all([...paths].map(path=>this.get(path)));
++    })();
++    await Promise.race([ready,new Promise(resolve=>setTimeout(resolve,450))]);
++  }
 +  async get(path) {
 +    if (this.cache.has(path)) {
 +      const sample = this.cache.get(path);
@@ -10877,17 +11055,11 @@ index 0000000..96cae6d
 +    }
 +    if (this.pending.has(path)) return this.pending.get(path);
 +    if (this.failed.has(path) || !this.context || !this.has(path)) return null;
-+    const expected = this.manifest.files[path].bytes;
 +    const promise = (async () => {
 +      try {
-+        const r = await fetch(ROOT + path);
-+        if (!r.ok) throw Error("Unavailable");
-+        const bytes = await r.arrayBuffer();
-+        if (bytes.byteLength !== expected) throw Error("Unexpected size");
-+        const info = readWavInfo(bytes);
-+        if (!info) throw Error("Unexpected stock PCM format");
-+        // decodeAudioData may detach bytes; capture original PCM metadata first.
-+        const buffer = await this.context.decodeAudioData(bytes);
++        const raw=await this.getRaw(path);if(!raw)return null;
++        const info=raw.info;
++        const buffer=await this.convertPcm(raw);
 +        if (buffer.duration > 30 || buffer.numberOfChannels > 2)
 +          throw Error("Unexpected effect format");
 +        const cost = buffer.length * buffer.numberOfChannels * 4;
@@ -10914,7 +11086,7 @@ index 0000000..96cae6d
 +    return promise;
 +  }
 +  prefetch(time) {
-+    if (!this.enabled || !this.context || !this.manifest) return;
++    if (!this.enabled || !this.manifest) return;
 +    const candidates = new Set();
 +    for (
 +      let i = lowerBound(this.events, time);
@@ -10928,14 +11100,15 @@ index 0000000..96cae6d
 +        this.has(path) &&
 +        !this.cache.has(path) &&
 +        !this.failed.has(path) &&
-+        !this.pending.has(path)
++        !this.pending.has(path) &&
++        (this.context||(!this.rawCache.has(path)&&!this.rawPending.has(path)))
 +      )
 +        candidates.add(path);
 +    }
 +    // Bound network concurrency. Called on animation ticks, so the queue refills.
 +    for (const path of candidates) {
-+      if (this.pending.size >= 6) break;
-+      void this.get(path);
++      if(this.context){if(this.pending.size>=MAX_PRELOAD)break;void this.get(path);}
++      else{if(this.rawPending.size>=MAX_PRELOAD)break;void this.getRaw(path);}
 +    }
 +  }
 +  stop(time = 0, preload = true) {
@@ -10963,12 +11136,12 @@ index 0000000..96cae6d
 +        positions?.get(v.event.entity) || v.event.origin,
 +      );
 +      v.left.gain.setTargetAtTime(
-+        pcmGain(left, v.bits),
++        effectGain(left,v.bits,this.profile),
 +        this.context.currentTime,
 +        0.015,
 +      );
 +      v.right.gain.setTargetAtTime(
-+        pcmGain(right, v.bits),
++        effectGain(right,v.bits,this.profile),
 +        this.context.currentTime,
 +        0.015,
 +      );
@@ -11036,11 +11209,11 @@ index 0000000..96cae6d
 +              this.positions?.get(e.entity) || v.event.origin,
 +            );
 +            v.left.gain.setValueAtTime(
-+              pcmGain(left, v.bits),
++              effectGain(left,v.bits,this.profile),
 +              Math.max(now, due),
 +            );
 +            v.right.gain.setValueAtTime(
-+              pcmGain(right, v.bits),
++              effectGain(right,v.bits,this.profile),
 +              Math.max(now, due),
 +            );
 +          }
@@ -11108,8 +11281,8 @@ index 0000000..96cae6d
 +      sample.loop &&
 +      sample.loop[0] >= 0 &&
 +      sample.loop[0] < (sample.loop[1] ?? sample.buffer.duration) &&
-+      (sample.loop[1] ?? sample.buffer.duration) <= sample.buffer.duration
-+        ? [sample.loop[0], sample.loop[1] ?? sample.buffer.duration]
++      (sample.loop[1] ?? sample.buffer.duration) <= sample.buffer.duration+1/(sample.buffer.sampleRate||this.context.sampleRate)
++        ? [sample.loop[0], Math.min(sample.loop[1] ?? sample.buffer.duration,sample.buffer.duration)]
 +        : null;
 +    if (offset >= sample.buffer.duration) {
 +      if (!loop) {
@@ -11123,8 +11296,8 @@ index 0000000..96cae6d
 +      this.listener,
 +      this.positions?.get(e.entity) || e.origin,
 +    );
-+    const leftGain = pcmGain(l, sample.bits),
-+      rightGain = pcmGain(r, sample.bits);
++    const leftGain = effectGain(l,sample.bits,this.profile),
++      rightGain = effectGain(r,sample.bits,this.profile);
 +    // Native dynamic sounds with zero volume on both channels do not consume
 +    // a mixer channel. Static sounds can become audible as the camera moves.
 +    if (!e.static && !leftGain && !rightGain) {
@@ -14945,10 +15118,10 @@ index 0000000..bf53334
 +.viewer:is(:fullscreen,.immersive) .preview-notice{top:calc(var(--hud-score,60px) + 10px);}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
-index 0000000..f70c20d
+index 0000000..1542a2c
 --- /dev/null
 +++ b/web/test-audio-browser.mjs
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,281 @@
 +import { chromium } from "playwright";
 +import fs from "node:fs/promises";
 +import assert from "node:assert/strict";
@@ -15002,9 +15175,10 @@ index 0000000..f70c20d
 +      return s;
 +    };
 +  });
-+  const catalog = JSON.parse(await fs.readFile(REPLAY_CATALOG, "utf8"));
++  const catalog = JSON.parse(await fs.readFile(REPLAY_CATALOG, "utf8"));let effectRequests=0;
 +  await page.route(assetRoot + "**", async (route) => {
 +    const name = route.request().url().slice(assetRoot.length);
++    if(name.startsWith("sound/"))effectRequests++;
 +    // Only the recorded data and approved, enumerated discrete effect samples
 +    // are served from local inputs; no radio, voice, or soundtrack requests.
 +    const file =
@@ -15037,10 +15211,14 @@ index 0000000..f70c20d
 +  await page
 +    .getByText("Stock map loaded; exact historical revision not guaranteed.")
 +    .waitFor({ timeout: 90000 });
-+  await page.locator("#seek").fill("1500");
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:60000});
++  await page.locator("#seek").evaluate(e=>{e.step="any";e.value="1500";e.dispatchEvent(new Event("input",{bubbles:true}));});
 +  await page.waitForFunction(
 +    () => document.querySelectorAll(".player").length > 0,
 +  );
++  await page.waitForFunction(()=>document.querySelector("#soundStatus").title!==undefined);
++  await page.waitForTimeout(300);
++  assert(effectRequests>0,"approved effects should be preloaded before the first audio gesture");
 +  await page.locator("#play").click();
 +  await page.waitForFunction(
 +    () => window.__starts > 0 && window.__peak > 0.0005,
@@ -15057,6 +15235,10 @@ index 0000000..f70c20d
 +    () => Number(document.querySelector("#soundStatus").dataset.active) === 0,
 +  );
 +  await page.locator("#audioSettings summary").click();
++  await page.locator("#soundQuality").selectOption("classic");
++  assert.equal(await page.locator("#soundStatus").getAttribute("data-profile"),"classic");
++  await page.locator("#soundQuality").selectOption("enhanced");
++  assert.equal(await page.locator("#soundStatus").getAttribute("data-profile"),"enhanced");
 +  await page.locator("#soundToggle").click();
 +  const stopped = await page.evaluate(() => window.__starts);
 +  await page.locator("#play").click();
@@ -15094,7 +15276,7 @@ index 0000000..f70c20d
 +      await audio.unlock();
 +      const samples = await Promise.all(paths.map((p) => audio.get(p)));
 +      const meta = {
-+        report,
++        report,worker:!!audio.resampler&&!audio.resamplerUnavailable,
 +        decoded: samples.map((s) => ({
 +          rate: s.buffer.sampleRate,
 +          duration: s.buffer.duration,
@@ -15122,7 +15304,32 @@ index 0000000..f70c20d
 +    ),
 +  );
 +  assert.equal(real.report.outputLimiter, true);
++  assert.equal(real.report.profile,"enhanced");
++  assert.equal(real.worker,true,"actual resampler worker must be active");
 +  console.log("Original source and actual browser output format", real);
++  const clarity=await page.evaluate(async({catalog,root})=>{
++    const {ReplayAudio,stockPcm,resamplePcm,qualityFilter}=await import("./replay-audio.js");
++    const a=new ReplayAudio();a.setCatalog(catalog);await a.unlock();
++    const tests=[];
++    for(const path of ["sound/player/pl_step1.wav","sound/player/sprayer.wav","sound/weapons/ak47-1.wav"]){
++      const raw=await fetch(root+path).then(r=>r.arrayBuffer()),pcm=stockPcm(raw),sample=await a.get(path);
++      const expected=resamplePcm(pcm.samples,pcm.info.rate,a.context.sampleRate),actual=sample.buffer.getChannelData(0);
++      let max=0;for(let i=0;i<actual.length;i++)max=Math.max(max,Math.abs(actual[i]-expected[i]));
++      tests.push({path,sourceRate:pcm.info.rate,deviceRate:sample.buffer.sampleRate,max,frames:actual.length,expected:expected.length});
++    }
++    const rate=48000;
++    async function band(profile,hz){
++      const ctx=new OfflineAudioContext(1,rate,rate),gain=ctx.createGain(),osc=ctx.createOscillator();
++      osc.frequency.value=hz;osc.connect(gain);const q=qualityFilter(ctx,gain,profile);q.output.connect(ctx.destination);osc.start();const rendered=await ctx.startRendering(),v=rendered.getChannelData(0);let sum=0;for(let n=rate/4;n<v.length;n++)sum+=v[n]*v[n];return Math.sqrt(sum/(v.length-rate/4));
++    }
++    const low=20*Math.log10((await band("enhanced",180))/(await band("classic",180)));
++    const high=20*Math.log10((await band("enhanced",4000))/(await band("classic",4000)));
++    return {tests,low,high,worker:!!a.resampler&&!a.resamplerUnavailable};
++  },{catalog,root:assetRoot});
++  assert(clarity.worker);assert(clarity.tests.every(t=>t.max===0&&t.frames===t.expected&&t.deviceRate>=44100));
++  assert(Math.abs(clarity.low)<.1&&clarity.high>1.3&&clarity.high<2.1,JSON.stringify(clarity));
++  console.log("Actual stock step, spray and gunshot resampling + measured clarity",clarity);
++
 +  // Measure the peak guard with the actual authorized, original source WAV
 +  // in an offline context at the real browser output rate. A single cue
 +  // should retain its envelope; coincident cues should not hard-clip.
@@ -15198,13 +15405,16 @@ index 0000000..f70c20d
 +}
 diff --git a/web/test-audio-quality.mjs b/web/test-audio-quality.mjs
 new file mode 100644
-index 0000000..7cb4f9b
+index 0000000..607fbf2
 --- /dev/null
 +++ b/web/test-audio-quality.mjs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,224 @@
 +import {
 +  ReplayAudio,
 +  pcmGain,
++  effectGain,
++  stockPcm,
++  resamplePcm,
 +  prepareEffects,
 +  readWavInfo,
 +  stereoGain,
@@ -15253,6 +15463,7 @@ index 0000000..7cb4f9b
 +assert.equal(pcmGain(1.8, 8), 248 / 256);
 +assert.equal(pcmGain(1.8, 16), 459 / 256);
 +assert.equal(pcmGain(0, 8), 0);
++assert.equal(effectGain(.01,8,"enhanced"),.01);assert.equal(effectGain(.01,8,"classic"),0);assert.equal(effectGain(1.8,8,"enhanced"),1);
 +assert.deepEqual(
 +  stereoGain(base, { slot: 1, origin: [0, 0, 0], angles: [0, 0, 0] }),
 +  [0, 1.8],
@@ -15291,10 +15502,24 @@ index 0000000..7cb4f9b
 +  loop: null,
 +});
 +
++// Exact sample duration, deterministic anti-imaging and anti-aliasing.
++const pcm=stockPcm(wav);assert.equal(pcm.samples.length,22050);
++const output=resamplePcm(pcm.samples,22050,48000);assert.equal(output.length,48000);
++function tone(rate,hz){return Float32Array.from({length:rate},(_,n)=>Math.sin(2*Math.PI*hz*n/rate)*.5);}
++function level(samples,rate,hz){let re=0,im=0,len=0;for(let i=rate/20|0;i<samples.length-(rate/20|0);i++){const a=2*Math.PI*hz*i/rate;re+=samples[i]*Math.cos(a);im+=samples[i]*Math.sin(a);len++;}return 2*Math.hypot(re,im)/len;}
++const up=resamplePcm(tone(11025,2000),11025,48000);
++assert(Math.abs(level(up,48000,2000)-.5)<.004);
++assert(level(up,48000,9025)<.0005,'upsampling image suppressed');
++const down=resamplePcm(tone(48000,16000),48000,22050);
++assert(level(down,22050,6050)<.0005,'downsample alias suppressed');
++assert.equal(resamplePcm(up,48000,48000),up);
++console.log("PASS band-limited stock PCM and smooth gain",level(up,48000,2000),level(up,48000,9025),level(down,22050,6050));
++
 +// Exercise actual scheduling math with a deterministic fake audio device.
 +// Node state is observed directly; browser PCM is tested separately.
 +const report = [];
 +const replay = new ReplayAudio((s) => report.push(s));
++replay.setQuality("classic");
 +const gain = () => ({
 +  gain: {
 +    value: 0,

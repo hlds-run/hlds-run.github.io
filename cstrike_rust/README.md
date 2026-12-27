@@ -233,3 +233,23 @@ alternating three-run WASM benchmarks and `test-progressive-parity.mjs` to
 validate final outputs across interleaved preview queries and prefix extensions.
 The browser test uses real fixture packets and also tests a deliberately
 slowed decode loop for deterministic interaction, cancellation and extension.
+
+
+### Enhanced sound effects
+
+Sound settings default to **Enhanced clarity**. The approved original mono
+stock effects are decoded to floating-point PCM, resampled in a dedicated
+worker to the audio device's actual sample rate using a normalized polyphase
+windowed-sinc filter, and mixed with continuous spatial gains rather than the
+legacy 8-bit channel-volume staircase. A gentle 2 dB high shelf adds presence
+without changing the original playback pitch or synthesizing missing detail.
+**Classic mix** restores the original-style spatial gain steps and neutral EQ
+for comparison. The peak guard remains transparent below its knee.
+
+Approved raw effect bytes are prefetched before the first audio gesture and
+while paused or seeking. Playback waits at most 450 ms for imminent cues on a
+cold start; the recorded pitch, channel replacement, timing, loop metadata
+and volume remain intact. Playback never fetches music, voice, or arbitrary
+demo paths. Source files still have their original limits (e.g. 11,025 Hz/8-bit
+steps and spray; 22,050 Hz/8- or 16-bit gunshots); resampling cannot recover
+frequencies or quantization detail absent from the source.
