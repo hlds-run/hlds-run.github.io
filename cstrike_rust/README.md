@@ -383,3 +383,27 @@ contact with a conservatively identified metal texture name and recorded shot
 event. No exact historical material table or client-predicted impact position
 is claimed; the estimate is deduplicated against nearby native events, bounded
 in lifetime and disabled in Recorded only mode.
+
+### Broadcast player HUD and recorded map ambience
+
+The observed-player panel is a compact split broadcast card: player name,
+HP and health bar, K/D, ADR, armor and helmet on the left; team badge in
+the middle; active weapon, recorded clip/reserve, stock-capacity magazine bar
+where applicable, recorded equipment and money on the right. Missing values
+remain marked unknown (including HLTV clip, armor, ADR and partial inventory),
+and the local POV uses actual client-hud/weapon-data receipts. No player
+avatar or country is synthesized. The optional K action panel remains intact.
+
+The Train map's known non-musical static sound effects (dog barks, aircraft,
+bird, flies and engine idle) use the original recorded sound events and
+coordinates. The exact approved filenames are allowlisted; arbitrary
+ambience, music and voice paths remain excluded. Static channel updates
+replace the previous named emitter, and seeking reconstructs eligible loops
+from recorded start/change/stop history and the actual WAV loop points.
+This is playback of recorded sound events, not simulation of map trigger
+logic when an event was not transmitted.
+
+Exact approved sign-on static receipts are also retained when absent from
+normal playback frames, so initial loops can be restored. Their replay phase
+is deterministic relative to receipt timestamps and is not asserted to be
+the original client's exact sign-on phase.
