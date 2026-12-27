@@ -461,3 +461,43 @@ recolored, while obscured portions can be read through walls and smoke.
 The existing mask/composite pass carries the health fraction; no extra
 full-screen pass or mask texture is added, and full/unknown HP avoids
 the additional posed-height calculation.
+
+The killfeed uses Valve’s original CS2 headshot death-notice silhouette (see icon attribution), not a generic target/crosshair. It is shown only when the recorded DeathMsg headshot flag is present.
+
+
+### Sharper focused radar
+
+Compact radar supports up to 3× device pixel ratio while retaining the
+bounded static supersampled cache. A consistently wound vector BSP coverage
+mask preserves actual map boundaries and removes triangle seams. Reachable
+floor height samples are smoothed conservatively without expanding into
+technical islands; the compact outline and bomb-site edges remain thin at
+all adaptive zoom levels. The original projection, recorded markers, and
+full-map mode remain unchanged. No per-frame map rasterization is added.
+
+### Native-style weapon bob
+
+The reconstructed HLTV in-eye view uses the pinned CS client V_CalcBob
+arithmetic and stock defaults (cl_bob .01, cl_bobcycle .8, cl_bobup .5),
+using continuous observed player-state time and velocity, not absolute
+server time. The gun uses pre-punch input angles and the native forward,
+vertical, and angular offsets. Bob continues airborne as in the pinned CS
+implementation. The Stable mode disables only estimated bob, retaining
+native rest offset. Native POV keeps the exact recorded eye/gun positions
+and view angles; when the observed position differential supports it, a
+separate orientation-only estimate recovers the recorded bob term without
+assuming private cvar values. Missing evidence remains unknown; HLTV phase
+and final POV studio gun angles are estimates, not transmitted ground truth.
+
+### Short sound detail
+
+Enhanced quality gives stock footsteps/landing and knife swings targeted
+midrange clarity, and avoids amplifying the spray's already noisy upper
+band. Short recorded movement, spray and swing cues receive bounded
+lookahead and deadline priority using the existing shared urgent slots.
+Very short ramps reduce cutoff/late-start clicks without moving the
+recorded timestamp or inventing samples. Classic retains the neutral mix;
+non-target gunfire/explosions are unchanged. The stock assets themselves
+are frequently 8-bit at 11,025 Hz (steps and spray) or 22,050 Hz (knife);
+resampling and EQ cannot recreate absent source bandwidth. Original pitch,
+duration and recorded paths are preserved.

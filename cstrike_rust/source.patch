@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..2f2408e
+index 0000000..c039147
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1292 @@
+@@ -0,0 +1,1322 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1148,11 +1148,14 @@ index 0000000..2f2408e
 +        let mut origin = Vec3::from(origin) + Vec3::Z*height;
 +        let model_pitch = (angles[0]+180.).rem_euclid(360.)-180.;
 +        let pitch=(-3.*model_pitch).clamp(-89.,89.);
-+        let mut view_angles=Vec3::new(pitch,angles[1],if alive {0.} else {80.});
++        let mut view_angles=Vec3::new(pitch,angles[1],if alive {angles[2]} else {80.});
 +        if recorded_pov {
 +            origin = Vec3::from(vec3(&local["origin"]).unwrap());
 +            view_angles = Vec3::from(vec3(&local["angles"]).unwrap());
 +        }
++        // Native V_CalcNormalRefdef positions/orients the weapon from
++        // the input angles before adding punch to the eye's view angles.
++        let input_view_angles=view_angles;
 +        // The local POV's refdef already contains its camera punch. Never add
 +        // it twice. HLTV only records event offsets, not the full spectator
 +        // camera's continuous punch state; a bounded visual transition is optional.
@@ -1198,11 +1201,16 @@ index 0000000..2f2408e
 +        let mut view = View::new(origin, view_angles);
 +        view.shadow_lift = self.shadow_lift;
 +        view.time = frame["time"].as_f64().unwrap_or_default();
-+        let bob=if !recorded_pov&&!third_person&&alive&&frame["replayBob"]!=false {
++        let estimated_eye=!recorded_pov&&!third_person&&alive;
++        let bob_elapsed=target["gait"]["bobElapsed"].as_f64().filter(|v|v.is_finite()&&*v>=0.);
++        let bob=if estimated_eye&&frame["replayBob"]!=false {
 +            let velocity=vec3(&target["gait"]["viewVelocity"]).or_else(||vec3(&target["velocity"])).unwrap_or([0.;3]);
-+            gs_render::camera::replay_weapon_bob(view.time,velocity)
++            bob_elapsed.map_or(0.,|elapsed|gs_render::camera::replay_weapon_bob(elapsed,velocity))
 +        }else{0.};
-+        view.origin.z+=bob;
++        // The exact recorded refdef already contains the original client
++        // offsets, including bob. Only reconstructed HLTV/other-player
++        // in-eye cameras receive the native nudge/estimated vertical term.
++        if estimated_eye{view.origin+=gs_render::camera::replay_bob_camera_offset(bob);}
 +        let lighting = &frame["lighting"];
 +        if let Some(patterns) = lighting["patterns"].as_array() {
 +            let styles = patterns
@@ -1231,6 +1239,8 @@ index 0000000..2f2408e
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
 +            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"}});
++        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]==false{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
++        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
 +        if director_pose.is_some(){
 +            self.camera_pose["directorSource"]=director["source"].clone();
 +        }
@@ -1688,13 +1698,33 @@ index 0000000..2f2408e
 +                    self.right_hand
 +                };
 +                let mut gun_view=view.clone();
-+                if recorded_pov { if let Some(gun)=vec3(&local["gunOrigin"]) {gun_view.origin=Vec3::from(gun);} }
-+                else if frame["replayBob"]!=false {
-+                    let (forward,_,_)=gs_render::camera::angle_vectors(view.angles);
-+                    gun_view.origin+=forward*(bob*0.4)-Vec3::Z;
-+                    // Native V_CalcNormalRefdef uses studio-space inverted pitch;
-+                    // this renderer takes the camera's actual angle convention.
-+                    gun_view.angles+=Vec3::new(bob*0.3,-bob*0.5,-bob);
++                if recorded_pov {
++                    if let Some(gun)=vec3(&local["gunOrigin"]){gun_view.origin=Vec3::from(gun);}
++                    // DEM stores the eye/gun position and refdef angles, but
++                    // not the final studio gun angles. Preserve both recorded
++                    // positions; reconstruct only the orientation term when
++                    // the observed position differential supports it.
++                    if let Some(punch)=vec3(&local["refdefPunch"]).filter(|p|p.iter().all(|v|v.abs()<=45.)){
++                        let pre=view.angles-Vec3::from(punch);
++                        let client=vec3(&local["clientAngles"]).map(Vec3::from);
++                        let basis=if spectator_eye{pre}else{client.unwrap_or(pre)};
++                        let cross=vec3(&local["crosshairAngles"]).filter(|p|p.iter().all(|v|v.abs()<=90.)).map(Vec3::from).unwrap_or(Vec3::ZERO);
++                        let recovered=vec3(&local["gunOrigin"]).and_then(|_|gs_render::camera::replay_recorded_bob(view.origin,gun_view.origin,basis)
++                            .or_else(||gs_render::camera::replay_recorded_bob(view.origin,gun_view.origin,pre)));
++                        let recovered_bob=recovered.map_or(0.,|(b,_)|b);
++                        gun_view.angles=Vec3::new(pre.x-cross.x*0.25,pre.y+cross.y,basis.z)
++                            +gs_render::camera::replay_bob_gun_angle_offset(recovered_bob);
++                        self.camera_pose["gunAngleSource"]=serde_json::json!("recordedRefdefOrientationEstimate");
++                        self.camera_pose["recordedBob"]=serde_json::json!(recovered.map(|(b,_)|b));
++                        self.camera_pose["recordedBobResidual"]=serde_json::json!(recovered.map(|(_,r)|r));
++                    }
++                } else {
++                    // Start from the unbobbed eye and unpunched angles. A
++                    // cl_bob=0/Stable view retains the native -1 gun offset.
++                    gun_view.origin=view.origin-gs_render::camera::replay_bob_camera_offset(bob)
++                        +gs_render::camera::replay_bob_gun_offset(input_view_angles,bob);
++                    gun_view.angles=input_view_angles+gs_render::camera::replay_bob_gun_angle_offset(bob);
++                    self.camera_pose["gunAngleSource"]=serde_json::json!("estimatedNativeInEye");
 +                }
 +                let rotation=gs_render::camera::camera_viewmodel_rotation(&gun_view);
 +                let pose = setup_bones(
@@ -2420,10 +2450,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..279babb
+index 0000000..80c9117
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2336 @@
+@@ -0,0 +1,2358 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -3549,6 +3579,7 @@ index 0000000..279babb
 +                    g.elapsed += (n.elapsed - g.elapsed) * alpha;
 +                    g.yaw = lerp_angle(g.yaw, n.yaw, alpha);
 +                    g.view_velocity=std::array::from_fn(|i|g.view_velocity[i]+(n.view_velocity[i]-g.view_velocity[i])*alpha);
++
 +                    g.blending = std::array::from_fn(|i| {
 +                        (f32::from(g.blending[i])
 +                            + (f32::from(n.blending[i]) - f32::from(g.blending[i])) * alpha)
@@ -3556,7 +3587,15 @@ index 0000000..279babb
 +                            .clamp(0., 255.) as u8
 +                    });
 +                }
-+                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending,"viewVelocity":g.view_velocity})
++                // Bob uses continuous elapsed time and smoothed horizontal
++                // velocity, regardless of a walk/run/idle gait label change.
++                if let Some((_,alpha))=next.as_ref()
++                    && let Some(n)=future_gait.iter().find(|n|n.slot==slot)
++                    && n.bob_elapsed>=g.bob_elapsed{
++                    g.bob_elapsed+=(n.bob_elapsed-g.bob_elapsed)* *alpha;
++                    if let Some(past)=past_player_gait{g.view_velocity=std::array::from_fn(|i|past.view_velocity[i]+(n.view_velocity[i]-past.view_velocity[i])* *alpha);}
++                }
++                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending,"viewVelocity":g.view_velocity,"bobElapsed":g.bob_elapsed})
 +            });
 +            players.push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles,
 +                "weapon":weapon,"weaponDeployTime":weapon_deploy_time,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),"gait":gait,
@@ -3612,6 +3651,11 @@ index 0000000..279babb
 +                    i32_at(n,di::REF_PARAMS+0x44)!=0,i32_at(n,di::REF_PARAMS+0x8c),next_mode,next_target))
 +            };
 +            let mut view=a;let mut aim=angles;let mut weapon_origin=gun;let mut simulation_origin=xyz(&info[..],di::REF_PARAMS+rp::SIMORG);
++            let mut client_angles=xyz(&info[..],di::REF_PARAMS+0x80);
++            let mut crosshair_angles=xyz(&info[..],di::REF_PARAMS+0x90);
++            let mut refdef_punch=xyz(&info[..],di::REF_PARAMS+rp::PUNCHANGLE);
++            let mut simulation_velocity=xyz(&info[..],di::REF_PARAMS+rp::SIMVEL);
++            let mut view_height=xyz(&info[..],di::REF_PARAMS+rp::VIEWHEIGHT);
 +            if let Some((_,alpha))=next.as_ref()
 +                && let Some((_,next_id))=self.frame_index.get(split)
 +                && let Some(n)=world.frame(*next_id).and_then(|f|f.demo_info.as_ref())
@@ -3623,6 +3667,14 @@ index 0000000..279babb
 +                    simulation_origin=Some(std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha));
 +                }
 +                if let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWANGLES){aim=std::array::from_fn(|i|lerp_angle(angles[i],b[i],*alpha));}
++                let interpolate=|a:Option<[f32;3]>,offset,angular|{
++                    a.zip(xyz(&n[..],di::REF_PARAMS+offset)).map(|(a,b)|std::array::from_fn(|i|if angular{lerp_angle(a[i],b[i],*alpha)}else{a[i]+(b[i]-a[i])*alpha})).or(a)
++                };
++                client_angles=interpolate(client_angles,0x80,true);
++                crosshair_angles=interpolate(crosshair_angles,0x90,true);
++                refdef_punch=interpolate(refdef_punch,rp::PUNCHANGLE,false);
++                simulation_velocity=interpolate(simulation_velocity,rp::SIMVEL,false);
++                view_height=interpolate(view_height,rp::VIEWHEIGHT,false);
 +                if vm==i32_at(&n[..],di::VIEWMODEL) && let Some(b)=xyz(&n[..],di::VIEW){weapon_origin=std::array::from_fn(|i|gun[i]+(b[i]-gun[i])*alpha);}
 +            }
 +            let model_name=(vm>0).then(||world.replay_model_name(vm).map(cstr)).flatten();
@@ -3634,7 +3686,7 @@ index 0000000..279babb
 +                .map(|(t,_)|*t);
 +            let anim=self.pov_animations.partition_point(|(t,_,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i))
 +                .filter(|(t,_,_,model)|(*model==vm||*model==0)&&deploy_time.is_none_or(|d|*t>=d-0.25));
-+            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"cameraPlayer":camera_player,"cameraPlayerSource":camera_player_source,"observerMode":observer_mode,"observerTarget":observer_target,"spectator":spectator,"usercmd":replay_recorded_usercmd(&info[..]),"origin":view,"simulationOrigin":simulation_origin,"angles":aim,"gunOrigin":weapon_origin,
++            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"cameraPlayer":camera_player,"cameraPlayerSource":camera_player_source,"observerMode":observer_mode,"observerTarget":observer_target,"spectator":spectator,"usercmd":replay_recorded_usercmd(&info[..]),"origin":view,"simulationOrigin":simulation_origin,"simulationVelocity":simulation_velocity,"viewHeight":view_height,"onGround":i32_at(&info[..],di::REF_PARAMS+0x50),"clientAngles":client_angles,"crosshairAngles":crosshair_angles,"refdefPunch":refdef_punch,"angles":aim,"gunOrigin":weapon_origin,
 +                "viewModel":model_name,"viewModelIndex":vm,"weaponDeployTime":deploy_time,"health":health,"intermission":intermission,
 +                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
@@ -7072,10 +7124,10 @@ index 2cef6ec..5cb23f8 100644
 +    }
 +}
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..007c70c 100644
+index bd20619..1803503 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,228 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,230 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -7119,6 +7171,7 @@ index bd20619..007c70c 100644
 +    pub blending: [u8;2],
 +    pub view_velocity:[f32;3],
 +    pub weapon_deploy_time:f32,
++    pub bob_elapsed:f32,
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -7133,6 +7186,7 @@ index bd20619..007c70c 100644
 +    view_velocity:[f32;3],
 +    weapon_model:i32,
 +    weapon_deploy_time:f32,
++    bob_elapsed:f64,
 +    userid:i32,
 +}
 +#[cfg(feature = "browser-replay")]
@@ -7304,7 +7358,7 @@ index bd20619..007c70c 100644
 +    pub entity_packet: Option<ReplayEntityPacket>,
 +}
 +
-@@ -58,0 +287,10 @@ pub struct Frame {
+@@ -58,0 +289,10 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7315,7 +7369,7 @@ index bd20619..007c70c 100644
 +    pub replay_source: ReplayFrameSource,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -76,0 +315,10 @@ pub struct InFrame {
+@@ -76,0 +317,10 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7326,7 +7380,7 @@ index bd20619..007c70c 100644
 +    pub replay_entity_packet: Option<ReplayEntityPacket>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -122,0 +371,24 @@ pub struct Resource {
+@@ -122,0 +373,24 @@ pub struct Resource {
 +/// Bounded packet inventory, no payloads or private text retained.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Default)]
@@ -7351,7 +7405,7 @@ index bd20619..007c70c 100644
 +    }
 +}
 +
-@@ -144,0 +417,70 @@ pub struct World {
+@@ -144,0 +419,70 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7422,7 +7476,7 @@ index bd20619..007c70c 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +544,69 @@ impl World {
+@@ -201,0 +546,69 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -7492,7 +7546,7 @@ index bd20619..007c70c 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +689,20 @@ impl World {
+@@ -277,0 +691,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
@@ -7513,12 +7567,12 @@ index bd20619..007c70c 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -381,2 +812,2 @@ impl World {
+@@ -381,2 +814,2 @@ impl World {
 -    fn delta(&self, name: &str) -> Option<Delta> {
 -        self.registry.get(name).cloned()
 +    fn delta(&self, name: &str) -> Option<std::sync::Arc<Delta>> {
 +        self.registry.shared(name)
-@@ -432,0 +864,8 @@ impl World {
+@@ -432,0 +866,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn capture_resource_packet(&mut self,packet:ReplayResourcePacket)->Option<u32>{
 +        let size=std::mem::size_of::<ReplayResourcePacket>()+packet.entries.iter().map(|r|std::mem::size_of::<ReplayResourceEntry>()+r.name.as_ref().map_or(0,|s|s.len())).sum::<usize>()+packet.consistency.len()*std::mem::size_of::<ReplayConsistencyEntry>();
@@ -7527,13 +7581,13 @@ index bd20619..007c70c 100644
 +        let index=u32::try_from(self.replay_resource_packets.len()).ok()?;self.replay_resource_packets.push(packet);Some(index)
 +    }
 +
-@@ -434,0 +874,5 @@ impl World {
+@@ -434,0 +876,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +881,24 @@ impl World {
+@@ -436,0 +883,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -7558,7 +7612,7 @@ index bd20619..007c70c 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +916,9 @@ impl World {
+@@ -447,0 +918,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -7568,7 +7622,7 @@ index bd20619..007c70c 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +979,8 @@ impl World {
+@@ -502 +981,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -7578,11 +7632,11 @@ index bd20619..007c70c 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -587,2 +1071 @@ impl World {
+@@ -587,2 +1073 @@ impl World {
 -            let u = Uncompressed { time: nf.time, seqnr: 0, entitynum: nf.entitynum, ents: nf.entities.clone() };
 -            let n = self.compress_frame(&u, &mut stream);
 +            let n = self.compress_entities(nf.time,nf.entitynum,&nf.entities,&mut stream);
-@@ -607,0 +1091,29 @@ impl World {
+@@ -607,0 +1093,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
@@ -7612,7 +7666,7 @@ index bd20619..007c70c 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +1121,15 @@ impl World {
+@@ -608,0 +1123,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -7628,7 +7682,7 @@ index bd20619..007c70c 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +1144,84 @@ impl World {
+@@ -616,0 +1146,89 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -7680,7 +7734,7 @@ index bd20619..007c70c 100644
 +                dt<=0.||dt>0.25||step>128.*128.||solid!=prev.solid||model!=prev.model||userid!=prev.userid
 +            });
 +            if fresh {*state=Some(ReplayGaitState{
-+                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.,last_origin:origin,view_velocity:[0.;3],weapon_model,weapon_deploy_time:f32::NEG_INFINITY,userid
++                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.,last_origin:origin,view_velocity:[0.;3],weapon_model,weapon_deploy_time:f32::NEG_INFINITY,bob_elapsed:0.,userid
 +            });}
 +            let prev=state.as_mut().expect("gait state");
 +            // Only a continuous, living, identified player actually changing
@@ -7693,6 +7747,11 @@ index bd20619..007c70c 100644
 +            }
 +            if solid==0{prev.weapon_deploy_time=f32::NEG_INFINITY;}
 +            let dt=f64::from((time-prev.time).clamp(0.,0.25));
++            // CS V_CalcBob advances its clock by elapsed frame time even
++            // when stationary or airborne, not by player distance. A
++            // reconstructed in-eye segment starts a deterministic phase
++            // after visibility/identity/death/teleport discontinuities.
++            prev.bob_elapsed+=dt;
 +            if dt>0. {
 +                // Native in-eye spectator smoothing, resampled against a 60 Hz
 +                // presentation clock. Use actual successive entity positions.
@@ -7707,13 +7766,13 @@ index bd20619..007c70c 100644
 +                prev.elapsed+=dt as f32*f32_at(e,es::FRAMERATE).clamp(0.,4.);
 +            }
 +            prev.gait.gaitsequence=gaitseq;prev.time=time;
-+            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending,view_velocity:prev.view_velocity,weapon_deploy_time:prev.weapon_deploy_time});
++            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending,view_velocity:prev.view_velocity,weapon_deploy_time:prev.weapon_deploy_time,bob_elapsed:prev.bob_elapsed as f32});
 +        }
 +        for (i,present) in seen.into_iter().enumerate(){if !present{self.replay_gait_states[i]=None;}}
 +        out
 +    }
 +
-@@ -644,0 +1256,20 @@ impl World {
+@@ -644,0 +1263,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -7734,7 +7793,7 @@ index bd20619..007c70c 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -658 +1289,8 @@ impl World {
+@@ -658 +1296,8 @@ impl World {
 -    pub fn parse_baseline(&mut self, s: &mut BitBuffer) {
 +    pub fn parse_baseline(&mut self, s: &mut BitBuffer) -> Option<i32> {
 +        self.parse_baseline_traced(s,None)
@@ -7744,10 +7803,10 @@ index bd20619..007c70c 100644
 +        let _=&mut trace;
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;}
-@@ -661 +1299 @@ impl World {
+@@ -661 +1306 @@ impl World {
 -            return;
 +            return None;
-@@ -673,0 +1312,10 @@ impl World {
+@@ -673,0 +1319,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7758,7 +7817,7 @@ index bd20619..007c70c 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -686,0 +1335,10 @@ impl World {
+@@ -686,0 +1342,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7769,7 +7828,7 @@ index bd20619..007c70c 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -693,0 +1352,10 @@ impl World {
+@@ -693,0 +1359,10 @@ impl World {
 +        (!s.overflowed).then_some(count)
 +    }
 +
@@ -7780,10 +7839,10 @@ index bd20619..007c70c 100644
 +        self.replay_baseline_budget-=size;
 +        let index=u32::try_from(self.replay_baseline_packets.len()).ok()?;
 +        self.replay_baseline_packets.push(packet);Some(index)
-@@ -708,0 +1377,2 @@ impl World {
+@@ -708,0 +1384,2 @@ impl World {
 +        #[cfg(feature="browser-replay")]
 +        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
-@@ -710,0 +1381,7 @@ impl World {
+@@ -710,0 +1388,7 @@ impl World {
 +        } else {
 +            #[cfg(feature="browser-replay")]
 +            if let Some((delta,field_count))=recorded{
@@ -7791,13 +7850,13 @@ index bd20619..007c70c 100644
 +                self.replay_schema_current.insert(name.clone(),version);
 +                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
 +            }else{self.replay_schema_current.remove(&name);}
-@@ -731,0 +1409,5 @@ impl World {
+@@ -731,0 +1416,5 @@ impl World {
 +        self.parse_client_data_traced(s,delta_seq,to,cd,None)
 +    }
 +    pub fn parse_client_data_traced(&mut self,s:&mut BitBuffer,delta_seq:u32,to:&mut BitBuffer,cd:&mut [u8;CLIENTDATA_SIZE],mut trace:Option<&mut ReplayLocalClientTrace>){
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -742 +1424,8 @@ impl World {
+@@ -742 +1431,8 @@ impl World {
 -        dc.parse(s, &base, cd, self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7807,10 +7866,10 @@ index bd20619..007c70c 100644
 +        dc.parse(s,&base,cd,self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;trace.client=Some(ReplayLocalDeltaReceipt::new(self.replay_schema_index("clientdata_t"),mask_bytes,mask,&receipt));}
-@@ -747 +1436 @@ impl World {
+@@ -747 +1443 @@ impl World {
 -            s.read_bits(6);
 +            let index=s.read_bits(6)as u8;
-@@ -750,14 +1439,48 @@ impl World {
+@@ -750,14 +1446,48 @@ impl World {
 -            dw.parse(s, &from, &mut w, self.dtime);
 -        }
 -    }
@@ -7873,7 +7932,7 @@ index bd20619..007c70c 100644
 +    }
 +
 +    fn entity_delta(&self, custom: bool, num: i32) -> Option<std::sync::Arc<Delta>> {
-@@ -772,0 +1496,8 @@ impl World {
+@@ -772,0 +1503,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
 +    #[cfg(feature="browser-replay")]
@@ -7882,13 +7941,13 @@ index bd20619..007c70c 100644
 +        self.replay_schema_index(name)
 +    }
 +
-@@ -774,0 +1506,5 @@ impl World {
+@@ -774,0 +1513,5 @@ impl World {
 +        self.uncompress_full_traced(time,entitynum,dst,s,None)
 +    }
 +    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -811 +1547,14 @@ impl World {
+@@ -811 +1554,14 @@ impl World {
 -            d.parse(s, &from, &mut e, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7904,16 +7963,16 @@ index bd20619..007c70c 100644
 +            }
 +            #[cfg(not(feature="browser-replay"))]
 +            let _=(mask_bytes,mask);
-@@ -833,0 +1583,5 @@ impl World {
+@@ -833,0 +1590,5 @@ impl World {
 +        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
 +    }
 +    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -871,0 +1626,2 @@ impl World {
+@@ -871,0 +1633,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
-@@ -880 +1636,10 @@ impl World {
+@@ -880 +1643,10 @@ impl World {
 -                d.parse(s, &from, &mut e, self.dtime);
 +                #[cfg(feature="browser-replay")]
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7925,10 +7984,10 @@ index bd20619..007c70c 100644
 +                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                #[cfg(not(feature="browser-replay"))]
 +                let _=(mask_bytes,mask);
-@@ -885,0 +1651,2 @@ impl World {
+@@ -885,0 +1658,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
-@@ -890 +1657,10 @@ impl World {
+@@ -890 +1664,10 @@ impl World {
 -                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
 +                    #[cfg(feature="browser-replay")]
 +                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7940,27 +7999,27 @@ index bd20619..007c70c 100644
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                    #[cfg(not(feature="browser-replay"))]
 +                    let _=(mask_bytes,mask);
-@@ -1066,0 +1843,4 @@ impl World {
+@@ -1066,0 +1850,4 @@ impl World {
 +        self.compress_entities(f.time,f.entitynum,&f.ents,s)
 +    }
 +
 +    fn compress_entities(&mut self,time:f32,entitynum:u32,ents:&[Ent],s:&mut BitBuffer)->usize{
-@@ -1068 +1848 @@ impl World {
+@@ -1068 +1855 @@ impl World {
 -        self.dtime.time = f64::from(f.time);
 +        self.dtime.time = f64::from(time);
-@@ -1071 +1851 @@ impl World {
+@@ -1071 +1858 @@ impl World {
 -        let n = (f.entitynum as usize).min(f.ents.len());
 +        let n = (entitynum as usize).min(ents.len());
-@@ -1073 +1853 @@ impl World {
+@@ -1073 +1860 @@ impl World {
 -            let e = &f.ents[i];
 +            let e = &ents[i];
-@@ -1086 +1866 @@ impl World {
+@@ -1086 +1873 @@ impl World {
 -                let other = &f.ents[j as usize];
 +                let other = &ents[j as usize];
-@@ -1098 +1878 @@ impl World {
+@@ -1098 +1885 @@ impl World {
 -            let from = if hdr.offset != 0 { f.ents[best] } else { base };
 +            let from = if hdr.offset != 0 { ents[best] } else { base };
-@@ -1266,0 +2047,9 @@ impl World {
+@@ -1266,0 +2054,9 @@ impl World {
 +    /// Exact sequence index and neighbors without a full-frame scan or changing
 +    /// the decoder dictionary cursor during interactive inspection.
 +    #[cfg(feature="browser-replay")]
@@ -7970,7 +8029,7 @@ index bd20619..007c70c 100644
 +        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
 +    }
 +
-@@ -1376,0 +2166,24 @@ mod tests {
+@@ -1376,0 +2173,24 @@ mod tests {
 +    #[cfg(feature="browser-replay")]
 +    #[test]
 +    fn synthetic_instanced_baseline_has_no_entity_header_and_preserves_wire_mask(){
@@ -8030,7 +8089,7 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..5f3682c 100644
+index 4f38bcf..77a724a 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
 @@ -28,0 +29,2 @@ pub struct View {
@@ -8038,7 +8097,7 @@ index 4f38bcf..5f3682c 100644
 +    pub shadow_lift: f32,
 @@ -51,0 +54 @@ impl View {
 +            shadow_lift: 0.0,
-@@ -120,0 +124,55 @@ mod tests {
+@@ -120,0 +124,114 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -8085,15 +8144,74 @@ index 4f38bcf..5f3682c 100644
 +    }
 +}
 +
-+/// V_CalcBob using the original default cl_bob=0.01, cycle=0.8, up=0.5.
-+/// Replay time gives a deterministic phase; original private client phase is
-+/// not transmitted in HLTV. Recorded POV uses its actual refdef instead.
-+pub fn replay_weapon_bob(time:f64,velocity:[f32;3])->f32{
-+    if !time.is_finite()||!velocity.iter().all(|v|v.is_finite()){return 0.;}
-+    let c=(time.rem_euclid(0.8)/0.8)as f32;let angle=if c<0.5{std::f32::consts::PI*c/0.5}else{std::f32::consts::PI+std::f32::consts::PI*(c-0.5)/0.5};
-+    let b=velocity[0].hypot(velocity[1])*0.01;(b*0.3+b*0.7*angle.sin()).clamp(-7.,4.)
++/// Stock CS cvar defaults (cs-client/src/cvars.rs). The replay's phase is
++/// accumulated from contiguous recorded sample deltas, not server wall clock.
++pub const REPLAY_BOB_DEFAULTS:[f32;3]=[0.01,0.8,0.5];
++pub fn replay_weapon_bob(elapsed:f64,velocity:[f32;3])->f32{
++    replay_weapon_bob_with_settings(elapsed,velocity,REPLAY_BOB_DEFAULTS)
 +}
-+#[cfg(test)] mod replay_bob_tests {use super::*;#[test] fn bob_is_native_periodic_stationary_zero_and_bounded(){assert_eq!(replay_weapon_bob(0.2,[0.;3]),0.);assert!((replay_weapon_bob(0.2,[250.,0.,0.])-2.5).abs()<0.01);assert!((replay_weapon_bob(1.0,[250.,0.,0.])-2.5).abs()<0.01);assert_eq!(replay_weapon_bob(0.2,[1000.,0.,0.]),4.);}}
++/// Match the native client's V_CalcBob arithmetic. CS's pinned native code
++/// advances bobtime on each different frame time, including airborne and
++/// stationary frames. No synthetic HLTV ground flag is needed.
++pub fn replay_weapon_bob_with_settings(elapsed:f64,velocity:[f32;3],settings:[f32;3])->f32{
++    let [amount,cycle,up]=settings;
++    if !elapsed.is_finite()||elapsed<0.||!velocity.iter().all(|v|v.is_finite())
++        ||!settings.iter().all(|v|v.is_finite())||!(0. ..=1.).contains(&up)||up==0.||up==1.{return 0.;}
++    let cycle=cycle.max(0.1);
++    let mut c=(elapsed.rem_euclid(f64::from(cycle)))as f32/cycle;
++    c=if c<up{std::f32::consts::PI*c/up}else{std::f32::consts::PI+std::f32::consts::PI*(c-up)/(1.-up)};
++    let b=(velocity[0]*velocity[0]+velocity[1]*velocity[1]).sqrt()*amount;
++    (b*0.3+b*0.7*c.sin()).clamp(-7.,4.)
++}
++/// Native V_CalcNormalRefdef: camera nudge and bob; gun origin uses the
++/// unpunched input forward vector and the separate constant -1 unit offset.
++pub fn replay_bob_camera_offset(bob:f32)->Vec3{Vec3::Z*bob+Vec3::splat(1./32.)}
++pub fn replay_bob_gun_offset(input_angles:Vec3,bob:f32)->Vec3{
++    let (forward,_,_)=angle_vectors(input_angles);
++    forward*(0.4*bob)+Vec3::Z*(bob-1.)
++}
++/// Native studio pitch is inverted; convert to the camera-basis convention
++/// used by camera_viewmodel_rotation.
++pub fn replay_bob_gun_angle_offset(bob:f32)->Vec3{Vec3::new(bob*0.3,-bob*0.5,-bob)}
++/// A POV DEM serializes the final camera and gun positions, but not the
++/// final gun angles. Their differential isolates the native forward bob
++/// term, cancelling shared stair/water/vertical offsets. Reject inconsistent
++/// samples (shake, camera cuts, missing input), rather than moving the gun.
++pub fn replay_recorded_bob(eye:Vec3,gun:Vec3,input_angles:Vec3)->Option<(f32,f32)>{
++    if !eye.is_finite()||!gun.is_finite()||!input_angles.is_finite(){return None;}
++    let (forward,_,_)=angle_vectors(input_angles);
++    let delta=gun-eye+Vec3::splat(1./32.)+Vec3::Z;
++    let bob=delta.dot(forward)/0.4;
++    let residual=(delta-forward*(0.4*bob)).length();
++    if !bob.is_finite()||!(-7.05..=4.05).contains(&bob)||residual>0.15{return None;}
++    Some((bob.clamp(-7.,4.),residual))
++}
++#[cfg(test)]
++mod replay_bob_tests {
++    use super::*;
++    #[test]fn native_periodic_stationary_zero_and_bounded(){
++        assert_eq!(replay_weapon_bob(0.2,[0.;3]),0.);
++        assert!((replay_weapon_bob(0.2,[250.,0.,0.])-2.5).abs()<0.01);
++        assert!((replay_weapon_bob(1.0,[250.,0.,0.])-2.5).abs()<0.01);
++        assert_eq!(replay_weapon_bob(0.2,[1000.,0.,0.]),4.);
++        assert!((replay_weapon_bob(0.6,[250.,0.,300.])+1.).abs()<0.01);
++        assert!((replay_weapon_bob_with_settings(0.1,[250.,0.,0.],[0.02,0.8,0.25])-4.).abs()<0.01);
++        assert_eq!(replay_weapon_bob_with_settings(0.2,[250.,0.,0.],[0.,0.8,0.5]),0.);
++    }
++    #[test]fn reconstruct_orientation_term_from_exact_positions(){
++        let base=Vec3::new(123.,-849.,64.);
++        for angles in [Vec3::ZERO,Vec3::new(15.,90.,0.),Vec3::new(-40.,210.,3.)]{
++            for bob in [-2.4,0.,0.7,2.5]{
++                let eye=base+replay_bob_camera_offset(bob);let gun=base+replay_bob_gun_offset(angles,bob);
++                let recovered=replay_recorded_bob(eye,gun,angles).unwrap();
++                assert!((recovered.0-bob).abs()<0.0002);
++                assert!(recovered.1<0.0002);
++                assert!(replay_recorded_bob(eye,gun+Vec3::new(4.,3.,5.),angles).is_none());
++            }
++        }
++        assert_eq!(replay_bob_gun_angle_offset(2.),Vec3::new(0.6,-1.,-2.));
++    }
++}
 diff --git a/crates/gs-render/src/lib.rs b/crates/gs-render/src/lib.rs
 index 882d68a..78862ca 100644
 --- a/crates/gs-render/src/lib.rs
@@ -8620,10 +8738,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..8e2cd60
+index 0000000..3e06263
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,503 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9087,6 +9205,46 @@ index 0000000..8e2cd60
 +The existing mask/composite pass carries the health fraction; no extra
 +full-screen pass or mask texture is added, and full/unknown HP avoids
 +the additional posed-height calculation.
++
++The killfeed uses Valve’s original CS2 headshot death-notice silhouette (see icon attribution), not a generic target/crosshair. It is shown only when the recorded DeathMsg headshot flag is present.
++
++
++### Sharper focused radar
++
++Compact radar supports up to 3× device pixel ratio while retaining the
++bounded static supersampled cache. A consistently wound vector BSP coverage
++mask preserves actual map boundaries and removes triangle seams. Reachable
++floor height samples are smoothed conservatively without expanding into
++technical islands; the compact outline and bomb-site edges remain thin at
++all adaptive zoom levels. The original projection, recorded markers, and
++full-map mode remain unchanged. No per-frame map rasterization is added.
++
++### Native-style weapon bob
++
++The reconstructed HLTV in-eye view uses the pinned CS client V_CalcBob
++arithmetic and stock defaults (cl_bob .01, cl_bobcycle .8, cl_bobup .5),
++using continuous observed player-state time and velocity, not absolute
++server time. The gun uses pre-punch input angles and the native forward,
++vertical, and angular offsets. Bob continues airborne as in the pinned CS
++implementation. The Stable mode disables only estimated bob, retaining
++native rest offset. Native POV keeps the exact recorded eye/gun positions
++and view angles; when the observed position differential supports it, a
++separate orientation-only estimate recovers the recorded bob term without
++assuming private cvar values. Missing evidence remains unknown; HLTV phase
++and final POV studio gun angles are estimates, not transmitted ground truth.
++
++### Short sound detail
++
++Enhanced quality gives stock footsteps/landing and knife swings targeted
++midrange clarity, and avoids amplifying the spray's already noisy upper
++band. Short recorded movement, spray and swing cues receive bounded
++lookahead and deadline priority using the existing shared urgent slots.
++Very short ramps reduce cutoff/late-start clicks without moving the
++recorded timestamp or inventing samples. Classic retains the neutral mix;
++non-target gunfire/explosions are unchanged. The stock assets themselves
++are frequently 8-bit at 11,025 Hz (steps and spray) or 22,050 Hz (knife);
++resampling and EQ cannot recreate absent source bandwidth. Original pitch,
++duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
 index 0000000..b991a0f
@@ -11532,10 +11690,10 @@ index 0000000..590da97
 +};
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
-index 0000000..bc587d2
+index 0000000..78b6227
 --- /dev/null
 +++ b/web/replay-audio.js
-@@ -0,0 +1,1563 @@
+@@ -0,0 +1,1611 @@
 +// Recorded effects and fixed stock radio cues. No arbitrary demo URLs, music or player voice.
 +const ROOT =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -12167,7 +12325,7 @@ index 0000000..bc587d2
 +// 2600 Hz shelf. Use a gentle, linear, movement-only tonal balance; leave
 +// shots, explosions and the original source samples unchanged.
 +export function isMovementEffect(path){
-+  return isEffectPath(path)&&/^sound\/player\/pl_(?:step|ladder|dirt|duct|grate|metal|tile|slosh|wade|snow|swim|jump)\d*\.wav$/.test(path);
++  return isEffectPath(path)&&/^sound\/player\/pl_(?:step|ladder|dirt|duct|grate|metal|tile|slosh|wade|snow|swim|jump|jumpland)\d*\.wav$/.test(path);
 +}
 +export function movementMix(context,destination,profile){
 +  if(typeof context.createBiquadFilter!=="function")return null;
@@ -12175,7 +12333,9 @@ index 0000000..bc587d2
 +  low.type="lowshelf";low.frequency.value=320;
 +  presence.type="peaking";presence.frequency.value=1500;presence.Q.value=.75;
 +  input.connect(low);low.connect(presence);presence.connect(destination);
-+  const parameters=()=>profile==="enhanced"?[Math.pow(10,1/20),-2,3.5]:[1,0,0];
++  // Concrete/metal/ladder assets have most energy below 350 Hz. Reduce
++  // masking while bringing out recorded contact noise in the existing band.
++  const parameters=()=>profile==="enhanced"?[Math.pow(10,1/20),-3,5]:[1,0,0];
 +  const set=(next,smooth=false)=>{
 +    profile=next;const values=parameters(),params=[input.gain,low.gain,presence.gain];
 +    for(let i=0;i<params.length;i++){
@@ -12185,6 +12345,29 @@ index 0000000..bc587d2
 +  };
 +  set(profile);
 +  return {input,low,presence,set};
++}
++export const isKnifeSwingEffect=path=>path==="sound/weapons/knife_slash1.wav"||path==="sound/weapons/knife_slash2.wav";
++export const isSprayEffect=path=>path==="sound/player/sprayer.wav";
++export const isDetailEffect=path=>isMovementEffect(path)||isKnifeSwingEffect(path)||isSprayEffect(path);
++// Stock knife whooshes are almost entirely below 350 Hz; bring out only
++// their recorded midrange. Conversely, spray already has strong high-band
++// noise, so compensate the master presence shelf instead of amplifying it.
++export function detailMix(context,destination,profile){
++  if(typeof context.createBiquadFilter!=="function")return null;
++  const knife=context.createBiquadFilter(),knifePresence=context.createBiquadFilter(),spray=context.createBiquadFilter();
++  knife.type="lowshelf";knife.frequency.value=150;
++  knifePresence.type="peaking";knifePresence.frequency.value=600;knifePresence.Q.value=.8;
++  spray.type="highshelf";spray.frequency.value=2600;
++  knife.connect(knifePresence);knifePresence.connect(destination);spray.connect(destination);
++  const set=(next,smooth=false)=>{
++    const values=next==="enhanced"?[-1.5,4,-2]:[0,0,0];
++    for(const [i,param] of [knife.gain,knifePresence.gain,spray.gain].entries()){
++      if(smooth&&typeof param.setTargetAtTime==="function")param.setTargetAtTime(values[i],context.currentTime,.025);
++      else param.value=values[i];
++    }
++  };
++  set(profile);
++  return {knife,knifePresence,spray,set};
 +}
 +// GoldSrc dephases two copies of a dynamic sample that start together
 +// (S_StartDynamicSound). Client RNG is absent from DEMs. A stable 0–100 ms
@@ -12479,7 +12662,7 @@ index 0000000..bc587d2
 +    this.outputLimiter = false;
 +    this.profile="enhanced";
 +    this.clarity=null;
-+    this.movement=null;
++    this.movement=null;this.detail=null;
 +    this.resampler=null;this.resamplePending=new Map();this.resampleId=0;this.resamplerUnavailable=false;
 +    this.rawCache=new Map();this.rawPending=new Map();this.rawBytes=0;
 +    this.counters = this.newCounters();
@@ -12522,6 +12705,16 @@ index 0000000..bc587d2
 +    for(const e of this.events)if(isPickupEffect(e.path)&&!isChange(e))
 +      counts.set(e.path,(counts.get(e.path)||0)+1);
 +    this.pickupPaths=[...counts].sort((a,b)=>b[1]-a[1]).slice(0,MAX_PICKUP_PRIORITY).map(([path])=>path);
++    // Warm the four most frequently recorded movement variants and the
++    // recorded spray/knife-swing samples. They are short, and a late decode
++    // can otherwise consume most of the transient. Keep the existing six
++    // network slots and shared two urgent decode slots.
++    const steps=new Map(),details=new Set();
++    for(const e of this.events)if(e.kind==="sound"&&!isChange(e)){
++      if(isMovementEffect(e.path))steps.set(e.path,(steps.get(e.path)||0)+1);
++      else if(isKnifeSwingEffect(e.path)||isSprayEffect(e.path))details.add(e.path);
++    }
++    this.detailPaths=[...steps].sort((a,b)=>b[1]-a[1]).slice(0,4).map(([path])=>path).concat([...details]);
 +    this.counters = this.newCounters();
 +    this.started = 0;
 +    this.cursor = lowerBound(this.events, time);
@@ -12614,6 +12807,7 @@ index 0000000..bc587d2
 +      // Gentle presence EQ is optional and applied before peak protection.
 +      const quality=qualityFilter(this.context,this.master,this.profile);this.clarity=quality.filter;
 +      this.movement=movementMix(this.context,this.master,this.profile);
++      this.detail=detailMix(this.context,this.master,this.profile);
 +      this.outputLimiter=connectPeakGuard(this.context,quality.output,this.context.destination);
 +    }
 +    try {
@@ -12636,6 +12830,7 @@ index 0000000..bc587d2
 +    this.profile=profile==="classic"?"classic":"enhanced";
 +    if(this.clarity)this.clarity.gain.setTargetAtTime(this.profile==="enhanced"?2:0,this.context.currentTime,.025);
 +    this.movement?.set(this.profile,true);
++    this.detail?.set(this.profile,true);
 +    if(this.listener)this.updateListener(this.listener,this.positions);
 +    this.notify();
 +  }
@@ -12770,8 +12965,19 @@ index 0000000..bc587d2
 +      const path = this.events[i].path;
 +      if(eligible(path))candidates.add(path);
 +    }
++    // Keep near-term cues ahead of recording-wide warmup, but warm short
++    // frequent samples before distant lookahead. No extra network requests
++    // beyond the existing concurrency limits.
++    const upcoming=new Set();
++    for(let i=lowerBound(this.events,time);i<this.events.length&&this.events[i].time<time+.6;i++){
++      const path=this.events[i].path;if(eligible(path))upcoming.add(path);
++    }
++    const priority=new Set([...upcoming,...(this.detailPaths||[])].filter(eligible));
++    // Preserve restored ambient, radio and pickup priority; then short
++    // near-term and detail samples, then the remaining lookahead.
++    const order=new Set([...candidates].filter(p=>isMapAmbientEffect(p)||isRadioEffect(p)||isPickupEffect(p)).concat([...priority],[...candidates]));
 +    // Bound network concurrency. Called on animation ticks, so the queue refills.
-+    for (const path of candidates) {
++    for (const path of order) {
 +      if(this.context){if(this.pending.size>=MAX_PRELOAD)break;void this.get(path);}
 +      else{if(this.rawPending.size>=MAX_PRELOAD)break;void this.getRaw(path);}
 +    }
@@ -12915,7 +13121,7 @@ index 0000000..bc587d2
 +      const p = this.cache.get(e.path);
 +      if (p) this.play(e, key, p, due, speed, epoch);
 +      else if (this.pending.has(e.path) || this.pending.size < MAX_PRELOAD ||
-+        ((isPickupEffect(e.path)||isMapAmbientEffect(e.path)||isRadioEffect(e.path))&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
++        ((isPickupEffect(e.path)||isMapAmbientEffect(e.path)||isRadioEffect(e.path)||isDetailEffect(e.path))&&this.pending.size<MAX_PRELOAD+MAX_PICKUP_PRIORITY))
 +        // An already due, real pickup must not be discarded solely because
 +        // unrelated lookahead decodes are busy. getRaw keeps six concurrent
 +        // network requests and waits for a slot; late/cutoff gates stay exact.
@@ -12984,7 +13190,7 @@ index 0000000..bc587d2
 +      this.counters.inaudible++;
 +      return;
 +    }
-+    const at = Math.max(now, due),movement=isMovementEffect(e.path);
++    const at = Math.max(now, due),movement=isMovementEffect(e.path),detail=isDetailEffect(e.path);
 +    // Compare actual audible voices, not merely packet duplicates: do not
 +    // dephase an isolated cue if another copy was spatially inaudible.
 +    let phaseOffset=0;
@@ -13041,7 +13247,7 @@ index 0000000..bc587d2
 +    // recorded channel replacement. Suppress discontinuity clicks without
 +    // shifting the timestamp, inventing a transient or extending the cue.
 +    let envelope=null,output=source;
-+    if(movement&&this.profile==="enhanced"&&(offset>0||end<naturalEnd)&&end>at){
++    if(detail&&this.profile==="enhanced"&&(offset>0||end<naturalEnd)&&end>at){
 +      const shape=this.context.createGain();
 +      if(typeof shape.gain.linearRampToValueAtTime==="function"){
 +        const fadeIn=offset>0?Math.min(.0015,(end-at)/3):0;
@@ -13056,7 +13262,7 @@ index 0000000..bc587d2
 +    output.connect(right);
 +    left.connect(merge, 0, 0);
 +    right.connect(merge, 0, 1);
-+    merge.connect(movement&&this.movement?this.movement.input:this.master);
++    merge.connect(movement&&this.movement?this.movement.input:isKnifeSwingEffect(e.path)&&this.detail?this.detail.knife:isSprayEffect(e.path)&&this.detail?this.detail.spray:this.master);
 +    const v = {
 +      source,
 +      left,
@@ -14642,10 +14848,10 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..866b7c1
+index 0000000..ed90d83
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,482 @@
 +import {recordedCameraPlayer} from "./replay-hud.js";
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
 + // In the recorded player's own view, use the same predicted position for
@@ -14709,6 +14915,44 @@ index 0000000..866b7c1
 +  const x=clamp(fresh?targetX:previous.x+(targetX-previous.x)*smoothing,maxX-halfX,minX+halfX);
 +  const y=clamp(fresh?targetY:previous.y+(targetY-previous.y)*smoothing,maxY-halfY,minY+halfY);
 +  return {x,y,zoom,time,w,h};
++}
++// Smooth the sampled elevation field in world units, not screen pixels.
++// Premultiplied sums keep missing neighbours from appearing as low floors.
++// The reachable mask is never expanded: smoothing only feathers its interior;
++// exact vector BSP coverage is applied separately, after this operation.
++export function smoothReachableField(data,width,height,radius){
++  radius=Math.max(1,Math.round(radius));
++  const n=width*height,side=2*radius+1,area=side*side;
++  const hAlpha=new Float32Array(n),hDepth=new Float32Array(n);
++  const a=new Uint8ClampedArray(n),z=new Uint8ClampedArray(n);
++  for(let y=0;y<height;y++){
++    let sumA=0,sumZ=0;
++    for(let x=0;x<=Math.min(radius,width-1);x++){
++      const i=4*(y*width+x),v=data[i+3];sumA+=v;sumZ+=v*data[i];
++    }
++    for(let x=0;x<width;x++){
++      const j=y*width+x;hAlpha[j]=sumA;hDepth[j]=sumZ;
++      const left=x-radius,right=x+radius+1;
++      if(left>=0){const i=4*(y*width+left),v=data[i+3];sumA-=v;sumZ-=v*data[i];}
++      if(right<width){const i=4*(y*width+right),v=data[i+3];sumA+=v;sumZ+=v*data[i];}
++    }
++  }
++  for(let x=0;x<width;x++){
++    let sumA=0,sumZ=0;
++    for(let y=0;y<=Math.min(radius,height-1);y++){const j=y*width+x;sumA+=hAlpha[j];sumZ+=hDepth[j];}
++    for(let y=0;y<height;y++){
++      const j=y*width+x,original=data[4*j+3];
++      if(original&&sumA>0){
++        const t=clamp((sumA/(255*area)-.32)/.44,0,1);
++        a[j]=original*t*t*(3-2*t);
++        z[j]=sumZ/sumA;
++      }
++      const top=y-radius,bottom=y+radius+1;
++      if(top>=0){const k=top*width+x;sumA-=hAlpha[k];sumZ-=hDepth[k];}
++      if(bottom<height){const k=bottom*width+x;sumA+=hAlpha[k];sumZ+=hDepth[k];}
++    }
++  }
++  return {a,z};
 +}
 +// One immutable static raster per map/viewport size. Playback updates only an
 +// image blit and the recorded actors, not thousands of BSP face paths each frame.
@@ -14824,43 +15068,86 @@ index 0000000..866b7c1
 +      if(this.filtered){const a=project(poly[0]),b=project(poly[2]);depth.fillRect(Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.abs(a[0]-b[0]),Math.abs(a[1]-b[1]));}
 +      else {depth.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?depth.lineTo(x,y):depth.moveTo(x,y)});depth.closePath();depth.fill();depth.strokeStyle=depth.fillStyle;depth.lineWidth=.55;depth.stroke();}
 +    }
++    let filteredField=null;
 +    if(this.filtered){
 +      // Preserve actual BSP surface boundaries while removing disconnected
 +      // rooftops and technical islands outside the reachable collision sketch.
 +      const mask=typeof OffscreenCanvas==="function"?new OffscreenCanvas(width,height):Object.assign(document.createElement("canvas"),{width,height});
-+      const mc=mask.getContext("2d");mc.setTransform(ratio,0,0,ratio,0,0);mc.fillStyle="#fff";mc.strokeStyle="#fff";mc.lineWidth=.75;
-+      for(const poly of this.polygons){mc.beginPath();poly.forEach((p,i)=>{const [x,y]=project(p);i?mc.lineTo(x,y):mc.moveTo(x,y)});mc.closePath();mc.fill();mc.stroke();}
-+      depth.globalCompositeOperation="destination-in";depth.drawImage(mask,0,0,w,h);depth.globalCompositeOperation="source-over";
++      const mc=mask.getContext("2d",{willReadFrequently:true});mc.setTransform(ratio,0,0,ratio,0,0);mc.fillStyle="#fff";
++      // Union consistently wound vector paths in one fill. Individually
++      // antialiased adjacent faces otherwise leave dark triangle seams.
++      mc.beginPath();
++      for(const poly of this.polygons){
++        let signedArea=0;
++        for(let i=0;i<poly.length;i++){const a=poly[i],b=poly[(i+1)%poly.length];signedArea+=a[0]*b[1]-b[0]*a[1];}
++        for(let i=0;i<poly.length;i++){
++          const [x,y]=project(poly[signedArea>=0?i:poly.length-1-i]);
++          i?mc.lineTo(x,y):mc.moveTo(x,y);
++        }
++        mc.closePath();
++      }
++      mc.fill("nonzero");
++      const origin=project([0,0]),step=project([this.playable.step,0]);
++      const pixelRadius=Math.max(1,Math.round(Math.abs(step[0]-origin[0])*ratio*1.25));
++      filteredField=smoothReachableField(depth.getImageData(0,0,width,height).data,width,height,pixelRadius);
++      const vectorMask=mc.getImageData(0,0,width,height).data;
++      for(let j=0;j<filteredField.a.length;j++)filteredField.a[j]*=vectorMask[j*4+3]/255;
 +    }
-+    const heights=depth.getImageData(0,0,width,height).data;
++    const heights=filteredField?null:depth.getImageData(0,0,width,height).data;
++    const al=i=>filteredField?filteredField.a[i/4]:heights[i+3];
++    const elevation=i=>filteredField?filteredField.z[i/4]:heights[i];
 +    const output=c.getImageData(0,0,width,height);
 +    const pixels=output.data;
-+    const offset=Math.max(1,Math.round(ratio));
++    const offset=Math.max(1,Math.round(ratio*(compact ? .36 : 1)));
 +    const at=(x,y)=>4*(Math.max(0,Math.min(height-1,y))*width+Math.max(0,Math.min(width-1,x)));
 +    for(let y=0;y<height;y++)for(let x=0;x<width;x++){
-+      const i=at(x,y),alpha=heights[i+3]/255;
++      const i=at(x,y),alpha=al(i)/255;
 +      const l=at(x-offset,y),r=at(x+offset,y),u=at(x,y-offset),d=at(x,y+offset);
-+      const near=Math.max(heights[l+3],heights[r+3],heights[u+3],heights[d+3]);
++      const near=Math.max(al(l),al(r),al(u),al(d));
 +      if(alpha===0){
-+        if(near>15){
++        if(!this.filtered&&near>15){
 +          const a=near/255*.5;
 +          pixels[i]=Math.round(13+57*a);pixels[i+1]=Math.round(19+68*a);pixels[i+2]=Math.round(29+80*a);
 +        }
 +        continue;
 +      }
-+      const z=heights[i]/255;
-+      const gx=(heights[r]-heights[l])/255,gy=(heights[d]-heights[u])/255;
-+      const outline=1-Math.min(heights[l+3],heights[r+3],heights[u+3],heights[d+3])/255;
++      const z=elevation(i)/255;
++      // Do not mistake a floor's silhouette for a sudden elevation change.
++      const dz=j=>al(j)>15?elevation(j):elevation(i);
++      const gx=(dz(r)-dz(l))/255,gy=(dz(d)-dz(u))/255;
++      const outline=1-Math.min(al(l),al(r),al(u),al(d))/255;
 +      const ledge=Math.min(1,Math.hypot(gx,gy)*3);
 +      const directional=Math.max(-20,Math.min(24,18*(gx+gy)));
 +      const base=37+z*48+directional-ledge*6;
-+      const edge=outline*48 + ledge*10;
++      const edge=outline*(compact ? 30 : 48) + ledge*10;
 +      pixels[i]=Math.round(13*(1-alpha)+(base+edge)*alpha);
 +      pixels[i+1]=Math.round(19*(1-alpha)+(base+11+edge)*alpha);
 +      pixels[i+2]=Math.round(29*(1-alpha)+(base+25+edge)*alpha);
 +      pixels[i+3]=255;
 +    }
 +    c.putImageData(output,0,0);
++    if(!compact){
++      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
++      for(const point of this.landmarks){
++        const [x,y]=project(point.origin);
++        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
++        c.fillStyle=labels[point.kind]||"#d6e0e9";
++        c.strokeStyle="#131c2c";c.lineWidth=2;
++        c.beginPath();c.arc(x,y,5,0,Math.PI*2);c.stroke();c.fill();
++        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
++        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
++      }
++      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
++      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
++      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
++      c.fillStyle=gradient;c.fillRect(12,45,100,5);
++      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
++    }
++    this.cache.set(canvas, { image, width, height });
++    this.rasters++;
++    return image;
++  }
++  drawSites(c,project,compact,w){
 +    for (const site of this.sites) {
 +      let x, y;
 +      c.strokeStyle = "#ff9072";
@@ -14889,31 +15176,11 @@ index 0000000..866b7c1
 +      c.fillStyle = "#ff9e86";
 +      c.textAlign = "center";
 +      c.textBaseline = "middle";
-+      if(!compact) c.fillText(site.label || "Site", x, y);
++      if(!compact || (w>=140 && /^[AB]$/i.test(site.label||""))) c.fillText(site.label || "Site", x, y);
 +    }
-+    if(!compact){
-+      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
-+      for(const point of this.landmarks){
-+        const [x,y]=project(point.origin);
-+        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
-+        c.fillStyle=labels[point.kind]||"#d6e0e9";
-+        c.strokeStyle="#131c2c";c.lineWidth=2;
-+        c.beginPath();c.arc(x,y,5,0,Math.PI*2);c.stroke();c.fill();
-+        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
-+        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
-+      }
-+      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
-+      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
-+      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
-+      c.fillStyle=gradient;c.fillRect(12,45,100,5);
-+      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
-+    }
-+    this.cache.set(canvas, { image, width, height });
-+    this.rasters++;
-+    return image;
 +  }
 +  draw(canvas, players, selected, compact = false, camera = null, effects = [], entities = [], time = 0) {
-+    const ratio = Math.min(2, devicePixelRatio || 1),
++    const ratio = Math.min(compact?3:2, devicePixelRatio || 1),
 +      w = canvas.clientWidth,
 +      h = canvas.clientHeight;
 +    if (!w || !h) return;
@@ -14949,14 +15216,8 @@ index 0000000..866b7c1
 +      if(compact&&this.focus){
 +        const {x,y,zoom}=this.focus;
 +        c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);
-+        for(const site of this.sites){
-+          if(w<140||! /^[AB]$/i.test(site.label||""))continue;
-+          const point=site.origin||(site.mins&&site.maxs&&site.mins.map((v,i)=>(v+site.maxs[i])/2));
-+          if(!point)continue;
-+          const [sx,sy]=project(point);c.font="bold 10px system-ui";c.fillStyle="#ff9e86";
-+          c.textAlign="center";c.textBaseline="middle";c.fillText(site.label,sx,sy);
-+        }
 +      } else c.drawImage(image, 0, 0, w, h);
++      this.drawSites(c,project,compact,w);
 +    }
 +    const selectedPlayer =
 +      players.find((p) => p.slot === selected) ||
@@ -15310,10 +15571,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..bdf9886
+index 0000000..0f8d73c
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,581 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -15708,8 +15969,14 @@ index 0000000..bdf9886
 +export function appendKillWeapon(container, weapon, headshot) {
 +  container.append(weaponGlyph(weapon, true));
 +  if (headshot) {
-+    const s = symbol("target");
-+    s.classList.add("headshot");
++    // Genuine Valve death-notice artwork, not the generic crosshair symbol.
++    const s=document.createElementNS(SVG,"svg");
++    s.setAttribute("class","ui-icon headshot");
++    s.setAttribute("viewBox","0 0 32 32");
++    s.setAttribute("aria-hidden","true");s.setAttribute("focusable","false");
++    const use=document.createElementNS(SVG,"use");
++    use.setAttribute("href",new URL("./replay-weapon-icons.svg#kill-headshot",import.meta.url).href);
++    s.append(use);
 +    container.append(s, textNode("Headshot", "sr-only"));
 +    container.title = "Headshot";
 +  }
@@ -15922,10 +16189,10 @@ index 0000000..8af1e4d
 +}
 diff --git a/web/replay-weapon-icons.md b/web/replay-weapon-icons.md
 new file mode 100644
-index 0000000..a450c89
+index 0000000..d021b66
 --- /dev/null
 +++ b/web/replay-weapon-icons.md
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +# Weapon and equipment icon attribution
 +
 +Visual game assets © Valve Corporation; reproduced with the project owner’s permission for game assets. Extracted from [Juknum/counter-strike-icons](https://github.com/Juknum/counter-strike-icons/tree/211ef3eb1c1870299b82e4b28ff42f6ce2cba16d/cs2/panorama/images/icons/equipment) at commit `211ef3eb1c1870299b82e4b28ff42f6ce2cba16d`. Only SVG geometric elements and presentation attributes are included. Modern weapon-family glyphs are used only where appropriate. Original names remain available as text.
@@ -15965,12 +16232,14 @@ index 0000000..a450c89
 +- `c4.svg`: `dc5fabf09c679bee3571f4717dab0700dc8c4b92`
 +- `smokegrenade.svg`: `f43843262df0bcab717a9ba0cda6b96081e01e1c`
 +- `scar20.svg`: `c992c2802f86543f7a4176d01fa6d98ba41445ed`
++
++- Killfeed headshot: [`icon_headshot.svg`](https://github.com/Juknum/counter-strike-icons/blob/211ef3eb1c1870299b82e4b28ff42f6ce2cba16d/cs2/panorama/images/hud/deathnotice/icon_headshot.svg), Valve CS2 death-notice art, original blob `c84d64113df9e6327de1e2d9cc8fb8fcd330c1a2`. Sanitized geometry; fixed white fill mapped to currentColor.
 diff --git a/web/replay-weapon-icons.svg b/web/replay-weapon-icons.svg
 new file mode 100644
-index 0000000..87886a6
+index 0000000..3a7b25c
 --- /dev/null
 +++ b/web/replay-weapon-icons.svg
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,37 @@
 +<svg xmlns="http://www.w3.org/2000/svg">
 +<!-- Valve Corporation, CS2 game assets. Source: Juknum/counter-strike-icons @211ef3eb1c1870299b82e4b28ff42f6ce2cba16d. SVG geometry sanitized, not modified artistically. -->
 +<symbol id="weapon-ak47" viewBox="0 0 88.5 32" preserveAspectRatio="xMidYMid meet"><g><g><g><path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M86.469,4.433V8.46l1.417,0.149     c0.099,0.199,0.186,0.399,0.261,0.597c0.099,0.151,0.162,0.298,0.187,0.448c0,0.123-0.063,0.248-0.187,0.374     c-0.149,0.148-0.361,0.223-0.635,0.223c-0.125,0-0.261-0.038-0.41-0.111h-0.448l-0.634,1.118l-1.194-0.485H74.791l-0.521,0.635     l-0.598-0.448H66.51l-0.112,0.635H55.132l-1.342,0.708c-0.323,0.199-0.647,0.372-0.97,0.522     c-0.348,0.099-0.584,0.149-0.709,0.149c-0.249,0-0.485-0.037-0.708-0.113c-0.15-0.023-0.25-0.085-0.298-0.187l-0.523-0.334h-5.11     c0,1.267,0.286,2.573,0.858,3.918c0.497,1.167,1.281,2.46,2.35,3.877c1.095,1.444,2.661,2.886,4.7,4.328     c-0.049,0-0.273,0.287-0.67,0.858c-0.324,0.597-0.735,1.244-1.231,1.94c-0.448,0.795-1.008,1.704-1.679,2.723     c-1.493-1.02-2.91-2.237-4.254-3.656c-1.168-1.219-2.375-2.749-3.618-4.588c-1.243-1.792-2.274-3.93-3.096-6.417     c-0.099-0.099-0.236-0.086-0.411,0.038c-0.125,0.075-0.224,0.162-0.299,0.261l-1.118-0.186c-0.572,0.323-1.169,0.547-1.791,0.671     c-0.498,0.151-1.083,0.186-1.753,0.112c-0.696-0.075-1.368-0.374-2.015-0.896c-0.05,0-0.285,0.188-0.709,0.56     c-0.422,0.375-0.882,0.859-1.379,1.454c-0.521,0.623-1.007,1.32-1.455,2.09c-0.473,0.72-0.797,1.454-0.97,2.201     c0,0.05-0.224,0.148-0.671,0.297c-0.422,0.174-0.921,0.287-1.493,0.335c-0.546,0.026-1.069-0.098-1.565-0.374     c-0.474-0.296-0.771-0.894-0.897-1.789c0.025-0.1,0.212-0.497,0.561-1.193c0.298-0.647,0.659-1.33,1.083-2.053     c0.397-0.746,0.771-1.43,1.119-2.051c0.373-0.597,0.597-0.896,0.671-0.896c-0.074,0-0.286-0.147-0.633-0.447     c-0.299-0.298-0.623-0.411-0.972-0.335c-0.073,0.025-0.322,0.111-0.745,0.26c-0.448,0.125-1.007,0.312-1.679,0.561     c-0.673,0.249-1.417,0.522-2.238,0.82c-0.847,0.299-1.691,0.597-2.538,0.896c-1.989,0.721-4.215,1.542-6.677,2.462l-8.84,2.91     L0.667,10.476c0.398-0.299,0.858-0.523,1.38-0.672c0.474-0.175,1.021-0.311,1.642-0.41C4.262,9.269,4.896,9.281,5.592,9.43     c0,0.05,0.547,0.037,1.64-0.037c1.095-0.125,2.313-0.224,3.657-0.298l5.409-0.336c0.348,0.101,0.696,0.211,1.044,0.336     c0.622,0.223,1.144,0.335,1.566,0.335c0.149,0,0.461-0.073,0.934-0.224c0.521-0.1,1.056-0.236,1.604-0.41     c0.621-0.15,1.317-0.36,2.088-0.633l3.395-2.911l0.298,0.299h20.741c0-0.049,0.076-0.111,0.225-0.185     c0.074-0.076,0.211-0.139,0.41-0.188c0.198-0.049,0.496-0.076,0.894-0.076l15.967,0.149c0.297,0.075,0.598,0.175,0.896,0.299     c0.225,0.075,0.473,0.149,0.746,0.224c0.249,0.125,0.473,0.199,0.672,0.224h6.677c0.348,0.448,0.685,0.858,1.007,1.232     c0.273,0.298,0.573,0.609,0.895,0.933c0.273,0.273,0.51,0.423,0.708,0.446h5.857l0.448-0.149c0.298-0.521,0.51-0.994,0.634-1.417     c0.174-0.349,0.336-0.709,0.485-1.082c0.124-0.375,0.236-0.609,0.335-0.71c0.075-0.348,0.112-0.534,0.112-0.56v-0.26H86.469z      M35.473,12.789l-2.015,0.037c-0.398-0.025-0.746,0.085-1.044,0.335c-0.248,0.274-0.374,0.61-0.374,1.008     c0,0.322,0.126,0.609,0.374,0.857c0.298,0.249,0.646,0.375,1.044,0.375h2.015c0.373,0,0.671-0.126,0.896-0.375     c0.224-0.248,0.334-0.535,0.334-0.857c0-0.398-0.111-0.734-0.334-1.008C36.144,12.911,35.846,12.789,35.473,12.789z" /></g></g></g></symbol>
@@ -16006,6 +16275,7 @@ index 0000000..87886a6
 +<symbol id="weapon-c4" viewBox="0 0 32 32" preserveAspectRatio="xMidYMid meet"><path fill-rule="evenodd" clip-rule="evenodd" d="M9.9674 2.84589L9.90823 3.35962H8.92615L8.40552 2.22942C8.39802 2.22146 8.38976 2.21245 8.38069 2.20254C8.24658 2.0562 7.93456 1.71569 7.26961 1.71569C6.61174 1.71569 6.36173 1.87683 6.05572 2.07406L6.0272 2.09242C5.70773 2.29791 5.54728 2.63895 5.53024 3.01713C5.50308 3.6195 5.57974 4.26193 5.61731 4.57685L5.62726 4.66106H4.39434C4.27601 5.16337 4.03227 6.33923 4.00387 7.0242C3.97547 7.70917 4.11036 9.11335 4.18136 9.72983H4.39434V15.4836H6.41768V18.0179L5.81422 18.6002C5.77583 18.6588 5.69696 18.7413 5.60342 18.8392C5.35101 19.1032 4.99184 19.479 5.03328 19.7988C5.07942 20.155 5.24772 20.6799 5.36965 21.0602C5.43534 21.2651 5.48757 21.4281 5.5 21.5C5.51273 21.5737 5.68178 21.774 5.88151 22.0106C6.06744 22.2308 6.27995 22.4826 6.41768 22.693V25.9978L6.1692 29.5939C6.08637 30.0734 5.97041 31.0872 6.1692 31.3063C6.36798 31.5255 7.08029 31.5803 7.4116 31.5803C9.00898 31.7744 12.2392 32.1215 12.3812 31.9571C12.5232 31.7927 12.7717 31.4548 12.8782 31.3063C12.9255 31.3977 13.0628 31.5803 13.2332 31.5803H19.1967L19.5517 31.0666C19.6463 31.3634 19.9918 31.9571 20.6166 31.9571H25.3377C25.6454 31.9571 26.2535 31.7447 26.2251 30.8954C26.1986 30.1001 26.2114 26.9006 26.2228 25.1094C26.5924 24.9501 27.4177 24.265 27.6095 24.0799C27.8225 23.8744 28 23.2941 28 22.984C28 22.5752 27.8504 22.1954 27.7435 21.9239L27.716 21.8538C27.7014 21.816 27.6832 21.7654 27.6615 21.7047L27.6615 21.7047C27.5471 21.3852 27.3337 20.7887 27.0061 20.3468C26.8672 20.1594 26.6633 19.9542 26.4736 19.7792V14.7643V14.5931V11.0313V10.2436L26.7221 3.90759C26.6511 3.74777 26.3103 3.41441 25.5152 3.35962C25.4706 3.35654 25.4205 3.35374 25.3657 3.35119C25.3156 3.29639 25.2258 3.22641 25.1191 3.15236L24.6988 1.98967C24.6041 1.78418 24.287 1.2499 24.2018 1.1677C24.1911 1.15739 24.1772 1.14362 24.1606 1.12716L24.1605 1.12708C24.0114 0.979574 23.6444 0.616291 23.4209 0.585475C23.2316 0.559382 22.8529 0.551226 22.6399 0.585475C22.4269 0.619723 22.1075 1.03071 22.0365 1.1677C22.0284 1.18328 22.0181 1.20274 22.0062 1.22504L22.0062 1.22507C21.9348 1.35969 21.8083 1.59817 21.788 1.71569L21.749 1.96928C21.6552 1.94554 21.5832 1.92885 21.5395 1.92118C21.4746 1.9098 21.3665 1.89273 21.2279 1.8722C20.9315 1.54677 20.5769 1.19646 20.0841 0.790971C19.7305 0.499979 19.4097 0.448486 18.9482 0.448486C18.4867 0.448486 18.2738 0.551232 18.0253 0.893716C17.8853 1.08665 17.7955 1.27939 17.728 1.47044C16.9429 1.27828 15.8704 0.873887 15.1956 0.619443C15.0544 0.566209 14.9306 0.519538 14.8305 0.482748C14.0851 0.20876 13.2686 -0.0309765 12.6297 0.00327189C11.9907 0.0375203 11.3466 0.361733 11.0323 0.551244C10.7483 0.722489 10.4407 1.27046 10.3224 1.5787L10.1449 2.16092L10.0384 2.60615L9.9674 2.84589ZM26.4356 20.9074L26.2453 24.3955C26.3713 24.4049 26.5023 24.3989 26.5801 24.3539L26.6064 24.3388C26.8022 24.2266 27.2612 23.9637 27.4675 23.3949C27.6841 22.798 27.5771 22.4351 27.4991 22.1704L27.499 22.1703C27.4875 22.1313 27.4767 22.0944 27.4675 22.0592C27.4159 21.8599 26.9351 21.2715 26.7576 21.1003C26.6938 21.0388 26.5704 20.9703 26.4356 20.9074ZM6.41768 21.8013V19.7859C6.20022 19.9641 5.75909 20.3325 5.67223 20.7236C5.61387 20.9863 5.94643 21.3177 6.19974 21.5701C6.28916 21.6592 6.36869 21.7384 6.41768 21.8013ZM23.9888 1.71567C24.0971 1.88982 24.2788 2.3385 24.4313 2.73748C23.9068 2.58075 23.0422 2.32607 22.3861 2.14188C22.3884 1.98063 22.4042 1.83436 22.4624 1.64718C22.493 1.54877 22.6399 1.27045 22.7109 1.1677C22.7819 1.06496 23.1724 1.03072 23.3144 1.06497C23.428 1.09236 23.7758 1.37319 23.9888 1.71567ZM22.5334 3.11987V3.3376C23.1856 3.33051 23.8888 3.32669 24.4721 3.33152C24.3363 3.24632 24.1448 3.14106 23.9533 3.08563C23.836 3.05168 23.7275 3.01996 23.6248 2.98994C23.1924 2.86356 22.8623 2.76705 22.406 2.65874L22.5334 3.11987ZM17.5721 2.01008C16.2558 1.751 14.5465 1.03073 14.5465 1.03073C14.0732 0.870898 13.0983 0.551244 12.7007 0.551244C12.2037 0.551244 11.1306 0.962228 10.8903 1.71569C10.6631 2.42806 10.701 2.69748 10.7483 2.74314L10.6773 3.08563L10.6515 3.35962H12.8782C13.23 3.35962 13.4039 3.85746 13.4503 3.99021C13.4575 4.01088 13.4617 4.0227 13.4629 4.02241C13.4645 4.02201 13.461 4.00006 13.4527 3.9488L13.4527 3.94873L13.4461 3.90759C13.3893 3.55141 13.7064 3.39386 13.8721 3.35962H17.1911L17.2798 2.84588L17.4218 2.46914C17.4856 2.31884 17.5303 2.16553 17.5721 2.01008ZM17.9543 3.35962V3.22261L18.1318 2.46914C18.1318 2.46914 18.1662 2.31945 18.2225 2.10612C18.5315 2.13924 18.8213 2.1554 19.1165 2.17186C19.5444 2.19571 19.9837 2.2202 20.5101 2.29792C20.6156 2.3135 20.7137 2.32829 20.8067 2.34273L21.7786 3.34745C21.5153 3.35145 21.2765 3.35567 21.078 3.35962C20.7704 3.47378 20.1338 3.77745 20.0486 4.07884C20.0045 4.23494 19.9543 4.1382 19.8677 3.97135C19.7452 3.73552 19.5501 3.35962 19.1967 3.35962H17.9543ZM20.2197 1.73598C19.5593 1.65428 18.8259 1.5787 18.4157 1.5787C18.4019 1.5787 18.3877 1.57844 18.3731 1.57793C18.3981 1.49758 18.4242 1.41707 18.4512 1.33895C18.5219 1.13435 18.7352 0.996461 19.0192 0.996461C19.2618 0.996461 19.6345 1.21337 19.8356 1.33895L20.2197 1.73598ZM8.12154 2.98288L8.28888 3.35962H7.23412C7.06846 3.35962 6.73716 3.46921 6.73716 3.90759V4.66106H6.15697C6.12253 4.46184 6.0272 3.86474 6.0272 3.35962C6.0272 3.11555 6.1337 2.74314 6.1337 2.74314C6.24019 2.54907 6.57386 2.16092 7.05662 2.16092C7.53939 2.16092 7.82573 2.38924 7.90856 2.50341L8.12154 2.98288ZM11.2454 6.35981C11.2454 6.08366 11.4692 5.85981 11.7454 5.85981H23.2404C23.5165 5.85981 23.7404 6.08366 23.7404 6.35981V9.12713C23.7404 9.40328 23.5165 9.62713 23.2404 9.62713H11.7454C11.4692 9.62713 11.2454 9.40328 11.2454 9.12713V6.35981ZM12.1713 15.9288C11.8952 15.9288 11.6713 16.1527 11.6713 16.4288V25.6348C11.6713 25.911 11.8952 26.1348 12.1713 26.1348H20.2586C20.5348 26.1348 20.7586 25.911 20.7586 25.6348V16.4288C20.7586 16.1527 20.5348 15.9288 20.2586 15.9288H12.1713ZM13.0912 17.0933H14.511V18.3947H13.0912V17.0933ZM16.9249 17.0933H15.505V18.3947H16.9249V17.0933ZM18.0608 17.0933H19.4807V18.3947H18.0608V17.0933ZM14.511 19.3536H13.0912V20.6551H14.511V19.3536ZM15.505 19.3536H16.9249V20.6551H15.505V19.3536ZM19.4807 19.3536H18.0608V20.6551H19.4807V19.3536ZM13.0912 21.5455H14.511V22.847H13.0912V21.5455ZM16.9249 21.5455H15.505V22.847H16.9249V21.5455ZM18.0608 21.5455H19.4807V22.847H18.0608V21.5455ZM14.511 23.8059H13.0912V25.1074H14.511V23.8059ZM15.505 23.8059H16.9249V25.1074H15.505V23.8059ZM19.4807 23.8059H18.0608V25.1074H19.4807V23.8059Z" fill="currentColor" /></symbol>
 +<symbol id="weapon-smokegrenade" viewBox="0 0 15 32" preserveAspectRatio="xMidYMid meet"><path d="M14.2822 9.81912V9.3855L13.6062 8.43874V7.73573L13.3085 7.41116L10.6312 0.595254L10.3335 0.568313V0H9.71007V0.161642L9.03528 1.1084C9.00834 0.891597 8.84541 0.864657 8.62861 0.864657C8.62861 0.864657 4.16549 0.837716 3.32777 0.864657C2.49006 0.891597 2.6517 1.40603 2.62476 2.11033H2.46183V2.89416H3.67928V4.92367C3.67928 4.92367 3.40988 5.11225 3.38165 5.46504C3.37396 5.57537 3.37011 5.7229 3.37011 5.87043C0.904426 6.1347 0 6.79025 0 6.79025V30.3233C0 30.3233 1.39064 32 5.98076 32C9.80885 32 11.7935 30.431 11.7935 30.431V7.44195L13.5253 10.0616L13.5792 27.3457C13.3368 27.8063 13.1469 28.2656 13.3085 28.2656C13.4702 28.2656 13.9846 28.2656 13.9846 28.2656L14.4439 27.914V9.873L14.2822 9.81912ZM11.2534 25.4804C11.2534 25.4804 8.9814 26.1706 5.89737 26.2104C2.81334 26.2514 0.500321 25.4804 0.500321 25.4804V23.7768C0.500321 23.7768 2.75946 24.467 5.89737 24.4529C8.94291 24.44 11.2534 23.7768 11.2534 23.7768V25.4804Z" fill="currentColor" /></symbol>
 +<symbol id="weapon-scar20" viewBox="0 0 98 32" preserveAspectRatio="xMidYMid meet"><g><g><g><path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M96.885,14.225c0,0.025,0,0.062,0,0.111v0.037     c0,0.026,0,0.063,0,0.112c0,0.025,0,0.049,0,0.075c0,0.024,0,0.049,0,0.075c0,0.049,0,0.086,0,0.111v0.037     c0,0.025,0,0.062,0,0.112c0,0.024,0,0.049,0,0.074s0,0.05,0,0.074c0,0.025,0,0.05,0,0.075c0,0.024,0,0.049,0,0.074v0.148     c-0.075,0-0.149,0-0.223,0c-1.19,0-2.368,0-3.533,0v0.113c-0.149,0-0.298,0-0.446,0v-0.113c-1.661,0-3.322,0-4.983,0     c0,0.026,0,0.05,0,0.075c0,0.026,0,0.062,0,0.112c0,0.024,0,0.063,0,0.112v0.037c-0.074,0-0.136,0-0.186,0v-0.074     c-0.05,0-0.1,0-0.149,0v-0.037c0-0.024,0-0.05,0-0.075v-0.036c0-0.025,0-0.063,0-0.113c-0.149,0-0.322,0-0.52,0v0.113     c-0.05,0-0.111,0-0.186,0v-0.113c-0.149,0-0.323,0-0.52,0c0,0.026,0,0.05,0,0.075v0.112c0,0.049,0,0.1,0,0.149     c-0.05,0-0.113,0-0.187,0c-0.049,0-0.1,0-0.148,0v0.037c-0.05,0-0.112,0-0.186,0v-0.037c0-0.049,0-0.1,0-0.149     c0-0.05,0-0.086,0-0.112c0-0.049,0-0.099,0-0.148c0-0.025,0-0.05,0-0.075c-2.951,0-5.889,0-8.814,0     c-0.024,0-0.037-0.012-0.037-0.037c-0.024,0-0.037-0.013-0.037-0.037c-0.024,0-0.049,0-0.074,0h-0.111v0.26     c-0.124,0-0.236,0-0.335,0c-4.462,0-8.925-0.012-13.387-0.038v0.41c-0.024,0-0.049,0.012-0.074,0.037v0.596     c0.049,0,0.087,0,0.111,0v0.333c-0.024,0-0.062,0-0.111,0l-0.037,0.038h-0.038c0,0.024-0.012,0.037-0.038,0.037v-0.037     c0.025,0,0.038-0.013,0.038-0.038c-0.124,0-0.272,0-0.446,0v0.075c-0.124,0-0.248,0-0.372,0v-0.335c-0.249,0-0.483,0-0.706,0     v0.298c-0.1,0-0.21,0-0.334,0v-0.298c-0.149,0-0.31,0-0.483,0v0.26c-0.149,0-0.273,0-0.372,0v-0.26c-0.174,0-0.36,0-0.559,0v0.26     c-0.148,0-0.272,0-0.371,0v-0.26c-0.174,0-0.335,0-0.483,0v0.26c-0.15,0-0.273,0-0.372,0v-0.26c-0.174,0-0.36,0-0.559,0v0.26     c-0.099,0-0.209,0-0.333,0v-0.26h-0.15c-0.098,0-0.197,0-0.296,0v0.335c-0.124,0-0.236,0-0.334,0v-0.335c-0.174,0-0.36,0-0.559,0     v0.26c-0.098,0-0.21,0-0.333,0v-0.26c-0.15,0-0.311,0-0.483,0v0.26c-0.149,0-0.286,0-0.41,0v-0.26c-0.174,0-0.347,0-0.521,0v0.26     c-0.125,0-0.26,0-0.409,0v-0.26c-0.174,0-0.348,0-0.521,0v0.223c-0.125,0-0.235,0-0.333,0v-0.223c-0.15,0-0.324,0-0.522,0v0.26     c-0.099,0-0.21,0-0.334,0v-0.26c-0.149,0-0.311,0-0.483,0v0.26c-0.125,0-0.236,0-0.335,0v-0.26c-0.198,0-0.384,0-0.558,0v0.223     c-0.124,0-0.261,0-0.409,0v-0.223c-0.149,0-0.31,0-0.483,0v0.26c-0.125,0-0.236,0-0.334,0v-0.26c-0.198,0-0.41,0-0.633,0v0.26     c-0.396,0-0.781,0-1.152,0v-0.26c-0.149,0-0.285,0-0.41,0v0.112l-0.037,0.037v0.037l-0.038,0.037v0.075     c0,0.024-0.012,0.037-0.038,0.037c-0.025,0-0.037,0.012-0.037,0.037h-0.037c-0.099,0-0.198,0-0.297,0     c-0.075,0.025-0.149,0.038-0.223,0.038c-0.025,0.024-0.063,0.037-0.112,0.037l-0.037,0.037c-0.024,0.025-0.061,0.037-0.112,0.037     l-0.037,0.038h-0.037c-0.074,0.024-0.148,0.037-0.223,0.037c-0.05,0-0.1,0.012-0.149,0.036l-0.037,0.037v0.037     c-0.025,0-0.05,0.013-0.074,0.039l-0.075,0.037c0,0.024-0.012,0.037-0.037,0.037l-0.074,0.074h-0.037     c0,0.024-0.013,0.037-0.038,0.037v0.074l-0.037,0.037H45.42v0.037c0,0.025,0,0.05,0,0.074v0.038c0,0.025,0,0.049,0,0.074v0.52     c0,0.026,0,0.05,0,0.074c0,0.05,0,0.1,0,0.149c0,0.05,0,0.088,0,0.112v0.148c0,0.05,0,0.1,0,0.149c0,0.05,0,0.087,0,0.112     c0,0.05,0,0.1,0,0.148s0,0.099,0,0.149c0,0.025,0,0.05,0,0.075v0.037l0.112,0.11h0.037c0.024,0,0.049,0.014,0.074,0.039     c0.024,0,0.037,0.012,0.037,0.037l0.038,0.037c0.024,0,0.037,0.012,0.037,0.037v0.706h-0.037c0,0.024-0.013,0.038-0.038,0.038     v0.037h-0.037c-0.074,0-0.162,0-0.26,0v0.111c-0.024,0-0.075,0-0.149,0c-0.024,0-0.049,0-0.074,0v0.038c0,0.075,0,0.148,0,0.223     c0,0.074,0,0.148,0,0.223c0,0.049,0,0.112,0,0.187c0,0.099,0,0.174,0,0.223c0,0.074,0,0.149,0,0.224c0,0.073,0,0.148,0,0.222     c0,0.074,0,0.15,0,0.224s0,0.148,0,0.223c0,0.074,0,0.136,0,0.187c0,0.074,0,0.161,0,0.259c0,0.05,0,0.112,0,0.186     c0,0.075,0,0.148,0,0.224c0,0.074,0,0.148,0,0.222s0,0.149,0,0.223c0,0.075,0,0.149,0,0.224c0,0.049,0,0.11,0,0.186     c0,0.098,0,0.174,0,0.223c0,0.073,0,0.149,0,0.223c0,0.074,0,0.149,0,0.223c0,0.075,0,0.149,0,0.223c0,0.049,0,0.124,0,0.223     c0,0.074,0,0.138,0,0.186c0,0.074,0,0.162,0,0.261c0,0.05,0,0.111,0,0.186c0,0.074,0,0.149,0,0.224c0,0.074,0,0.148,0,0.223     c0,0.074,0,0.136,0,0.186c0,0.099,0,0.186,0,0.26c0,0.049,0,0.112,0,0.187c0,0.098,0,0.172,0,0.222c0,0.075,0,0.149,0,0.223     c0,0.049,0,0.124,0,0.223c0,0.075,0,0.137,0,0.187c0,0.049,0,0.099,0,0.148v0.112c0,0.073,0,0.136,0,0.186v0.148     c0,0.025,0,0.062,0,0.111c0,0.026,0,0.05,0,0.075c0.025,0,0.05,0,0.074,0v0.223c-2.157,0-4.314,0-6.47,0c-0.05,0-0.099,0-0.148,0     c-0.025,0-0.062,0-0.113,0v-0.074c0-0.025,0-0.049,0-0.074s0-0.05,0-0.075v-0.075c0-0.024,0-0.049,0-0.074v-0.037     c0-0.025,0-0.049,0-0.075v-0.036c0-0.025,0-0.05,0-0.075h-0.036v-0.038c-0.1,0-0.199,0-0.297,0v-0.446     c0.024,0,0.049-0.013,0.074-0.038c0-0.099,0-0.173,0-0.223c0-0.075,0-0.149,0-0.223c0-0.075,0-0.149,0-0.224     c0-0.073,0-0.147,0-0.223c0-0.05,0-0.124,0-0.222c0-0.074,0-0.137,0-0.186c0-0.074,0-0.161,0-0.261c0-0.049,0-0.111,0-0.186     c0-0.074,0-0.149,0-0.223s0-0.149,0-0.224c0-0.074,0-0.135,0-0.186c0-0.098,0-0.185,0-0.26c0-0.049,0-0.111,0-0.185     c0-0.1,0-0.174,0-0.224c0-0.074,0-0.148,0-0.224c0-0.073,0-0.147,0-0.222c0-0.074,0-0.149,0-0.222c0-0.05,0-0.125,0-0.225     c0-0.074,0-0.135,0-0.186c0-0.074,0-0.162,0-0.26c0-0.05,0-0.112,0-0.186c0-0.075,0-0.148,0-0.223c0-0.074,0-0.149,0-0.223     c0-0.074,0-0.137,0-0.187c0-0.099,0-0.186,0-0.261c0-0.049,0-0.11,0-0.186c0-0.074,0-0.135,0-0.186c-0.05,0-0.099,0-0.149,0     c-0.1,0-0.186,0-0.261,0h-0.036c-0.025,0-0.05,0.013-0.075,0.038c-0.025,0-0.038,0.013-0.038,0.038h-0.037     c-0.024,0-0.061,0.012-0.111,0.036c-0.05,0-0.1,0.012-0.148,0.038v0.148c-1.587,0.025-3.173,0.038-4.76,0.038     c-0.149,0-0.273,0-0.373,0v0.186l-0.074,0.074v0.038l-0.038,0.037v0.038h-0.037l-0.036,0.038v0.074h-0.038     c0,0.024-0.012,0.037-0.037,0.037v0.074c-0.024,0-0.038,0.012-0.038,0.038v0.074h-0.037l-0.075,0.075v0.037     c-0.024,0-0.036,0.012-0.036,0.037V23h-0.038v0.075h-0.037v0.036c-0.024,0-0.037,0.013-0.037,0.037v0.039h-0.075v0.074h0.037     v0.111l0.038,0.037v0.038c0.024,0,0.037,0.012,0.037,0.036v0.038h0.037v0.037c0.025,0,0.038,0.012,0.038,0.037v0.446     c-0.025,0.025-0.049,0.037-0.075,0.037c-0.173,0-0.36,0-0.557,0l-0.038,0.037v0.075c-0.024,0-0.037,0.013-0.037,0.038v0.037     c0,0.024-0.012,0.037-0.037,0.037l-0.037,0.036v0.039h-0.038v0.038c0,0.024-0.012,0.037-0.037,0.037v0.037l-0.037,0.036v0.038     h-0.037V24.6h-0.037v0.073l-0.037,0.038v0.037H30.77v0.038c0,0.025-0.013,0.036-0.037,0.036v0.038h-0.038v0.037     c0,0.025-0.012,0.038-0.038,0.038c0,0.024-0.012,0.037-0.037,0.037v0.076h-0.038v0.185c0,0.025-0.012,0.038-0.037,0.038     c0,0.026-0.013,0.038-0.038,0.038v0.037c-0.024,0.024-0.049,0.037-0.074,0.037v0.074h-0.037v0.075l-0.037,0.038v0.037     c0,0.025-0.013,0.037-0.038,0.037v0.037c0,0.024-0.012,0.037-0.037,0.037v0.039l-0.037,0.036c0,0.025-0.012,0.038-0.037,0.038     v0.111c0,0.025-0.013,0.038-0.037,0.038l-0.039,0.037c0,0.024-0.011,0.037-0.036,0.037v0.037l-0.038,0.038v0.037h-0.036v0.038     c-0.026,0.024-0.051,0.038-0.076,0.038v0.037l-0.037,0.038c0,0.024-0.013,0.037-0.037,0.037v0.038     c0,0.024-0.012,0.037-0.037,0.037v0.037c0,0.024-0.012,0.037-0.038,0.037v0.111c-0.024,0-0.037,0.012-0.037,0.037v0.038h-0.038     l0.038,0.036v0.037c0.024,0,0.037,0.013,0.037,0.039v0.037h0.038v0.483l-0.038,0.038c0,0.024-0.013,0.037-0.037,0.037v0.037     h-0.038V27.5l-0.038,0.037v0.075l-0.037,0.038c-0.024,0-0.05,0-0.074,0v0.037c-0.174,0-0.36,0-0.559,0     c-0.023-0.024-0.061-0.037-0.111-0.037c-0.025,0-0.05-0.013-0.075-0.038c-0.024-0.025-0.049-0.038-0.073-0.038     c-0.025-0.025-0.063-0.037-0.112-0.037c-0.074-0.024-0.137-0.037-0.186-0.037v-0.037c-0.075-0.024-0.149-0.037-0.223-0.037     c-0.074-0.025-0.137-0.037-0.186-0.037s-0.099,0-0.148,0c-0.05-0.026-0.087-0.037-0.111-0.037     c-0.075-0.025-0.15-0.038-0.224-0.038c-0.024-0.025-0.062-0.038-0.111-0.038c-0.025,0-0.062-0.011-0.112-0.037     c-0.05-0.024-0.086-0.038-0.11-0.038c-0.051-0.024-0.101-0.037-0.149-0.037c-0.025,0-0.051-0.013-0.075-0.039     c-0.075-0.024-0.137-0.036-0.186-0.036c-0.049-0.025-0.099-0.038-0.148-0.038c-0.025,0-0.063,0-0.112,0v-0.037     c-0.05-0.025-0.1-0.037-0.148-0.037c-0.05-0.024-0.087-0.038-0.113-0.038c-0.049,0-0.098-0.012-0.148-0.037     c-0.049-0.024-0.1-0.036-0.149-0.036c-0.024-0.026-0.062-0.038-0.111-0.038c-0.049-0.025-0.1-0.037-0.15-0.037     c-0.074,0-0.124-0.012-0.148-0.039c-0.024-0.024-0.049-0.037-0.074-0.037c-0.049-0.024-0.087-0.036-0.111-0.036     c-0.05,0-0.1,0-0.15,0c-0.073-0.026-0.135-0.038-0.186-0.038l-0.036-0.037v-0.447h0.036v-0.148c0.025,0,0.038-0.012,0.038-0.037     h0.038c0-0.025,0.012-0.038,0.038-0.038V25.9l0.037-0.037v-0.037c0.024-0.025,0.049-0.038,0.074-0.038v-0.111h0.037v-0.037     c0.025,0,0.051,0,0.075,0v-0.074h0.037v-0.038c0.025-0.024,0.05-0.038,0.074-0.038v-0.075h0.037c0.025,0,0.037-0.012,0.037-0.037     v-0.037h0.038v-0.074h0.037v-0.074c0.024,0,0.037-0.013,0.037-0.038v-0.036h0.037v-0.038c0.025-0.025,0.05-0.037,0.075-0.037     v-0.076h0.038c0-0.024,0.012-0.037,0.037-0.037l0.037-0.038V24.86l0.038-0.038c0-0.024,0.013-0.036,0.037-0.036v-0.149     c0.025,0,0.037-0.012,0.037-0.037v-0.038h0.075v-0.074l0.074-0.074v-0.076c0.026,0,0.037-0.011,0.037-0.036     c0.025,0,0.038-0.013,0.038-0.037h0.036c0-0.024,0.013-0.037,0.038-0.037v-0.112l0.075-0.074v-0.037l0.074-0.074     c0.025,0,0.037-0.013,0.037-0.037v-0.038h0.076v-0.075l0.037-0.037v-0.076l0.038-0.037v-0.074h0.037v-0.037h0.038l0.074-0.038     v-0.074l0.037-0.037v-0.074h0.037v-0.037c0.025,0,0.037-0.012,0.037-0.037v-0.037h0.037l0.038-0.039v-0.073h0.037v-0.15h0.038     l0.037-0.037v-0.075c0.025,0,0.05,0,0.074,0h0.039v-0.112h0.036c0-0.024,0.013-0.037,0.037-0.037v-0.111h0.037v-0.037     l0.037-0.038h0.038v-0.075c0-0.024,0.012-0.038,0.037-0.038v-0.111l0.036-0.037c0-0.024,0.014-0.037,0.039-0.037v-0.074h0.075     v-0.074c0.024,0,0.049,0,0.073,0c0-0.024,0.013-0.038,0.038-0.038v-0.038c0.024,0,0.037-0.012,0.037-0.037v-0.111l0.038-0.038     h0.036l0.075-0.074v-0.074c0.024,0,0.05,0,0.075,0c0-0.025,0.012-0.038,0.037-0.038v-0.075h0.037v-0.036l0.037-0.038v-0.037     h0.037c0.025,0,0.038-0.012,0.038-0.037v-0.038l0.037-0.036c0-0.026,0.013-0.038,0.038-0.038v-0.073h0.038v-0.037l0.036-0.037     c0.025,0,0.037-0.014,0.037-0.039h0.038v-0.037l0.038-0.037v-0.075h0.037V20.77h0.037v-0.038l0.037-0.037     c0.025,0,0.038-0.013,0.038-0.037h0.037l0.074-0.075v-0.038c0.025,0,0.038-0.013,0.038-0.037v-0.037h0.038v-0.075     c0.024,0,0.037-0.013,0.037-0.038l0.037-0.037v-0.037l0.039-0.038v-0.037h0.037l0.037-0.039c0-0.024,0.013-0.037,0.037-0.037     l0.037-0.037v-0.038c0.025-0.024,0.049-0.036,0.075-0.036v-0.038h0.074v-0.112h0.038v-0.112l0.037-0.037v-0.074h0.037     c0-0.025,0.013-0.037,0.037-0.037v-0.298h0.038V19.17l-0.038-0.038v-0.148c-0.024-0.025-0.05-0.037-0.074-0.037V18.91     c0-0.025-0.012-0.037-0.037-0.037v-0.037l-0.038-0.038c0-0.024-0.012-0.038-0.037-0.038v-0.037l-0.038-0.037h-0.037l-0.112-0.074     v-0.038H28.91c-0.025-0.024-0.05-0.037-0.075-0.037l-0.037-0.037v-0.075c-0.025-0.024-0.062-0.036-0.112-0.036l-0.037-0.038     c0-0.025-0.013-0.038-0.038-0.038c-0.024-0.024-0.049-0.037-0.075-0.037c0-0.024-0.012-0.037-0.037-0.037h-0.037v-0.036     c0-0.026-0.013-0.038-0.037-0.038c-0.026,0-0.038-0.012-0.038-0.037c-0.025-0.024-0.049-0.037-0.075-0.037     c-1.189-0.025-2.367-0.038-3.532-0.038v-0.037c-0.025,0-0.038-0.013-0.038-0.038v-0.037c0-0.024-0.013-0.037-0.037-0.037     l-0.148-0.148c-0.024,0-0.049-0.013-0.074-0.038h-0.038c-0.025,0-0.05,0-0.074,0c0-0.025-0.012-0.038-0.037-0.038     c-0.049,0-0.087,0-0.112,0v0.038c-0.024,0-0.049,0-0.074,0h-0.074c-0.348,0-0.67,0-0.968,0v-0.074     c-0.769,0-1.537,0.013-2.305,0.037c-0.025,0.025-0.05,0.038-0.075,0.038c-0.199,0-0.384,0-0.557,0h-0.038l-0.074,0.074     c-0.024,0-0.038,0.013-0.038,0.038c-0.024,0-0.036,0.012-0.036,0.036h-0.038c0,0.025-0.012,0.038-0.037,0.038h-0.037v0.037     l-0.038,0.037c0,0.025-0.012,0.038-0.036,0.038c0,0.025-0.013,0.037-0.039,0.037v0.038l-0.036,0.037     c0,0.025-0.012,0.037-0.038,0.037v0.074c-0.025,0-0.049,0-0.074,0l-0.039,0.037H19.54v0.037l-0.038,0.038     c-0.024,0-0.037,0.012-0.037,0.038c-0.025,0-0.037,0.012-0.037,0.036h-0.037c-0.025,0.025-0.05,0.037-0.075,0.037v0.038     c-0.024,0-0.037,0.012-0.037,0.037h-0.036v0.037c-0.026,0.026-0.05,0.038-0.076,0.038c-0.024,0-0.049,0-0.074,0     c-0.025,0-0.037,0.012-0.037,0.037h-0.037v0.074l-0.037,0.037v0.038c0,0.025-0.013,0.038-0.038,0.038v0.037     c-0.025,0-0.037,0.012-0.037,0.037c-0.025,0-0.038,0.013-0.038,0.038h-0.037c0,0.024-0.013,0.037-0.037,0.037v0.037     c-0.026,0-0.038,0.013-0.038,0.038H18.72v0.074c-0.024,0-0.036,0.013-0.036,0.038l-0.075,0.074v0.037     c0,0.025-0.012,0.037-0.038,0.037h-0.037c-0.024,0-0.037,0.013-0.037,0.038h-0.037c0,0.024-0.013,0.037-0.037,0.037v0.037     c-0.025,0-0.038,0.012-0.038,0.038c-0.024,0-0.037,0.011-0.037,0.035h-0.037v0.039l-0.037,0.037v0.037     c-0.025,0-0.038,0.012-0.038,0.037h-0.074v0.036c-0.025,0-0.037,0.014-0.037,0.038v0.037h-0.038v0.039h-0.037     c0,0.023-0.012,0.037-0.038,0.037c-0.024,0-0.049,0.012-0.074,0.037h-0.038v0.037c0,0.025-0.013,0.037-0.037,0.037v0.038h-0.038     v0.038l-0.036,0.036V20.1l-0.039,0.037c0,0.025,0.013,0.05,0.039,0.075v0.037c-0.025,0.025-0.039,0.05-0.039,0.075     s0.013,0.037,0.039,0.037c0,0.024,0,0.05,0,0.075c0,0.024,0,0.05,0,0.074c0,0.024,0,0.049,0,0.075c0,0.025,0,0.049,0,0.075v0.074     c0,0.025,0,0.049,0,0.075c0,0.025,0,0.049,0,0.074s0,0.05,0,0.074c0,0.025,0,0.05,0,0.074v0.037c0,0.025,0,0.051,0,0.076     c0,0.024,0,0.049,0,0.074v0.036c-0.025,0.025-0.051,0.05-0.075,0.074c0,0.025,0,0.05,0,0.075c-0.024,0-0.05,0-0.074,0     c0,0.024,0,0.049,0,0.075c-0.025,0.024-0.049,0.049-0.074,0.074c-0.025,0.025-0.05,0.037-0.074,0.037     c0,0.025-0.013,0.038-0.038,0.038s-0.062,0.012-0.111,0.037c-0.025,0-0.05,0-0.075,0c-0.024-0.025-0.049-0.037-0.074-0.037     c-0.024,0-0.037-0.013-0.037-0.038c-2.207,0-4.413,0-6.62,0c-0.769,0-1.548,0-2.343,0c-0.694,0-1.388,0-2.083,0V21.55     c-0.025,0-0.049,0-0.074,0v-0.074H6.004c0-0.026-0.013-0.038-0.038-0.038V21.29c-0.024,0-0.062,0-0.11,0v-0.038     c0-0.073,0-0.135,0-0.186v-0.037c-0.084-0.024-0.159-0.037-0.224-0.037c0-0.025,0-0.05,0-0.075v-0.037c0-0.025,0-0.049,0-0.074     V20.77c0-0.025,0-0.05,0-0.074c-0.716,0-1.422,0-2.119,0c0,0.049,0,0.099,0,0.148c0,0.074,0,0.149,0,0.222     c0,0.076,0,0.15,0,0.224s0,0.136,0,0.186c0,0.074,0,0.161,0,0.259c0,0.05,0,0.113,0,0.187c0,0.075,0,0.148,0,0.223     c0,0.075,0,0.149,0,0.223c0,0.075,0,0.15,0,0.224c0,0.074,0,0.149,0,0.223c0,0.05,0,0.111,0,0.186c0,0.025,0,0.05,0,0.075v0.408     c-0.125,0-0.248,0-0.372,0v-0.036c-0.322-0.025-0.669-0.038-1.042-0.038v0.26c-0.025,0.026-0.049,0.038-0.075,0.038v0.372H1.988     c-0.025,0-0.05,0-0.075,0c-0.147,0-0.31,0-0.482,0c0.024,0.001,0.036,0.013,0.036,0.037l0.037,0.037H1.467     c-0.049,0-0.086,0-0.111,0L1.318,24.19c-0.024,0-0.049,0-0.074,0c-0.1,0-0.174,0-0.224,0c-0.123,0-0.235,0-0.334,0v-0.038     c0-0.024,0-0.062,0-0.111c0-0.025,0-0.062,0-0.111v-0.075c0-0.05,0-0.1,0-0.149c0-0.025,0-0.063,0-0.111c0-0.025,0-0.049,0-0.074     c0-0.05,0-0.086,0-0.112c0-0.049,0-0.087,0-0.111c0-0.049,0-0.086,0-0.111c0-0.026,0-0.063,0-0.111c0-0.05,0-0.087,0-0.113     c0-0.049,0-0.086,0-0.111c0-0.024,0-0.062,0-0.111c0-0.026,0-0.062,0-0.112c0-0.025,0-0.062,0-0.111c0-0.025,0-0.05,0-0.075     c0-0.05,0-0.099,0-0.148c0-0.025,0-0.063,0-0.111c0.049,0,0.111,0,0.186,0v-0.298c0-0.024,0.013-0.036,0.037-0.036v-0.038     c0-0.05,0-0.124,0-0.223c0-0.075,0-0.137,0-0.186c0-0.075,0-0.149,0-0.223c0-0.074,0-0.149,0-0.224s0-0.148,0-0.223     c0-0.074,0-0.148,0-0.223c0-0.074,0-0.136,0-0.186c0-0.075,0-0.162,0-0.261c0-0.049,0-0.111,0-0.186c0-0.073,0-0.149,0-0.223     c0-0.074,0-0.15,0-0.223c0-0.074,0-0.149,0-0.224c0-0.074,0-0.148,0-0.223c0-0.049,0-0.112,0-0.186c0-0.099,0-0.173,0-0.223     c0-0.074,0-0.149,0-0.223c0-0.075,0-0.148,0-0.223c0-0.074,0-0.149,0-0.223c0-0.074,0-0.148,0-0.224c0-0.075,0-0.137,0-0.186     c0-0.075,0-0.161,0-0.26c0-0.049,0-0.112,0-0.186c0-0.075,0-0.149,0-0.224s0-0.149,0-0.223c0-0.074,0-0.136,0-0.186     c0-0.099,0-0.186,0-0.261c0-0.05,0-0.111,0-0.186c0-0.099,0-0.172,0-0.223c0-0.074,0-0.148,0-0.223c0-0.073,0-0.148,0-0.224     c0-0.074,0-0.148,0-0.222H0.872v-0.038l-0.038-0.037c-0.025-0.024-0.037-0.05-0.037-0.074c0-0.025,0-0.049,0-0.075     c0-0.024,0-0.048,0-0.074v-0.037c0-0.025,0-0.05,0-0.075c0-0.023,0-0.048,0-0.073c0-0.026,0-0.051,0-0.076v-0.037     c0-0.024,0-0.049,0-0.074v-0.039c0-0.025,0-0.049,0-0.073c0-0.025,0-0.049,0-0.075c0-0.024,0-0.049,0-0.075     c0-0.024,0-0.049,0-0.074v-0.074c0-0.025,0-0.049,0-0.074c0-0.026,0-0.05,0-0.075c0-0.025,0-0.05,0-0.075s0-0.05,0-0.075v-0.037     c0-0.025,0-0.049,0-0.074s0-0.049,0-0.075v-0.074H0.723c-0.025,0-0.037-0.013-0.037-0.038v-0.186c0-0.025,0-0.051,0-0.075v-0.26     c-0.05,0-0.112,0-0.187,0v-0.335c0.272,0,0.546,0,0.818,0v0.037c0.273,0,0.534,0,0.781,0v0.335c-0.025,0-0.062,0-0.111,0     l0.036,0.037c0.472,0,0.931,0,1.377,0v0.261c0.049,0,0.086,0,0.111,0v0.038c0,0.05,0,0.111,0,0.186c0,0.099,0,0.173,0,0.223     c0,0.075,0,0.149,0,0.223c0,0.075,0,0.149,0,0.225c0,0.074,0,0.148,0,0.222c0,0.05,0,0.125,0,0.224c0,0.075,0,0.136,0,0.186     c0,0.074,0,0.16,0,0.26c0,0.05,0,0.112,0,0.186c0,0.075,0,0.148,0,0.223s0,0.149,0,0.224c0,0.074,0,0.135,0,0.186     c0,0.099,0,0.187,0,0.26c0,0.049,0,0.112,0,0.186c0.768,0,1.549,0,2.343,0c0-0.074,0-0.148,0-0.223c0-0.075,0-0.148,0-0.223     c0-0.051,0-0.125,0-0.223c0-0.05,0-0.099,0-0.148c0.049,0,0.086,0,0.11,0c0.075,0,0.149,0,0.224,0c1.115,0,2.219,0,3.309,0     c0-0.051,0-0.101,0-0.15c0-0.049,0-0.099,0-0.148s0-0.086,0-0.112c0-0.049,0-0.099,0-0.148c0-0.051,0-0.1,0-0.149     c0-0.025,0-0.063,0-0.111c0-0.05,0-0.101,0-0.149v-0.037c-0.942,0-1.884,0-2.826,0v-0.075c-0.125,0-0.248,0-0.372,0v-0.445     c-0.025,0-0.037-0.013-0.037-0.039v-0.297H6.228v-0.037c0-0.049,0-0.111,0-0.186c0-0.025,0-0.061,0-0.111     c0-0.076,0-0.137,0-0.187c0-0.074,0-0.125,0-0.148c0-0.049,0-0.112,0-0.187c0-0.05,0-0.099,0-0.148c0-0.05,0-0.111,0-0.186     c0-0.05,0-0.088,0-0.112c0-0.074,0-0.136,0-0.185c0-0.075,0-0.137,0-0.187c0-0.049,0-0.1,0-0.149c0-0.049,0-0.11,0-0.186     c0-0.024,0-0.074,0-0.148c0-0.05,0-0.099,0-0.149c0-0.049,0-0.098,0-0.149c0-0.074,0-0.136,0-0.187c0-0.049,0-0.098,0-0.147     c0-0.05,0-0.111,0-0.186c-0.025,0-0.038-0.013-0.038-0.038v-0.334c0-0.024,0.012-0.037,0.038-0.037V10.06     c0.049,0,0.099,0,0.147,0V9.911c0.05,0,0.1-0.013,0.149-0.038V9.8c0.075,0,0.149-0.012,0.223-0.038     c0.025,0,0.038-0.013,0.038-0.038c0.124,0,0.248,0,0.373,0c3.147,0,6.284,0,9.406,0c0.1,0,0.187,0,0.261,0     c0.446-0.025,0.893-0.037,1.339-0.037H18.2V9.651c0.248,0.025,0.508,0.037,0.782,0.037c0.222,0.024,0.433,0.037,0.632,0.037     h0.222c0.372,0,0.746,0,1.116,0v0.038c0.075,0,0.174,0,0.299,0L21.287,9.8h0.037l0.038,0.038c0,0.024,0.013,0.036,0.037,0.036     v0.484c-0.024,0-0.037,0.012-0.037,0.037h-0.038v0.075l-0.037,0.037v0.074c-0.024,0-0.036,0.012-0.036,0.038l-0.037,0.037     c0,0.024-0.013,0.038-0.039,0.038c0,0.024-0.012,0.036-0.037,0.036l-0.073,0.075v0.037l-0.076,0.073v0.037l-0.149,0.149h-0.037     v0.076l-0.075,0.036v0.038l-0.074,0.111h-0.037v0.037l-0.074,0.075v0.037l-0.112,0.074v0.039c-0.025,0-0.037,0.012-0.037,0.037     v0.036c0,0.025-0.013,0.038-0.037,0.038v0.075c-0.025,0-0.051,0-0.076,0c0,0.023-0.013,0.037-0.036,0.037     c0,0.024-0.012,0.037-0.038,0.037l-0.036,0.037c-0.025,0-0.05,0-0.075,0v0.075c-0.025,0-0.037,0.013-0.037,0.037v0.037h-0.038     v0.112c-0.024,0-0.036,0.013-0.036,0.037l-0.075,0.074h-0.037v0.038c-0.025,0-0.038,0.012-0.038,0.038L19.8,12.403     c0,0.025-0.013,0.037-0.039,0.037v0.037c-0.024,0-0.036,0.013-0.036,0.037l-0.075,0.111h-0.036v0.038l-0.075,0.074v0.037h-0.038     v0.075c-0.024,0-0.037,0.013-0.037,0.038v0.037h-0.037c0,0.024-0.013,0.037-0.037,0.037h-0.038c-0.025,0-0.037,0.012-0.037,0.038     l-0.037,0.037v0.037h-0.036l-0.039,0.037v0.037h-0.038c0,0.024-0.012,0.037-0.037,0.037l-0.074,0.076h-0.037v0.037l-0.037,0.036     v0.038h-0.038v0.037l-0.037,0.038v0.038l-0.074,0.074h-0.037l-0.076,0.074c-0.024,0-0.036,0.012-0.036,0.037H18.61l-0.112,0.149     h-0.037v0.038c-0.025,0-0.037,0.012-0.037,0.036v0.039c-0.049,0-0.087,0-0.112,0l-0.037,0.036c0,0.025-0.013,0.038-0.038,0.038     L18.2,14.038c-0.024,0-0.05,0-0.074,0c0,0.025-0.013,0.038-0.038,0.038c-0.025,0.025-0.048,0.038-0.074,0.038l-0.036,0.036v0.038     h-0.076c0,0.025-0.013,0.037-0.037,0.037l-0.074,0.075h-0.039v0.036c-0.025,0.025-0.049,0.037-0.074,0.037h-0.037     c-0.049,0-0.086,0-0.112,0v0.039c-0.049,0-0.087,0-0.111,0c-1.314,0-2.628,0-3.942,0v0.11l-0.037,0.038v0.111l-0.112,0.075     c0,0.023,0,0.049,0,0.074s0,0.05,0,0.075v0.037c0,0.024,0,0.05,0,0.074v0.075c0,0.024,0,0.049,0,0.074v0.037     c0,0.025,0,0.05,0,0.075c0,0.024,0,0.049,0,0.073v0.038c0,0.024,0,0.05,0,0.075c0.942,0,1.859,0,2.752,0c0.62,0,1.228,0,1.821,0     h0.038c0-0.025,0.012-0.039,0.038-0.039v-0.037c0.024,0,0.036-0.012,0.036-0.038h0.038c0.024,0,0.049-0.012,0.074-0.037     c0.024,0,0.037-0.012,0.037-0.036H18.2c0-0.025,0.013-0.038,0.037-0.038v-0.037c0.025,0,0.038-0.012,0.038-0.037     c0.024,0,0.037-0.013,0.037-0.037h0.037c0-0.025,0.013-0.037,0.037-0.037h0.038l0.074-0.075h0.037     c0-0.024,0.012-0.037,0.037-0.037v-0.074c0.025,0,0.038-0.013,0.038-0.039v-0.037c0-0.024,0.012-0.037,0.037-0.037v-0.037h0.038     c0.024,0,0.036-0.013,0.036-0.038l0.038-0.038v-0.073c0.025,0,0.038-0.014,0.038-0.038h0.037     c0.025-0.026,0.049-0.038,0.074-0.038v-0.037c0.024,0,0.049-0.013,0.075-0.037v-0.037c0-0.026,0.013-0.039,0.037-0.039v-0.037     l0.037-0.036h0.037c0-0.025,0.012-0.037,0.037-0.037v-0.075c0.025,0,0.037-0.012,0.037-0.038h0.038v-0.074     c0.025,0,0.039-0.012,0.039-0.038h0.036l0.037-0.037v-0.038c0-0.024,0.012-0.036,0.037-0.036v-0.075h0.038l0.037-0.038     c0.024-0.024,0.049-0.037,0.073-0.037v-0.037l0.038-0.038h0.036c0-0.023,0.013-0.037,0.039-0.037h0.036     c0.025,0,0.038-0.013,0.038-0.037s0.013-0.037,0.038-0.037v-0.037h0.036c0-0.025,0.013-0.038,0.039-0.038v-0.074     c0.024,0,0.036-0.013,0.036-0.038c0.026,0,0.038-0.012,0.038-0.037l0.037-0.038c0.024,0,0.05,0,0.075,0v-0.036l0.036-0.037     v-0.076c0.025,0,0.038-0.013,0.038-0.037c0.024,0,0.037-0.013,0.037-0.037v-0.111h0.037l0.038-0.038     c0-0.025,0.012-0.037,0.036-0.037v-0.037c0.026,0,0.038-0.012,0.038-0.038h0.036v-0.037l0.037-0.038v-0.037     c0.025,0,0.039-0.012,0.039-0.037l0.037-0.037h0.037v-0.038h0.037c0.025,0,0.037-0.012,0.037-0.037l0.077-0.074v-0.037     c0.024,0,0.036-0.013,0.036-0.037c0.024,0,0.037-0.012,0.037-0.037h0.037c0-0.025,0.013-0.037,0.038-0.037v-0.075h0.038     c0-0.025,0.012-0.038,0.037-0.038c0-0.024,0.013-0.037,0.037-0.037c0.025,0,0.038-0.012,0.038-0.037     c0.024,0,0.037-0.012,0.037-0.037h0.037c0-0.025,0.012-0.037,0.038-0.037v-0.075c0.025,0,0.038-0.013,0.038-0.037     c0.025,0,0.038-0.013,0.038-0.038v-0.037c0.023,0,0.036-0.012,0.036-0.037c0.024,0,0.037-0.012,0.037-0.037h0.037     c0.025-0.026,0.05-0.037,0.076-0.037V11.77l0.036-0.036v-0.038h0.037c0-0.024,0.012-0.036,0.038-0.036     c0-0.025,0.013-0.037,0.037-0.037v-0.039h0.038v-0.11c0.024,0,0.037-0.013,0.037-0.038h0.038c0.075,0,0.136,0,0.186,0v-0.038     c0.224,0,0.446,0,0.669,0h0.038c0.099,0,0.211,0,0.334,0c0.05,0,0.087,0,0.112,0c0.049,0,0.099,0,0.148,0     c0.074,0,0.136,0,0.186,0h0.037c0.273,0,0.545,0,0.817,0h0.298v-0.037h0.037v-0.038l0.037-0.037V11.25l0.038-0.038h0.075v-0.036     c0-0.025,0.013-0.051,0.037-0.076c0-0.024,0.012-0.05,0.037-0.073c0-0.025,0-0.05,0-0.076c0-0.023,0-0.049,0-0.074v-0.073     c0-0.025,0-0.05,0-0.075c0-0.024,0-0.05,0-0.074c0-0.025,0-0.05,0-0.075c0.025-0.025,0.05-0.049,0.075-0.074     c0.025,0,0.05,0,0.074,0h0.038V10.32c0.025,0,0.038-0.012,0.038-0.037c0.049-0.025,0.086-0.038,0.111-0.038     c0.571,0,1.14,0,1.711,0V9.8c-0.42,0-0.855,0-1.302,0c-0.075,0-0.161,0-0.261,0c-0.024,0-0.048,0-0.073,0V9.093     c0.073,0,0.148,0,0.223,0c0.694,0,1.387,0,2.082,0c0-0.025,0.012-0.037,0.037-0.037l0.037-0.037c0.025,0,0.038-0.013,0.038-0.038     V8.944h0.037c0.023-0.024,0.062-0.038,0.111-0.038l0.038-0.036h0.036c0-0.025,0.013-0.039,0.037-0.039h0.038     c0.173,0,0.347,0,0.521,0c0.024,0,0.049,0.013,0.074,0.039h0.037c0.025,0.024,0.05,0.036,0.076,0.036v0.038h0.037l0.037,0.075     c0,0.024,0.012,0.037,0.037,0.037v0.334c0.819,0,1.625,0,2.417,0v0.074c0.025,0,0.05,0,0.075,0v0.074c0,0.025,0,0.051,0,0.075     v0.038c0,0.025,0,0.049,0,0.074c0,0.024,0,0.051,0,0.075c0,0.025,0,0.049,0,0.074c0,0.025,0,0.049,0,0.075v0.037     c0,0.024,0,0.05,0,0.074v0.037c0,0.025,0,0.05,0,0.075v0.038c1.14,0,2.293,0,3.458,0c0-0.05,0-0.1,0-0.149     c0-0.074,0-0.148,0-0.222c0-0.075,0-0.15,0-0.224c0-0.075,0-0.136,0-0.186c0-0.074,0-0.162,0-0.261c0-0.048,0-0.111,0-0.186     c0-0.074,0-0.149,0-0.223c0-0.074,0-0.148,0-0.223c0-0.074,0-0.136,0-0.187c0-0.098,0-0.187,0-0.259c0-0.05,0-0.113,0-0.186     c0-0.1,0-0.174,0-0.224c0-0.074,0-0.148,0-0.222c-0.248,0-0.496,0-0.745,0c0,0.024-0.012,0.036-0.037,0.036L33.67,7.532h-0.037     c-0.049,0.024-0.101,0.037-0.149,0.037h-0.037c0,0.024-0.013,0.037-0.037,0.037c-0.024,0-0.038,0.013-0.038,0.038V7.68h-0.037     v0.038c-0.025,0-0.037,0.012-0.037,0.037c-0.024,0.024-0.05,0.036-0.075,0.036l-0.037,0.038c-0.026,0-0.037,0.012-0.037,0.037     c-0.05,0-0.087,0-0.112,0L33,7.904c-0.049,0-0.099,0-0.148,0c-2.157-0.026-4.314-0.039-6.47-0.039v0.039     c-0.076-0.026-0.161-0.039-0.261-0.039h-0.075c0-0.075,0-0.124,0-0.147V7.494c0-0.049,0-0.099,0-0.148V7.308     c0-0.074,0-0.148,0-0.223c0-0.05,0-0.112,0-0.185c0-0.075,0-0.137,0-0.187c0-0.05,0-0.112,0-0.187c0-0.074,0-0.148,0-0.222     c0-0.049,0-0.099,0-0.149c0-0.074,0-0.148,0-0.222c0-0.05,0-0.111,0-0.187c0-0.049,0-0.099,0-0.148c0-0.075,0-0.148,0-0.223     c0-0.075,0-0.136,0-0.187c0-0.049,0-0.111,0-0.186c0-0.073,0-0.136,0-0.186s0-0.111,0-0.186c0.149,0,0.297,0,0.446,0l0.037,0.037     c2.207,0,4.389,0.013,6.544,0.037v0.074c0.05,0,0.113,0,0.187,0v0.037h0.075l0.037,0.037c0.025,0.025,0.062,0.037,0.112,0.037     l0.074,0.039h0.037c0.05,0.024,0.099,0.037,0.148,0.037V5.04c0.026,0,0.05,0,0.076,0c0,0.025,0.012,0.038,0.037,0.038     s0.037,0.011,0.037,0.037c0.024,0,0.037,0.013,0.037,0.038h0.038c0.174,0,0.347,0,0.521,0c0-0.025,0-0.051,0-0.075     c0-0.099,0-0.175,0-0.224c0-0.074,0-0.148,0-0.223c0-0.05,0-0.124,0-0.224c0.1,0,0.187,0,0.26,0c0.025,0,0.049,0,0.075,0     c0.793,0,1.587,0,2.379,0v0.372h-0.038c0,0.074,0,0.136,0,0.187c0,0.049,0,0.099,0,0.148c0.645,0,1.289,0,1.935,0V4.779     c0.024,0,0.049,0,0.074,0V4.668c0.174,0,0.346,0,0.52,0V4.631c-0.024,0-0.049-0.012-0.073-0.037V4.111l0.036-0.038V4.036     l0.037-0.037V3.85c0.1,0.025,0.199,0.037,0.299,0.037V3.85c0-0.049,0-0.086,0-0.11c0-0.025,0-0.051,0-0.075     c0-0.025,0-0.062,0-0.111c0-0.025,0-0.051,0-0.075V3.403l0.036-0.037V3.069c0.496,0,0.992,0,1.488,0v0.187     c0.074,0,0.137,0,0.186,0v0.52c-0.025,0-0.037,0.013-0.037,0.038v0.073c0,0.025,0,0.05,0,0.075v0.038c0.099,0,0.173,0,0.223,0     v0.669c0.198,0,0.384,0,0.559,0v0.223h0.036v0.039h0.037v0.037l0.038,0.037V5.04l0.037,0.038v0.037c0.421,0,0.867,0,1.339,0     c0-0.075,0-0.148,0-0.224c0-0.024,0-0.061,0-0.111h-0.038V4.445c0.77,0,1.537,0,2.306,0c0.124,0,0.247,0,0.373,0v0.223     c0,0.049,0,0.099,0,0.148v0.074c0,0.075,0,0.137,0,0.187c0.693,0,1.388,0,2.082,0h0.037c0-0.024,0.013-0.038,0.039-0.038     c0.024,0,0.062-0.012,0.111-0.037V4.966c0.025-0.025,0.049-0.037,0.074-0.037c0.025,0,0.038-0.014,0.038-0.039     c0.049,0,0.086,0,0.111,0c0.025,0,0.063,0,0.112,0c0.024-0.024,0.061-0.037,0.111-0.037c0.05-0.024,0.1-0.037,0.149-0.037h0.075     c0.024,0,0.05-0.012,0.074-0.037h0.037l0.038-0.037c0.024,0,0.048,0,0.074,0c0.026-0.025,0.05-0.037,0.075-0.037l0.037-0.037     c0.049,0,0.112,0,0.186,0c0.025,0,0.062-0.013,0.112-0.037c0.049-0.024,0.086-0.037,0.111-0.037h0.038     c0-0.025,0.012-0.038,0.037-0.038c0.049,0,0.111,0,0.186,0V4.52h0.038c0.024-0.024,0.049-0.037,0.074-0.037l0.037-0.037     c0.025,0,0.062,0,0.112,0c0.049,0,0.098-0.012,0.148-0.038h0.038c0.049-0.025,0.11-0.038,0.187-0.038h0.037     c0.024-0.024,0.062-0.037,0.111-0.037c0.025,0,0.062-0.012,0.112-0.037h0.037c0.024-0.025,0.062-0.038,0.111-0.038     c0.075-0.024,0.125-0.037,0.149-0.037l0.037-0.038c0.05,0,0.1,0,0.149,0c0.075,0,0.136,0,0.186,0h0.037     c0.026-0.024,0.062-0.037,0.111-0.037h0.038c0.049-0.024,0.087-0.036,0.111-0.036c0.074,0,0.149-0.013,0.224-0.038V4.036h0.037     c0.024-0.024,0.049-0.037,0.074-0.037V3.961c0.075,0,0.161,0,0.261,0c0.074,0,0.136-0.012,0.186-0.037h0.037     c0.048-0.024,0.111-0.038,0.186-0.038h0.037c0.024-0.024,0.074-0.037,0.149-0.037c0.049,0,0.098,0,0.148,0     c0.075-0.024,0.148-0.036,0.223-0.036c0.074-0.025,0.136-0.038,0.185-0.038l0.037-0.036c0.025,0,0.05,0,0.075,0h0.038     c0.049,0,0.087,0,0.111,0c0.025,0,0.037-0.013,0.037-0.039l0.037-0.037V3.589h0.037V3.553c0.124,0,0.236,0,0.334,0v0.148     c1.884-0.024,3.781-0.037,5.689-0.037h0.037c0.049,0,0.099,0,0.148,0c0.126,0,0.249,0,0.373,0v0.222c0,0.025,0,0.063,0,0.112     c0,0.049,0,0.099,0,0.148c0,0.05,0,0.112,0,0.186s0,0.149,0,0.223c0,0.075,0,0.149,0,0.223s0,0.136,0,0.187     c0,0.099,0,0.186,0,0.26c0,0.049,0,0.111,0,0.187c0,0.099,0,0.173,0,0.223c0,0.074,0,0.147,0,0.223c0,0.049,0,0.123,0,0.223     c0,0.074,0,0.148,0,0.223c0,0.049,0,0.124,0,0.222c0,0.075,0,0.137,0,0.187c0,0.074,0,0.148,0,0.223s0,0.149,0,0.223     c0,0.075,0,0.136,0,0.186c0,0.099,0,0.187,0,0.26c0,0.074,0,0.136,0,0.185c0,0.1,0,0.186,0,0.261c0,0.051,0,0.11,0,0.186     c0,0.074,0,0.149,0,0.223s0,0.149,0,0.223c0,0.049,0,0.123,0,0.223c-0.124,0-0.247,0-0.373,0V8.871c-1.907,0-3.816,0-5.726,0     H54.94c-0.174,0-0.36,0-0.558,0c-0.075-0.025-0.149-0.039-0.224-0.039c-0.024,0-0.037-0.012-0.037-0.037     c-0.049-0.024-0.111-0.037-0.185-0.037c-0.025,0-0.05,0-0.075,0c-0.073,0-0.136-0.013-0.187-0.038V8.684     c-0.024-0.025-0.061-0.038-0.11-0.038c-0.05-0.024-0.099-0.036-0.149-0.036l-0.037-0.038c-0.075-0.025-0.148-0.037-0.223-0.037     l-0.074-0.038c-0.026,0-0.05-0.012-0.074-0.037c-0.051-0.024-0.1-0.037-0.15-0.037c-0.049,0-0.098,0-0.149,0     c-0.024-0.025-0.061-0.038-0.11-0.038c-0.025,0-0.062-0.013-0.112-0.038c-0.05-0.025-0.086-0.037-0.111-0.037     c-0.049-0.025-0.1-0.037-0.149-0.037s-0.098-0.012-0.148-0.037V8.201c-0.05-0.025-0.087-0.039-0.111-0.039     c-0.05-0.024-0.112-0.036-0.186-0.036c-0.049,0-0.099-0.013-0.148-0.037c-0.051-0.025-0.087-0.038-0.112-0.038     c-0.074,0-0.136,0-0.185,0c-0.026,0-0.076-0.012-0.149-0.037c-0.076-0.025-0.149-0.039-0.223-0.039     C50.937,7.952,50.898,7.94,50.85,7.94c-0.05-0.024-0.099-0.036-0.149-0.036c-0.051,0-0.086-0.014-0.112-0.039     c-0.049-0.024-0.086-0.037-0.111-0.037H50.44c-0.049-0.025-0.098-0.038-0.148-0.038V7.755c-0.025,0-0.05,0-0.076,0V7.718     c-0.024,0-0.049,0-0.073,0c-0.05-0.025-0.087-0.038-0.112-0.038c-0.049,0-0.085-0.012-0.111-0.037     c-0.05-0.024-0.099-0.038-0.149-0.038c-0.05-0.025-0.099-0.037-0.148-0.037c-0.049-0.026-0.111-0.037-0.186-0.037     c-0.918,0-1.835,0-2.752,0v0.037c-0.049,0-0.099,0-0.147,0c0,0.074,0,0.124,0,0.149c0,0.073,0,0.147,0,0.222     c0.024,0.075,0.037,0.149,0.037,0.222c0,0.076,0,0.15,0,0.225c0,0.05,0,0.124,0,0.224c0,0.074,0,0.135,0,0.185     c0,0.075,0,0.162,0,0.261c0,0.05,0,0.111,0,0.186c0,0.074,0,0.149,0,0.223c0,0.074,0,0.148,0,0.223     c0,0.075-0.013,0.137-0.037,0.186c0,0.1,0,0.186,0,0.26c0,0.025,0,0.05,0,0.075c4.908,0,9.816,0,14.725,0v-0.038     c0-0.025,0-0.05,0-0.075s0-0.049,0-0.074V9.985c0-0.025,0-0.05,0-0.074V9.874c0-0.024,0-0.049,0-0.074V9.725     c0-0.025,0-0.049,0-0.074V9.613c0-0.024,0-0.05,0-0.075s0-0.049,0-0.074c0-0.024,0-0.049,0-0.074l-0.037-0.037V8.758     c0.074,0,0.137,0,0.186,0V8.684c0.868,0,1.723,0,2.565,0V8.72c0.099,0,0.198,0,0.298,0c0.025,0,0.049,0.013,0.075,0.038h0.037     v0.037l0.037,0.037c0.025,0,0.05,0.013,0.073,0.039v0.036h0.039l0.038,0.038c0.049,0,0.074,0.013,0.074,0.037v0.038h0.036     c0,0.024,0.013,0.037,0.039,0.037c0.024,0,0.062,0.012,0.111,0.037V8.72c0.024,0,0.05,0,0.074,0V8.684c0.298,0,0.596,0,0.893,0     h0.037l0.037,0.036v0.038c0.025,0,0.05,0,0.074,0v0.148h0.039v0.038l0.036,0.037c0.025,0,0.037,0.012,0.037,0.038v0.074h0.037     v0.074h0.037v0.075c0.025,0,0.039,0.012,0.039,0.037v0.075h0.036v0.037c0,0.025,0.013,0.037,0.037,0.037v0.037h0.037v0.112     c0.025,0,0.038,0.013,0.038,0.037v0.149L66.356,9.8v0.409c0.992,0,1.996,0,3.012,0c0.024-0.025,0.049-0.038,0.075-0.038     c0.024,0,0.061,0.012,0.111,0.038h0.037c2.182,0,4.375,0,6.583,0v0.26c0.173,0.024,0.334,0.037,0.483,0.037v0.335     c-0.124,0-0.261,0-0.41,0v0.223c0,0.025,0.013,0.037,0.038,0.037c0.074,0,0.161,0,0.26,0v0.112h0.036v0.371     c-0.024,0-0.049,0-0.073,0c0,0.025,0,0.051,0,0.076c0,0.049,0,0.11,0,0.186c0,0.049,0,0.086,0,0.111c0,0.05,0,0.111,0,0.186     c0,0.05,0,0.1,0,0.148c0,0.05,0,0.1,0,0.149c0,0.074,0,0.136,0,0.186c0,0.05,0,0.099,0,0.148c0,0.051,0,0.113,0,0.187     c0,0.025,0,0.075,0,0.149c0,0.05,0,0.112,0,0.187c0,0.024,0,0.062,0,0.111c0,0.075,0,0.137,0,0.186c0,0.049,0,0.088,0,0.111     c3.049,0,6.086,0,9.111,0c0-0.023,0-0.05,0-0.074c0-0.049,0-0.099,0-0.148c0-0.05,0-0.1,0-0.15c0.023,0,0.049,0,0.074,0     c0.148,0,0.297,0,0.447,0v0.186c0,0.05,0,0.087,0,0.112c0.024,0,0.062,0,0.111,0h0.038c0.198,0,0.396,0,0.593,0v-0.298     c0.075,0,0.149,0,0.224,0v0.075l0.037,0.075v0.036l0.111,0.112c0.025,0,0.038,0.012,0.038,0.037c0.024-0.025,0.049-0.025,0.074,0     c0-0.049,0-0.086,0-0.111c0-0.049,0-0.111,0-0.186c0-0.025,0-0.049,0-0.074c0.075,0,0.137,0,0.187,0v0.036     c0.049,0,0.098,0,0.148,0v0.075c0.024,0,0.037,0.013,0.037,0.038v0.223c1.612,0,3.212,0,4.797,0v-0.223c0.149,0,0.285,0,0.409,0     v0.223c1.314,0,2.627,0,3.942,0v0.187c0,0.025,0,0.049,0,0.075c0,0.024,0,0.049,0,0.074v0.037c0,0.05,0,0.087,0,0.111     C96.885,14.176,96.885,14.201,96.885,14.225z M63.306,10.209c0.496,0,1.004,0,1.525,0V9.985c-0.521,0-1.03,0-1.525,0V10.209z      M43.895,5.486l0.038,0.037V5.486H43.895z M39.992,7.755c-0.274,0-0.558,0-0.856,0V7.494c-0.621,0-1.253,0-1.896,0v0.038h-0.076     v0.037c0,0.074,0,0.149,0,0.222c0,0.075,0,0.149,0,0.225c0,0.049,0,0.123,0,0.223c0,0.074,0.013,0.136,0.038,0.187     c0,0.073,0,0.148,0,0.222c-0.024,0.074-0.038,0.149-0.038,0.224c0,0.074,0,0.148,0,0.223c0.026,0,0.051,0,0.076,0     c2.229,0.025,4.461,0.037,6.693,0.037c0-0.024,0-0.05,0-0.074c0-0.099,0-0.186,0-0.261c0-0.05,0-0.111,0-0.185     c0-0.1,0-0.174,0-0.224c0-0.075,0-0.149,0-0.225c0-0.073,0-0.147,0-0.222c0-0.075,0-0.149,0-0.222c0-0.05,0-0.112,0-0.186     c-0.297-0.025-0.595-0.038-0.893-0.038h-0.111c-0.148,0-0.297,0-0.447,0v0.261c-0.322,0-0.657,0-1.004,0v0.297     c-0.471-0.025-0.967-0.037-1.486-0.037V7.755z M33.372,19.021v0.149h-0.037v0.26c-0.025,0.025-0.05,0.038-0.075,0.038     c0,0.023-0.012,0.035-0.037,0.035v0.039c0,0.024,0,0.062,0,0.111c0,0.024,0,0.05,0,0.074c0,0.05,0,0.088,0,0.112     c0,0.05,0,0.099,0,0.148c0,0.024,0,0.062,0,0.111c0,0.025,0,0.062,0,0.112c0,0.025,0,0.062,0,0.111c0,0.024,0,0.049,0,0.074     c0,0.05,0,0.099,0,0.148c0,0.025,0,0.063,0,0.113c0,0.024,0,0.049,0,0.074c0,0.049,0,0.087,0,0.112c0,0.024,0,0.049,0,0.074     h0.037c0,0.024,0.014,0.037,0.038,0.037v0.111l0.074,0.076v0.074l0.038,0.036c0.024,0,0.037,0.012,0.037,0.038     c0.025,0,0.037,0.012,0.037,0.036l0.036,0.038c0.025,0.025,0.051,0.037,0.075,0.037h0.038v0.037l0.037,0.038     c0.024,0,0.049,0.013,0.073,0.036c0.026,0.026,0.05,0.038,0.076,0.038c0.024,0.025,0.049,0.037,0.074,0.037     c0.05,0,0.099,0.013,0.148,0.038c1.017,0,2.057,0,3.124,0c0.026-0.025,0.051-0.038,0.076-0.038c0.049,0,0.098-0.012,0.148-0.037     c0.024-0.025,0.061-0.038,0.111-0.038v-0.074c0.025-0.025,0.05-0.037,0.075-0.037h0.038V21.29h0.036v-0.038l0.075-0.073v-0.037     c0.025-0.025,0.05-0.037,0.075-0.037v-0.039h0.036c0-0.024,0-0.049,0-0.073c0-0.025,0-0.05,0-0.075c0-0.025,0-0.062,0-0.111     c0-0.025,0-0.05,0-0.075v-0.037c0-0.05,0-0.087,0-0.112c0-0.025,0-0.051,0-0.075c0-0.05,0-0.086,0-0.111V20.36     c0-0.024,0-0.061,0-0.111c0-0.024,0-0.05,0-0.075c0-0.024,0-0.049,0-0.074c0-0.049,0-0.087,0-0.111v-0.038     c0-0.025,0-0.061,0-0.111c0-0.024,0-0.049,0-0.076c0-0.025,0-0.061,0-0.11l-0.036-0.037v-0.298c-0.025,0-0.037-0.012-0.037-0.037     c-0.025,0-0.038-0.012-0.038-0.037h-0.038l-0.037-0.038v-0.074c0-0.025-0.013-0.037-0.036-0.037v-0.075l-0.075-0.074H37.5     c-0.024,0-0.05,0-0.074,0h-0.037c-0.497,0-1.004,0-1.525,0h-0.038v0.037c-0.024,0-0.037,0.012-0.037,0.037h-0.038l-0.036,0.038     c-0.025,0-0.038,0.012-0.038,0.037c-0.024,0-0.037,0.012-0.037,0.037h-0.037c-0.026,0-0.05,0.013-0.075,0.038     c-0.025,0-0.038,0.011-0.038,0.037c-0.024,0.024-0.049,0.038-0.073,0.038l-0.039,0.037c-0.024,0-0.037,0.012-0.037,0.037h-0.038     v0.038c-0.024,0-0.037,0.012-0.037,0.037h-0.037v0.037l-0.073,0.112c-0.026,0-0.039,0.012-0.039,0.037h-0.036l-0.074,0.074     c-0.024,0-0.049,0.011-0.075,0.036v0.038l-0.038,0.037v0.039l-0.037,0.037v0.037l-0.074,0.074v0.038l-0.037,0.038V20.1     l-0.038,0.037v0.037l-0.036,0.039v0.111c-0.025,0.024-0.051,0.037-0.075,0.037v0.149c0.024,0,0.037,0.013,0.037,0.037     c0.024,0,0.038,0.013,0.038,0.038v0.223l0.036,0.037v0.222h0.038v0.076c0.025,0,0.037,0.012,0.037,0.037v0.037     c0,0.024,0.012,0.036,0.038,0.036c0.024,0,0.037,0.012,0.037,0.038v0.186c-0.049,0-0.086,0-0.111,0c-0.025,0-0.062,0-0.111,0     c-0.025,0-0.062,0-0.111,0l-0.038-0.038v-0.037h-0.111v-0.037h-0.038l-0.074-0.074v-0.074l-0.038-0.037v-0.074H34.19v-0.039     c-0.023,0-0.037-0.012-0.037-0.037v-0.074l-0.037-0.037V20.77h-0.038v-0.261l-0.037-0.037V20.36h-0.037v-0.037     c0-0.024,0-0.049,0-0.075v-0.037c0-0.025,0-0.05,0-0.075v-0.223c0-0.024,0-0.049,0-0.074v-0.037c0-0.026,0-0.051,0-0.076v-0.074     c0-0.025,0-0.05,0-0.074v-0.076c0-0.024,0-0.048,0-0.073v-0.037c0-0.025,0-0.05,0-0.075v-0.074l0.037-0.038v-0.26     c-0.099,0-0.198,0-0.298,0v0.037c-0.073,0-0.172,0-0.296,0H33.41v0.037H33.372z M22.142,11.808c0-0.026,0.014-0.039,0.039-0.039     v-0.036h-0.039V11.808z M3.512,17.161c0,0.052,0,0.125,0,0.224c0,0.074,0,0.136,0,0.186c0,0.075,0,0.149,0,0.223     c0,0.074,0,0.149,0,0.224s0,0.148,0,0.223s0,0.15,0,0.223c0,0.075,0,0.138,0,0.187c0,0.098,0,0.186,0,0.26     c0,0.05,0,0.112,0,0.187c0,0.074,0,0.148,0,0.223c0,0.075,0,0.15,0,0.224c0,0.074,0,0.147,0,0.222c0,0.076,0,0.149,0,0.224     c0,0.024,0,0.062,0,0.111c0.697,0,1.403,0,2.119,0c0-0.025,0-0.049,0-0.074v-0.038c0-0.025,0-0.05,0-0.075v-0.037     c0.076,0,0.149,0,0.224,0V19.84H5.818v-0.707c0-0.025,0.012-0.037,0.038-0.037c0-0.075,0-0.149,0-0.224c0-0.074,0-0.149,0-0.223     v-0.149c0-0.024,0-0.049,0-0.075c0-0.074,0-0.136,0-0.186c0-0.074,0-0.161,0-0.261c0-0.049,0-0.111,0-0.186     c0-0.074,0-0.148,0-0.223s0-0.149,0-0.223c0-0.074,0-0.135,0-0.187c0-0.049,0-0.098,0-0.147c-0.299,0-0.608,0-0.93,0     c-0.049,0-0.124,0-0.223,0c-0.397,0-0.793,0-1.19,0C3.512,17.063,3.512,17.112,3.512,17.161z M14.705,19.84     c0.024,0,0.049,0,0.074,0c0-0.024-0.012-0.037-0.038-0.037L14.705,19.84z" /></g></g></g></symbol>
++<symbol id="kill-headshot" viewBox="0 0 32 32" preserveAspectRatio="xMidYMid meet"><rect x="28.437" y="10.648" fill="currentColor" width="3.149" height="0.861"/><rect x="27.524" y="8.531" transform="matrix(0.7026 -0.7116 0.7116 0.7026 2.1814 23.1408)" fill="currentColor" width="2.5" height="0.859"/><rect x="28.611" y="12.046" transform="matrix(0.7032 -0.711 0.711 0.7032 -0.8341 24.5945)" fill="currentColor" width="0.86" height="2.501"/><rect x="26.869" y="13.128" transform="matrix(0.9028 -0.43 0.43 0.9028 -3.3506 13.0957)" fill="currentColor" width="0.86" height="1.667"/><rect x="26.401" y="7.718" transform="matrix(0.5382 -0.8428 0.8428 0.5382 5.7095 26.7163)" fill="currentColor" width="1.667" height="0.86"/><path fill="currentColor" d="M27.299,10.939l-2.667-1.046l-7.114,0.018c-0.267-0.822-1.557-2.424-1.92-2.813     c-0.364-0.387-1.284-1.21-2.375-1.742c-1.09-0.534-2.592-0.97-4.044-1.065C7.727,4.196,6.467,4.484,5.571,4.798     C4.674,5.113,3.368,5.839,2.325,7.001c-1.042,1.163-1.671,3.368-1.671,5.887c0,1.769,1.454,5.959,1.345,7.666l-0.292,2.761     c-0.218,0.945-0.289,2.145-0.289,2.145c0.447,0.532,1.925,2.204,3.475,3.366c1.551,1.162,3.658,2.76,5.693,2.737     c2.034-0.023,2.494-0.436,3.365-0.896c0.872-0.461,1.042-0.824,1.17-1.164c0.127-0.339-0.103-0.774-0.249-1.234     c-0.144-0.461,0.024-0.872,0.249-1.042c0.223-0.169,0.574-0.533,0.914-0.823c0.339-0.292,0.702-1.042,0.896-1.599     c0.193-0.558,0.557-2.108,0.774-2.642c0.218-0.532,0.823-1.912,0.993-2.398c0.17-0.484,0.146-1.622-0.072-2.249     c-0.218-0.627-0.218-1.213-0.146-1.966c0.073-0.751,0.508-0.994,0.508-2.378c0-0.31-0.104-0.683-0.304-1.057l5.978-0.026     L27.299,10.939z M8.491,13.291l-1.089,1.236l-1.332-0.97l-0.921,0.631l-0.582-1.696L3.89,12.445l0.073-1.066L2.34,10.893v-0.072     l1.283-0.751L3.212,8.714h1.694l0.243-1.26l0.993,0.437L6.917,6.8l0.485,1.042L8.88,7.527l0.314,1.284l1.891,1.283l-0.944,1.066     l0.944,0.993l-1.43,0.266l-0.12,1.188L8.491,13.291z M12.134,16.448c-0.724-0.062-1.574-0.509-1.84-0.896     c-0.267-0.387-0.363-1.018,0-1.308c0.363-0.29,1.138-0.896,2.325-0.774c1.188,0.121,1.938,0.881,1.889,1.481     c-0.048,0.601-0.461,0.988-0.896,1.183C13.175,16.326,12.422,16.473,12.134,16.448z M17.125,23.06c0,0-0.112,0.294-0.291,0.436     c-0.483,0.388-0.558,0.437-0.848,0.461c-0.291,0.024-0.8,0-1.09,0s-0.727-0.218-1.065-0.389c-0.339-0.169-0.823-0.678-0.921-0.75     c-0.097-0.073-0.351-0.416-0.169-0.557c0.287-0.224,0.727-0.606,1.066-0.679c0.338-0.073,0.762-0.193,1.313-0.193     c0.552,0,1.35-0.049,1.641,0.096c0.291,0.146,0.581,0.484,0.581,0.655C17.342,22.311,17.125,23.06,17.125,23.06z M18.602,14.487     c0.068,0.252-0.28,0.704-0.34,0.969c-0.097,0.436,0.024,0.703,0,0.992c-0.023,0.291-0.217,0.412-0.217,0.412     s-0.218-0.097-0.534-0.218c-0.315-0.121-0.75-0.483-0.75-0.775c0-0.291,0.024-0.702,0.315-0.969c0.291-0.266,0.8-0.604,1.14-0.63     C18.554,14.244,18.516,14.171,18.602,14.487z"/></symbol>
 +</svg>
 diff --git a/web/split-renderer.mjs b/web/split-renderer.mjs
 new file mode 100644
@@ -19346,6 +19616,136 @@ index 0000000..40e94ce
 + assert.deepEqual(errors,[]);
 + console.log('PASS',backend,{deagle:[a.anim.frame,b.anim.frame,rewind.anim.frame],knife:knife.anim,ak:ak.anim,fire:fire.anim,pov:[povA.anim.frame,povB.anim.frame],train:process.env.TRAIN==='1'});
 +}finally{await browser.close();}
+diff --git a/web/test-detail-audio-browser.mjs b/web/test-detail-audio-browser.mjs
+new file mode 100644
+index 0000000..bfc7d9c
+--- /dev/null
++++ b/web/test-detail-audio-browser.mjs
+@@ -0,0 +1,22 @@
++import fs from 'node:fs/promises';import {chromium} from 'playwright';import assert from 'node:assert/strict';
++const cases=JSON.parse(await fs.readFile(new URL('./test-detail-audio-fixtures.json',import.meta.url),'utf8')),root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM??'/tmp/radio-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++try {
++ const p=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];p.on('pageerror',e=>errors.push(e.message));
++ await p.addInitScript(()=>{window.__peak=0;window.__detailStarts=[];const C=window.AudioContext;const orig=C.prototype.createGain;C.prototype.createGain=function(){const g=orig.call(this),connect=g.connect,ctx=this;g.connect=function(dest,...args){if(dest===ctx.destination){const meter=ctx.createAnalyser();meter.fftSize=2048;connect.call(g,meter);const buf=new Float32Array(2048);setInterval(()=>{meter.getFloatTimeDomainData(buf);for(const x of buf)window.__peak=Math.max(window.__peak,Math.abs(x))},10)}return connect.call(g,dest,...args)};return g;}});
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=await fs.readFile('/tmp/sfx-quality-assets/'+key).catch(()=>fs.readFile('/tmp/radio-assets/'+key).catch(()=>null));return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key.endsWith('.json')?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL??'http://127.0.0.1:8793/');
++ await p.evaluate(async()=>{const {ReplayAudio,isDetailEffect}=await import('./replay-audio.js');const old=ReplayAudio.prototype.play;ReplayAudio.prototype.play=function(e,key,sample,due,speed,epoch,resume){const before=new Set(this.voices);const result=old.call(this,e,key,sample,due,speed,epoch,resume);if(isDetailEffect(e.path)){const v=[...this.voices].find(v=>!before.has(v));if(v)window.__detailStarts.push({path:e.path,time:e.time,entity:e.entity,rate:v.source.playbackRate.value,duration:sample.buffer.duration,sampleRate:sample.buffer.sampleRate,left:v.left.gain.value,right:v.right.gain.value,profile:this.profile,listener:this.listener?.slot});}return result;}});
++ await p.locator('#demo').setInputFiles('/tmp/dust-radio.dem');
++ await p.waitForFunction(()=>document.querySelector('#mapname').textContent==='de_dust2'&&document.querySelectorAll('.player').length>0&&!document.querySelector('#protocolToggle').disabled,null,{timeout:120000});
++ for(const c of cases){
++  await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},c.event.time-.4);
++  await p.locator('.player[data-slot="'+c.slot+'"]').click();await p.waitForTimeout(600);
++  await p.locator('#play').click();
++  await p.waitForFunction(e=>window.__detailStarts.some(x=>x.path===e.path&&Math.abs(x.time-e.time)<1e-5&&x.entity===e.entity),c.event,{timeout:20000});
++  const hit=await p.evaluate(e=>window.__detailStarts.find(x=>x.path===e.path&&Math.abs(x.time-e.time)<1e-5&&x.entity===e.entity),c.event);
++  assert.equal(hit.listener,c.slot);assert.equal(hit.profile,'enhanced');assert(hit.left>0||hit.right>0);assert(Math.abs(hit.rate-c.event.pitch/100)<1e-7);
++  console.log(c.kind,hit);await p.locator('#play').click();
++ }
++ const peak=await p.evaluate(()=>window.__peak);assert(peak>0&&peak<=.9951);assert.deepEqual(errors,[]);console.log('PASS actual Dust2 demo application playback, recorded step/spray/slash, decoded device PCM, peak',peak);
++}finally{await browser.close()}
+diff --git a/web/test-detail-audio-fixtures.json b/web/test-detail-audio-fixtures.json
+new file mode 100644
+index 0000000..bdb860e
+--- /dev/null
++++ b/web/test-detail-audio-fixtures.json
+@@ -0,0 +1,71 @@
++[
++  {
++    "kind": "step",
++    "event": {
++      "attenuation": 0.796875,
++      "channel": 4,
++      "entity": 6,
++      "flags": 3,
++      "kind": "sound",
++      "origin": [
++        -409,
++        2214,
++        -91
++      ],
++      "path": "sound/player/pl_step1.wav",
++      "pitch": 100,
++      "serviceId": 6,
++      "static": false,
++      "time": 92.12899017333984,
++      "volume": 0.49803921580314636,
++      "endAt": 92.43135833740234
++    },
++    "slot": 6
++  },
++  {
++    "kind": "slash",
++    "event": {
++      "attenuation": 0.796875,
++      "channel": 1,
++      "entity": 10,
++      "flags": 10,
++      "kind": "sound",
++      "origin": [
++        160,
++        2463,
++        -103
++      ],
++      "path": "sound/weapons/knife_slash1.wav",
++      "pitch": 94,
++      "serviceId": 6,
++      "static": false,
++      "time": 148.85049438476562,
++      "volume": 1,
++      "endAt": 150.56491088867188
++    },
++    "slot": 10
++  },
++  {
++    "kind": "spray",
++    "event": {
++      "attenuation": 0.796875,
++      "channel": 2,
++      "entity": 121,
++      "flags": 2,
++      "kind": "sound",
++      "origin": [
++        145,
++        2232,
++        -59
++      ],
++      "path": "sound/player/sprayer.wav",
++      "pitch": 100,
++      "serviceId": 6,
++      "static": false,
++      "time": 106.13337707519531,
++      "volume": 1,
++      "endAt": 112.08187866210938
++    },
++    "slot": 10
++  }
++]
+diff --git a/web/test-detail-audio.mjs b/web/test-detail-audio.mjs
+new file mode 100644
+index 0000000..9e3f55b
+--- /dev/null
++++ b/web/test-detail-audio.mjs
+@@ -0,0 +1,19 @@
++import assert from 'node:assert/strict';
++import {ReplayAudio,isDetailEffect,isKnifeSwingEffect,isSprayEffect,isMovementEffect,detailMix} from './replay-audio.js';
++const step='sound/player/pl_step1.wav',spray='sound/player/sprayer.wav',slash='sound/weapons/knife_slash1.wav',explosion='sound/weapons/explode3.wav';
++assert(isDetailEffect(step)&&isDetailEffect(spray)&&isDetailEffect(slash)&&!isDetailEffect(explosion));
++assert(isMovementEffect('sound/player/pl_jumpland2.wav'));assert(isKnifeSwingEffect(slash)&&isSprayEffect(spray));
++assert(!isDetailEffect('sound/ambience/music.wav')&&!isDetailEffect('sound/weapons/knife_custom.wav'));
++const makeParam=()=>({value:0,setTargetAtTime(v){this.value=v;}});
++const node=()=>({connect(){},gain:makeParam(),frequency:makeParam(),Q:makeParam()});
++const ctx={createBiquadFilter:node,currentTime:0};const mix=detailMix(ctx,node(),'enhanced');
++assert.equal(mix.knife.gain.value,-1.5);assert.equal(mix.knifePresence.gain.value,4);assert.equal(mix.spray.gain.value,-2);
++mix.set('classic',true);assert.deepEqual([mix.knife.gain.value,mix.knifePresence.gain.value,mix.spray.gain.value],[0,0,0]);
++const ev=(path,time=1,entity=1)=>({kind:'sound',path,time,entity,channel:1,origin:[0,0,0],pitch:100,volume:1,attenuation:.8});
++const replay=new ReplayAudio();replay.setEvents([ev(step),ev(spray,1.1,2),ev(slash,1.2,3),ev(explosion,7,5)],1);
++replay.context={state:'running',currentTime:10};replay.manifest={files:Object.fromEntries([step,spray,slash,explosion].map(path=>[path,{bytes:100}]))};
++const requests=[];replay.get=path=>{requests.push(path);replay.pending.set(path,new Promise(()=>{}));return replay.pending.get(path);};
++replay.prefetch(1);assert.deepEqual(requests,[step,spray,slash,explosion]);assert(replay.pending.size<=6);
++replay.pending.clear();requests.length=0;for(let i=0;i<6;i++)replay.pending.set('busy'+i,new Promise(()=>{}));replay.schedule(1.3,1,1);
++assert.deepEqual(requests,[step,spray]);assert.equal(replay.pending.size,8);assert.equal(replay.counters.budget,1);
++console.log('PASS exact detail allowlist, neutral Classic, target-specific EQ, bounded warmup and existing two urgent slots for genuine short cues');
 diff --git a/web/test-director-browser.mjs b/web/test-director-browser.mjs
 new file mode 100644
 index 0000000..a28680d
@@ -20166,6 +20566,37 @@ index 0000000..3534948
 +let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
 +assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
 +}finally{await browser.close()}
+diff --git a/web/test-headshot-icon-browser.mjs b/web/test-headshot-icon-browser.mjs
+new file mode 100644
+index 0000000..ebd3f6c
+--- /dev/null
++++ b/web/test-headshot-icon-browser.mjs
+@@ -0,0 +1,25 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
++ page.on("pageerror",e=>errors.push(String(e.message)));
++ await page.route(root+"**",async route=>{const name=route.request().url().slice(root.length),body=await fs.readFile("/tmp/radio-assets/"+name).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:name==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++ await page.goto(process.env.REPLAY_URL??"http://127.0.0.1:8809/");
++ await page.locator("#demo").setInputFiles("/tmp/dust-radio.dem");
++ await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:100000});
++ await page.locator("#view2").click();
++ const seek=async time=>page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},time);
++ await seek(114.9);
++ const hs=page.locator("#feed .kill").filter({hasText:"Na\x60Vi Zeus"});
++ await hs.waitFor({timeout:20000});const icon=hs.locator(".headshot");
++ await page.waitForFunction(()=>[...document.querySelectorAll("#feed .headshot use")].some(el=>el.getAttribute("href")?.endsWith("#kill-headshot")&&el.getBBox().width>0),null,{timeout:10000});
++ assert((await icon.locator("use").getAttribute("href")).endsWith("#kill-headshot"));
++ assert.equal(await hs.locator(".death-weapon").getAttribute("title"),"Headshot");
++ await hs.screenshot({path:"/tmp/killfeed-headshot-icon.png"});
++ await seek(134.5);const non=page.locator("#feed .kill").filter({hasText:"Na\x60Vi Edward"});await non.waitFor({timeout:20000});
++ assert.equal(await non.locator(".headshot").count(),0,"non-headshot must not receive the icon");
++ assert.deepEqual(errors,[]);console.log("PASS genuine pinned Valve headshot symbol rendered on actual DeathMsg, absent on non-headshot");
++}finally{await browser.close();}
 diff --git a/web/test-hud-metadata-browser.mjs b/web/test-hud-metadata-browser.mjs
 new file mode 100644
 index 0000000..606bb82
@@ -21591,7 +22022,7 @@ index 0000000..82dcc4a
 +await fs.writeFile("/tmp/mobile-layout-results.json",JSON.stringify(out,null,2));
 diff --git a/web/test-movement-audio.mjs b/web/test-movement-audio.mjs
 new file mode 100644
-index 0000000..2ffdfb6
+index 0000000..b3b2131
 --- /dev/null
 +++ b/web/test-movement-audio.mjs
 @@ -0,0 +1,48 @@
@@ -21604,8 +22035,8 @@ index 0000000..2ffdfb6
 +const node=()=>({destinations:[],connect(dest){this.destinations.push(dest);},disconnect(){}}),gain=()=>({...node(),gain:makeParam()});
 +const mock={currentTime:10,createGain:gain,createBiquadFilter:()=>({...node(),gain:makeParam(),frequency:makeParam(),Q:makeParam()})};
 +const target=node(),mix=movementMix(mock,target,"enhanced");
-+assert.equal(mix.low.type,"lowshelf");assert.equal(mix.low.frequency.value,320);assert.equal(mix.low.gain.value,-2);
-+assert.equal(mix.presence.type,"peaking");assert.equal(mix.presence.frequency.value,1500);assert.equal(mix.presence.gain.value,3.5);
++assert.equal(mix.low.type,"lowshelf");assert.equal(mix.low.frequency.value,320);assert.equal(mix.low.gain.value,-3);
++assert.equal(mix.presence.type,"peaking");assert.equal(mix.presence.frequency.value,1500);assert.equal(mix.presence.gain.value,5);
 +assert.equal(mix.input.gain.value,Math.pow(10,1/20));
 +assert.deepEqual(mix.input.destinations,[mix.low]);assert.deepEqual(mix.low.destinations,[mix.presence]);assert.deepEqual(mix.presence.destinations,[target]);
 +mix.set("classic");assert.deepEqual([mix.input.gain.value,mix.low.gain.value,mix.presence.gain.value],[1,0,0]);
@@ -21643,6 +22074,89 @@ index 0000000..2ffdfb6
 +  }finally{globalThis.fetch=previous;}
 +}
 +console.log("PASS movement mix neutral/classic, actual event onset/pitch, own attack, simultaneous remote phase, exact cutoff ramp, bounded raw queue");
+diff --git a/web/test-native-bob-browser.mjs b/web/test-native-bob-browser.mjs
+new file mode 100644
+index 0000000..5ee983d
+--- /dev/null
++++ b/web/test-native-bob-browser.mjs
+@@ -0,0 +1,77 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++const backend=process.env.BACKEND||'webgpu',base=process.env.REPLAY_URL||'http://127.0.0.1:8806/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',web=process.env.REPLAY_WEB||'/tmp/replay59-build';
++const {initSync,Replay}=await import(web+'/pkg/cstrike_web.js');initSync({module:await fs.readFile(web+'/pkg/cstrike_web_bg.wasm')});
++const assets=['/tmp/deploy-animation-assets','/tmp/radio-assets','/tmp/sky-render-fix/assets'];
++const args=backend==='webgl2'?['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-webgpu']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/tmp/radio-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args});
++const errors=[];
++const near=(a,b,tol=.005)=>{assert(a&&b&&a.length===b.length);a.forEach((v,i)=>assert(Math.abs(v-b[i])<tol,JSON.stringify({a,b,i,tol})));};
++const forward=([p,y])=>{p*=Math.PI/180;y*=Math.PI/180;return [Math.cos(p)*Math.cos(y),Math.cos(p)*Math.sin(y),-Math.sin(p)];};
++const bob=(elapsed,velocity)=>{const cycle=Math.fround(.8),c=(elapsed%cycle)/cycle,b=Math.hypot(velocity[0],velocity[1])*.01;return Math.max(-7,Math.min(4,b*(.3+.7*Math.sin(c*2*Math.PI))));};
++async function open(file,time,slot){
++ const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const name=r.request().url().slice(root.length);let body;for(const a of assets){body=await fs.readFile(a+'/'+name).catch(()=>null);if(body)break;}return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});
++ await p.goto(base);await p.locator('#demo').setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await seek(p,time);
++ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
++ await p.locator('#view3').click();
++ await p.waitForFunction(t=>{const e=document.querySelector('#view3d'),c=JSON.parse(e.dataset.cameraPose||'null');return Math.abs(+e.dataset.replayFrameTime-t)<.03&&c?.gunOrigin&&c?.gunAngles;},time,{timeout:60000});
++ assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ return p;
++}
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);}
++async function at(p,t){await seek(p,t);await p.waitForFunction(t=>{const e=document.querySelector('#view3d'),c=JSON.parse(e.dataset.cameraPose||'null');return Math.abs(+e.dataset.replayFrameTime-t)<.025&&c?.gunOrigin&&c?.gunAngles;},t,{timeout:30000});return get(p);}
++const get=p=>p.locator('#view3d').evaluate(v=>({time:+v.dataset.replayFrameTime,camera:JSON.parse(v.dataset.cameraPose||'null')}));
++async function decoder(file){let r=new Replay(await fs.readFile(file));while(!r.step(256)){};return r;}
++function verifyHltv(r,value,slot,enabled=true){
++ const p=JSON.parse(r.frame(value.time)).players.find(a=>a.slot===slot),c=value.camera,g=p.gait;
++ assert(g&&Number.isFinite(g.bobElapsed),'decoded finite continuous bob clock');
++ const expected=enabled?bob(g.bobElapsed,g.viewVelocity):0;
++ assert(Math.abs(c.bob-expected)<.004,JSON.stringify({phase:g.bobElapsed,v:g.viewVelocity,expected,actual:c.bob}));
++ assert.equal(c.bobSource,enabled?'estimatedContinuousActor':'disabled');
++ const input=[(-3*((p.angles[0]+180)%360+360)%360)+0,p.angles[1],p.angles[2]];
++ // Match Rust wrap and pitch clamp.
++ const pitch=((p.angles[0]+180)%360+360)%360-180;input[0]=Math.max(-89,Math.min(89,-3*pitch));
++ const f=forward(input),eye=p.origin.slice();eye[2]+=p.hull===1?12:17;
++ near(c.origin,eye.map((v,i)=>v+1/32+(i===2?expected:0)));
++ near(c.gunOrigin,eye.map((v,i)=>v+.4*expected*f[i]+(i===2?expected-1:0)));
++ near(c.gunAngles,[input[0]+.3*expected,input[1]-.5*expected,input[2]-expected]);
++ near(c.angles,input.map((v,i)=>v+c.punch[i]));
++ return {bob:c.bob,elapsed:g.bobElapsed,velocity:g.viewVelocity,punch:c.punch};
++}
++async function toggle(p,value,recorded=false){
++ await p.locator('#observerSettings > summary').click();await p.locator('#weaponBob').selectOption(value);
++ if(recorded){await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null')?.bobSource==='recordedRefdef');}
++ else await p.waitForFunction(value=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null')?.bobSource===(value==='off'?'disabled':'estimatedContinuousActor'),value,{timeout:30000});
++ await p.locator('#observerSettings > summary').click();
++}
++try{
++ const dust='/tmp/dust-radio.dem';let r=await decoder(dust),p=await open(dust,133.6,5);
++ const before=await at(p,133.6),a=verifyHltv(r,before,5);assert(Math.abs(a.bob)>.05);
++ const fire=await at(p,134.0585),b=verifyHltv(r,fire,5);assert(Math.hypot(...b.punch)>.05);
++ await toggle(p,'off');verifyHltv(r,await get(p),5,false);
++ await toggle(p,'on');const restored=await get(p);verifyHltv(r,restored,5);near(restored.camera.gunAngles,fire.camera.gunAngles);
++ const rewind=await at(p,133.6);verifyHltv(r,rewind,5);near(rewind.camera.gunOrigin,before.camera.gunOrigin);near(rewind.camera.gunAngles,before.camera.gunAngles);
++ await p.locator('#canvas3d').screenshot({path:'/tmp/native-bob-dust-'+backend+'.png'});await p.close();r.free();
++ // Actual recorded POV: exact eye/gun position and view angles survive; the
++ // orientation estimate recovers the original offset, not a second bob.
++ const pov='/tmp/dust2-special-radio.dem';r=await decoder(pov);p=await open(pov,4973.934863281484,null);
++ const v=await at(p,4973.934863281484),raw=JSON.parse(r.frame(v.time)).pov,c=v.camera;assert(c.recorded);assert.equal(c.bob,0);assert.equal(c.bobSource,'recordedRefdef');
++ near(c.origin,raw.origin);near(c.angles,raw.angles);near(c.gunOrigin,raw.gunOrigin);
++ assert.equal(c.gunAngleSource,'recordedRefdefOrientationEstimate');assert(Math.abs(c.recordedBob)>1.5&&c.recordedBobResidual<.15);
++ const pre=raw.angles.map((x,i)=>x-raw.refdefPunch[i]),basis=raw.cameraPlayer===raw.slot?raw.clientAngles:pre,f=forward(basis),delta=raw.gunOrigin.map((x,i)=>x-raw.origin[i]+1/32+(i===2?1:0)),measured=delta.reduce((a,x,i)=>a+x*f[i],0)/.4;
++ assert(Math.abs(c.recordedBob-measured)<.004);
++ near(c.gunAngles,[pre[0]-.25*raw.crosshairAngles[0]+.3*measured,pre[1]+raw.crosshairAngles[1]-.5*measured,basis[2]-measured]);
++ await toggle(p,'off',true);const unchanged=await get(p);near(unchanged.camera.origin,c.origin);near(unchanged.camera.gunOrigin,c.gunOrigin);near(unchanged.camera.gunAngles,c.gunAngles);
++ await p.locator('#canvas3d').screenshot({path:'/tmp/native-bob-pov-'+backend+'.png'});await p.close();r.free();
++ let train=null;
++ if(process.env.TRAIN==='1'){
++  const file='/tmp/train-radio.dem';r=await decoder(file);p=await open(file,1347.5,1);
++  train=verifyHltv(r,await at(p,1347.5),1);await p.locator('#canvas3d').screenshot({path:'/tmp/native-bob-train-'+backend+'.png'});await p.close();r.free();
++ }
++ assert.deepEqual(errors,[]);
++ console.log('PASS',backend,{dust:a,fire:b,pov:{measured:c.recordedBob,residual:c.recordedBobResidual,angles:c.gunAngles},train});
++}finally{await browser.close();}
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
 index 0000000..c26f419
@@ -22745,6 +23259,79 @@ index 0000000..8ed536f
 +  await p.close();
 + }
 +}finally{await b.close()}
+diff --git a/web/test-radar-crisp-train-browser.mjs b/web/test-radar-crisp-train-browser.mjs
+new file mode 100644
+index 0000000..38dfae4
+--- /dev/null
++++ b/web/test-radar-crisp-train-browser.mjs
+@@ -0,0 +1,40 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ for(const [map,dem,times,dpr] of [
++  ["train","/tmp/train-radio.dem",[1291.7,1300,1316.5],3]
++ ]){
++ const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:dpr}),errors=[];page.on("pageerror",e=>errors.push(String(e.message)));
++ const catalog=await fs.readFile("/tmp/radio-assets/manifest.json");
++ await page.route("**/stock-assets/v1/**",async r=>{const f=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];let b;if(f==="manifest.json")b=catalog;else if(!f.includes("..")&&!f.startsWith("sound/"))try{b=await fs.readFile("/tmp/radio-assets/"+f)}catch{}return r.fulfill(b?{body:b,headers:{"Access-Control-Allow-Origin":"*"},contentType:f==="manifest.json"?"application/json":"application/octet-stream"}:{status:404});});
++ // For visual comparison, serve PR57 replay-radar.js as replay-radar-base.js.
++ await page.goto(process.env.REPLAY_URL??"http://127.0.0.1:8794/");
++ await page.evaluate(async()=>{window.radarTrace=[];const {ReplayRadar}=await import("./replay-radar.js"),{ReplayRadar:Old}=await import("./replay-radar-base.js"),draw=ReplayRadar.prototype.draw;
++ ReplayRadar.prototype.draw=function(canvas,players,selected,compact,camera,effects,entities,time){const before=this.rasters,t0=performance.now();draw.call(this,canvas,players,selected,compact,camera,effects,entities,time);const elapsed=performance.now()-t0;
++ if(compact&&this.focus&&this.bounds){
++ const f=this.focus,proj=this.projection(f.w,f.h,players,true),pts=players.filter(p=>p.origin?.slice(0,2).every(Number.isFinite)&&!(p.flags&1)&&!(Number.isFinite(p.health)&&p.health<=0)&&p.solid!==0).map(p=>p.origin);
++ const bomb=effects.findLast(e=>e.kind==="bomb"&&e.planted);if(bomb)pts.push(bomb.origin);
++ const outside=pts.map(proj).filter(([x,y])=>Math.abs((x-f.x)*f.zoom)>f.w/2-10||Math.abs((y-f.y)*f.zoom)>f.h/2-10).length;
++ radarTrace.push({time,zoom:f.zoom,actors:pts.length,outside,bomb:!!bomb,rasters:this.rasters,elapsed,built:this.rasters!==before});
++ window.makeBefore=()=>{const old=new Old();old.setMap(this.polygons,this.sites,this.landmarks,this.playable);old.focus={...this.focus};const c=document.createElement("canvas");Object.defineProperties(c,{clientWidth:{value:canvas.clientWidth},clientHeight:{value:canvas.clientHeight}});const t=performance.now();old.draw(c,players,selected,compact,camera,effects,entities,time);const elapsed=performance.now()-t;return {data:c.toDataURL(),elapsed,zoom:old.focus.zoom};};}};});
++ await page.locator("#demo").setInputFiles(dem);
++ await page.getByText("Stock map loaded; exact historical revision not guaranteed.").waitFor({timeout:180000});
++ const seek=async t=>{await page.locator("#seek").evaluate((e,t)=>{e.value=String(t);e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForTimeout(500);};
++ await seek(times[0]);
++ await page.locator("#view3").click();
++ // PR57 defaults auto radar; make explicit
++ if(!await page.locator("#radarCanvas").isVisible()){await page.keyboard.press("m");}
++ await page.waitForFunction(()=>radarTrace.length>0,{}, {timeout:90000});
++ const canvas=page.locator("#radarCanvas");
++ const capture=async(tag)=>{const b=await page.evaluate(()=>makeBefore());await fs.writeFile("/tmp/radar-close-"+map+"-"+tag+"-before.png",Buffer.from(b.data.split(",")[1],"base64"));await canvas.screenshot({path:"/tmp/radar-close-"+map+"-"+tag+"-after.png"});console.log("capture",map,tag,{beforeElapsed:b.elapsed,zoom:b.zoom});};
++ await capture("full");
++ for(const t of times){await seek(t);await capture(String(t));}
++ const data=await page.evaluate(()=>radarTrace);
++ assert(data.length>=3);assert(data.every(x=>x.outside===0));const clustered=data.reduce((a,b)=>a.zoom>b.zoom?a:b);await seek(clustered.time);await capture("zoom");
++ assert(data.some(x=>x.bomb));assert.equal(await page.locator("#canvas").getAttribute("data-focus-zoom"),null);
++ console.log(map,JSON.stringify({dpr,canvas:await canvas.evaluate(c=>[c.width,c.height,c.clientWidth,c.clientHeight]),samples:data.length,builds:data.filter(x=>x.built),maxZoom:clustered.zoom,clusterTime:clustered.time,outside:data.reduce((a,b)=>a+b.outside,0),meanCachedMs:data.filter(x=>!x.built).reduce((a,b)=>a+b.elapsed,0)/data.filter(x=>!x.built).length}));
++ assert.deepEqual(errors,[]);await page.close();
++ }
++}finally{await browser.close();}
+diff --git a/web/test-radar-crisp.mjs b/web/test-radar-crisp.mjs
+new file mode 100644
+index 0000000..541e524
+--- /dev/null
++++ b/web/test-radar-crisp.mjs
+@@ -0,0 +1,21 @@
++import assert from "node:assert/strict";
++import {smoothReachableField} from "./replay-radar.js";
++// A diagonal stair-step boundary, two elevations, and a disconnected island.
++// No smoothing is allowed to create coverage outside the original lattice.
++const w=24,h=20,data=new Uint8ClampedArray(w*h*4);
++for(let y=0;y<h;y++)for(let x=0;x<w;x++){
++  if((x>=3&&x<20&&y>=2&&y<17&&x+y>10)||(x===1&&y===1)){
++    const i=4*(y*w+x);data[i]=x<12?40:200;data[i+3]=255;
++  }
++}
++const {a,z}=smoothReachableField(data,w,h,3);
++for(let i=0;i<a.length;i++){assert(a[i]<=data[i*4+3]);if(a[i])assert(z[i]>=40&&z[i]<=200);}
++assert.equal(a[1*w+1],0,"isolated pixel should not grow");
++const index=(x,y)=>y*w+x;
++assert.equal(a[index(9,10)],255);
++assert.equal(z[index(8,10)],40);
++assert.equal(z[index(15,10)],200);
++const transition=Array.from({length:6},(_,i)=>z[index(9+i,10)]);
++assert(transition.every((x,i)=>i===0||x>transition[i-1]),"steps must blend into monotonic relief");
++assert(a[index(3,8)]>0&&a[index(3,8)]<255,"feather only the interior side of boundary");
++console.log("PASS conservative boundary and continuous premultiplied elevation",transition);
 diff --git a/web/test-radio-audio.mjs b/web/test-radio-audio.mjs
 new file mode 100644
 index 0000000..080154d
