@@ -513,3 +513,14 @@ only a brief attempt cue is displayed. The fuse is exact to the recorded
 plant/explosion interval in that round; a consistent observed explosion interval
 in the same demo can supply an explicitly estimated fuse for other rounds.
 Missing timing data is never filled with an assumed server configuration.
+
+### C4 keypad audio
+The approved stock `v_c4.mdl` pressbutton sequence (#3, 33 FPS) contains seven
+client studio event 5004 cues for `weapons/c4_click.wav` at frames 39, 47, 54,
+62, 70, 78 and 84. Play the original sample on the watched planter's camera,
+using the confirmed planting interval already recovered from recorded C4
+animation. HLTV does not transmit those local studio sounds; the recovered
+onsets therefore inherit the approximate animation start and are marked
+reconstructed. Existing recorded keypad cues take priority; incomplete or
+custom-speed attempts do not receive invented cues. Ordinary world C4 beeps,
+plant/disarm sounds, audio profile, seek/pause and mute behavior are unchanged.
