@@ -9247,10 +9247,10 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..b991a0f
+index 0000000..b2d88d2
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1875 @@
+@@ -0,0 +1,1915 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
@@ -9264,6 +9264,8 @@ index 0000000..b991a0f
 +import {
 +  HudTimeline,
 +  bombPlantMarkers,
++  buildBombTimeline,
++  bombDisplayAt,
 +  replayTimelineSegments,
 +  eventIndex,
 +  latestEvent,
@@ -9324,6 +9326,7 @@ index 0000000..b991a0f
 +  sprayRosterSignature = "",
 +
 +  timeline = new HudTimeline(),
++  bombIndex={phases:[],actions:[]},
 +  clientIndex = new Map(),
 +  localPredictionIndex = new Map(),
 +  knifeIndex = new Map(),
@@ -9944,6 +9947,7 @@ index 0000000..b991a0f
 +  inspector.reset();
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
 +  timeline = new HudTimeline();
++  bombIndex={phases:[],actions:[]};updateBombHeader(null,0,null,[]);
 +  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;directorTouched=false;
 +  $("directorAuto").hidden=$("directorAuto").disabled=true;$("directorAuto").setAttribute("aria-pressed","false");
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
@@ -10068,7 +10072,7 @@ index 0000000..b991a0f
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-+    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
++    timeline = new HudTimeline(events);bombIndex=buildBombTimeline(timeline,m.sounds||[],m.plantEvidence||[]);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    const directorAvailable=!!meta.hltv&&director.available;
 +    $("directorFollow").disabled=!directorAvailable;$("directorAuto").hidden=$("directorAuto").disabled=!directorAvailable;
@@ -10135,6 +10139,12 @@ index 0000000..b991a0f
 +        shade.addEventListener("click",()=>{stop();seek(e.time);});
 +        f.append(shade);
 +      }
++    }
++    for(const a of bombIndex.actions){
++      if(a.start<meta.start||a.start>meta.end||a.end<=a.start)continue;
++      const mark=document.createElement("button");mark.type="button";mark.className="timeline-objective-action";mark.dataset.action=a.kind;mark.dataset.confirmed=String(a.confirmed);mark.dataset.time=String(a.start);
++      mark.style.left=percent(a.start);mark.style.width=span(a.start,Math.min(meta.end,a.end));mark.title=(a.kind==="plant"?"Planting":"Defusing")+" · "+clock(a.start-meta.start)+" · "+a.source;
++      mark.setAttribute("aria-label",mark.title);mark.addEventListener("click",()=>{stop();seek(a.start);});f.append(mark);
 +    }
 +    for (const e of timeline.deaths.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
@@ -10387,6 +10397,39 @@ index 0000000..b991a0f
 +  ],{duration:480,easing:"ease-out"}):null;
 +  rosterDamageCards.set(card,{health,identity,loss,animation});
 +}
++
++function updateBombHeader(state,now,slot,rows){
++  const header=$("roundClock").closest(".scoreline"),badge=$("bombBadgeIcon"),track=$("bombClockTrack"),pill=$("bombAction"),tick=$("bombActionTick");
++  const display=state?bombDisplayAt(bombIndex,state,now,slot):null,phase=display?.phase,result=display?.finished,a=display?.action;
++  const mode=phase?"planted":result?result.kind:a?.kind==="plant"?"planting":"normal";
++  if(header.dataset.bombMode!==mode)header.dataset.bombMode=mode;
++  function text(id,value){const el=$(id);if(el.textContent!==value)el.textContent=value;}
++  function icon(el,key){if(el.dataset.icon!==key){el.dataset.icon=key;el.replaceChildren(weaponGlyph(key,true));}}
++  badge.hidden=mode==="normal"||mode==="planting";
++  if(!badge.hidden)icon(badge,mode==="defused"?"defuser":"c4");
++  const clockEl=$("roundClock");
++  if(phase){text("roundClock",display.remaining===null?"C4":(display.estimated?"~":"")+Math.ceil(display.remaining));clockEl.title=display.remaining===null?"Fuse duration not recorded":display.estimated?"Estimated from explosion timing in this recording":"Recorded plant-to-explosion interval";}
++  else if(result){text("roundClock",result.kind==="defused"?"DEFUSED":"BOOM");clockEl.title=result.kind==="defused"?"Recorded bomb defused":"Recorded bomb explosion";}
++  else {text("roundClock",state?.timerShown===false?(state.bomb?.planted?"C4":"—:—"):Number.isFinite(state?.roundEnd)?clock(state.roundEnd-now):"—:—");clockEl.removeAttribute("title");}
++  track.hidden=!phase||display.fraction===null;
++  if(!track.hidden)$("bombClockFill").style.transform="scaleX("+display.fraction.toFixed(4)+")";
++  tick.hidden=!phase||!a||a.kind!=="defuse"||display.remaining===null||a.remaining===null||display.fraction===null;
++  if(!tick.hidden){const fuse=phase.fuse??phase.estimatedFuse;tick.style.left=(100*Math.max(0,Math.min(1,(display.remaining-a.remaining)/fuse)))+"%";}
++  pill.hidden=!a;
++  if(a){
++    pill.dataset.action=a.kind;pill.dataset.evidence=a.source;
++    pill.title=a.source;
++    icon($("bombActionIcon"),a.kind==="plant"?"c4":"defuser");
++    const name=rows.find(p=>p.slot===a.slot)?.name??(a.slot?"Player "+a.slot:"");
++    text("bombActionName",(a.kind==="plant"?"Planting":"Defusing")+(name?" · "+name:""));
++    text("bombActionTime",a.remaining===null?"Attempt":(a.estimated?"~":"")+a.remaining.toFixed(1)+"s");
++    text("bombActionMargin",display.margin===null?"":(display.estimated||a.estimated?"~":"")+(display.margin>=0?"✓ +":"−")+Math.abs(display.margin).toFixed(1)+"s");
++    $("bombActionMargin").dataset.safe=String(display.margin!==null&&display.margin>=0);
++    pill.dataset.timed=String(a.fraction!==null);
++    $("bombActionFill").style.transform="scaleX("+(a.fraction??0).toFixed(4)+")";
++  }
++}
++
 +function updateHUD() {
 +  if (!meta || !frame) return;
 +  updateDirector();
@@ -10411,10 +10454,6 @@ index 0000000..b991a0f
 +  };
 +  setText("scoreT", scores.TERRORIST ?? "—");
 +  setText("scoreCT", scores.CT ?? "—");
-+  setText(
-+    "roundClock",
-+    state.timerShown===false?(state.bomb?.planted?"C4":"—:—"):roundEnd !== null ? clock(roundEnd - now) : "—:—",
-+  );
 +  const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
 +  const activeRound=(roundEnd!==null&&roundEnd>now)||state.bomb?.planted;
 +  setText("roundNumber",completed===null||completed===0&&!activeRound?"Round —":"Round "+(completed+(activeRound?1:0)));
@@ -10476,6 +10515,7 @@ index 0000000..b991a0f
 +  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
 +  playerActions.update(meta,frame,followed,chase||!!directorView);
 +  const displayedSlot=followed?.slot??0;
++  updateBombHeader(state,now,displayedSlot,allRows);
 +  const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
 +  for(const [team,id] of [["CT","aliveCT"],["TERRORIST","aliveT"]]){
 +    const members=rows.filter(p=>p.team===team);
@@ -11202,7 +11242,7 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..2074d25
+index 0000000..f30bd73
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,356 @@
@@ -11245,9 +11285,9 @@ index 0000000..2074d25
 +      <section class="viewer" aria-label="Replay viewer" id="viewer">
 +        <div class="scoreline">
 +          <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
-+          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
++          <div class="stage"><strong id="roundClock">—:—</strong><small id="roundNumber">Round —</small><span id="bombBadgeIcon" hidden></span><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
 +          <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
-+          <div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
++          <div id="bombClockTrack" class="bomb-clock-track" hidden><span id="bombClockFill"></span><span id="bombActionTick" hidden></span></div><div id="bombAction" class="bomb-action" hidden><span id="bombActionIcon"></span><span id="bombActionName"></span><strong id="bombActionTime"></strong><small id="bombActionMargin"></small><span class="bomb-action-track"><span id="bombActionFill"></span></span></div><div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
 +          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
 +        </div>
 +        <div class="replay-stage">
@@ -13577,10 +13617,10 @@ index 0000000..02ebdb4
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..7a41bb8
+index 0000000..dd594a2
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,815 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -14315,6 +14355,86 @@ index 0000000..7a41bb8
 +  c.fillRect(cx-offset, cy - dist - len + stroke, stroke, len);
 +  c.fillRect(cx-offset, cy + dist, stroke, len);
 +  canvas.dataset.aim = "crosshair";
++}
++
++// This is a replay-only index. A planted BombDrop is authoritative; a completed
++// plant's preceding stock C4 attack animation is evidence of planting, not a
++// recorded progress timer. Sample only near confirmed plants, not every frame.
++const stockPlayerModels=new Set(["arctic","gign","gsg9","guerilla","leet","sas","terror","urban"]);
++const clamp01=x=>Math.max(0,Math.min(1,x));
++export function collectPlantEvidence(events,frameAt,cache=new Map()){
++  for(const p of bombPlantMarkers(events)){
++    if(p.postRound||cache.has(p.time))continue;
++    let slot=null,start=null,last=null;
++    for(let i=1;i<=26;i++){
++      const t=p.time-i*.2,f=frameAt(t);
++      const candidates=(f?.players||[]).filter(a=>a.solid!==0&&a.weapon?.toLowerCase()==="models/p_c4.mdl"&&stockPlayerModels.has(String(a.model).toLowerCase())&&[61,63].includes(a.sequence)&&a.origin?.length===3&&Math.hypot(...a.origin.map((v,j)=>v-p.origin[j]))<=96);
++      if(candidates.length!==1||slot!==null&&candidates[0].slot!==slot){if(start!==null||i>=4)break;continue;}
++      slot=candidates[0].slot;start=t;last??=t;
++    }
++    cache.set(p.time,start!==null&&last-start>=1.2&&p.time-start<=4.6?{start,end:p.time,slot,source:"recorded C4 animation (estimated start)"}:null);
++  }
++  return [...cache.values()].filter(Boolean);
++}
++export function buildBombTimeline(timeline,sounds=[],animationPlants=[]){
++  const events=timeline.events,plants=bombPlantMarkers(events,timeline.rounds).filter(p=>!p.postRound);
++  const cues=sounds.filter(s=>s.kind==="sound"&&/\/c4_(plant|disarm|disarmed|explode1)\.wav$/i.test(s.path||"")&&Number.isFinite(s.time)).sort(byTime);
++  const outcomes=events.filter(e=>e.kind==="roundOutcome");
++  const phases=[],actions=[];
++  const near=(s,p)=>s.origin?.length===3&&p.origin?.length===3&&Math.hypot(...s.origin.map((v,i)=>v-p.origin[i]))<180;
++  const outcomeKind=e=>e.token==="#Bomb_Defused"?"defused":e.token==="#Target_Bombed"?"exploded":null;
++  for(let i=0;i<plants.length;i++){
++    const p=plants[i],boundary=Math.min(plants[i+1]?.time??Infinity,timeline.rounds.find(r=>r.time>=p.time)?.time??Infinity,outcomes.find(r=>r.time>=p.time)?.time??Infinity);
++    const restart=outcomes.find(r=>r.time>=p.time&&r.result==="RESTART")?.time??Infinity;
++    const close=cues.filter(s=>s.time>=p.time&&s.time<=Math.min(boundary+3,plants[i+1]?.time??Infinity,restart)&&near(s,p));
++    const resolution=close.find(s=>/c4_(disarmed|explode1)\.wav$/i.test(s.path));
++    const specific=outcomes.find(s=>s.time>=p.time&&s.time<=boundary+.4&&outcomeKind(s));
++    // Some HLTV ScoreInfo/TeamScore packets precede the actual recorded explosion.
++    const end=resolution?.time??specific?.time??boundary;
++    const kind=resolution?(/disarmed/.test(resolution.path)?"defused":"exploded"):specific?outcomeKind(specific):null;
++    const phase={...p,end,kind,slot:kind==="defused"&&resolution&&Number.isInteger(resolution.entity)&&resolution.entity>=1&&resolution.entity<=32?resolution.entity:null,
++      fuse:kind==="exploded"&&Number.isFinite(end)&&end>p.time?end-p.time:null};
++    phases.push(phase);
++    const starts=close.filter(s=>/c4_disarm\.wav$/i.test(s.path)&&s.time<end).filter((s,j,a)=>!j||s.time-a[j-1].time>.12);
++    for(let j=0;j<starts.length;j++){
++      const s=starts[j],next=starts[j+1]?.time??Infinity,slot=Number.isInteger(s.entity)&&s.entity>=1&&s.entity<=32&&timeline.peek(s.time).teams[s.entity]==="CT"?s.entity:null;
++      const success=kind==="defused"&&j===starts.length-1&&end-s.time>=.2&&end-s.time<=12&&(!phase.slot||!slot||phase.slot===slot);
++      const actor=success?phase.slot??slot:slot;
++      const death=actor?timeline.deaths.find(d=>d.victim===actor&&d.time>=s.time&&d.time<end)?.time??Infinity:Infinity;
++      const confirmed=success&&death>=end;
++      actions.push({kind:"defuse",start:s.time,end:confirmed?end:Math.min(end,next,death,s.time+1.25),slot:actor,confirmed,source:confirmed?"Recorded defuse start and completion":"Recorded defuse attempt; end not recorded"});
++    }
++  }
++  const fuses=phases.map(p=>p.fuse).filter(x=>Number.isFinite(x)&&x>0);
++  // A different server configuration is possible. Only reuse a fuse observed
++  // in this recording when all explosions agree to demo packet precision.
++  const typical=fuses.length&&Math.max(...fuses)-Math.min(...fuses)<.65?Math.round(fuses.reduce((a,b)=>a+b,0)/fuses.length):null;
++  for(const p of phases)if(p.fuse===null&&typical!==null)p.estimatedFuse=typical;
++  for(const a of animationPlants){if(!phases.some(p=>p.time===a.end)||timeline.peek(a.start).teams[a.slot]!=="TERRORIST")continue;actions.push({...a,kind:"plant",confirmed:true,estimated:true});}
++  return {phases,actions:actions.sort((a,b)=>a.start-b.start)};
++}
++export function bombDisplayAt(index,state,now,observedSlot){
++  const phase=index.phases.findLast(p=>p.time<=now&&now<p.end);
++  const finished=index.phases.findLast(p=>p.kind&&p.end<=now&&now-p.end<2.5);
++  // BarTime and BarTime2 are exact when the demo preserves the local HUD.
++  let action=null;
++  for(const [key,bar] of Object.entries(state.progress||{})){
++    const slot=+key,progress=progressAt(state,slot,now),team=state.teams[slot];
++    if(!progress)continue;
++    const kind=phase&&team==="CT"?"defuse":!phase&&team==="TERRORIST"&&((state.attrs[slot]&2)||state.statusIcons?.[slot]?.c4?.status===2||state.activeWeapons?.[slot]?.weaponId===6||state.localActiveWeapons?.[slot]?.id===6)&&!state.bomb?.planted?"plant":null;
++    if(kind&&(slot===observedSlot||!action))action={kind,slot,remaining:progress.remaining,fraction:progress.fraction,source:"Recorded HUD progress",confirmed:true};
++  }
++  if(!action){
++    const a=index.actions.findLast(a=>a.start<=now&&now<a.end);
++    if(a&&(!phase&&a.kind==="plant"||phase&&a.kind==="defuse")){
++      action={...a,remaining:a.confirmed?Math.max(0,a.end-now):null,fraction:a.confirmed?clamp01((now-a.start)/(a.end-a.start)):null};
++    }
++  }
++  const fuse=phase?.fuse??phase?.estimatedFuse??null;
++  const remaining=phase&&fuse!==null?Math.max(0,phase.time+fuse-now):null;
++  const roundRemaining=Number.isFinite(state.roundEnd)?Math.max(0,state.roundEnd-now):null;
++  return {phase,finished:phase?null:finished,action,remaining,fraction:remaining===null?null:clamp01(remaining/fuse),estimated:!!phase&&!phase.fuse&&fuse!==null,
++    margin:action?.remaining!=null?(action.kind==="defuse"&&remaining!==null?remaining-action.remaining:action.kind==="plant"&&roundRemaining!==null?roundRemaining-action.remaining:null):null};
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
@@ -15571,7 +15691,7 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..0f8d73c
+index 0000000..ad83b2f
 --- /dev/null
 +++ b/web/replay-ui.js
 @@ -0,0 +1,581 @@
@@ -16060,7 +16180,7 @@ index 0000000..0f8d73c
 +    // Mobile hit-test adjustment may retarget a tap to a nearby bomb button
 +    // even when the actual touch coordinates are on a different round. Use
 +    // the precise rail position for the plant shortcut and time projection.
-+    const bomb=this.rail.ownerDocument.elementFromPoint(e.clientX,e.clientY)?.closest?.("button.timeline-bomb-phase")||null;
++    const bomb=this.rail.ownerDocument.elementFromPoint(e.clientX,e.clientY)?.closest?.("button.timeline-bomb-phase,button.timeline-objective-action")||null;
 +    this.drag={id:e.pointerId,x:e.clientX,y:e.clientY,bomb,moved:false,touch};
 +    this.rail.dataset.dragging="true";
 +    this.input.focus({preventScroll:true});
@@ -16297,10 +16417,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..5bfef3e
+index 0000000..b421c58
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2205 @@
+@@ -0,0 +1,2252 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -18506,6 +18626,53 @@ index 0000000..5bfef3e
 +  #viewer #timelineRail #markers[data-segmented="true"]{height:27px;}
 +  #viewer #timelineRail #markers{height:24px;}
 +}
++
++/* Replay objective clock: a compact central badge and independent action chip.
++   Width is unchanged; the reference's orange/red and blue signals are distinct. */
++.scoreline .stage { position:relative; }
++.scoreline[data-bomb-mode="planted"] .stage,
++.scoreline[data-bomb-mode="exploded"] .stage {
++  background:linear-gradient(180deg,#ff842b,#f43d48);color:#15151b;
++}
++.scoreline[data-bomb-mode="defused"] .stage {background:linear-gradient(180deg,#92c6f0,#589bd1);color:#12202b;}
++.scoreline:is([data-bomb-mode="planted"],[data-bomb-mode="exploded"],[data-bomb-mode="defused"]) #roundClock {color:#12151d;font-size:clamp(14px,2vw,24px);}
++.scoreline:is([data-bomb-mode="planted"],[data-bomb-mode="exploded"],[data-bomb-mode="defused"]) #roundNumber {display:none;}
++.scoreline[data-bomb-mode="planted"] .stage::after,.scoreline[data-bomb-mode="defused"] .stage::after,.scoreline[data-bomb-mode="exploded"] .stage::after {content:"";position:absolute;top:100%;left:0;right:0;height:8px;clip-path:polygon(0 0,100% 0,50% 100%);background:inherit;pointer-events:none;}
++#bombBadgeIcon {height:13px;line-height:1;display:grid;place-items:center;}
++#bombBadgeIcon .weapon-glyph {width:15px;height:13px;color:inherit;}
++.bomb-clock-track {position:absolute;width:min(54%,504px);height:3px;left:50%;top:calc(50% + 17px);transform:translateX(-50%);background:#572b34;z-index:1;pointer-events:none;}
++#bombClockFill {position:absolute;inset:0;background:linear-gradient(90deg,#ff9b37,#ff4050);transform-origin:left center;}
++#bombActionTick {position:absolute;top:-2px;height:7px;width:2px;background:#aee1ff;box-shadow:0 0 2px #151c2d;}
++.bomb-action {position:absolute;left:50%;top:calc(50% + 31px);transform:translateX(-50%);display:flex;align-items:center;gap:6px;max-width:min(90%,300px);min-height:25px;padding:4px 8px 7px;background:#101722ed;color:#eef3fb;border-radius:4px;font-size:11px;font-weight:650;z-index:7;box-shadow:0 2px 6px #0005;white-space:nowrap;pointer-events:none;}
++.bomb-action[data-action="plant"] {--action-color:#efb451;top:calc(50% + 22px);}
++.bomb-action[data-action="defuse"] {--action-color:#8cccf7;}
++#bombActionName {max-width:145px;overflow:hidden;text-overflow:ellipsis;}
++#bombActionIcon .weapon-glyph {width:16px;height:15px;color:var(--action-color);}
++#bombActionTime {font-size:14px;color:var(--action-color);font-variant-numeric:tabular-nums;}
++#bombActionMargin {color:#f18a86;font-size:10px;font-variant-numeric:tabular-nums;}
++#bombActionMargin[data-safe="true"] {color:#8fdb9b;}
++.bomb-action-track {position:absolute;bottom:2px;left:6px;right:6px;height:3px;background:#ffffff20;border-radius:3px;overflow:hidden;}
++#bombActionFill {position:absolute;inset:0;background:var(--action-color);transform-origin:left center;}
++.bomb-action[data-timed="false"] .bomb-action-track {display:none;}
++#bombBadgeIcon[hidden],#bombClockTrack[hidden],#bombAction[hidden],#bombActionTick[hidden]{display:none!important;}
++#viewer[data-header-mode="pov"] .bomb-action {top:100%;}
++@media(max-width:700px),(max-width:1000px) and (max-height:480px){
++  .bomb-action {font-size:9px;min-height:20px;gap:4px;padding:3px 6px 6px;top:calc(50% + 25px);}
++  .bomb-action[data-action="plant"] {top:calc(50% + 19px);}
++  #bombActionName {max-width:105px;} #bombActionTime{font-size:12px;}
++  #bombActionMargin{font-size:9px;}
++  #bombBadgeIcon,#bombBadgeIcon .weapon-glyph{height:10px;}
++  .bomb-clock-track{top:calc(50% + 13px);height:2px;}
++  .scoreline[data-bomb-mode="planted"] .stage::after,.scoreline[data-bomb-mode="defused"] .stage::after,.scoreline[data-bomb-mode="exploded"] .stage::after{height:5px;}
++  .scoreline:not([data-bomb-mode="normal"]) .alive-panel {visibility:hidden;}
++}
++#markers button.timeline-objective-action {position:absolute;z-index:2;bottom:4px;height:4px;min-height:0;min-width:2px;box-sizing:border-box;padding:0;border:none;border-radius:1px;background:#88c6f7;cursor:crosshair;}
++#markers button.timeline-objective-action[data-action="plant"]{background:#ffb258;}
++#markers button.timeline-objective-action[data-confirmed="false"]{background:#88c6f786;}
++#markers button.timeline-objective-action:hover,#markers button.timeline-objective-action:focus-visible{outline:1px solid white;z-index:3;}
++.scoreline[data-bomb-mode="planting"] .stage {box-shadow:inset 0 0 0 1px #e6a14e;}
++/* The director badge otherwise overlaps the objective chip on compact layouts. */
++#viewer:has(#bombAction:not([hidden])) #directorIndicator {visibility:hidden;}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -19293,6 +19460,76 @@ index 0000000..22e5678
 +assert.equal(hud.at(91).bomb.time,90);
 +assert.equal(hud.at(9).bomb.time,8);
 +assert(bombPulse(0)>bombPulse(.55));
+diff --git a/web/test-bomb-objective-browser.mjs b/web/test-bomb-objective-browser.mjs
+new file mode 100644
+index 0000000..8b6cbee
+--- /dev/null
++++ b/web/test-bomb-objective-browser.mjs
+@@ -0,0 +1,29 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import {chromium} from 'playwright';
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage",...(process.env.TEST_3D?["--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--enable-unsafe-swiftshader","--use-angle=swiftshader"]:[])]});
++try{
++  const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route(root+"**",async route=>{const name=route.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+name).catch(()=>null)||await fs.readFile("/tmp/radio-assets/"+name).catch(()=>null)||await fs.readFile("/tmp/sky-render-fix/assets/"+name).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:name==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++  await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_DEMO);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:180000});
++  if(process.env.TEST_3D){await page.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:60000});await page.locator("#view3").click();}else await page.locator("#view2").click();
++  const seek=async t=>page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++  const mark=page.locator(".timeline-objective-action[data-confirmed=true]");
++  assert(await mark.count()>2);
++  const plant=+await page.locator(".timeline-objective-action[data-action=plant]").first().getAttribute("data-time");
++  const defuse=+await page.locator(".timeline-objective-action[data-action=defuse][data-confirmed=true]").first().getAttribute("data-time");
++  await seek(plant+1);await page.waitForFunction(()=>document.querySelector(".scoreline").dataset.bombMode==="planting");assert.match(await page.locator("#bombActionName").textContent(),/Planting/);assert.match(await page.locator("#bombActionTime").textContent(),/s/);
++  await page.locator("#viewer").screenshot({path:"/tmp/objective-plant.png"});
++  await seek(defuse+1);await page.waitForFunction(()=>document.querySelector("#bombAction").dataset.action==="defuse"&&!document.querySelector("#bombAction").hidden);assert.match(await page.locator("#bombActionName").textContent(),/Defusing/);
++  const before=await page.locator("#bombActionTime").textContent();assert.match(before,/s/);
++  if(process.env.TEST_3D){await page.waitForFunction(t=>{const el=document.querySelector("#view3d");return !el.hidden&&Math.abs(+el.dataset.replayFrameTime-t)<.1;},defuse+1,{timeout:60000});}
++  await page.locator("#viewer").screenshot({path:"/tmp/objective-defuse.png"});
++  await seek(defuse+3);await page.waitForFunction(v=>document.querySelector("#bombActionTime").textContent!==v,before);
++  await seek(defuse+1);await page.waitForFunction(v=>document.querySelector("#bombActionTime").textContent===v,before);
++  await seek(defuse+5.25);await page.waitForFunction(()=>document.querySelector(".scoreline").dataset.bombMode==="defused");
++  assert(await page.locator("#bombAction").isHidden());
++  await page.locator("#viewer").screenshot({path:"/tmp/objective-defused.png"});
++  await seek(defuse+1);await page.waitForFunction(()=>document.querySelector(".scoreline").dataset.bombMode==="planted");
++  if(!process.env.TEST_3D)for(const [width,height] of [[390,844],[844,390]]){await page.setViewportSize({width,height});await page.waitForTimeout(300);const b=await page.locator("#bombAction").boundingBox();assert(b&&b.x>=0&&b.x+b.width<=width+.5);await page.locator("#viewer").screenshot({path:"/tmp/objective-mobile-"+width+".png"});}
++  assert.deepEqual(errors,[]);console.log("PASS actual replay objective plant, defuse, completion, rewind, mobile",plant,defuse,before);
++}finally{await browser.close();}
+diff --git a/web/test-bomb-objective-recording.mjs b/web/test-bomb-objective-recording.mjs
+new file mode 100644
+index 0000000..36a6859
+--- /dev/null
++++ b/web/test-bomb-objective-recording.mjs
+@@ -0,0 +1,3 @@
++import fs from 'node:fs';import assert from 'node:assert/strict';import {initSync,Replay} from './pkg/cstrike_web.js';import {HudTimeline,collectPlantEvidence,buildBombTimeline,bombDisplayAt} from './replay-hud.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++for(const f of process.argv.slice(2)){const r=new Replay(fs.readFileSync(f));while(!r.step(1024)){};const e=JSON.parse(r.events()),s=JSON.parse(r.sound_events()),h=new HudTimeline(e),meta=JSON.parse(r.metadata()),evidence=collectPlantEvidence(e,t=>JSON.parse(r.frame(Math.max(meta.start,t)))),index=buildBombTimeline(h,s,evidence);console.log(f,JSON.stringify(index));assert(index.actions.some(x=>x.kind==='defuse'&&x.confirmed));assert(index.actions.some(x=>x.kind==='plant'));for(const a of index.actions.filter(x=>x.confirmed)){const t=(a.start+a.end)/2,d=bombDisplayAt(index,h.at(t),t,a.slot);assert.equal(d.action?.kind,a.kind);assert(Math.abs(d.action.fraction-.5)<.001);assert(Math.abs(d.action.remaining-(a.end-t))<.001);assert.deepEqual(d,bombDisplayAt(index,h.at(t),t,a.slot));}r.free();console.log('PASS actual objective replay');}
+diff --git a/web/test-bomb-objective-state.mjs b/web/test-bomb-objective-state.mjs
+new file mode 100644
+index 0000000..eff5e76
+--- /dev/null
++++ b/web/test-bomb-objective-state.mjs
+@@ -0,0 +1,20 @@
++import assert from "node:assert/strict";
++import {HudTimeline,buildBombTimeline,bombDisplayAt,collectPlantEvidence} from "./replay-hud.js";
++const e=(time,kind,fields={})=>({time,kind,...fields}),origin=[0,0,0];
++const events=[e(0,"team",{slot:1,team:"TERRORIST"}),e(0,"team",{slot:2,team:"CT"}),e(0,"attributes",{slot:1,flags:2}),e(0,"roundTime",{seconds:13}),e(7,"progress",{slot:1,seconds:3,percent:0}),e(10,"bombDrop",{origin,planted:true}),e(10,"progress",{slot:1,seconds:0,percent:0}),e(11,"bombDrop",{origin,planted:true}),e(12,"progress",{slot:2,seconds:5,percent:20}),e(14,"progress",{slot:2,seconds:0}),e(20,"roundOutcome",{result:"CT",token:"#Bomb_Defused"}),e(40,"bombDrop",{origin,planted:true}),e(73,"roundOutcome",{result:"TERRORIST",token:"#Terrorists_Win"})];
++const cue=(time,path,entity)=>({time,kind:"sound",origin,path:"sound/weapons/c4_"+path+".wav",entity});
++const h=new HudTimeline(events),index=buildBombTimeline(h,[cue(15,"disarm",2),cue(20,"disarmed",2),cue(75,"explode1",88)]);
++assert.equal(index.phases.length,2);
++assert.equal(index.phases[1].end,75);assert.equal(index.phases[0].estimatedFuse,35);
++let at=t=>bombDisplayAt(index,h.at(t),t,2);
++assert.equal(at(8).action.kind,"plant");assert.equal(at(8).action.remaining,2);assert.equal(at(8).margin,3);
++assert.equal(at(12).action.source,"Recorded HUD progress");assert.equal(at(12).action.remaining,4);
++assert.equal(at(14.1).action,null);
++assert.equal(at(17).action.remaining,3);assert.equal(at(17).action.slot,2);assert.equal(at(17).action.fraction,.4);
++assert.equal(at(20).finished.kind,"defused");assert.equal(at(23).finished,undefined);assert.equal(at(74).remaining,1);assert.equal(at(75).finished.kind,"exploded");
++assert.equal(at(17).action.remaining,3);
++const missing=buildBombTimeline(new HudTimeline(events.slice(0,6)),[]);
++assert.equal(bombDisplayAt(missing,h.at(11),11,2).remaining,null);
++const cache=new Map(),seq=t=>({players:[{slot:1,solid:1,model:"leet",weapon:"models/p_c4.mdl",sequence:t>=7&&t<10?63:62,origin}]});
++const evidence=collectPlantEvidence(events.slice(0,7),seq,cache);assert.equal(evidence.length,1);assert.equal(evidence[0].slot,1);assert(Math.abs(evidence[0].start-7)<.21);
++console.log("PASS exact BarTime, canceled progress, estimated fuse, delayed explosion, rewind and recorded planting sequence");
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
 index 0000000..53d3755
@@ -26417,11 +26654,12 @@ index 0000000..05c03f7
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..8e4d07d
+index 0000000..fd0e45e
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,139 @@
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
++import {collectPlantEvidence} from "./replay-hud.js";
 +import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,decoding=false,previewEnd=null,wantsMorePreview=false,
@@ -26448,15 +26686,17 @@ index 0000000..8e4d07d
 +      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
 +      decoding=true;previewEnd=null;wantsMorePreview=false;
 +      let complete=false,previewSent=false,nextProgress=0,nextPreview=0;
-+      const snapshot=(kind,meta)=>({
-+        kind,meta,events:JSON.parse(decoder.events()),localHudEvents:JSON.parse(decoder.local_hud_events()),
++      const plantCache=new Map();
++      const snapshot=(kind,meta)=>{const events=JSON.parse(decoder.events());return {
++        kind,meta,events,localHudEvents:JSON.parse(decoder.local_hud_events()),
++        plantEvidence:collectPlantEvidence(events,t=>JSON.parse(decoder.frame(Math.max(meta.start,t))),plantCache),
 +        sounds:JSON.parse(decoder.sound_events()),clientEvents:JSON.parse(decoder.client_events()),
 +        inventory:kind==="loaded"?JSON.parse(decoder.protocol_inventory()):[],
 +        wireSummary:kind==="loaded"?JSON.parse(decoder.wire_summary()):null,
 +        effectAssets:JSON.parse(decoder.effect_assets()),sprayInventory:JSON.parse(decoder.spray_inventory()),
 +        directorEvents:JSON.parse(decoder.director_events()),
 +        recordedSettings:typeof decoder.recorded_settings==="function"?JSON.parse(decoder.recorded_settings()):null,
-+      });
++      };};
 +      // Short cooperative slices leave the worker responsive to frame and map
 +      // requests while the sequential GoldSrc delta chain is still decoding.
 +      while(!complete){
