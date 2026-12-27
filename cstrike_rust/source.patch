@@ -2185,10 +2185,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..bcdd357
+index 0000000..3ddfa0e
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2053 @@
+@@ -0,0 +1,2087 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2383,7 +2383,10 @@ index 0000000..bcdd357
 +    pub fn metadata(&mut self) -> String {
 +        let start = self.player.start_time();
 +        let end = self.player.end_time();
-+        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32,"demoContainer":self.demo_file_index.status()}).to_string()
++        let playback_start=if !self.player.is_loading()&&!self.player.world.is_hltv {
++            self.pov_playback_start().filter(|t|*t>=start&&*t<end)
++        }else{None};
++        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"playbackStart":playback_start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32,"demoContainer":self.demo_file_index.status()}).to_string()
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
 +    /// Recorded director metadata only; never execute commands or expose raw text/audio.
@@ -2855,14 +2858,42 @@ index 0000000..bcdd357
 +        let idx=if direction>0 {self.frame_index.partition_point(|(t,_)|*t<=time+0.00001).min(self.frame_index.len()-1)}else{self.frame_index.partition_point(|(t,_)|*t<time-0.00001).saturating_sub(1)};
 +        self.frame_index.get(idx).map_or(time,|(t,_)|*t)
 +    }
++    /// Match the exact Playback-section packet sequence and recorded view
++    /// bytes to its stored frame. No heuristic idle-time trimming.
++    fn pov_playback_start(&self)->Option<f64>{
++        use gs_common::layout::{demo_info as di,ref_params as rp};
++        let packets:std::collections::HashSet<_>=self.demo_file_index.playback_packets().iter().copied().collect();
++        if packets.is_empty(){return None;}
++        self.player.world.frame_ids().into_iter().filter_map(|id|{
++            let f=self.player.world.frame(id)?;
++            let info=f.demo_info.as_ref()?;
++            let view:[u8;12]=info[di::REF_PARAMS+rp::VIEWORG..di::REF_PARAMS+rp::VIEWORG+12].try_into().ok()?;
++            packets.contains(&(f.replay_source.packet_sequence,view)).then_some(f64::from(f.time))
++        }).find(|t|t.is_finite())
++    }
 +    /// Bounded recorded player positions used solely to seed overview reachability.
 +    pub fn overview_seeds(&mut self)->String {
++        use gs_common::layout::{demo_info as di,ref_params as rp};
++        let local=(!self.player.world.is_hltv).then_some(self.player.world.player_num+1);
++        let playback_start=local.and_then(|_|self.pov_playback_start());
 +        let ids=self.player.world.frame_ids();let stride=(ids.len()/800).max(1);let mut seen=std::collections::HashSet::new();let mut result=Vec::new();let max=self.player.world.max_clients;
 +        for id in ids.into_iter().step_by(stride){
++            let Some(stored)=self.player.world.frame(id)else{continue;};
++            if playback_start.is_some_and(|t|f64::from(stored.time)<t){continue;}
++            if let Some(slot)=local {
++                if let Some(info)=stored.demo_info.as_ref() {
++                    if i32_at(&info[..],di::REF_PARAMS+0xb0)==slot && i32_at(&info[..],di::REF_PARAMS+0x44)==0 {
++                        if let Some(pos)=xyz(&info[..],di::REF_PARAMS+rp::SIMORG){
++                            let key=pos.map(|p|(p/64.).round() as i32);
++                            if seen.insert(key){result.push(pos);}
++                        }
++                    }
++                }
++            }
 +            let Some(frame)=self.player.world.uncompressed(id)else{continue;};
 +            for ent in &frame.ents {
 +                let slot=i32_at(ent,e::NUMBER);
-+                if !(1..=max).contains(&slot)||i32_at(ent,e::MODELINDEX)<=0||i16::from_le_bytes([ent[e::SOLID],ent[e::SOLID+1]])==0{continue;}
++                if Some(slot)==local||!(1..=max).contains(&slot)||i32_at(ent,e::MODELINDEX)<=0||i16::from_le_bytes([ent[e::SOLID],ent[e::SOLID+1]])==0{continue;}
 +                if let Some(pos)=xyz(ent,e::ORIGIN){let key=pos.map(|p|(p/64.).round() as i32);if seen.insert(key){result.push(pos);}}
 +                if result.len()>=5000{break;}
 +            }
@@ -3150,13 +3181,16 @@ index 0000000..bcdd357
 +            let intermission=i32_at(&info[..],di::REF_PARAMS+0x44)!=0;
 +            let water=i32_at(&info[..],di::REF_PARAMS+0x54);
 +            let view_entity=i32_at(&info[..],di::REF_PARAMS+0xb0);
-+            let mut view=a;let mut aim=angles;let mut weapon_origin=gun;
++            let mut view=a;let mut aim=angles;let mut weapon_origin=gun;let mut simulation_origin=xyz(&info[..],di::REF_PARAMS+rp::SIMORG);
 +            if let Some((_,alpha))=next.as_ref()
 +                && let Some(n)=self.frame_index.get(split).and_then(|(_,id)|world.frame(*id)).and_then(|f|f.demo_info.as_ref())
 +                && let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWORG)
 +                && safe_displacement(a,b)
 +                && intermission==(i32_at(&n[..],di::REF_PARAMS+0x44)!=0) {
 +                view=std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha);
++                if let Some(a)=simulation_origin && let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::SIMORG) && safe_displacement(a,b){
++                    simulation_origin=Some(std::array::from_fn(|i|a[i]+(b[i]-a[i])*alpha));
++                }
 +                if let Some(b)=xyz(&n[..],di::REF_PARAMS+rp::VIEWANGLES){aim=std::array::from_fn(|i|lerp_angle(angles[i],b[i],*alpha));}
 +                if vm==i32_at(&n[..],di::VIEWMODEL) && let Some(b)=xyz(&n[..],di::VIEW){weapon_origin=std::array::from_fn(|i|gun[i]+(b[i]-gun[i])*alpha);}
 +            }
@@ -3165,7 +3199,7 @@ index 0000000..bcdd357
 +            let local_fov=self.pov_fovs.partition_point(|(t,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_fovs.get(i)).map(|(_,f)|*f);
 +            let fov=local_fov.or_else(||has_client.then(||f32_at(&client,cd::FOV)).filter(|n|n.is_finite()&&(1.0..179.0).contains(n)));
 +            let anim=self.pov_animations.partition_point(|(t,_,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i)).filter(|(_,_,_,model)|*model==vm||*model==0);
-+            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"origin":view,"angles":aim,"gunOrigin":weapon_origin,
++            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"origin":view,"simulationOrigin":simulation_origin,"angles":aim,"gunOrigin":weapon_origin,
 +                "viewModel":world.replay_model_name(vm).map(cstr),"viewModelIndex":vm,"health":health,"intermission":intermission,
 +                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
@@ -4244,10 +4278,10 @@ index 0000000..bcdd357
 +}
 diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
 new file mode 100644
-index 0000000..5ec335d
+index 0000000..dc46735
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_demo_file.rs
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,130 @@
 +//! Bounded inspection of the original DEM container, independent of world reset and
 +//! network snapshot time. Nothing from the container is executed by the inspector.
 +use gs_common::layout::{demo_header as h,demo_entry as d,demo_info as di,ref_params as rp};
@@ -4261,7 +4295,7 @@ index 0000000..5ec335d
 +struct Group{count:usize,first:Option<f32>,last:Option<f32>,records:Vec<Record>}
 +struct Record{time:f32,frame:i32,section:usize,offset:usize,payload_bytes:usize,fields:Vec<u8>}
 +#[derive(Default)]
-+pub struct DemoFileIndex{groups:BTreeMap<u8,Group>,scanned:usize,indexed:usize,sections:usize,errors:usize,trailing:usize,unterminated:usize,limit:bool}
++pub struct DemoFileIndex{groups:BTreeMap<u8,Group>,scanned:usize,indexed:usize,sections:usize,errors:usize,trailing:usize,unterminated:usize,limit:bool,playback_packets:Vec<(u32,[u8;12])>}
 +fn read_len(b:&[u8],at:usize)->Option<usize>{usize::try_from(i32::from_le_bytes(b.get(at..at+4)?.try_into().ok()?)).ok()}
 +fn fixed(b:&[u8],len:usize)->Option<&[u8]>{b.get(..len)}
 +fn vector(b:&[u8],at:usize)->[f32;3]{[f32v(b,at),f32v(b,at+4),f32v(b,at+8)]}
@@ -4276,6 +4310,7 @@ index 0000000..5ec335d
 +  let mut ranges=Vec::<(usize,usize)>::new();
 +  for section in 0..n{
 +   let at=dir+4+section*d::SIZE;
++   let playback=read_len(b,at+d::ENTRY_TYPE)==Some(1);
 +   let Some(start)=read_len(b,at+d::OFFSET)else{out.errors+=1;continue};
 +   let Some(len)=read_len(b,at+d::FILE_LENGTH)else{out.errors+=1;continue};
 +   let Some(end)=start.checked_add(len).filter(|end|start>=h::SIZE&&*end<=dir&&*end<=b.len())else{out.errors+=1;continue};
@@ -4292,6 +4327,13 @@ index 0000000..5ec335d
 +     9=>read_len(rest,0).and_then(|n|n.checked_add(4)).and_then(|n|fixed(rest,n)),_=>None};
 +    let Some(payload)=payload else{out.errors+=1;break};
 +    out.scanned+=1;
++    // The first real network packets in the Playback directory identify the
++    // recorded start independently of the server's pre-existing game clock.
++    if playback&&id==1&&time.is_finite()&&time>=0.&&out.playback_packets.len()<512 {
++      let seq=i32v(payload,di::SIZE) as u32;
++      let view=payload[di::REF_PARAMS+rp::VIEWORG..di::REF_PARAMS+rp::VIEWORG+12].try_into().unwrap();
++      out.playback_packets.push((seq,view));
++    }
 +    let g=out.groups.entry(id).or_default();g.count+=1;
 +    if time.is_finite(){g.first=Some(g.first.map_or(time,|v|v.min(time)));g.last=Some(g.last.map_or(time,|v|v.max(time)));}
 +    if out.indexed<INDEX_LIMIT&&time.is_finite(){
@@ -4320,6 +4362,7 @@ index 0000000..5ec335d
 +   if let Ok(key)=r.fields.as_slice().try_into(){map.entry(key).or_default().push((r.section,r.offset,r.frame,r.time));}
 +  }}map
 + }
++ pub(crate) fn playback_packets(&self)->&[(u32,[u8;12])]{&self.playback_packets}
 + pub fn status(&self)->Value{json!({"sections":self.sections,"framedRecords":self.scanned,"indexedRecords":self.indexed,"framingErrors":self.errors,"trailingBytesAfterTerminator":self.trailing,"unterminatedSections":self.unterminated,"scanLimitReached":self.limit,"complete":self.errors==0&&self.unterminated==0&&!self.limit})}
 + pub fn rows(&self)->Vec<Value>{self.groups.iter().map(|(&id,g)|{let (name,coverage)=label(id);json!({"group":"Demo record","id":id.to_string(),"name":name,"coverage":coverage,"count":g.count,"first":g.first,"last":g.last,"indexed":g.records.len()})}).collect()}
 + pub fn page(&self,id:&str,offset:usize)->Value{
@@ -4353,6 +4396,19 @@ index 0000000..5ec335d
 +  let ix=DemoFileIndex::parse(&fixture(&[a,b]));assert_eq!(ix.status()["complete"],true);assert_eq!(ix.status()["trailingBytesAfterTerminator"],3);
 +  let first=ix.page("7",0);let r=&first["details"];assert_eq!(r[0]["records"][0]["fields"]["animation"],14);assert_eq!(r[1]["records"][0]["fields"]["animation"],8);assert_eq!(r[1]["records"][0]["fields"]["directoryEntry"],1);
 +  let cmd=ix.page("3",0).to_string();assert!(!cmd.contains("XXXX"));assert!(cmd.contains("commandExcluded"));
++ }
++ #[test]fn only_playback_directory_network_packets_seed_real_start(){
++  let mut payload=vec![0;PACKET_PREFIX];
++  put32(&mut payload,di::SIZE,77);
++  payload[di::REF_PARAMS+rp::VIEWORG..di::REF_PARAMS+rp::VIEWORG+12].copy_from_slice(&[1;12]);
++  let mut signon=record(1,5.,9,&payload);signon.extend(record(5,5.,9,&[]));
++  put32(&mut payload,di::SIZE,123);
++  let mut playback=record(0,0.,0,&payload);playback.extend(record(1,0.,0,&payload));playback.extend(record(5,1.,1,&[]));
++  let mut demo=fixture(&[signon,playback]);
++  let dir=i32v(&demo,h::DIRECTORY_OFFSET) as usize;
++  put32(&mut demo,dir+4+d::SIZE+d::ENTRY_TYPE,1);
++  let ix=DemoFileIndex::parse(&demo);
++  assert_eq!(ix.playback_packets(),&[(123,[1;12])]);
 + }
 + #[test]fn truncated_record_does_not_invent_fields(){let ix=DemoFileIndex::parse(&fixture(&[record(7,0.,0,&[1,2])]));assert_eq!(ix.status()["complete"],false);assert_eq!(ix.status()["framedRecords"],0);assert_eq!(ix.status()["framingErrors"],1);}
 +}
@@ -7477,7 +7533,7 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..02cabc1
+index 0000000..bed596d
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,198 @@
@@ -7644,7 +7700,7 @@ index 0000000..02cabc1
 +
 +### Compact mobile playback and contextual scoreboard
 +
-+On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **More** buttons reveal them without reloading the recording; playback, kill navigation, speed, 2D/3D, scoreboard, observer settings and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
++On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **More** buttons reveal them without reloading the recording; playback, kill navigation, speed, 2D/3D, scoreboard, observer settings and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. The POV timeline begins at the first stored frame matched to an actual Playback-directory network packet (sequence and view bytes), not a sign-on snapshot or the server clock origin. Older absolute decoder timestamps remain available to protocol inspection. Both radar canvases use the recorded local simulation position when the recording is in the player’s own view; CRC-matching maps include these positions as reachability seeds, including disconnected KZ platforms. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
 +
 +Fullscreen uses native element fullscreen where available. If unavailable or rejected, immersive view fills the visible browser viewport while leaving browser chrome to the browser. The same fullscreen button or Escape exits that fallback; no recording or playback state changes.
 +
@@ -7668,7 +7724,7 @@ index 0000000..02cabc1
 +
 +### Public examples
 +
-+Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
++Open a curated example directly (or share its `?example=` link): [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2) and [KZ Highblock — recorded POV](?example=kz-highblock). The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
@@ -7681,16 +7737,16 @@ index 0000000..02cabc1
 +The protocol inspector retains original `svc_event`, `svc_event_reliable` and `svc_pings` packet grouping with source packet sequence and payload offset. Client event entries include their original packet ordinal, presence flags and selected numeric `event_t` delta fields/mask, kept separately from decoded zero-base arguments. Ping entries retain both the zero-based wire slot and the displayed one-based player slot. Packet details expose a compact ping or selected-field table and individual event seeking; full typed JSON remains exportable. No raw payload bytes are exported. Independent original-packet validation checks 6,025 event entries, 35,137 selected numeric values and 4,263 ping entries from the three pinned fixtures. The 5,096 previously time-grouped packet occurrences are individually associated. Across 366,009 indexed occurrence views (overlapping groups), 343,315 have exact association or a stored snapshot, 22,694 are explicitly excluded, and none are time-grouped or unavailable. These fixture results do not imply universal field availability or support for arbitrary recordings.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..ada4280
+index 0000000..33d742d
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1496 @@
+@@ -0,0 +1,1501 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
 +import { ReplayAudio } from "./replay-audio.js";
-+import { ReplayRadar } from "./replay-radar.js";
++import { ReplayRadar, radarActors } from "./replay-radar.js";
 +import {MAX_DEM_BYTES,DEM_INACTIVITY_MS,DEM_LIMIT_LABEL,readableMiB} from "./replay-upload.js";
 +import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails} from "./replay-overlays.js";
 +import {
@@ -8133,8 +8189,8 @@ index 0000000..ada4280
 +    const bomb=hudState.bomb;
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])];
 +    if (!$("radarBox").hidden)
-+      radar.draw($("radarCanvas"), snapshot.players || [], chosen.slot, true, {
-+        origin: chosen.origin,
++      radar.draw($("radarCanvas"), radarActors(snapshot), chosen.slot, true, {
++        origin: chosen.pov&&snapshot.pov?.viewEntity===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
 +        angles: chosen.angles,
 +      },markers,snapshot.entities||[]);
 +    const hud=$("hudAim");
@@ -8225,12 +8281,12 @@ index 0000000..ada4280
 +  const button=$("shareMoment");if(!button)return;
 +  button.hidden=!(examplePlan&&meta&&!manualMap);button.disabled=button.hidden;
 +}
-+function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused"])url.searchParams.delete(k);history.replaceState(null,"",url);}
++function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused","clock"])url.searchParams.delete(k);history.replaceState(null,"",url);}
 +if($("shareMoment")){
 +  $("shareMoment").onclick=()=>{
 +    if(!examplePlan||!meta||manualMap)return;stop();
 +    const target=observedTarget(frame,selected,chase||!!directorView);const slot=target?.slot||null;
-+    const link=examplePositionUrl(location.href,examplePlan.example.id,{elapsed:Math.max(0,time-meta.start),slot,autoplay:false});if(!link)return;
++    const link=examplePositionUrl(location.href,examplePlan.example.id,{elapsed:Math.max(0,time-meta.start),slot,autoplay:false,playbackClock:meta.start!==meta.rawStart});if(!link)return;
 +    $("shareLinkValue").value=link.href;$("shareLinkStatus").textContent="Public example only; the local file is never uploaded. The link opens paused at this moment.";
 +    $("shareLinkDialog").showModal();$("shareLinkValue").focus();$("shareLinkValue").select();
 +  };
@@ -8364,7 +8420,12 @@ index 0000000..ada4280
 +  if (m.kind === "loaded") {
 +    clearTimeout(timer);
 +    $("progress").hidden = $("cancel").hidden = true;
-+    meta = m.meta;
++    // Keep the original decoder clock for event/pose lookup and older links,
++    // but present only the actual recorded Playback section to POV viewers.
++    const rawStart=m.meta.start;
++    const start=!m.meta.hltv&&Number.isFinite(m.meta.playbackStart)&&m.meta.playbackStart>=rawStart&&m.meta.playbackStart<m.meta.end?m.meta.playbackStart:rawStart;
++    meta={...m.meta,rawStart,start};
++    if(!meta.hltv)selected=meta.localSlot??0;
 +    inspector.load(m.inventory||[],meta,m.wireSummary);
 +    effectAssets = m.effectAssets || [];
 +    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
@@ -8381,7 +8442,7 @@ index 0000000..ada4280
 +    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
 +    const sample=examplePlan?.example;
 +    if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
-+    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?meta.start+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
++    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?(examplePlan.position.playbackClock?meta.start:meta.rawStart)+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
 +    if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
 +    updateShareButton();
 +    audio.setEvents(m.sounds || [], time);
@@ -8398,14 +8459,14 @@ index 0000000..ada4280
 +        (meta.hltv ? "HLTV" : "POV"),
 +    );
 +    const f = document.createDocumentFragment();
-+    for (const e of events.filter((e) => e.kind === "death")) {
++    for (const e of events.filter((e) => e.kind === "death"&&e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
 +      mark.className = "marker";
 +      mark.style.left =
 +        (100 * (e.time - meta.start)) / (meta.end - meta.start) + "%";
 +      f.append(mark);
 +    }
-+    for (const e of timeline.rounds) {
++    for (const e of timeline.rounds.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
 +      mark.className = "marker round-marker";
 +      mark.style.left =
@@ -8772,7 +8833,7 @@ index 0000000..ada4280
 +    return;
 +  }
 +  const bomb=frame?timeline.at(frame.time).bomb:null;
-+  radar.draw(canvas, frame?.players || [], selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])],frame?.entities||[]);
++  radar.draw(canvas, radarActors(frame), selected,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted}]:[])],frame?.entities||[]);
 +}
 +function updateAudioListener() {
 +  const p = observedTarget(frame, selected, chase) || frame?.players?.[0];
@@ -11046,10 +11107,10 @@ index 0000000..57d6e2f
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..cd8345c
+index 0000000..cdf2321
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
 +// repositories; no recordings or custom map assets are mirrored by Replay Lab.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
@@ -11066,25 +11127,26 @@ index 0000000..cd8345c
 + {id:"navi-fx-dust2",label:"Na’Vi vs Frag eXecutors",detail:"Dust II · HLTV · IEM 5 (2011)",map:"de_dust2",startAt:114.2,slot:6,
 +  demo:asset("https://raw.githubusercontent.com/VitalyArt/hltv-demo-parser/1a52b126e735281bd8cb6e47f575eaa2b68deb70/test/phpunit/unit/demos/navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",18416422,"8c926054b1fe232d2b62a19575276d3225c2286e7ff579792add4ed4f2ee1fbc"),
 +  filename:"navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",source:"https://github.com/VitalyArt/hltv-demo-parser/tree/1a52b126e735281bd8cb6e47f575eaa2b68deb70/test/phpunit/unit/demos"},
-+ {id:"kz-highblock",label:"KZ Highblock",detail:"kz_ea_highblock · Recorded POV",map:"kz_ea_highblock",startAt:700,slot:1,
++ {id:"kz-highblock",label:"KZ Highblock",detail:"kz_ea_highblock · Recorded POV",map:"kz_ea_highblock",slot:1,
 +  demo:asset(kzRoot+"replays/kz_ea_highblock.dem",10375101,"8362075aed4207422f07f2b48e16add4100464ba2bca5bcc314a73a1722b29df"),
 +  filename:"kz_ea_highblock.dem",source:"https://github.com/skyrim/hlviewer.js/tree/7b002358b6863c2f7e94b531fa9b599a28cefeba/res",
 +  bsp:asset(kzRoot+"maps/kz_ea_highblock.bsp",6414608,"45cc2200e404bcdaaba2b5ead6767d287f3ef9084b8d20ef9054c6f19f4c040d"),
 +  skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))}
 +];
 +export function findExample(id){return examples.find(e=>e.id===id)||null;}
-+// A deep link names only a known pinned public example. Times are elapsed
-+// replay seconds, not the GoldSrc packet's absolute clock or a file upload.
++// Legacy links use elapsed seconds from the first decoded (possibly sign-on)
++// frame. The explicit playback clock uses elapsed seconds from real playback.
 +export function readExampleLink(search){
 +  const params=new URLSearchParams(search),example=findExample(params.get("example"));if(!example)return null;
 +  const raw=params.get("t"),elapsed=raw!==null&&/^\d+(?:\.\d{1,6})?$/.test(raw)&&Number.isFinite(Number(raw))?Number(raw):null;
 +  const slotRaw=params.get("slot"),slot=slotRaw!==null&&/^(?:[1-9]|[12]\d|3[0-2])$/.test(slotRaw)?Number(slotRaw):null;
-+  return {example,elapsed,slot,autoplay:!["1","true"].includes(params.get("paused"))};
++  return {example,elapsed,slot,playbackClock:params.get("clock")==="playback",autoplay:!["1","true"].includes(params.get("paused"))};
 +}
-+export function examplePositionUrl(base,id,{elapsed=null,slot=null,autoplay=true}={}){
++export function examplePositionUrl(base,id,{elapsed=null,slot=null,autoplay=true,playbackClock=false}={}){
 +  if(!findExample(id))return null;
 +  const url=new URL(base);url.search="";url.hash="";url.searchParams.set("example",id);
 +  if(Number.isFinite(elapsed)&&elapsed>=0)url.searchParams.set("t",String(Math.round(elapsed*1000)/1000));
++  if(playbackClock&&Number.isFinite(elapsed)&&elapsed>=0)url.searchParams.set("clock","playback");
 +  if(Number.isInteger(slot)&&slot>=1&&slot<=32)url.searchParams.set("slot",String(slot));
 +  if(!autoplay)url.searchParams.set("paused","1");return url;
 +}
@@ -12030,10 +12092,22 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..5cfb4a2
+index 0000000..a202317
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,339 @@
++// Local entity snapshots in POV demos can contain a zero-origin placeholder.
++ // In the recorded player's own view, use the same predicted position for
++ // both overview modes; the camera cone must not point from another location.
++export function radarActors(snapshot){
++  const players=snapshot?.players||[],pov=snapshot?.pov;
++  if(!pov||pov.intermission||pov.viewEntity!==pov.slot||
++     !pov.simulationOrigin?.every(Number.isFinite)||pov.simulationOrigin.length!==3)return players;
++  const actor=players.find(p=>p.slot===pov.slot),identity=snapshot.roster?.find(p=>p.slot===pov.slot);
++  const local={...actor,slot:pov.slot,name:actor?.name||identity?.name||"Recorded POV",origin:pov.simulationOrigin,angles:pov.angles,
++    health:pov.health??actor?.health,solid:pov.health>0?2:actor?.solid};
++  return actor?players.map(p=>p===actor?local:p):[local,...players];
++}
 +// One immutable static raster per map/viewport size. Playback updates only an
 +// image blit and the recorded actors, not thousands of BSP face paths each frame.
 +export class ReplayRadar {
@@ -15181,7 +15255,7 @@ index 0000000..53d3755
 +assert.equal(replayHeaderMode({hltv:false},[{kind:'team',team:'CT'},{kind:'team',team:'TERRORIST'}]),'match');assert.equal(replayHeaderMode({hltv:false},[{kind:'score',team:'CT',score:1}]),'match');assert.equal(replayHeaderMode({hltv:false},[{kind:'roundOutcome',result:'TERRORIST'}]),'match');assert.equal(replayHeaderMode({hltv:false},[{kind:'team',team:'SPECTATOR'},{kind:'roundOutcome',result:'RESTART'}]),'pov');console.log('PASS contextual match/POV header without invented match state');
 diff --git a/web/test-compact-mobile-browser.mjs b/web/test-compact-mobile-browser.mjs
 new file mode 100644
-index 0000000..a250623
+index 0000000..8b4e699
 --- /dev/null
 +++ b/web/test-compact-mobile-browser.mjs
 @@ -0,0 +1,23 @@
@@ -15194,7 +15268,7 @@ index 0000000..a250623
 + const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
 + for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
 + await page.goto(url);assert(await page.locator('#examplesList').isVisible());assert.equal(await page.locator('.example-open').count(),2);assert(!(await page.locator('#mobileMore').isVisible()));
-+ await page.locator('[data-example="kz-highblock"]').click();await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>700.5);await page.keyboard.press('Space');
++ await page.locator('[data-example="kz-highblock"]').click();await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>688.0);await page.keyboard.press('Space');
 + assert.equal(await page.locator('#viewer').getAttribute('data-header-mode'),'pov');assert(await page.locator('#povHeader').isVisible());assert.equal(await page.locator('#povMap').innerText(),'kz_ea_highblock');assert(!(await page.locator('#scoreCT').isVisible()));assert.equal(await page.locator('#viewer').getAttribute('data-solo-pov'),'true');assert(!(await page.locator('#rosterCT').isVisible()));
 + assert(!(await page.locator('#examplesList').isVisible()));assert(await page.locator('#examplesToggle').isVisible());assert.equal(await page.locator('#examplesToggle').getAttribute('aria-expanded'),'false');assert(await page.locator('#mobileMore').isVisible());assert(!(await page.locator('#protocolToggle').isVisible()));
 + async function measure(width,height){await page.setViewportSize({width,height});await page.evaluate(()=>window.scrollTo(0,0));await page.waitForTimeout(150);const rect=await page.evaluate(()=>{const box=id=>{const r=document.getElementById(id).getBoundingClientRect();return {top:r.top,bottom:r.bottom,width:r.width,height:r.height}};return {w:innerWidth,h:innerHeight,viewer:box('viewer'),field:document.querySelector('.field').getBoundingClientRect().toJSON(),hud:box('observedPlayer'),play:box('play'),full:box('fullscreen'),more:box('mobileMore')};});console.log('compact viewport',width,height,JSON.stringify(rect));assert(rect.viewer.width<=rect.w);assert(rect.field.height>140);assert(rect.hud.bottom<=rect.h+1,'HUD below viewport');assert(rect.play.bottom<=rect.h+1,'Play below viewport');assert(rect.full.bottom<=rect.h+1,'Fullscreen below viewport');assert(rect.more.bottom<=rect.h+1,'More below viewport');return rect;}
@@ -15773,7 +15847,7 @@ index 0000000..0a2019e
 +}finally{await browser.close()}
 diff --git a/web/test-example-position-browser.mjs b/web/test-example-position-browser.mjs
 new file mode 100644
-index 0000000..4669904
+index 0000000..3e29f31
 --- /dev/null
 +++ b/web/test-example-position-browser.mjs
 @@ -0,0 +1,10 @@
@@ -15782,24 +15856,26 @@ index 0000000..4669904
 +try{const page=await browser.newPage({viewport:{width:1440,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),file=name==='manifest.json'?REPLAY_CATALOG:name==='maps/de_dust2.bsp'?REPLAY_BSP:name==='maps/de_dust2.wad'?REPLAY_WAD:REPLAY_ASSETS+'/'+name;const body=await fs.readFile(file).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404});});const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
 + async function open(query){await page.goto(new URL(query,url).href);await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});}
 + await open('?example=kz-highblock&t=753.715&slot=1&paused=1');const view=page.locator('#view3d');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756.3335)<.05);assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');const first=await view.getAttribute('data-replay-frame-time');await page.waitForTimeout(300);assert.equal(await view.getAttribute('data-replay-frame-time'),first);assert.equal(await page.locator('#classicPlayer').inputValue(),'1');assert.equal(await view.getAttribute('data-view-animation-source'),'recordedLocalPrediction');
-+ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');assert(Math.abs(Number(link.searchParams.get('t'))-753.715)<.01);await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
++ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');assert.equal(link.searchParams.get('clock'),'playback');assert(Math.abs(Number(link.searchParams.get('t'))-68.615)<.02);await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
 + await page.setViewportSize({width:390,height:844});await page.locator('#mobileMore').click();assert(await page.locator('#shareMoment').isVisible());await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').evaluate(e=>e.getBoundingClientRect().width<=innerWidth));await page.screenshot({path:'/tmp/replay-example-position-mobile.png'});await page.locator('#shareLinkClose').click();
 + await page.setViewportSize({width:1440,height:900});await open('?example=navi-fx-dust2&t=89.287&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-179.1)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'5');assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');await open('?example=navi-fx-dust2&t=1410.187&slot=5&paused=1');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-1500)<.1);assert.equal(await page.locator('#classicPlayer').inputValue(),'0');
 + await page.locator('#demo').setInputFiles('/tmp/replay-example-kz.dem');await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock');assert(!(await page.locator('#shareMoment').isVisible()));assert(!new URL(page.url()).searchParams.has('example'));assert(!new URL(page.url()).searchParams.has('t'));assert.deepEqual(errors,[]);console.log('PASS paused public deep link to actual shot with selected POV, share URL, mobile More, HLTV slot link and private DEM isolation');
 +}finally{await browser.close()}
 diff --git a/web/test-example-position.mjs b/web/test-example-position.mjs
 new file mode 100644
-index 0000000..6105866
+index 0000000..95e39b8
 --- /dev/null
 +++ b/web/test-example-position.mjs
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,6 @@
 +import assert from 'node:assert/strict';import {readExampleLink,examplePositionUrl} from './replay-examples.js';
 +assert.equal(readExampleLink('?example=unknown'),null);let p=readExampleLink('?example=kz-highblock&t=753.715&slot=1&paused=1');assert.equal(p.example.id,'kz-highblock');assert.equal(p.elapsed,753.715);assert.equal(p.slot,1);assert.equal(p.autoplay,false);
 +p=readExampleLink('?example=navi-fx-dust2&t=-1&slot=99&paused=other');assert.equal(p.elapsed,null);assert.equal(p.slot,null);assert.equal(p.autoplay,true);assert.equal(readExampleLink('?example=kz-highblock&t=Infinity').elapsed,null);
 +const link=examplePositionUrl('https://hlds-run.github.io/cstrike_rust/?private=abc#x','kz-highblock',{elapsed:753.715481,slot:1,autoplay:false});assert.equal(link.href,'https://hlds-run.github.io/cstrike_rust/?example=kz-highblock&t=753.715&slot=1&paused=1');assert.equal(examplePositionUrl(link.href,'invalid'),null);assert.equal(examplePositionUrl(link.href,'navi-fx-dust2').search,'?example=navi-fx-dust2');console.log('PASS pinned example elapsed-time links, paused state, slot and sanitized URL');
++
++const normalized=examplePositionUrl(link.href,"kz-highblock",{elapsed:68.615,slot:1,autoplay:false,playbackClock:true});assert.equal(readExampleLink(normalized.search).playbackClock,true);assert.equal(readExampleLink(normalized.search).elapsed,68.615);assert.equal(readExampleLink(link.search).playbackClock,false);
 diff --git a/web/test-examples-browser.mjs b/web/test-examples-browser.mjs
 new file mode 100644
-index 0000000..b160d97
+index 0000000..489f132
 --- /dev/null
 +++ b/web/test-examples-browser.mjs
 @@ -0,0 +1,40 @@
@@ -15832,7 +15908,7 @@ index 0000000..b160d97
 + // A true shared deep link loads a different recording on a mobile viewport.
 + await page.setViewportSize({width:390,height:844});await page.goto(new URL('?example=kz-highblock',url).href);
 + await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});
-+ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>700.5&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').recorded===true,null,{timeout:30000});
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>688.0&&JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').recorded===true,null,{timeout:30000});
 + assert((await page.locator('#status').textContent()).includes('CRC matches'));
 + assert(page.url().includes('example=kz-highblock'));
 + await page.screenshot({path:'/tmp/replay-example-kz-'+(gl?'gl':'gpu')+'.png'});
@@ -16315,7 +16391,7 @@ index 0000000..46ad1a1
 +}
 diff --git a/web/test-local-hud-browser.mjs b/web/test-local-hud-browser.mjs
 new file mode 100644
-index 0000000..3e8b38f
+index 0000000..4ed40a6
 --- /dev/null
 +++ b/web/test-local-hud-browser.mjs
 @@ -0,0 +1,28 @@
@@ -16328,7 +16404,7 @@ index 0000000..3e8b38f
 + const paths=new Map([[examples[0].demo.url,'/tmp/replay-example-dust2.dem'],[examples[1].demo.url,'/tmp/replay-example-kz.dem'],[examples[1].bsp.url,'/tmp/replay-example-kz.bsp'],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
 + for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
 + await page.goto(new URL('?example=kz-highblock',url).href);await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:100000});
-+ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>700.5);await page.keyboard.press('Space');
++ await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>688.0);await page.keyboard.press('Space');
 + const ammo=page.locator('#observedStats .metric.ammo');assert.equal(await ammo.innerText(),'12 / 24');assert.equal(await ammo.getAttribute('data-clip-source'),'CurWeapon');
 + async function seek(t,txt,source){
 +  // Use the ordinary seek handler at full precision; the visible range's .1s
@@ -17301,6 +17377,22 @@ index 0000000..892470a
 @@ -0,0 +1,2 @@
 +import {initSync,Replay,map_geometry_with_samples,map_geometry} from './pkg/cstrike_web.js';import fs from 'node:fs';import assert from 'node:assert/strict';
 +const {REPLAY_DEM,REPLAY_BSP,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_BSP&&REPLAY_ASSETS);initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(REPLAY_DEM));while(!r.step(256)){};const points=r.overview_seeds(),meta=JSON.parse(r.metadata()),bsp=fs.readFileSync(REPLAY_BSP),g=JSON.parse(map_geometry_with_samples(bsp,points,meta.mapCrc));assert.ok(g.playable?.cells.length>1000&&g.playable.cells.length<60000);const grid=new Set(g.playable.cells.map(([x,y])=>`${Math.round(x/16)}:${Math.round(y/16)}`));const near=(x,y,n=4)=>{x=Math.round(x/16);y=Math.round(y/16);for(let dx=-n;dx<=n;dx++)for(let dy=-n;dy<=n;dy++)if(grid.has(`${x+dx}:${y+dy}`))return true;return false;};const samples=JSON.parse(points),fraction=samples.filter(([x,y])=>near(x,y)).length/samples.length;assert.ok(fraction>.95,`Recorded positions covered: ${fraction}`);for(const [x,y] of [[-457,3513],[-2478,2100],[-696,2873],[-2108,-1086]])assert.equal(near(x,y,3),false,'Annotated Dust II technical geometry must not be reachable');const train=JSON.parse(map_geometry(fs.readFileSync(REPLAY_ASSETS+'/maps/de_train.bsp')));assert.ok(train.playable?.cells.length>1000);console.log('PASS real replay access mask',g.playable.cells.length,'recorded position coverage',fraction,'Train static mask',train.playable.cells.length);r.free();
+diff --git a/web/test-pov-radar.mjs b/web/test-pov-radar.mjs
+new file mode 100644
+index 0000000..63166cd
+--- /dev/null
++++ b/web/test-pov-radar.mjs
+@@ -0,0 +1,10 @@
++import assert from 'node:assert/strict';import {radarActors} from './replay-radar.js';
++const actor={slot:1,origin:[0,0,0],angles:[0,0,0],team:'CT'},other={slot:2,origin:[0,1,2]},pov={slot:1,viewEntity:1,simulationOrigin:[42,50,100],angles:[0,90,0],health:100};
++const frame={players:[actor,other],pov};
++assert.deepEqual(radarActors(frame)[0],{...actor,origin:[42,50,100],angles:[0,90,0],name:'Recorded POV',health:100,solid:2});
++assert.equal(radarActors(frame)[1],other);assert.deepEqual(actor.origin,[0,0,0]);
++assert.deepEqual(radarActors({players:[other],pov})[0].origin,pov.simulationOrigin);
++assert.equal(radarActors({...frame,pov:{...pov,viewEntity:2}}),frame.players);
++assert.equal(radarActors({...frame,pov:{...pov,intermission:true}}),frame.players);
++assert.equal(radarActors({players:frame.players}),frame.players);
++console.log('PASS local simulation position in radar, no substitution for HLTV or remote/intermission camera');
 diff --git a/web/test-pov-recording.mjs b/web/test-pov-recording.mjs
 new file mode 100644
 index 0000000..3d1efc7
@@ -17341,6 +17433,80 @@ index 0000000..3d1efc7
 + console.log('POV exact camera and gun origin',time,actual,await page.locator('#view3d').getAttribute('data-view-animation'),'samples',await page.locator('#view3d').getAttribute('data-samples'));assert.equal(await page.locator('#view3d').getAttribute('data-samples'),'4');
 + await page.locator('#canvas3d').screenshot({path:(process.env.REPLAY_SCREENSHOTS||'/tmp')+'/pov-crossfire-'+(gl?'gl':'gpu')+'.png'});
 +}finally{await browser.close()}
+diff --git a/web/test-pov-start-radar-browser.mjs b/web/test-pov-start-radar-browser.mjs
+new file mode 100644
+index 0000000..f4f86b0
+--- /dev/null
++++ b/web/test-pov-start-radar-browser.mjs
+@@ -0,0 +1,68 @@
++import {chromium} from 'playwright';
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {examples} from './replay-examples.js';
++import {ReplayRadar,radarActors} from './replay-radar.js';
++import {initSync,Replay,map_geometry_with_samples} from './pkg/cstrike_web.js';
++const {REPLAY_CATALOG,REPLAY_ASSETS,REPLAY_URL}=process.env;assert(REPLAY_CATALOG&&REPLAY_ASSETS);
++const demo='/tmp/replay-example-kz.dem',bsp='/tmp/replay-example-kz.bsp';
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const replay=new Replay(await fs.readFile(demo));while(!replay.step(256)){};
++const meta=JSON.parse(replay.metadata()),start=meta.playbackStart;
++assert(Math.abs(start-687.7185668945312)<.0001);
++assert(Math.abs(meta.end-start-172.3497314453125)<.001);
++replay.frame(start);
++const file=JSON.parse(replay.protocol_occurrences('Demo record','1',0)).details[0].records[0].fields;
++const first=JSON.parse(replay.frame(start));assert.equal(file.fileTime,0);
++assert.deepEqual(first.pov.origin,file.viewOrigin);assert.deepEqual(first.pov.simulationOrigin,file.simulationOrigin);
++assert.deepEqual(first.players[0].origin,[0,0,0]);assert.deepEqual(radarActors(first)[0].origin,file.simulationOrigin);
++const seeds=JSON.parse(replay.overview_seeds());assert(seeds.length>200);assert(seeds.every(p=>p.some(x=>x!==0)));
++const geometry=JSON.parse(map_geometry_with_samples(await fs.readFile(bsp),JSON.stringify(seeds),meta.mapCrc));
++assert(geometry.playable.cells.length>20000);const radar=new ReplayRadar();radar.setMap(geometry.polygons,geometry.sites,geometry.landmarks,geometry.playable);
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',url=REPLAY_URL||'http://127.0.0.1:8781/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const errors=[];
++try {
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(name==='manifest.json'?REPLAY_CATALOG:REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++ const paths=new Map([[examples[1].demo.url,demo],[examples[1].bsp.url,bsp],...examples[1].sky.map(a=>[a.url,'/tmp/replay-example-kz-skies/'+a.url.split('/').at(-1)])]);
++ for(const [remote,local] of paths)await page.route(remote,async r=>r.fulfill({body:await fs.readFile(local),headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}));
++ async function open(query,t){
++  await page.goto(new URL(query,url).href);
++  await page.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.03&&document.querySelector('#radarCanvas').dataset.geometry==='playable',t,{timeout:100000});
++  assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');
++  assert(Math.abs(Number(await page.locator('#seek').getAttribute('min'))-start)<.01);
++  assert.equal(await page.locator('#povDuration').textContent(),'/ 02:52');
++ }
++ async function marker(id,t,compact){
++  const f=JSON.parse(replay.frame(t)),actor=radarActors(f).find(p=>p.slot===1);
++  const c=page.locator(id);
++  const [w,h]=await c.evaluate(c=>[c.clientWidth,c.clientHeight]),project=radar.projection(w,h,[actor],compact),expected=project(actor.origin),wrong=project([0,0,0]);
++  assert(Math.hypot(expected[0]-wrong[0],expected[1]-wrong[1])>20);
++  const colors=await c.evaluate((c,{expected,wrong,radius})=>{
++   const ctx=c.getContext('2d'),scale=c.width/c.clientWidth;
++   function ring([x,y]){let white=0;for(let i=-radius-2;i<=radius+2;i++)for(let j=-radius-2;j<=radius+2;j++){const d=Math.hypot(i,j);if(Math.abs(d-radius)>2)continue;const [r,g,b]=ctx.getImageData(Math.round((x+i)*scale),Math.round((y+j)*scale),1,1).data;if(r>210&&g>210&&b>210)white++;}return white;}
++   return [ring(expected),ring(wrong)];
++  },{expected,wrong,radius:compact?7:9});
++  assert(colors[0]>12,'selected marker not located at recorded simulation position: '+colors);
++  assert(colors[1]<5,'stale zero-origin marker: '+colors);
++  console.log('actual marker pixels',id,t,actor.origin,expected,colors);
++ }
++ await open('?example=kz-highblock&paused=1',start);
++ assert.equal(await page.locator('#povElapsed').textContent(),'00:00');await marker('#radarCanvas',start,true);
++ await open('?example=kz-highblock&t=685.19&paused=1',meta.start+685.19);
++ assert.equal(await page.locator('#povElapsed').textContent(),'00:00');
++ await open('?example=kz-highblock&t=753.715&slot=1&paused=1',meta.start+753.715);
++ assert.equal(await page.locator('#povElapsed').textContent(),'01:08');
++ await marker('#radarCanvas',meta.start+753.715,true);await page.locator('#radarCanvas').screenshot({path:'/tmp/replay-pov-radar-fixed.png'});
++ await page.locator('#view2').click();await page.waitForFunction(()=>document.querySelector('#canvas').dataset.geometry==='playable');await marker('#canvas',meta.start+753.715,false);
++ await page.locator('#view3').click();await page.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-(2.618495464324951+753.715))<.03);
++ await page.locator('#shareMoment').click();const shared=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(shared.searchParams.get('clock'),'playback');assert(Math.abs(+shared.searchParams.get('t')-68.615)<.02);
++ await open(shared.search,meta.start+753.715);
++ await page.setViewportSize({width:390,height:844});await page.locator('#demo').setInputFiles(demo);
++ await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&Math.abs(Number(document.querySelector('#seek').min)-687.71857)<.01);
++ assert.equal(await page.locator('#time').textContent(),'00:00 / 02:52');
++ assert(!new URL(page.url()).searchParams.has('clock'));
++ assert.deepEqual(errors,[]);console.log('PASS real file Playback t=0, legacy and normalized links, both radar canvases, local upload');
++}finally{await browser.close();replay.free();}
 diff --git a/web/test-protocol-fields-browser.mjs b/web/test-protocol-fields-browser.mjs
 new file mode 100644
 index 0000000..8c2ac10
@@ -17670,7 +17836,7 @@ index 0000000..4b2a6ab
 +replay.free();
 diff --git a/web/test-release-browser.mjs b/web/test-release-browser.mjs
 new file mode 100644
-index 0000000..43ee19f
+index 0000000..e65ff66
 --- /dev/null
 +++ b/web/test-release-browser.mjs
 @@ -0,0 +1,26 @@
@@ -17684,7 +17850,7 @@ index 0000000..43ee19f
 + if(legacy)await page.route(u=>u.href.startsWith(url)&&u.pathname===new URL(url).pathname,r=>r.fulfill({contentType:'text/html',body:requireLegacy}));
 + if(release)await page.route(u=>u.href.startsWith(url)&&/\.(?:js|css|wasm|gz|svg|part|json)$/.test(u.pathname)&&!u.pathname.includes('/releases/'+release+'/'),r=>r.fulfill({status:418,body:'mixed stale asset'}));
 + await open('?example=kz-highblock&t=753.715&slot=1&paused=1');const view=page.locator('#view3d');await page.waitForFunction(()=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-756.3335)<.05);assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');const first=await view.getAttribute('data-replay-frame-time');await page.waitForTimeout(300);assert.equal(await view.getAttribute('data-replay-frame-time'),first);assert.equal(await page.locator('#classicPlayer').inputValue(),'1');assert.equal(await view.getAttribute('data-view-animation-source'),'recordedLocalPrediction');
-+ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');assert(Math.abs(Number(link.searchParams.get('t'))-753.715)<.01);await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
++ await page.locator('#shareMoment').click();assert(await page.locator('#shareLinkDialog').isVisible());const link=new URL(await page.locator('#shareLinkValue').inputValue());assert.equal(link.searchParams.get('example'),'kz-highblock');assert.equal(link.searchParams.get('slot'),'1');assert.equal(link.searchParams.get('paused'),'1');if(legacy){assert(Math.abs(Number(link.searchParams.get('t'))-753.715)<.01);}else{assert.equal(link.searchParams.get('clock'),'playback');assert(Math.abs(Number(link.searchParams.get('t'))-68.615)<.02);}await page.locator('#shareLinkCopy').click();await page.waitForFunction(()=>/Link copied|Select and copy/.test(document.querySelector('#shareLinkStatus').textContent));await page.screenshot({path:'/tmp/replay-example-position-share.png'});await page.locator('#shareLinkClose').click();
 + if(release){
 +  const settings=page.locator('#observerSettings');
 +  await settings.locator('summary').click();
