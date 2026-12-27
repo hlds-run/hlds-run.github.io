@@ -1,0 +1,19 @@
+# Optional neural HD map texture packs
+Production-candidate data only, not a game client, DEM, music, or model weights. Textures are 4× neural enhanced with Kim2091's PBRify SPAN V4 model, not native CS2 assets or the license-restricted UltraSharp. The original GoldSrc maps remain unchanged. AI may synthesize plausible additional surface detail; use Original for strict archival visual fidelity.
+
+Model: [Kim2091/PBRify_Remix](https://github.com/Kim2091/PBRify_Remix/tree/190db5378909749bdbad0f951b5724ba066ea32d) (pinned original model, [weight file](https://raw.githubusercontent.com/Kim2091/PBRify_Remix/190db5378909749bdbad0f951b5724ba066ea32d/Extras/Old_Models/4x-PBRify_UpscalerSPANV4.pth), SHA-256 `d1f1fa1af7a5ab23fcf143e75aac4951e6c52d56bf77d9ccd4d004a4831d0461`). The author's pinned README states CC0 licensing of the models and exclusive CC0 ambientCG training. See also [OpenModelDB listing](https://openmodeldb.info/models/4x-PBRify-UpscalerSPANV4). The pack includes no model weights. Original Counter-Strike textures/sky are derived from approved [HLDS.run stock assets](https://github.com/hlds-run/goldsrc-builds/tree/web-assets-v1/stock-assets/v1); model licensing does not change rights to those source textures.
+
+Generator `generate_hdpack.py` reproduces the pack using Python 3.12, numpy, Pillow, CPU PyTorch 2.7.1 and Spandrel 0.4.2 (or ONNX Runtime for ONNX models). AI runs once offline, using 128px tiles and 16px padded repeated context for tiled map textures and clamped sky; binary masked transparency is exactly nearest-neighbor 4× from the original palette. Transparent RGB is first filled from neighboring opaque texels to avoid blue/black bleed. Opaque textures stored as WebP quality 94; masked textures are RGBA PNG. Original dimensions and 4× output dimensions (16× pixel count) are listed per entry. Utility textures (sky proxy, clip, aaatrigger, uniform black/white etc.) stay original. Six real sky face images in each pack.
+
+Public files needed per map: `manifest.json`, `part-0.bin`, ... ordered ≤1 MiB chunks; all chunk and per-image SHA-256 and exact BSP + WAD SHA-256 verified. Local .hdpack duplicates the same bytes with magic GSHDPK1, little-endian manifest length, manifest and packed payload.
+
+|Map|Map textures|Sky faces|Original binary-alpha textures verified|Payload bytes|Decoded RGBA bytes|CPU generation time|
+|---|---:|---:|---:|---:|---:|---:|
+|de_train|106|6|4|7,681,134|115,408,896|22.08s|
+|de_dust2|39|6|0|9,370,812|93,519,872|16.57s|
+
+Model inference actually completed on the CPU; no runtime in-browser neural inference. Exact local source and all chunk/entry hashes validated by `validate_hdpack.py`; validation reads ordered chunks directly. Browser integration tested by separate renderer agent. The public replay bundle includes only the generated manifest and ordered chunks; no model weights.
+
+Stock snapshot branch commit at retrieval: `7832c56fbd99696e21c7ca53deaf5e541f07a10d`, catalog manifest SHA256 `7eb9e0c4f79c0ef2fc47724bfe997fd0975b497eda22027e302a764afbfe6d5c`. Train BSP/WAD hashes `690fc75d9c29a847aa453448800f5dee22d4c4e1652924923c5f7ab3dc5cfa70`, `6a62ee140daeec4795c64fb9ea373b1618b4c591fa6830bfdeeb86b9a2b4f0e4`. Dust II BSP/WAD hashes `15945389528d113562ede0a2c80647ebfa799079ed1c05a25379bcf84e4e9286`, `bc9fccbcbfdbf3151d97fec55e490bd263a9ce2fb7194517e16ab2a569a98233`.
+
+The cstrike-facelift's pinned original UltraSharpV2 Lite ONNX was evaluated privately on real Train brick texture; source model card licenses it CC BY-NC-SA 4.0, so no weight or generated image from that model is included. PBRify's independently evaluated author model is the shipped candidate. No claim is made of exact equivalence to UltraSharp or native CS2/Steam runtime. The image comparisons are from actual generated product candidate textures, not approximations.
