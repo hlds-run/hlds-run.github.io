@@ -2185,10 +2185,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..3ddfa0e
+index 0000000..5f2c3f1
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2087 @@
+@@ -0,0 +1,2107 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2387,6 +2387,26 @@ index 0000000..3ddfa0e
 +            self.pov_playback_start().filter(|t|*t>=start&&*t<end)
 +        }else{None};
 +        json!({"map":self.map,"frames":self.player.world.sequence_nr,"start":start,"playbackStart":playback_start,"end":end,"hltv":self.player.world.is_hltv,"localSlot":if self.player.world.is_hltv{None}else{Some(self.player.world.player_num+1)},"mapCrc":self.player.world.server_crc as u32,"demoContainer":self.demo_file_index.status()}).to_string()
++    }
++    /// A bounded playable prefix, not the predicted total duration. For POV,
++    /// wait until a real Playback packet is matched instead of showing sign-on.
++    pub fn preview_metadata(&mut self)->String{
++        let mut meta:Value=serde_json::from_str(&self.metadata()).unwrap_or_default();
++        let start=meta["start"].as_f64().unwrap_or_default();
++        let end=meta["end"].as_f64().unwrap_or_default();
++        let actual_start=if self.player.world.is_hltv{start}else{
++            let Some(t)=self.pov_playback_start()else{return "null".into()};
++            meta["playbackStart"]=json!(t);t
++        };
++        if !actual_start.is_finite()||end-actual_start<8.||self.player.world.sequence_nr<1000{return "null".into();}
++        meta.to_string()
++    }
++    /// Drop only derived indexes built while watching the prefix. Source
++    /// snapshots, protocol receipts and original event records remain intact.
++    pub fn finish_preview(&mut self){
++        self.frame_index.clear();self.pov_animations.clear();self.pov_fovs.clear();
++        self.replay_effect_index=None;self.replay_decal_index.clear();self.pov_screen_fades.clear();
++        self.estimated_decal_index.clear();
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
 +    /// Recorded director metadata only; never execute commands or expose raw text/audio.
@@ -5770,7 +5790,7 @@ index 5787796..4f71031 100644
 @@ -11,0 +15 @@ gs-net.workspace = true
 +gs-studio = { workspace = true, optional = true }
 diff --git a/crates/gs-hltv/src/delta.rs b/crates/gs-hltv/src/delta.rs
-index aa49818..b63593f 100644
+index aa49818..15b11be 100644
 --- a/crates/gs-hltv/src/delta.rs
 +++ b/crates/gs-hltv/src/delta.rs
 @@ -54,0 +55,14 @@ impl Field {
@@ -5797,11 +5817,38 @@ index aa49818..b63593f 100644
 +        self.parse_with_receipt(s,from,to,t,None)
 +    }
 +    pub fn parse_with_receipt(&self,s:&mut BitBuffer,from:&[u8],to:&mut [u8],t:DeltaTime,mut receipt:Option<&mut DeltaNumericReceipt>)->(u8,u64){
+@@ -212 +234 @@ impl Delta {
+-                    let src = cstr(from, o).to_vec();
++                    let src = cstr(from, o);
+@@ -216 +238 @@ impl Delta {
+-                        wr(to, o, &src);
++                        wr(to, o, src);
+@@ -220,2 +242,2 @@ impl Delta {
+-                    let v = from.get(o..o + w).map(<[u8]>::to_vec).unwrap_or_default();
+-                    wr(to, o, &v);
++                    let v = from.get(o..o + w).unwrap_or_default();
++                    wr(to, o, v);
 @@ -225,0 +248 @@ impl Delta {
 +            if !s.overflowed{if let Some(receipt)=receipt.as_deref_mut(){receipt.add(i,f,to);}}
 @@ -226,0 +250 @@ impl Delta {
 +        (nbytes as u8,u64::from_le_bytes(mask))
-@@ -512,0 +537,18 @@ mod tests {
+@@ -460 +484 @@ pub struct Registry {
+-    pub entries: Vec<(String, Option<Delta>)>,
++    pub entries: Vec<(String, Option<std::sync::Arc<Delta>>)>,
+@@ -471 +495,8 @@ impl Registry {
+-        self.entries.iter().find(|(n, _)| n == name).and_then(|(_, d)| d.as_ref())
++        self.entries.iter().find(|(n, _)| n == name).and_then(|(_, d)| d.as_deref())
++    }
++
++    /// Share the immutable current schema instead of allocating a copy of
++    /// every field for every entity in every packet. A table replacement
++    /// leaves an in-flight decoder's old schema alive.
++    pub fn shared(&self,name:&str)->Option<std::sync::Arc<Delta>>{
++        self.entries.iter().find(|(n,_)|n==name).and_then(|(_,d)|d.clone())
+@@ -478 +509 @@ impl Registry {
+-                e.1 = Some(d);
++                e.1 = Some(std::sync::Arc::new(d));
+@@ -512,0 +544,18 @@ mod tests {
 +    #[test]
 +    fn original_mask_and_overlapping_numeric_receipts_are_distinct(){
 +        let d=Delta{fields:vec![int_field(0,8),int_field(0,8)]};
@@ -6294,7 +6341,7 @@ index 2cef6ec..e16e3a7 100644
 +    }
 +}
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..e208da2 100644
+index bd20619..2231714 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
 @@ -42,0 +43,224 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
@@ -6727,6 +6774,11 @@ index bd20619..e208da2 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
+@@ -381,2 +804,2 @@ impl World {
+-    fn delta(&self, name: &str) -> Option<Delta> {
+-        self.registry.get(name).cloned()
++    fn delta(&self, name: &str) -> Option<std::sync::Arc<Delta>> {
++        self.registry.shared(name)
 @@ -432,0 +856,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn capture_resource_packet(&mut self,packet:ReplayResourcePacket)->Option<u32>{
@@ -6787,7 +6839,11 @@ index bd20619..e208da2 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -607,0 +1084,29 @@ impl World {
+@@ -587,2 +1063 @@ impl World {
+-            let u = Uncompressed { time: nf.time, seqnr: 0, entitynum: nf.entitynum, ents: nf.entities.clone() };
+-            let n = self.compress_frame(&u, &mut stream);
++            let n = self.compress_entities(nf.time,nf.entitynum,&nf.entities,&mut stream);
+@@ -607,0 +1083,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
@@ -6817,7 +6873,7 @@ index bd20619..e208da2 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +1114,15 @@ impl World {
+@@ -608,0 +1113,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -6833,7 +6889,7 @@ index bd20619..e208da2 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +1137,73 @@ impl World {
+@@ -616,0 +1136,73 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -6907,7 +6963,7 @@ index bd20619..e208da2 100644
 +        out
 +    }
 +
-@@ -644,0 +1238,20 @@ impl World {
+@@ -644,0 +1237,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -6928,7 +6984,7 @@ index bd20619..e208da2 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -658 +1271,8 @@ impl World {
+@@ -658 +1270,8 @@ impl World {
 -    pub fn parse_baseline(&mut self, s: &mut BitBuffer) {
 +    pub fn parse_baseline(&mut self, s: &mut BitBuffer) -> Option<i32> {
 +        self.parse_baseline_traced(s,None)
@@ -6938,10 +6994,10 @@ index bd20619..e208da2 100644
 +        let _=&mut trace;
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;}
-@@ -661 +1281 @@ impl World {
+@@ -661 +1280 @@ impl World {
 -            return;
 +            return None;
-@@ -673,0 +1294,10 @@ impl World {
+@@ -673,0 +1293,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6952,7 +7008,7 @@ index bd20619..e208da2 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -686,0 +1317,10 @@ impl World {
+@@ -686,0 +1316,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -6963,7 +7019,7 @@ index bd20619..e208da2 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -693,0 +1334,10 @@ impl World {
+@@ -693,0 +1333,10 @@ impl World {
 +        (!s.overflowed).then_some(count)
 +    }
 +
@@ -6974,10 +7030,10 @@ index bd20619..e208da2 100644
 +        self.replay_baseline_budget-=size;
 +        let index=u32::try_from(self.replay_baseline_packets.len()).ok()?;
 +        self.replay_baseline_packets.push(packet);Some(index)
-@@ -708,0 +1359,2 @@ impl World {
+@@ -708,0 +1358,2 @@ impl World {
 +        #[cfg(feature="browser-replay")]
 +        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
-@@ -710,0 +1363,7 @@ impl World {
+@@ -710,0 +1362,7 @@ impl World {
 +        } else {
 +            #[cfg(feature="browser-replay")]
 +            if let Some((delta,field_count))=recorded{
@@ -6985,13 +7041,13 @@ index bd20619..e208da2 100644
 +                self.replay_schema_current.insert(name.clone(),version);
 +                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
 +            }else{self.replay_schema_current.remove(&name);}
-@@ -731,0 +1391,5 @@ impl World {
+@@ -731,0 +1390,5 @@ impl World {
 +        self.parse_client_data_traced(s,delta_seq,to,cd,None)
 +    }
 +    pub fn parse_client_data_traced(&mut self,s:&mut BitBuffer,delta_seq:u32,to:&mut BitBuffer,cd:&mut [u8;CLIENTDATA_SIZE],mut trace:Option<&mut ReplayLocalClientTrace>){
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -742 +1406,8 @@ impl World {
+@@ -742 +1405,8 @@ impl World {
 -        dc.parse(s, &base, cd, self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7001,10 +7057,10 @@ index bd20619..e208da2 100644
 +        dc.parse(s,&base,cd,self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;trace.client=Some(ReplayLocalDeltaReceipt::new(self.replay_schema_index("clientdata_t"),mask_bytes,mask,&receipt));}
-@@ -747 +1418 @@ impl World {
+@@ -747 +1417 @@ impl World {
 -            s.read_bits(6);
 +            let index=s.read_bits(6)as u8;
-@@ -750,11 +1421,45 @@ impl World {
+@@ -750,14 +1420,48 @@ impl World {
 -            dw.parse(s, &from, &mut w, self.dtime);
 -        }
 -    }
@@ -7016,6 +7072,9 @@ index bd20619..e208da2 100644
 -            let from = a;
 -            d.parse(s, &from, &mut a, self.dtime);
 -        }
+-    }
+-
+-    fn entity_delta(&self, custom: bool, num: i32) -> Option<Delta> {
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
 +            #[cfg(feature="browser-replay")]
@@ -7061,7 +7120,10 @@ index bd20619..e208da2 100644
 +            Some(ReplayLocalDeltaReceipt::new(version,mask_bytes,mask,&receipt))
 +        }else{None};
 +        (Some(a),wire)
-@@ -772,0 +1478,8 @@ impl World {
++    }
++
++    fn entity_delta(&self, custom: bool, num: i32) -> Option<std::sync::Arc<Delta>> {
+@@ -772,0 +1477,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
 +    #[cfg(feature="browser-replay")]
@@ -7070,13 +7132,13 @@ index bd20619..e208da2 100644
 +        self.replay_schema_index(name)
 +    }
 +
-@@ -774,0 +1488,5 @@ impl World {
+@@ -774,0 +1487,5 @@ impl World {
 +        self.uncompress_full_traced(time,entitynum,dst,s,None)
 +    }
 +    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -811 +1529,14 @@ impl World {
+@@ -811 +1528,14 @@ impl World {
 -            d.parse(s, &from, &mut e, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7092,16 +7154,16 @@ index bd20619..e208da2 100644
 +            }
 +            #[cfg(not(feature="browser-replay"))]
 +            let _=(mask_bytes,mask);
-@@ -833,0 +1565,5 @@ impl World {
+@@ -833,0 +1564,5 @@ impl World {
 +        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
 +    }
 +    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -871,0 +1608,2 @@ impl World {
+@@ -871,0 +1607,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
-@@ -880 +1618,10 @@ impl World {
+@@ -880 +1617,10 @@ impl World {
 -                d.parse(s, &from, &mut e, self.dtime);
 +                #[cfg(feature="browser-replay")]
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7113,10 +7175,10 @@ index bd20619..e208da2 100644
 +                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                #[cfg(not(feature="browser-replay"))]
 +                let _=(mask_bytes,mask);
-@@ -885,0 +1633,2 @@ impl World {
+@@ -885,0 +1632,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
-@@ -890 +1639,10 @@ impl World {
+@@ -890 +1638,10 @@ impl World {
 -                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
 +                    #[cfg(feature="browser-replay")]
 +                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7128,7 +7190,27 @@ index bd20619..e208da2 100644
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                    #[cfg(not(feature="browser-replay"))]
 +                    let _=(mask_bytes,mask);
-@@ -1266,0 +2025,9 @@ impl World {
+@@ -1066,0 +1824,4 @@ impl World {
++        self.compress_entities(f.time,f.entitynum,&f.ents,s)
++    }
++
++    fn compress_entities(&mut self,time:f32,entitynum:u32,ents:&[Ent],s:&mut BitBuffer)->usize{
+@@ -1068 +1829 @@ impl World {
+-        self.dtime.time = f64::from(f.time);
++        self.dtime.time = f64::from(time);
+@@ -1071 +1832 @@ impl World {
+-        let n = (f.entitynum as usize).min(f.ents.len());
++        let n = (entitynum as usize).min(ents.len());
+@@ -1073 +1834 @@ impl World {
+-            let e = &f.ents[i];
++            let e = &ents[i];
+@@ -1086 +1847 @@ impl World {
+-                let other = &f.ents[j as usize];
++                let other = &ents[j as usize];
+@@ -1098 +1859 @@ impl World {
+-            let from = if hdr.offset != 0 { f.ents[best] } else { base };
++            let from = if hdr.offset != 0 { ents[best] } else { base };
+@@ -1266,0 +2028,9 @@ impl World {
 +    /// Exact sequence index and neighbors without a full-frame scan or changing
 +    /// the decoder dictionary cursor during interactive inspection.
 +    #[cfg(feature="browser-replay")]
@@ -7138,7 +7220,7 @@ index bd20619..e208da2 100644
 +        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
 +    }
 +
-@@ -1376,0 +2144,24 @@ mod tests {
+@@ -1376,0 +2147,24 @@ mod tests {
 +    #[cfg(feature="browser-replay")]
 +    #[test]
 +    fn synthetic_instanced_baseline_has_no_entity_header_and_preserves_wire_mask(){
@@ -7533,10 +7615,10 @@ index 82d900f..4138c98 100644
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1a5e131
+index 0000000..1b2530c
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,235 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -7746,12 +7828,38 @@ index 0000000..1a5e131
 +and occluded on-screen players; only depth-occluded model fragments receive
 +the outline. Recorded ladder, trigger and other invisible BSP brush entities
 +stay hidden even when transmitted by the demo.
++
++
++### Large DEM decoding and early playback
++
++The decoder reuses immutable delta schemas instead of deep-copying them per
++entity, copies unchanged fields directly from their original byte slices, and
++compresses borrowed entity arrays without cloning a complete frame. This is
++lossless: the playback and protocol APIs are compared against the previous
++version using real recordings, not a reduced event set.
++
++For local DEM files of at least 16 MiB, the worker decodes in short cooperative
++slices. After at least 1,000 entity frames and eight seconds of validated
++playable content, the actual initial segment becomes available in 2D/3D while
++the remaining sequential GoldSrc packets are processed. The timeline only
++exposes decoded content; it extends on demand near the buffered end, and
++waiting playback resumes when enough content arrives. On final completion
++the original full timeline, sound and event indexes replace the preview
++without resetting the selected player or playback position. Protocol inspection
++and map-dependent estimated marks wait for completion. Explicit public example
++links retain exact positions and avoid unnecessary preview overhead.
++
++Run `REPLAY_OLD_PKG=... node web/bench-decode.mjs recording.dem ...` for
++alternating three-run WASM benchmarks and `test-progressive-parity.mjs` to
++validate final outputs across interleaved preview queries and prefix extensions.
++The browser test uses real fixture packets and also tests a deliberately
++slowed decode loop for deterministic interaction, cancellation and extension.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..f22774a
+index 0000000..b6b7258
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1544 @@
+@@ -0,0 +1,1572 @@
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,readExampleLink,examplePositionUrl} from "./replay-examples.js";
@@ -7832,6 +7940,8 @@ index 0000000..f22774a
 +  selected = 0,
 +  time = 0,
 +  playing = false,
++  previewActive = false,
++  previewBuffering = false,
 +  speed = 1,
 +  pending = false,
 +  req = 0,
@@ -8290,7 +8400,7 @@ index 0000000..f22774a
 +}
 +function updateShareButton(){
 +  const button=$("shareMoment");if(!button)return;
-+  button.hidden=!(examplePlan&&meta&&!manualMap);button.disabled=button.hidden;
++  button.hidden=!(examplePlan&&meta&&!manualMap&&!previewActive);button.disabled=button.hidden;
 +}
 +function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused","clock"])url.searchParams.delete(k);history.replaceState(null,"",url);}
 +if($("shareMoment")){
@@ -8311,6 +8421,7 @@ index 0000000..f22774a
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
 +$("mobileMore").onclick=()=>setToolbarExpanded($("replayToolbar").dataset.expanded!=="true");
 +function stop() {
++  previewBuffering=false;
 +  audio.stop(time);
 +  playing = false;
 +  setControl($("play"), "play", "Play", "Space");
@@ -8320,7 +8431,7 @@ index 0000000..f22774a
 +  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
 +  stop();
-+  meta = null;
++  meta = null;previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
 +  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
 +  frame = null;
 +  events = [];
@@ -8365,6 +8476,7 @@ index 0000000..f22774a
 +  const current=worker,gen=generation;
 +  worker.onmessage = ({ data: m }) => {if(worker===current&&gen===generation)receive(m);};
 +  worker.onerror = (e) => {if(worker!==current||gen!==generation)return;
++    if(previewActive)clear();
 +    status("Decoder error: "+(e.message||"Browser memory may be exhausted."));
 +    clearTimeout(timer);
 +    $("progress").hidden = $("cancel").hidden = true;
@@ -8397,7 +8509,7 @@ index 0000000..f22774a
 +  $("progress").hidden = $("cancel").hidden = false;
 +  status("Reading " + file.name);
 +  armDecodeWatchdog(gen);
-+  try{worker.postMessage({kind:"load",file});}
++  try{worker.postMessage({kind:"load",file,preview:!example&&file.size>=16*1024*1024});}
 +  catch(e){clearTimeout(timer);worker?.terminate();$("progress").hidden=$("cancel").hidden=true;status("Could not read DEM: "+String(e.message||e));}
 +
 +}
@@ -8410,12 +8522,14 @@ index 0000000..f22774a
 +    }else{
 +      $("progress").removeAttribute("value");
 +      status(m.phase==="preparing"?"Preparing playback data…":"Decoding "+Number(m.meta?.frames||0).toLocaleString()+" entity frames…");
++      if(previewActive&&!previewBuffering)$("previewNotice").textContent="Preview · "+Number(m.meta?.frames||0).toLocaleString()+" frames decoded";
 +    }
 +    return;
 +  }
 +  if (m.kind === "error") {
 +    if (m.operation === "frame") pending = false;
 +    if (m.operation === "load") {
++      if(previewActive){clear();previewActive=false;}
 +      clearTimeout(timer);
 +      $("progress").hidden = $("cancel").hidden = true;
 +      $("empty").textContent = "Unable to decode demo.";
@@ -8428,33 +8542,38 @@ index 0000000..f22774a
 +  if(m.kind==="resourceReceipt"){inspector.receiveResource(m);return;}
 +  if(m.kind==="snapshot"||m.kind==="baselineReceipt"){inspector.receiveSnapshot(m);return;}
 +  if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
-+  if (m.kind === "loaded") {
-+    clearTimeout(timer);
-+    $("progress").hidden = $("cancel").hidden = true;
++  if (m.kind === "loaded"||m.kind==="preview") {
++    const partial=m.kind==="preview",upgrading=previewActive,oldTime=time,oldSelected=selected;
++    const resume=upgrading&&previewBuffering;
++    previewActive=partial;previewBuffering=false;
++    $("previewNotice").hidden=!partial;$("previewNotice").textContent="Preview · decoding remaining demo";
++    if(!partial){clearTimeout(timer);$("progress").hidden=$("cancel").hidden=true;}
 +    // Keep the original decoder clock for event/pose lookup and older links,
 +    // but present only the actual recorded Playback section to POV viewers.
 +    const rawStart=m.meta.start;
 +    const start=!m.meta.hltv&&Number.isFinite(m.meta.playbackStart)&&m.meta.playbackStart>=rawStart&&m.meta.playbackStart<m.meta.end?m.meta.playbackStart:rawStart;
 +    meta={...m.meta,rawStart,start};
-+    if(!meta.hltv)selected=meta.localSlot??0;
-+    inspector.load(m.inventory||[],meta,m.wireSummary);
++    if(!upgrading&&!meta.hltv)selected=meta.localSlot??0;
++    if(!partial)inspector.load(m.inventory||[],meta,m.wireSummary);
 +    effectAssets = m.effectAssets || [];
 +    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-+    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
++    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    $("directorFollow").disabled=!meta.hltv||!director.available;$("directorTimescale").disabled=!director.scales.length;
 +    clientIndex = eventIndex(m.clientEvents || []);
 +    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
 +    rosterSignature = feedSignature = playerSignature = "";
-+  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
++    keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";
++    if(!upgrading)scoreboardHeld=scoreboardPinned=false;showScoreboard();
 +    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
 +    const sample=examplePlan?.example;
 +    if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
-+    time=sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?(examplePlan.position.playbackClock?meta.start:meta.rawStart)+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
-+    if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
++    time=upgrading?Math.max(meta.start,Math.min(meta.end,oldTime)):sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?(examplePlan.position.playbackClock?meta.start:meta.rawStart)+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
++    if(upgrading)selected=oldSelected;
++    else if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
 +    updateShareButton();
 +    audio.setEvents(m.sounds || [], time);
 +    $("soundToggle").disabled = false;
@@ -8493,8 +8612,15 @@ index 0000000..f22774a
 +      f.append(mark);
 +    }
 +    $("markers").replaceChildren(f);
++    if(upgrading){
++      // Do not reload the player or jump back to time zero. Ignore any
++      // queued prefix frame and rebuild the exact final map-dependent index.
++      frame=null;pending=false;drawnReq=req+1;
++      if(!partial&&mapBytes&&polys.length){const bytes=mapBytes.slice(0);worker.postMessage({kind:"map",bytes,source:manualMap?"local":sample?.bsp?"example":"stock"},[bytes]);}
++      if(resume){playing=true;last=performance.now();setControl($("play"),"pause","Pause","Space");}
++    }
 +    seek(time);
-+    loadStock(meta.map, generation);
++    if(!upgrading)loadStock(meta.map, generation);
 +    return;
 +  }
 +  if (m.kind === "map") {
@@ -8599,7 +8725,10 @@ index 0000000..f22774a
 +function seek(t, continuous = false) {
 +  if (!meta) return;
 +  time = Math.max(meta.start, Math.min(meta.end, t));
-+  if (!continuous) audio.stop(time);
++  if(!continuous){
++    audio.stop(time);
++    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";}
++  }
 +  $("seek").value = time;
 +  $("time").textContent =
 +    clock(time - meta.start) + " / " + clock(meta.end - meta.start);
@@ -8858,6 +8987,7 @@ index 0000000..f22774a
 +}
 +function toggle() {
 +  if (!meta) return;
++  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
 +  if (playing) {
 +    stop();
 +    return;
@@ -8865,7 +8995,10 @@ index 0000000..f22774a
 +  playing = true;
 +  void audio.unlock();
 +  updateAudioListener();
-+  if (playing && time >= meta.end) seek(meta.start);
++  if (playing && time >= meta.end) {
++    if(previewActive){playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
++    seek(meta.start);
++  }
 +  setControl($("play"), playing ? "pause" : "play", playing ? "Pause" : "Play", "Space");
 +  last = performance.now();
 +}
@@ -8878,7 +9011,10 @@ index 0000000..f22774a
 +    const boundary=directorRate?director.nextScale(time):Infinity;
 +    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001),rate,time);
 +    seek(target, true);
-+    if (time >= meta.end) stop();
++    if(time>=meta.end){
++      if(previewActive){audio.stop(time);playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";}
++      else stop();
++    }
 +  }
 +  last = t;
 +  requestAnimationFrame(tick);
@@ -9296,6 +9432,27 @@ index 0000000..f22774a
 +requestAnimationFrame(tick);
 +
 +installExamples();
+diff --git a/web/bench-decode.mjs b/web/bench-decode.mjs
+new file mode 100644
+index 0000000..75c4d12
+--- /dev/null
++++ b/web/bench-decode.mjs
+@@ -0,0 +1,15 @@
++import fs from 'node:fs';import path from 'node:path';import {pathToFileURL} from 'node:url';import assert from 'node:assert/strict';
++// Compare the currently built WASM to a version-pinned earlier package using
++// actual DEM fixtures. Three alternating runs reduce warm-up/order bias.
++const oldPath=process.env.REPLAY_OLD_PKG,newPath=process.env.REPLAY_NEW_PKG||new URL('./pkg',import.meta.url).pathname;
++assert(oldPath&&process.argv.length>2,'Set REPLAY_OLD_PKG and provide actual DEM paths');
++const modules=await Promise.all([oldPath,newPath].map(async p=>{const m=await import(pathToFileURL(path.resolve(p,'cstrike_web.js')).href);m.initSync({module:fs.readFileSync(path.resolve(p,'cstrike_web_bg.wasm'))});return m}));
++for(const file of process.argv.slice(2)){
++ const bytes=fs.readFileSync(file),times=[[],[]];let frames;
++ for(let run=0;run<3;run++)for(let n=0;n<2;n++){
++  const i=(n+run)%2,start=performance.now(),replay=new modules[i].Replay(bytes);while(!replay.step(256)){};
++  times[i].push(performance.now()-start);const count=JSON.parse(replay.metadata()).frames;if(frames===undefined)frames=count;assert.equal(count,frames);replay.free();
++ }
++ const med=times.map(a=>a.sort((x,y)=>x-y)[1]);
++ console.log(JSON.stringify({file,bytes:bytes.length,frames,medianOldMs:Math.round(med[0]),medianNewMs:Math.round(med[1]),speedup:+(med[0]/med[1]).toFixed(2)}));
++}
 diff --git a/web/compare-frame.py b/web/compare-frame.py
 new file mode 100644
 index 0000000..057ec83
@@ -9351,10 +9508,10 @@ index 0000000..057ec83
 +    Image.composite(heat,Image.new("L",heat.size),mask).save(args.difference)
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..2374442
+index 0000000..3c52911
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,351 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -9399,6 +9556,7 @@ index 0000000..2374442
 +          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><span class="pov-badge">POV</span><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
 +        </div>
 +        <div class="field">
++          <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
 +          <div id="directorIndicator" class="director-indicator" hidden></div>
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
 +          <div id="view3d" hidden>
@@ -13078,10 +13236,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..5d99499
+index 0000000..bf53334
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,1700 @@
+@@ -0,0 +1,1703 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -14782,6 +14940,9 @@ index 0000000..5d99499
 +  .viewer:is(:fullscreen,.immersive) .roster,
 +  .viewer:is(:fullscreen,.immersive) #observedPlayer {transition:none!important;}
 +}
++
++.preview-notice{position:absolute;z-index:9;left:50%;top:8px;transform:translateX(-50%);white-space:nowrap;max-width:95%;overflow:hidden;text-overflow:ellipsis;padding:5px 10px;border:1px solid #477f9c;border-radius:6px;background:#142b3de8;color:#c1eaff;font-size:12px;pointer-events:none;}
++.viewer:is(:fullscreen,.immersive) .preview-notice{top:calc(var(--hud-score,60px) + 10px);}
 diff --git a/web/test-audio-browser.mjs b/web/test-audio-browser.mjs
 new file mode 100644
 index 0000000..f70c20d
@@ -17656,6 +17817,90 @@ index 0000000..f4f86b0
 + assert(!new URL(page.url()).searchParams.has('clock'));
 + assert.deepEqual(errors,[]);console.log('PASS real file Playback t=0, legacy and normalized links, both radar canvases, local upload');
 +}finally{await browser.close();replay.free();}
+diff --git a/web/test-progressive-browser.mjs b/web/test-progressive-browser.mjs
+new file mode 100644
+index 0000000..4c90e67
+--- /dev/null
++++ b/web/test-progressive-browser.mjs
+@@ -0,0 +1,51 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const url=process.env.REPLAY_URL||'http://127.0.0.1:8782/',browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const demo=process.env.REPLAY_DEM||'/tmp/replay-test.dem';
++const errors=[];
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}});
++ page.on('pageerror',e=>{errors.push(e.message);console.log('Error',e.message)});
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(name==='manifest.json'?process.env.REPLAY_CATALOG:process.env.REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:'application/octet-stream'}:{status:404})});
++ // Record actual worker message order. The slow fixture delays only the
++ // cooperative yields to give a deterministic user interaction window.
++ await page.addInitScript(()=>{window.replayMessages=[];window.loadedAt=0;const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==='load')this.addEventListener('message',e=>{const d=e.data;if(d.kind==='preview'||d.kind==='loaded'||d.kind==='frame')window.replayMessages.push({kind:d.kind,t:d.frame?.time,end:d.meta?.end,frames:d.meta?.frames,at:performance.now()});});return post.call(this,m,...a);};});
++ await page.route('**/worker.js',async route=>{
++  const response=await route.fetch(),body=await response.text();
++  // Same actual decoder, different throughput to simulate a slower machine.
++  await route.fulfill({response,body:body.replace('await new Promise(r=>setTimeout(r,0));','await new Promise(r=>setTimeout(r,previewSent?180:0));')});
++ });
++ await page.goto(url);await page.locator('#demo').setInputFiles(demo);
++ await page.waitForFunction(()=>window.replayMessages.some(m=>m.kind==='preview')&&document.querySelector('#previewNotice').hidden===false&&!document.querySelector('#play').disabled,null,{timeout:60000});
++ const first=await page.evaluate(()=>window.replayMessages.find(m=>m.kind==='preview'));
++ const previousEnd=Number(await page.locator('#seek').getAttribute('max'));assert.equal(previousEnd,first.end);assert(first.frames<28175);
++ assert.equal(await page.locator('#protocolToggle').isDisabled(),true);
++ assert(await page.locator('#cancel').isVisible());
++ await page.locator('#play').click();await page.waitForFunction(()=>window.replayMessages.some(m=>m.kind==='frame')&&!window.replayMessages.some(m=>m.kind==='loaded'),null,{timeout:5000});
++ const before=Number(await page.locator('#seek').inputValue());
++ const start=Number(await page.locator('#seek').getAttribute('min'));
++ await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},start+10);
++ await page.waitForFunction(t=>window.replayMessages.some(m=>m.kind==='frame'&&Math.abs(m.t-t)<1),start+10);
++ await page.locator('#play').click();
++ await page.locator('#view3').click();await page.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose&&!window.replayMessages.some(m=>m.kind==='loaded'),null,{timeout:10000});
++ await page.screenshot({path:'/tmp/replay-progressive-preview-3d.png'});
++ // Seek into the last buffered second and demand a larger playable prefix.
++ await page.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},previousEnd-1);
++ await page.waitForFunction(end=>window.replayMessages.filter(m=>m.kind==='preview').length>1&&Number(document.querySelector('#seek').max)>end&&!window.replayMessages.some(m=>m.kind==='loaded'),previousEnd,{timeout:15000});
++ const chosen=Number(await page.locator('#seek').inputValue());
++ await page.screenshot({path:'/tmp/replay-progressive-preview.png'});
++ await page.waitForFunction(()=>window.replayMessages.some(m=>m.kind==='loaded')&&!document.querySelector('#protocolToggle').disabled,null,{timeout:60000});
++ assert((Number(await page.locator('#seek').getAttribute('max')))>previousEnd);assert(await page.locator('#previewNotice').isHidden());assert.equal(await page.locator('#play').getAttribute('aria-label'),'Play');
++ assert(Math.abs(Number(await page.locator('#seek').inputValue())-chosen)<.2,'final load must preserve paused seek position');
++ const stats=await page.evaluate(()=>{const p=window.replayMessages.find(m=>m.kind==='preview'),f=window.replayMessages.find(m=>m.kind==='frame'),l=window.replayMessages.find(m=>m.kind==='loaded');return {preview:p,frame:f,loaded:l}});assert(stats.frame.at<stats.loaded.at);
++ console.log('PASS real early 2D and 3D frames, demand extension and controls before complete decode',stats,'seek preserved',chosen);
++ // Open again, cancel while a partial recording is playing and make sure no
++ // stale partial worker result reaches the replacement generation.
++ await page.evaluate(()=>window.replayMessages=[]);await page.locator('#demo').setInputFiles(demo);
++ await page.waitForFunction(()=>window.replayMessages.some(m=>m.kind==='preview')&&!document.querySelector('#previewNotice').hidden,null,{timeout:60000});await page.locator('#cancel').click();
++ await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Decoding cancelled'));
++ assert(await page.locator('#previewNotice').isHidden());assert(await page.locator('#play').isDisabled());
++ await page.locator('#demo').setInputFiles('/tmp/replay-example-kz.dem');
++ await page.waitForFunction(()=>document.querySelector('#mapname').textContent==='kz_ea_highblock'&&!document.querySelector('#protocolToggle').disabled,null,{timeout:60000});
++ assert.equal(await page.locator('#time').textContent(),'00:00 / 02:52');assert.deepEqual(errors,[]);
++ console.log('PASS cancel preview and replace by a real POV recording');
++}finally{await browser.close()}
+diff --git a/web/test-progressive-parity.mjs b/web/test-progressive-parity.mjs
+new file mode 100644
+index 0000000..4c2275e
+--- /dev/null
++++ b/web/test-progressive-parity.mjs
+@@ -0,0 +1,21 @@
++import fs from 'node:fs';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {pathToFileURL} from 'node:url';
++const newPath=process.env.REPLAY_NEW_PKG||new URL('./pkg',import.meta.url).pathname,oldPath=process.env.REPLAY_OLD_PKG;assert(oldPath);
++const [old,current]=await Promise.all([oldPath,newPath].map(async p=>{const m=await import(pathToFileURL(p+'/cstrike_web.js'));m.initSync({module:fs.readFileSync(p+'/cstrike_web_bg.wasm')});return m}));
++const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
++const keys=['metadata','events','sound_events','client_events','director_events','local_hud_events','effect_events','effect_assets','spray_inventory','overview_seeds','wire_summary','protocol_inventory','protocol_client_metadata','protocol_temp_metadata','protocol_user_metadata','protocol_sound_metadata','local_predicted_events'];
++for(const f of process.argv.slice(2)){
++ const data=fs.readFileSync(f),a=new old.Replay(data),b=new current.Replay(data);
++ while(!a.step(256)){};
++ let preview=null,rawFrames=0,interleaved=0,extensions=0;
++ while(!b.step(4)){
++   if(!preview){preview=JSON.parse(b.preview_metadata());if(preview){assert(preview.frames>=1000);assert(preview.frames<JSON.parse(a.metadata()).frames);rawFrames=preview.frames;for(const k of ['events','local_hud_events','sound_events','client_events','effect_assets','spray_inventory','director_events'])JSON.parse(b[k]());}}
++   if(preview&&interleaved>0&&interleaved%48===0){const next=JSON.parse(b.preview_metadata());if(next&&next.end>preview.end+8){b.finish_preview();preview=next;extensions++;for(const k of ["events","local_hud_events","sound_events","client_events","effect_assets","spray_inventory","director_events"])JSON.parse(b[k]());}}
++   if(preview){const first=preview.playbackStart??preview.start,now=first+(preview.end-first)*((interleaved++%20)/20);const frame=JSON.parse(b.frame(now));assert(frame.players||frame.pov);}
++ }
++ assert(preview,'recording must make an early playable prefix');b.finish_preview();
++ const meta=JSON.parse(a.metadata());
++ for(const key of keys)assert.equal(hash(a[key]()),hash(b[key]()),key);
++ for(let i=0;i<160;i++){const t=meta.start+(meta.end-meta.start)*i/159;assert.equal(hash(a.frame(t)),hash(b.frame(t)),'final frame '+i);}
++ console.log('PASS',f,'preview at',rawFrames,'/',meta.frames,'frames, interleaved',interleaved,'frame requests;',extensions,'prefix extensions; exact final replay/event parity');
++ a.free();b.free();
++}
 diff --git a/web/test-protocol-fields-browser.mjs b/web/test-protocol-fields-browser.mjs
 new file mode 100644
 index 0000000..8c2ac10
@@ -19647,14 +19892,14 @@ index 0000000..05c03f7
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..2380d00
+index 0000000..e616723
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,130 @@
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
-+let decoder,fieldsIndex,loadedFields,localPredictionIndex,
++let decoder,fieldsIndex,loadedFields,localPredictionIndex,decoding=false,previewEnd=null,wantsMorePreview=false,
 +  ready = init();
 +function fieldsFor(group,id){
 +  if(!fieldsIndex)return;
@@ -19676,41 +19921,57 @@ index 0000000..2380d00
 +        : new Replay(new Uint8Array(m.bytes));
 +      self.postMessage({kind:"progress",phase:"decoding",meta:{frames:0}});
 +      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
-+      let n = 0;
-+      while (!decoder.step(64)) {
-+        if (++n % 8 === 0) {
-+          self.postMessage({
-+            kind: "progress",phase:"decoding",
-+            meta: JSON.parse(decoder.metadata()),
-+          });
-+          await new Promise((r) => setTimeout(r, 0));
-+        }
-+      }
-+      const meta = JSON.parse(decoder.metadata());
-+      if (!meta.frames || !Number.isFinite(meta.end) || meta.end <= meta.start)
-+        throw Error("No playable entity frames were decoded.");
-+      self.postMessage({kind:"progress",phase:"preparing",meta});
-+      self.postMessage({
-+        kind: "loaded",
-+        meta,
-+        events: JSON.parse(decoder.events()),
-+        localHudEvents: JSON.parse(decoder.local_hud_events()),
-+        sounds: JSON.parse(decoder.sound_events()),
-+        clientEvents: JSON.parse(decoder.client_events()),
-+        inventory: JSON.parse(decoder.protocol_inventory()),
-+        wireSummary: JSON.parse(decoder.wire_summary()),
-+        effectAssets: JSON.parse(decoder.effect_assets()),
-+        sprayInventory: JSON.parse(decoder.spray_inventory()),
-+        directorEvents: JSON.parse(decoder.director_events()),
++      decoding=true;previewEnd=null;wantsMorePreview=false;
++      let complete=false,previewSent=false,nextProgress=0,nextPreview=0;
++      const snapshot=(kind,meta)=>({
++        kind,meta,events:JSON.parse(decoder.events()),localHudEvents:JSON.parse(decoder.local_hud_events()),
++        sounds:JSON.parse(decoder.sound_events()),clientEvents:JSON.parse(decoder.client_events()),
++        inventory:kind==="loaded"?JSON.parse(decoder.protocol_inventory()):[],
++        wireSummary:kind==="loaded"?JSON.parse(decoder.wire_summary()):null,
++        effectAssets:JSON.parse(decoder.effect_assets()),sprayInventory:JSON.parse(decoder.spray_inventory()),
++        directorEvents:JSON.parse(decoder.director_events()),
 +      });
++      // Short cooperative slices leave the worker responsive to frame and map
++      // requests while the sequential GoldSrc delta chain is still decoding.
++      while(!complete){
++        const deadline=performance.now()+32;
++        do{complete=decoder.step(4);}while(!complete&&performance.now()<deadline);
++        if(complete)break;
++        const now=performance.now();
++        if(now>=nextProgress){
++          self.postMessage({kind:"progress",phase:"decoding",meta:JSON.parse(decoder.metadata())});
++          nextProgress=now+350;
++        }
++        if(m.preview!==false&&(!previewSent||wantsMorePreview)&&now>=nextPreview){
++          nextPreview=now+(previewSent?350:60);
++          const meta=JSON.parse(decoder.preview_metadata());
++          if(meta&&(!previewSent||meta.end>=previewEnd+8)){
++            // Extend only on demand near the buffered end, rather than
++            // repeatedly scanning event history while the user is far behind.
++            if(previewSent)decoder.finish_preview();
++            previewEnd=meta.end;previewSent=true;wantsMorePreview=false;
++            nextPreview=now+1500;
++            self.postMessage(snapshot("preview",meta));
++          }
++        }
++        await new Promise(r=>setTimeout(r,0));
++      }
++      decoding=false;previewEnd=null;
++      if(previewSent)decoder.finish_preview();
++      const meta=JSON.parse(decoder.metadata());
++      if(!meta.frames||!Number.isFinite(meta.end)||meta.end<=meta.start)throw Error("No playable entity frames were decoded.");
++      self.postMessage({kind:"progress",phase:"preparing",meta});
++      self.postMessage(snapshot("loaded",meta));
 +    }
-+    if (m.kind === "frame" && decoder)
++    if (m.kind === "frame" && decoder){
++      if(decoding&&previewEnd!==null&&m.time>=previewEnd-4)wantsMorePreview=true;
 +      self.postMessage({
 +        kind: "frame",
-+        frame: JSON.parse(decoder.frame(m.time)),
++        frame: JSON.parse(decoder.frame(previewEnd===null?m.time:Math.min(previewEnd,m.time))),
 +        request: m.request,
 +      });
-+    if(m.kind==="protocolOccurrences"&&decoder){
++    }
++    if(m.kind==="protocolOccurrences"&&decoder&&!decoding){
 +      const page=JSON.parse(decoder.protocol_occurrences(m.group,m.id,m.offset));
 +      fieldsFor(m.group,m.id);
 +      if(m.group==="Demo record"&&String(m.id)==="6"&&Array.isArray(page.details)&&typeof decoder.local_predicted_events==="function"){
@@ -19745,12 +20006,12 @@ index 0000000..2380d00
 +      const result=Number.isInteger(m.seq)?(m.mode==="wire"?decoder.snapshot_wire(m.seq,m.offset,m.filter):decoder.snapshot_entities(m.seq,m.offset,m.filter)):decoder.snapshot_at(m.at,m.offset,m.filter);
 +      self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
 +    }
-+    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:decoder.adjacent_frame_time(m.time,m.direction)});
++    if(m.kind==="step"&&decoder)self.postMessage({kind:"step",time:Math.min(previewEnd??Infinity,decoder.adjacent_frame_time(m.time,m.direction))});
 +    if (m.kind === "map") {
 +      const bytes = new Uint8Array(m.bytes);
 +      const map = JSON.parse(map_geometry_with_samples(bytes,decoder?.overview_seeds()||"[]",decoder?JSON.parse(decoder.metadata()).mapCrc||0:0));
 +      let surfaceMarks={available:false,count:0};
-+      if(decoder)try{surfaceMarks=JSON.parse(decoder.prepare_surface_marks(bytes));}catch(e){console.warn("Estimated marks omitted:",String(e?.message||e));}
++      if(decoder&&!decoding)try{surfaceMarks=JSON.parse(decoder.prepare_surface_marks(bytes));}catch(e){console.warn("Estimated marks omitted:",String(e?.message||e));}
 +      self.postMessage({kind:"map",map,surfaceMarks,source:m.source});
 +    }
 +  } catch (e) {
