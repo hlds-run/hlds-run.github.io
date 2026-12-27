@@ -207,3 +207,29 @@ scrubbing, keyboard focus, or open controls. X-ray labels name both visible
 and occluded on-screen players; only depth-occluded model fragments receive
 the outline. Recorded ladder, trigger and other invisible BSP brush entities
 stay hidden even when transmitted by the demo.
+
+
+### Large DEM decoding and early playback
+
+The decoder reuses immutable delta schemas instead of deep-copying them per
+entity, copies unchanged fields directly from their original byte slices, and
+compresses borrowed entity arrays without cloning a complete frame. This is
+lossless: the playback and protocol APIs are compared against the previous
+version using real recordings, not a reduced event set.
+
+For local DEM files of at least 16 MiB, the worker decodes in short cooperative
+slices. After at least 1,000 entity frames and eight seconds of validated
+playable content, the actual initial segment becomes available in 2D/3D while
+the remaining sequential GoldSrc packets are processed. The timeline only
+exposes decoded content; it extends on demand near the buffered end, and
+waiting playback resumes when enough content arrives. On final completion
+the original full timeline, sound and event indexes replace the preview
+without resetting the selected player or playback position. Protocol inspection
+and map-dependent estimated marks wait for completion. Explicit public example
+links retain exact positions and avoid unnecessary preview overhead.
+
+Run `REPLAY_OLD_PKG=... node web/bench-decode.mjs recording.dem ...` for
+alternating three-run WASM benchmarks and `test-progressive-parity.mjs` to
+validate final outputs across interleaved preview queries and prefix extensions.
+The browser test uses real fixture packets and also tests a deliberately
+slowed decode loop for deterministic interaction, cancellation and extension.
