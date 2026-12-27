@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..9922b33
+index 0000000..c00bbca
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1228 @@
+@@ -0,0 +1,1290 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -731,6 +731,31 @@ index 0000000..9922b33
 +// input button. Look up the stock model's labels instead of applying indices
 +// to an incompatible custom model. Unknown/shared cues get a generic melee
 +// gesture, never a claimed primary or secondary attack.
++// Stock viewmodels name their native deployment sequences "draw",
++// "draw_unsil" or "deploy". A custom model without such a sequence stays
++// untouched rather than being assigned a made-up stock index.
++fn deploy_label(label:&str)->bool{
++    let l=label.to_ascii_lowercase();l=="deploy"||l.starts_with("draw")
++}
++fn un_silenced_hint(model:&StudioModel,hint:Option<i32>)->bool{
++    hint.and_then(|seq|usize::try_from(seq).ok()).and_then(|seq|model.sequences.get(seq))
++        .map_or(true,|s|{let l=s.label.to_ascii_lowercase();l.ends_with("_unsil")||l=="detach_silencer"})
++}
++fn deploy_sequence(model:&StudioModel,hint:Option<i32>)->Option<usize>{
++    if let Some(seq)=hint.and_then(|s|usize::try_from(s).ok()).filter(|&s|model.sequences.get(s).is_some_and(|d|deploy_label(&d.label))){return Some(seq);}
++    let exact=|label:&str|model.sequences.iter().position(|s|s.label.eq_ignore_ascii_case(label));
++    if un_silenced_hint(model,hint){if let Some(seq)=exact("draw_unsil"){return Some(seq);}}
++    exact("draw").or_else(||exact("deploy")).or_else(||model.sequences.iter().position(|s|deploy_label(&s.label)))
++}
++fn deploy_pose(model:&StudioModel,time:f64,at:Option<f64>,hint:Option<i32>,body:i32)->Option<(i32,f32,i32)>{
++    let elapsed=(time-at?)as f32;
++    let seq=deploy_sequence(model,hint)?;
++    let desc=&model.sequences[seq];
++    if desc.numframes<=1||!desc.fps.is_finite()||desc.fps<=0.{return None;}
++    let duration=(desc.numframes-1)as f32/desc.fps;
++    if !(0. ..=duration).contains(&elapsed){return None;}
++    Some((seq as i32,(elapsed/duration*256.).clamp(0.,255.),body))
++}
 +fn knife_sound_pose(model:&StudioModel,event:&Value,now:f64)->Option<(i32,f32,i32)> {
 +    if event["source"]!="recordedKnifeSound" || event["weapon"]!="knife" { return None; }
 +    let label=match event["knifeAttack"].as_str()? {
@@ -1568,8 +1593,14 @@ index 0000000..9922b33
 +                    .unwrap_or(0) as i32;
 +                let event = &target["viewEvent"];
 +                let event_weapon = event["weapon"].as_str().unwrap_or_default();
++                let deploy_time=(if recorded_pov{&local["weaponDeployTime"]}else{&target["weaponDeployTime"]}).as_f64()
++                    .filter(|t|t.is_finite()&&*t<=view.time);
++                let current_event_time=event["time"].as_f64();
++                let event_after_switch=deploy_time.is_none_or(|t|current_event_time.is_some_and(|e|e>=t-0.12));
++                let weapon_hint=weapon.strip_suffix(".mdl").filter(|w|*w==event_weapon)
++                    .and_then(|_|event["sequence"].as_i64()).and_then(|s|i32::try_from(s).ok());
 +                let direct_pose = event["sequence"].as_i64().and_then(|seq| {
-+                    if !weapon
++                    if !event_after_switch || !weapon
 +                        .strip_suffix(".mdl")
 +                        .is_some_and(|w| w == event_weapon)
 +                    {
@@ -1587,7 +1618,7 @@ index 0000000..9922b33
 +                        event["body"].as_i64().unwrap_or(2) as i32,
 +                    ))
 +                });
-+                let sound_pose=(!recorded_pov&&weapon=="knife.mdl").then(||knife_sound_pose(model,event,view.time)).flatten();
++                let sound_pose=(!recorded_pov&&weapon=="knife.mdl"&&event_after_switch).then(||knife_sound_pose(model,event,view.time)).flatten();
 +                let event_pose=direct_pose.or(sound_pose);
 +                let recorded_pose = recorded_pov.then(|| {
 +                    let seq=i32::try_from(local["weaponAnimation"].as_i64()?).ok()?;
@@ -1599,11 +1630,42 @@ index 0000000..9922b33
 +                    let frame=if desc.flags&1!=0 {phase.rem_euclid(1.)*256.} else {(phase*256.).clamp(0.,255.)};
 +                    Some((seq,frame,body))
 +                }).flatten();
++                let local_hint=recorded_pose.map(|(s,_,_)|s);
++                let local_label=local_hint.and_then(|s|model.sequences.get(s as usize)).map(|d|d.label.as_str());
++                let local_timed=local["weaponAnimationTime"].as_f64().is_some_and(|t|deploy_time.is_none_or(|d|t>=d-0.25));
++                // Do not override any actual timed local animation, or a
++                // recorded non-idle clientdata sequence (fire/reload/etc).
++                // A draw index without timing may use the known model cut.
++                let local_can_deploy=recorded_pov&&!local_timed&&
++                    local_label.is_none_or(|l|deploy_label(l)||l.to_ascii_lowercase().starts_with("idle"));
++                let player_reload=!recorded_pov&&target["model"].as_str().and_then(|n|self.models.get(n))
++                    .and_then(|(m,_)|target["sequence"].as_i64().and_then(|s|usize::try_from(s).ok()).and_then(|s|m.sequences.get(s)))
++                    .is_some_and(|d|d.label.to_ascii_lowercase().contains("reload"));
++                let hint=if recorded_pov{local_hint}else{weapon_hint};
++                let inferred=if local_can_deploy||(!recorded_pov&&event_pose.is_none()&&!player_reload){
++                    deploy_pose(model,view.time,deploy_time,hint,if recorded_pov{local["weaponBody"].as_i64().unwrap_or(0)as i32}else{0})
++                }else{None};
++                let exact=if recorded_pov{
++                    // A clientdata-only draw index without a time must not
++                    // freeze at the first keyframe after the known cut ends.
++                    if local_can_deploy&&deploy_time.is_some()&&local_label.is_some_and(deploy_label){None}else{recorded_pose}
++                }else{event_pose};
++                let deploy_used=inferred.is_some();
++                let idle=if !recorded_pov||deploy_time.is_some(){
++                    if un_silenced_hint(model,hint){model.sequences.iter().position(|d|d.label.eq_ignore_ascii_case("idle_unsil")).map_or(idle,|s|s as i32)}else{idle}
++                }else{idle};
 +                let idle_frame=model.sequences.get(idle as usize).filter(|s|s.flags&1!=0&&s.numframes>1&&s.fps>0.).map_or(0.,|s|((view.time as f32*s.fps/(s.numframes-1)as f32).rem_euclid(1.))*256.);
-+                let (sequence, anim_frame, body, firing) = recorded_pose.or_else(||(!recorded_pov).then_some(event_pose).flatten())
-+                    .map(|(s,f,b)|(s,f,b,true)).unwrap_or((idle,idle_frame,0,false));
++                // Explicit activity dominates; fallback only fills a missing
++                // pose after a recorded weapon transition, never after a seek.
++                let pose=if deploy_used{inferred}else{exact};
++                let (sequence,anim_frame,body,firing)=pose.map(|(s,f,b)|(s,f,b,true)).unwrap_or((idle,idle_frame,0,false));
 +                self.view_animation = Some((sequence, anim_frame, firing));
-+                if !recorded_pov&&weapon=="knife.mdl"&&firing {
++                if deploy_used{
++                    let recorded_index=recorded_pov&&local_label.is_some_and(deploy_label);
++                    self.camera_pose["weaponDeploy"]=serde_json::json!({"source":if recorded_index{"recordedDeploySequenceEstimatedPhase"}else{"estimatedWeaponDeploy"},"time":deploy_time,
++                        "sequence":sequence,"label":model.sequences.get(sequence as usize).map(|d|d.label.as_str()),"estimated":true});
++                }
++                if !recorded_pov&&weapon=="knife.mdl"&&firing&&!deploy_used {
 +                    self.camera_pose["knifeView"]=serde_json::json!({
 +                        "source":if sound_pose.is_some(){"recordedKnifeSound"}else{"recordedKnifeEvent"},
 +                        "attack":if sound_pose.is_some(){event["knifeAttack"].clone()}else{Value::Null},
@@ -1645,7 +1707,7 @@ index 0000000..9922b33
 +                );
 +                if !pose.bones.is_empty() {
 +                    self.camera_pose["gunOrigin"]=serde_json::json!(gun_view.origin.to_array());self.camera_pose["gunAngles"]=serde_json::json!(gun_view.angles.to_array());
-+                    if firing&&weapon!="knife.mdl" {replay_effects::muzzle(&self.sprites,&mut self.scene,model,&pose.bones,sequence,anim_frame); }
++                    if firing&&!deploy_used&&weapon!="knife.mdl" {replay_effects::muzzle(&self.sprites,&mut self.scene,model,&pose.bones,sequence,anim_frame); }
 +                    let mut light = self
 +                        .renderer
 +                        .studio_light(
@@ -2356,10 +2418,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..0f4f77b
+index 0000000..279babb
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2297 @@
+@@ -0,0 +1,2336 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2576,6 +2638,7 @@ index 0000000..0f4f77b
 +    frame_index: Vec<(f64, usize)>,
 +    pov_animations: Vec<(f64, i32, i32, i32)>,
 +    pov_fovs: Vec<(f64, f32)>,
++    pov_deploy_transitions: Vec<(f64,i32)>,
 +    replay_effect_index: Option<Vec<Value>>,
 +    replay_decal_index: Vec<Value>,
 +    estimated_decal_index: Vec<Value>,
@@ -2601,6 +2664,7 @@ index 0000000..0f4f77b
 +            frame_index: Vec::new(),
 +            pov_animations: Vec::new(),
 +            pov_fovs: Vec::new(),
++            pov_deploy_transitions:Vec::new(),
 +            replay_effect_index: None,
 +            replay_decal_index: Vec::new(),
 +            estimated_decal_index: Vec::new(),
@@ -2654,7 +2718,7 @@ index 0000000..0f4f77b
 +    /// Drop only derived indexes built while watching the prefix. Source
 +    /// snapshots, protocol receipts and original event records remain intact.
 +    pub fn finish_preview(&mut self){
-+        self.frame_index.clear();self.pov_animations.clear();self.pov_fovs.clear();
++        self.frame_index.clear();self.pov_animations.clear();self.pov_fovs.clear();self.pov_deploy_transitions.clear();
 +        self.replay_effect_index=None;self.replay_decal_index.clear();self.pov_screen_fades.clear();
 +        self.estimated_decal_index.clear();
 +    }
@@ -3313,10 +3377,40 @@ index 0000000..0f4f77b
 +                .collect();
 +            self.frame_index.sort_by(|a, b| a.0.total_cmp(&b.0));
 +            if !self.player.world.is_hltv {
++                let mut previous_view=None::<(f64,i32,[f32;3],bool)>;
++                let local_slot=self.player.world.player_num+1;
 +                for (time, id) in &self.frame_index {
 +                    let Some(f) = self.player.world.frame(*id) else {
 +                        continue;
 +                    };
++                    if let Some(info)=f.demo_info.as_ref(){
++                        let vm=i32_at(&info[..],di::VIEWMODEL);
++                        let origin=xyz(&info[..],di::REF_PARAMS+rp::VIEWORG);
++                        let own=i32_at(&info[..],di::REF_PARAMS+0x44)==0&&i32_at(&info[..],di::REF_PARAMS+0x4c)==0&&
++                            i32_at(&info[..],di::REF_PARAMS+0x8c)>0&&i32_at(&info[..],di::REF_PARAMS+0xb0)==local_slot;
++                        if let Some(origin)=origin{
++                            let continuous=previous_view.is_some_and(|(t,_,p,was_own)|own&&was_own&&*time>t&&*time-t<=0.25&&safe_displacement(p,origin));
++                            if continuous{
++                                let old=previous_view.map(|(_,vm,_,_)|vm).unwrap_or_default();
++                                if old!=vm{
++                                    // A server can swap stock/custom assets of the same
++                                    // logical weapon without drawing another weapon.
++                                    let weapon_name=|index|self.player.world.replay_model_name(index).map(cstr)
++                                        .and_then(|n|n.rsplit('/').next().map(str::to_ascii_lowercase));
++                                    let changed_weapon=old>0&&vm>0&&weapon_name(old).zip(weapon_name(vm)).is_some_and(|(a,b)|a!=b);
++                                    if changed_weapon{self.pov_deploy_transitions.push((*time,vm));}
++                                    else if self.pov_deploy_transitions.last().is_some_and(|(_,m)|*m!=0){self.pov_deploy_transitions.push((*time,0));}
++                                }
++                            }else if self.pov_deploy_transitions.last().is_some_and(|(_,m)|*m!=0){self.pov_deploy_transitions.push((*time,0));}
++                            previous_view=Some((*time,vm,origin,own));
++                        }else{
++                            previous_view=None;
++                            if self.pov_deploy_transitions.last().is_some_and(|(_,m)|*m!=0){self.pov_deploy_transitions.push((*time,0));}
++                        }
++                    }else{
++                        previous_view=None;
++                        if self.pov_deploy_transitions.last().is_some_and(|(_,m)|*m!=0){self.pov_deploy_transitions.push((*time,0));}
++                    }
 +                    for (kind, data) in demo_fields(&f.demo_data) {
 +                        if kind == 7 {
 +                            self.pov_animations
@@ -3439,7 +3533,10 @@ index 0000000..0f4f77b
 +            let weapon = world
 +                .replay_model_name(i32_at(entity, e::WEAPONMODEL))
 +                .map(cstr);
-+            let gait = past_gait.iter().find(|g| g.slot == slot).map(|g| {
++            let past_player_gait=past_gait.iter().find(|g|g.slot==slot);
++            let weapon_deploy_time=past_player_gait.map(|g|g.weapon_deploy_time)
++                .filter(|t|t.is_finite()&&f64::from(*t)<=sample_time&&sample_time-f64::from(*t)<=4.);
++            let gait = past_player_gait.map(|g| {
 +                let mut g = g.clone();
 +                if let Some((_, alpha)) = matching_next(&entity[..])
 +                    && let Some(n) = future_gait
@@ -3460,7 +3557,7 @@ index 0000000..0f4f77b
 +                json!({"distance":g.distance,"elapsed":g.elapsed,"yaw":g.yaw,"blending":g.blending,"viewVelocity":g.view_velocity})
 +            });
 +            players.push(json!({"slot":slot,"name":name,"model":model,"origin":pos,"angles":angles,
-+                "weapon":weapon,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),"gait":gait,
++                "weapon":weapon,"weaponDeployTime":weapon_deploy_time,"sequence":i32_at(entity,e::SEQUENCE),"frame":f32_at(entity,e::FRAME),"animationTarget":anim_target(&entity[..]),"gait":gait,
 +                "animtime":f32_at(entity,e::ANIMTIME),"framerate":f32_at(entity,e::FRAMERATE),
 +                "controller":&entity[e::CONTROLLER..e::CONTROLLER+4],
 +                "blending":&entity[e::BLENDING..e::BLENDING+2],
@@ -3530,9 +3627,13 @@ index 0000000..0f4f77b
 +            let (camera_player,camera_player_source)=replay_pov_camera_player(world.player_num+1,view_entity,world.max_clients,observer_mode,observer_target,spectator,intermission,health,model_name.as_deref(),view,&players);
 +            let local_fov=self.pov_fovs.partition_point(|(t,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_fovs.get(i)).map(|(_,f)|*f);
 +            let fov=local_fov.or_else(||has_client.then(||f32_at(&client,cd::FOV)).filter(|n|n.is_finite()&&(1.0..179.0).contains(n)));
-+            let anim=self.pov_animations.partition_point(|(t,_,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i)).filter(|(_,_,_,model)|*model==vm||*model==0);
++            let deploy_time=self.pov_deploy_transitions.partition_point(|(t,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_deploy_transitions.get(i))
++                .filter(|(t,model)|*model==vm&&vm>0&&sample_time-*t<=4.&&camera_player==Some(world.player_num+1)&&!spectator&&!intermission&&health>0&&observer_mode.is_none_or(|m|m==0))
++                .map(|(t,_)|*t);
++            let anim=self.pov_animations.partition_point(|(t,_,_,_)|*t<=sample_time).checked_sub(1).and_then(|i|self.pov_animations.get(i))
++                .filter(|(t,_,_,model)|(*model==vm||*model==0)&&deploy_time.is_none_or(|d|*t>=d-0.25));
 +            Some(json!({"slot":world.player_num+1,"viewEntity":view_entity,"cameraPlayer":camera_player,"cameraPlayerSource":camera_player_source,"observerMode":observer_mode,"observerTarget":observer_target,"spectator":spectator,"usercmd":replay_recorded_usercmd(&info[..]),"origin":view,"simulationOrigin":simulation_origin,"angles":aim,"gunOrigin":weapon_origin,
-+                "viewModel":model_name,"viewModelIndex":vm,"health":health,"intermission":intermission,
++                "viewModel":model_name,"viewModelIndex":vm,"weaponDeployTime":deploy_time,"health":health,"intermission":intermission,
 +                "waterlevel":water,"fov":fov,"weaponAnimation":anim.map(|(_,a,_,_)|*a).or_else(||has_client.then(||i32_at(&client,cd::WEAPONANIM))),
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
 +                "punchAngle":has_client.then(||xyz(&client,cd::PUNCHANGLE)).flatten(),"weaponId":has_client.then(||i32_at(&client,cd::M_ID)),"weapons":has_client.then(||i32_at(&client,cd::WEAPONS) as u32)}))
@@ -6969,10 +7070,10 @@ index 2cef6ec..5cb23f8 100644
 +    }
 +}
 diff --git a/crates/gs-hltv/src/world.rs b/crates/gs-hltv/src/world.rs
-index bd20619..a0b3397 100644
+index bd20619..007c70c 100644
 --- a/crates/gs-hltv/src/world.rs
 +++ b/crates/gs-hltv/src/world.rs
-@@ -42,0 +43,224 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
+@@ -42,0 +43,228 @@ pub fn cut(s: &[u8], n: usize) -> Vec<u8> {
 +/// A decoded client event from the recorded demo, before resolving packet entity indices.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -7015,6 +7116,7 @@ index bd20619..a0b3397 100644
 +    pub yaw: f32,
 +    pub blending: [u8;2],
 +    pub view_velocity:[f32;3],
++    pub weapon_deploy_time:f32,
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone)]
@@ -7027,6 +7129,9 @@ index bd20619..a0b3397 100644
 +    elapsed: f32,
 +    last_origin:[f32;3],
 +    view_velocity:[f32;3],
++    weapon_model:i32,
++    weapon_deploy_time:f32,
++    userid:i32,
 +}
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug,Clone)]
@@ -7197,7 +7302,7 @@ index bd20619..a0b3397 100644
 +    pub entity_packet: Option<ReplayEntityPacket>,
 +}
 +
-@@ -58,0 +283,10 @@ pub struct Frame {
+@@ -58,0 +287,10 @@ pub struct Frame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7208,7 +7313,7 @@ index bd20619..a0b3397 100644
 +    pub replay_source: ReplayFrameSource,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -76,0 +311,10 @@ pub struct InFrame {
+@@ -76,0 +315,10 @@ pub struct InFrame {
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_sounds: Vec<(u8, Vec<u8>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7219,7 +7324,7 @@ index bd20619..a0b3397 100644
 +    pub replay_entity_packet: Option<ReplayEntityPacket>,
 +    #[cfg(feature = "browser-replay")]
 +    pub replay_wire_trace: ReplayWireTrace,
-@@ -122,0 +367,24 @@ pub struct Resource {
+@@ -122,0 +371,24 @@ pub struct Resource {
 +/// Bounded packet inventory, no payloads or private text retained.
 +#[cfg(feature = "browser-replay")]
 +#[derive(Debug, Clone, Default)]
@@ -7244,7 +7349,7 @@ index bd20619..a0b3397 100644
 +    }
 +}
 +
-@@ -144,0 +413,70 @@ pub struct World {
+@@ -144,0 +417,70 @@ pub struct World {
 +    #[cfg(feature = "browser-replay")]
 +    pub player_history: Vec<(u32, Vec<(Vec<u8>, Vec<u8>, i32)>)>,
 +    #[cfg(feature = "browser-replay")]
@@ -7315,7 +7420,7 @@ index bd20619..a0b3397 100644
 +    pub replay_lighting_history: Vec<ReplayLighting>,
 +    #[cfg(feature = "browser-replay")]
 +    replay_light_patterns: Vec<Vec<u8>>,
-@@ -201,0 +540,69 @@ impl World {
+@@ -201,0 +544,69 @@ impl World {
 +            #[cfg(feature = "browser-replay")]
 +            player_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
@@ -7385,7 +7490,7 @@ index bd20619..a0b3397 100644
 +            replay_lighting_history: Vec::new(),
 +            #[cfg(feature = "browser-replay")]
 +            replay_light_patterns: vec![Vec::new();64],
-@@ -277,0 +685,20 @@ impl World {
+@@ -277,0 +689,20 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            self.player_history.clear();
@@ -7406,12 +7511,12 @@ index bd20619..a0b3397 100644
 +            self.replay_lighting_history.clear();
 +            self.replay_light_patterns.iter_mut().for_each(Vec::clear);
 +        }
-@@ -381,2 +808,2 @@ impl World {
+@@ -381,2 +812,2 @@ impl World {
 -    fn delta(&self, name: &str) -> Option<Delta> {
 -        self.registry.get(name).cloned()
 +    fn delta(&self, name: &str) -> Option<std::sync::Arc<Delta>> {
 +        self.registry.shared(name)
-@@ -432,0 +860,8 @@ impl World {
+@@ -432,0 +864,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn capture_resource_packet(&mut self,packet:ReplayResourcePacket)->Option<u32>{
 +        let size=std::mem::size_of::<ReplayResourcePacket>()+packet.entries.iter().map(|r|std::mem::size_of::<ReplayResourceEntry>()+r.name.as_ref().map_or(0,|s|s.len())).sum::<usize>()+packet.consistency.len()*std::mem::size_of::<ReplayConsistencyEntry>();
@@ -7420,13 +7525,13 @@ index bd20619..a0b3397 100644
 +        let index=u32::try_from(self.replay_resource_packets.len()).ok()?;self.replay_resource_packets.push(packet);Some(index)
 +    }
 +
-@@ -434,0 +870,5 @@ impl World {
+@@ -434,0 +874,5 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        if r.kind==2 {
 +            let name=String::from_utf8_lossy(&r.name).trim_end_matches('\0').to_ascii_lowercase();
 +            if matches!(name.as_str(),"models/w_hegrenade.mdl"|"models/w_flashbang.mdl"|"models/w_smokegrenade.mdl"){self.replay_grenade_models.insert(r.index,name);}
 +        }
-@@ -436,0 +877,24 @@ impl World {
+@@ -436,0 +881,24 @@ impl World {
 +    /// Model name from the recorded resource list (model resource type 2).
 +    #[cfg(feature = "browser-replay")]
 +    pub fn replay_model_name(&self, index: i32) -> Option<&[u8]> {
@@ -7451,7 +7556,7 @@ index bd20619..a0b3397 100644
 +    pub fn replay_event_name(&self, index: i32) -> Option<&[u8]> {
 +        self.resources.iter().find(|r| r.kind == 5 && r.index == index).map(|r| r.name.as_slice())
 +    }
-@@ -447,0 +912,9 @@ impl World {
+@@ -447,0 +916,9 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        self.replay_light_style(i,s);
 +    }
@@ -7461,7 +7566,7 @@ index bd20619..a0b3397 100644
 +            let p=cut(pattern,64);
 +            if p.iter().all(|b|b.is_ascii_lowercase()) { *slot=p; }
 +        }
-@@ -502 +975,8 @@ impl World {
+@@ -502 +979,8 @@ impl World {
 -        if info.is_empty() {
 +        if info.is_empty() || info[0] == 0 {
 +            // The empty userinfo message is the recorded slot departure.
@@ -7471,11 +7576,11 @@ index bd20619..a0b3397 100644
 +            {
 +                self.players[slot as usize] = Player::default();
 +            }
-@@ -587,2 +1067 @@ impl World {
+@@ -587,2 +1071 @@ impl World {
 -            let u = Uncompressed { time: nf.time, seqnr: 0, entitynum: nf.entitynum, ents: nf.entities.clone() };
 -            let n = self.compress_frame(&u, &mut stream);
 +            let n = self.compress_entities(nf.time,nf.entitynum,&nf.entities,&mut stream);
-@@ -607,0 +1087,29 @@ impl World {
+@@ -607,0 +1091,29 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            f.replay_source = ReplayFrameSource { packet_sequence:nf.seqnr, ingest_time:nf.time, has_svc_time:nf.replay_has_svc_time, entity_packet:nf.replay_entity_packet };
@@ -7505,7 +7610,7 @@ index bd20619..a0b3397 100644
 +                Some(event)
 +            }).collect();
 +        }
-@@ -608,0 +1117,15 @@ impl World {
+@@ -608,0 +1121,15 @@ impl World {
 +        #[cfg(feature = "browser-replay")]
 +        {
 +            if self.replay_lighting_history.last().is_none_or(|old|
@@ -7521,7 +7626,7 @@ index bd20619..a0b3397 100644
 +                self.player_history.push((seq, identities));
 +            }
 +        }
-@@ -616,0 +1140,73 @@ impl World {
+@@ -616,0 +1144,84 @@ impl World {
 +    /// Store positions of actual recorded grenade model entities. A reused entity
 +    /// index/gap/teleport starts a new track and never creates a connecting line.
 +    #[cfg(feature = "browser-replay")]
@@ -7564,16 +7669,27 @@ index bd20619..a0b3397 100644
 +            let gaitseq=i32_at(e,es::GAITSEQUENCE);
 +            let solid=i16::from_le_bytes([e[es::SOLID],e[es::SOLID+1]]);
 +            let model=self.players.get(i).map(|p|p.model.clone()).unwrap_or_default();
++            let userid=self.players.get(i).map_or(0,|p|p.userid);
++            let weapon_model=i32_at(e,es::WEAPONMODEL);
 +            let state=&mut self.replay_gait_states[i];
 +            let fresh=state.as_ref().is_none_or(|prev|{
 +                let dt=time-prev.time;
 +                let step=origin.iter().zip(prev.gait.prevgaitorigin).map(|(a,b)|(a-b).powi(2)).sum::<f32>();
-+                dt<=0.||dt>0.25||step>128.*128.||solid!=prev.solid||model!=prev.model
++                dt<=0.||dt>0.25||step>128.*128.||solid!=prev.solid||model!=prev.model||userid!=prev.userid
 +            });
 +            if fresh {*state=Some(ReplayGaitState{
-+                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.,last_origin:origin,view_velocity:[0.;3]
++                time,model,solid,gait:PlayerGait{prevgaitorigin:origin,gaityaw:angles[1],gaitsequence:gaitseq,last_gaitsequence:gaitseq,..Default::default()},distance:0.,elapsed:0.,last_origin:origin,view_velocity:[0.;3],weapon_model,weapon_deploy_time:f32::NEG_INFINITY,userid
 +            });}
 +            let prev=state.as_mut().expect("gait state");
++            // Only a continuous, living, identified player actually changing
++            // from one transmitted weapon to another establishes a draw cue.
++            // New visibility, identity, death, discontinuity or no model reset
++            // the evidence instead of synthesizing an equip on every cut.
++            if weapon_model!=prev.weapon_model{
++                prev.weapon_deploy_time=if solid!=0&&weapon_model>0&&prev.weapon_model>0{time}else{f32::NEG_INFINITY};
++                prev.weapon_model=weapon_model;
++            }
++            if solid==0{prev.weapon_deploy_time=f32::NEG_INFINITY;}
 +            let dt=f64::from((time-prev.time).clamp(0.,0.25));
 +            if dt>0. {
 +                // Native in-eye spectator smoothing, resampled against a 60 Hz
@@ -7589,13 +7705,13 @@ index bd20619..a0b3397 100644
 +                prev.elapsed+=dt as f32*f32_at(e,es::FRAMERATE).clamp(0.,4.);
 +            }
 +            prev.gait.gaitsequence=gaitseq;prev.time=time;
-+            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending,view_velocity:prev.view_velocity});
++            out.push(ReplayGaitSample{slot,sequence:gaitseq,distance:prev.distance,elapsed:prev.elapsed,yaw:blend.angles[1],blending:blend.blending,view_velocity:prev.view_velocity,weapon_deploy_time:prev.weapon_deploy_time});
 +        }
 +        for (i,present) in seen.into_iter().enumerate(){if !present{self.replay_gait_states[i]=None;}}
 +        out
 +    }
 +
-@@ -644,0 +1241,20 @@ impl World {
+@@ -644,0 +1256,20 @@ impl World {
 +    /// Read a stored snapshot for inspection, not presentation. Avoid the render
 +    /// cache and reject invalid source or stored entity framing. The Core stored
 +    /// representation is decoded state, not the original on-wire field mask.
@@ -7616,7 +7732,7 @@ index bd20619..a0b3397 100644
 +        (ok&&!stream.overflowed).then_some(Uncompressed{time,seqnr,entitynum:n,ents})
 +    }
 +
-@@ -658 +1274,8 @@ impl World {
+@@ -658 +1289,8 @@ impl World {
 -    pub fn parse_baseline(&mut self, s: &mut BitBuffer) {
 +    pub fn parse_baseline(&mut self, s: &mut BitBuffer) -> Option<i32> {
 +        self.parse_baseline_traced(s,None)
@@ -7626,10 +7742,10 @@ index bd20619..a0b3397 100644
 +        let _=&mut trace;
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;}
-@@ -661 +1284 @@ impl World {
+@@ -661 +1299 @@ impl World {
 -            return;
 +            return None;
-@@ -673,0 +1297,10 @@ impl World {
+@@ -673,0 +1312,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7640,7 +7756,7 @@ index bd20619..a0b3397 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -686,0 +1320,10 @@ impl World {
+@@ -686,0 +1335,10 @@ impl World {
 +            #[cfg(feature="browser-replay")]
 +            {
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7651,7 +7767,7 @@ index bd20619..a0b3397 100644
 +                }
 +            }
 +            #[cfg(not(feature="browser-replay"))]
-@@ -693,0 +1337,10 @@ impl World {
+@@ -693,0 +1352,10 @@ impl World {
 +        (!s.overflowed).then_some(count)
 +    }
 +
@@ -7662,10 +7778,10 @@ index bd20619..a0b3397 100644
 +        self.replay_baseline_budget-=size;
 +        let index=u32::try_from(self.replay_baseline_packets.len()).ok()?;
 +        self.replay_baseline_packets.push(packet);Some(index)
-@@ -708,0 +1362,2 @@ impl World {
+@@ -708,0 +1377,2 @@ impl World {
 +        #[cfg(feature="browser-replay")]
 +        let recorded=(!s.overflowed&&self.replay_delta_schemas.len()<128).then(||(Delta{fields:d.fields.iter().take(64).cloned().collect()},d.fields.len()));
-@@ -710,0 +1366,7 @@ impl World {
+@@ -710,0 +1381,7 @@ impl World {
 +        } else {
 +            #[cfg(feature="browser-replay")]
 +            if let Some((delta,field_count))=recorded{
@@ -7673,13 +7789,13 @@ index bd20619..a0b3397 100644
 +                self.replay_schema_current.insert(name.clone(),version);
 +                self.replay_delta_schemas.push(ReplayDeltaSchema{name,delta,field_count});
 +            }else{self.replay_schema_current.remove(&name);}
-@@ -731,0 +1394,5 @@ impl World {
+@@ -731,0 +1409,5 @@ impl World {
 +        self.parse_client_data_traced(s,delta_seq,to,cd,None)
 +    }
 +    pub fn parse_client_data_traced(&mut self,s:&mut BitBuffer,delta_seq:u32,to:&mut BitBuffer,cd:&mut [u8;CLIENTDATA_SIZE],mut trace:Option<&mut ReplayLocalClientTrace>){
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -742 +1409,8 @@ impl World {
+@@ -742 +1424,8 @@ impl World {
 -        dc.parse(s, &base, cd, self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7689,10 +7805,10 @@ index bd20619..a0b3397 100644
 +        dc.parse(s,&base,cd,self.dtime);
 +        #[cfg(feature="browser-replay")]
 +        if let Some(trace)=trace.as_deref_mut(){trace.time_base=self.dtime.time;trace.client=Some(ReplayLocalDeltaReceipt::new(self.replay_schema_index("clientdata_t"),mask_bytes,mask,&receipt));}
-@@ -747 +1421 @@ impl World {
+@@ -747 +1436 @@ impl World {
 -            s.read_bits(6);
 +            let index=s.read_bits(6)as u8;
-@@ -750,14 +1424,48 @@ impl World {
+@@ -750,14 +1439,48 @@ impl World {
 -            dw.parse(s, &from, &mut w, self.dtime);
 -        }
 -    }
@@ -7755,7 +7871,7 @@ index bd20619..a0b3397 100644
 +    }
 +
 +    fn entity_delta(&self, custom: bool, num: i32) -> Option<std::sync::Arc<Delta>> {
-@@ -772,0 +1481,8 @@ impl World {
+@@ -772,0 +1496,8 @@ impl World {
 +    #[cfg(feature="browser-replay")]
 +    pub fn replay_schema_index(&self,name:&str)->Option<u16>{self.replay_schema_current.get(name).copied()}
 +    #[cfg(feature="browser-replay")]
@@ -7764,13 +7880,13 @@ index bd20619..a0b3397 100644
 +        self.replay_schema_index(name)
 +    }
 +
-@@ -774,0 +1491,5 @@ impl World {
+@@ -774,0 +1506,5 @@ impl World {
 +        self.uncompress_full_traced(time,entitynum,dst,s,None)
 +    }
 +    pub fn uncompress_full_traced(&mut self,time:f32,entitynum:u32,dst:&mut [Ent],s:&mut BitBuffer,mut trace:Option<&mut ReplayWireTrace>)->bool {
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -811 +1532,14 @@ impl World {
+@@ -811 +1547,14 @@ impl World {
 -            d.parse(s, &from, &mut e, self.dtime);
 +            #[cfg(feature="browser-replay")]
 +            let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7786,16 +7902,16 @@ index bd20619..a0b3397 100644
 +            }
 +            #[cfg(not(feature="browser-replay"))]
 +            let _=(mask_bytes,mask);
-@@ -833,0 +1568,5 @@ impl World {
+@@ -833,0 +1583,5 @@ impl World {
 +        self.uncompress_delta_traced(time,entitynum,dst,s,delta_seq,None)
 +    }
 +    pub fn uncompress_delta_traced(&mut self,time:f32,entitynum:u32,dst:&mut Vec<Ent>,s:&mut BitBuffer,delta_seq:u32,mut trace:Option<&mut ReplayWireTrace>)->bool{
 +        #[cfg(not(feature="browser-replay"))]
 +        let _=&mut trace;
-@@ -871,0 +1611,2 @@ impl World {
+@@ -871,0 +1626,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:4,..Default::default()},None);}
-@@ -880 +1621,10 @@ impl World {
+@@ -880 +1636,10 @@ impl World {
 -                d.parse(s, &from, &mut e, self.dtime);
 +                #[cfg(feature="browser-replay")]
 +                let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7807,10 +7923,10 @@ index bd20619..a0b3397 100644
 +                if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:1,base_kind:if inst.is_some(){1}else{0},base_ref:Some(inst.map_or(num,|i|i as i32)),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                #[cfg(not(feature="browser-replay"))]
 +                let _=(mask_bytes,mask);
-@@ -885,0 +1636,2 @@ impl World {
+@@ -885,0 +1651,2 @@ impl World {
 +                    #[cfg(feature="browser-replay")]
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:3,base_kind:3,base_ref:Some(num),..Default::default()},None);}
-@@ -890 +1642,10 @@ impl World {
+@@ -890 +1657,10 @@ impl World {
 -                    d.parse(s, &old.ents[oldi], &mut e, self.dtime);
 +                    #[cfg(feature="browser-replay")]
 +                    let mut receipt=crate::delta::DeltaNumericReceipt::default();
@@ -7822,27 +7938,27 @@ index bd20619..a0b3397 100644
 +                    if let Some(trace)=trace.as_deref_mut(){trace.add(ReplayWireRecord{entity:num,action:2,base_kind:3,base_ref:Some(num),instanced_index:inst.map(|i|i as u8),schema_version:self.replay_schema_version(custom,num),mask_bytes:Some(mask_bytes),mask,..Default::default()},Some(&receipt));}
 +                    #[cfg(not(feature="browser-replay"))]
 +                    let _=(mask_bytes,mask);
-@@ -1066,0 +1828,4 @@ impl World {
+@@ -1066,0 +1843,4 @@ impl World {
 +        self.compress_entities(f.time,f.entitynum,&f.ents,s)
 +    }
 +
 +    fn compress_entities(&mut self,time:f32,entitynum:u32,ents:&[Ent],s:&mut BitBuffer)->usize{
-@@ -1068 +1833 @@ impl World {
+@@ -1068 +1848 @@ impl World {
 -        self.dtime.time = f64::from(f.time);
 +        self.dtime.time = f64::from(time);
-@@ -1071 +1836 @@ impl World {
+@@ -1071 +1851 @@ impl World {
 -        let n = (f.entitynum as usize).min(f.ents.len());
 +        let n = (entitynum as usize).min(ents.len());
-@@ -1073 +1838 @@ impl World {
+@@ -1073 +1853 @@ impl World {
 -            let e = &f.ents[i];
 +            let e = &ents[i];
-@@ -1086 +1851 @@ impl World {
+@@ -1086 +1866 @@ impl World {
 -                let other = &f.ents[j as usize];
 +                let other = &ents[j as usize];
-@@ -1098 +1863 @@ impl World {
+@@ -1098 +1878 @@ impl World {
 -            let from = if hdr.offset != 0 { f.ents[best] } else { base };
 +            let from = if hdr.offset != 0 { ents[best] } else { base };
-@@ -1266,0 +2032,9 @@ impl World {
+@@ -1266,0 +2047,9 @@ impl World {
 +    /// Exact sequence index and neighbors without a full-frame scan or changing
 +    /// the decoder dictionary cursor during interactive inspection.
 +    #[cfg(feature="browser-replay")]
@@ -7852,7 +7968,7 @@ index bd20619..a0b3397 100644
 +        Some((id,rank,count,prev.and_then(|id|self.frame(id)).map(|f|f.seqnr),next.and_then(|id|self.frame(id)).map(|f|f.seqnr)))
 +    }
 +
-@@ -1376,0 +2151,24 @@ mod tests {
+@@ -1376,0 +2166,24 @@ mod tests {
 +    #[cfg(feature="browser-replay")]
 +    #[test]
 +    fn synthetic_instanced_baseline_has_no_entity_header_and_preserves_wire_mask(){
@@ -7983,7 +8099,7 @@ index 882d68a..78862ca 100644
 @@ -16,0 +17 @@ mod renderer;
 +mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..593f097 100644
+index de4c4b4..d3e2388 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
 @@ -32,0 +33,4 @@ pub struct Scene {
@@ -7991,29 +8107,60 @@ index de4c4b4..593f097 100644
 +    pub replay_xray: Vec<(usize,[f32;4])>,
 +    /// Offline replay only: reconstructed smoke puff center and effective radius.
 +    pub replay_smoke: Vec<[f32;4]>,
-@@ -682,0 +687 @@ pub struct Renderer {
+@@ -404 +408 @@ fn world_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
+-        sky: pipeline("sky", "vs_main", "fs_sky", None, true, flat),
++        sky: pipeline("sky", "vs_sky", "fs_sky", None, true, flat),
+@@ -476,0 +481,5 @@ struct WorldGpu {
++    world_faces: Vec<(usize, Batch)>,
++    world_indices: Vec<u32>,
++    visible_indices: wgpu::Buffer,
++    visible_batches: Option<Vec<Batch>>,
++    visible_leaf: Option<usize>,
+@@ -682,0 +692 @@ pub struct Renderer {
 +    replay_outline: Option<crate::replay_outline::ReplayOutline>,
-@@ -862,0 +868 @@ impl Renderer {
+@@ -862,0 +873 @@ impl Renderer {
 +            replay_outline:None,
-@@ -1131 +1137 @@ impl Renderer {
+@@ -1131 +1142 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1154 +1160 @@ impl Renderer {
+@@ -1154 +1165 @@ impl Renderer {
 -        let start = std::time::Instant::now();
 +        let start = web_time::Instant::now();
-@@ -1326,0 +1333,5 @@ impl Renderer {
+@@ -1219,0 +1231,4 @@ impl Renderer {
++        let visible_indices = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("PVS world indices"), size: (mesh.indices.len() as u64 * 4).max(4),
++            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
++        });
+@@ -1230,0 +1246,3 @@ impl Renderer {
++            world_faces: mesh.world_faces,
++            world_indices: mesh.indices,
++            visible_indices, visible_batches: None, visible_leaf: None,
+@@ -1326,0 +1345,5 @@ impl Renderer {
 +    /// Rebuild the recorded decal state after a replay seek; unlike the client
 +    /// round reset, this clears permanent geometry too before restoring it.
 +    pub fn clear_replay_decals(&mut self) {self.decals.clear();}
 +    pub fn decal_polygon_count(&self)->usize {self.decals.polygons().count()}
 +
-@@ -1635 +1646 @@ impl Renderer {
+@@ -1602,0 +1626,12 @@ impl Renderer {
++        if let Some(world) = self.world.as_mut() {
++            let leaf = world.spatial.point_leaf(view.origin.to_array());
++            if world.visible_leaf != Some(leaf) {
++                world.visible_leaf = Some(leaf);
++                world.visible_batches = crate::world::pvs_world_faces(&world.bsp, leaf).and_then(|visible| {
++                    let (indices,batches) = crate::world::compact_world_faces(&world.world_faces, &world.world_indices, &visible);
++                    if indices.is_empty() { return None; }
++                    self.queue.write_buffer(&world.visible_indices, 0, bytemuck::cast_slice(&indices));
++                    Some(batches)
++                });
++            }
++        }
+@@ -1635 +1670 @@ impl Renderer {
 -                params: [view.time as f32, 0.0, view.zfar, 0.0],
 +                params: [view.time as f32, view.shadow_lift.clamp(0.0, 1.0), view.zfar, 0.0],
-@@ -1642 +1653 @@ impl Renderer {
+@@ -1642 +1677 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1703,0 +1715,19 @@ impl Renderer {
+@@ -1703,0 +1739,19 @@ impl Renderer {
 +        // Reuse the already skinned triangles, with a flat team tint rather
 +        // than guessed 2D geometry; alpha carries the optional aim focus. Far-to-near keeps overlapping silhouettes stable.
 +        let mut xray=scene.replay_xray.clone();
@@ -8033,13 +8180,13 @@ index de4c4b4..593f097 100644
 +        }
 +        let xray_range=append_range(&mut geo.vertices,&xray_vertices);
 +        let draw_outline=rect.is_none()&&!xray_range.is_empty();
-@@ -1728 +1758 @@ impl Renderer {
+@@ -1728 +1782 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1762 +1792 @@ impl Renderer {
+@@ -1762 +1816 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1764,0 +1795,7 @@ impl Renderer {
+@@ -1764,0 +1819,7 @@ impl Renderer {
 +        let replay_mask_active=draw_outline&&!backdrop&&!layered;
 +        if replay_mask_active&&self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
 +            self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
@@ -8047,13 +8194,13 @@ index de4c4b4..593f097 100644
 +        if replay_mask_active {
 +            if let Some(outline)=&self.replay_outline { outline.set_smoke(&self.queue,view.origin.to_array(),&scene.replay_smoke); }
 +        }
-@@ -1790 +1827 @@ impl Renderer {
+@@ -1790 +1851 @@ impl Renderer {
 -            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
 +            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into), None);
-@@ -1810 +1847 @@ impl Renderer {
+@@ -1810 +1871 @@ impl Renderer {
 -                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
 +                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
-@@ -1820 +1857,7 @@ impl Renderer {
+@@ -1820 +1881,7 @@ impl Renderer {
 -                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None);
 +                let replay_mask=if replay_mask_active {
 +                    self.replay_outline.as_ref().zip(self.studio.vertices.as_ref()).map(|(outline,vertices)| ReplayMaskPass {
@@ -8062,20 +8209,26 @@ index de4c4b4..593f097 100644
 +                    })
 +                }else{None};
 +                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None, replay_mask.as_ref());
-@@ -1882,0 +1926,6 @@ impl Renderer {
+@@ -1882,0 +1950,6 @@ impl Renderer {
 +        if replay_mask_active {
 +            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){
 +                outline.draw_visible(&mut encoder,&depth,vertices,xray_range);
 +                outline.composite(&mut encoder,target);
 +            }
 +        }
-@@ -1897 +1946 @@ impl Renderer {
+@@ -1897 +1970 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -1924 +1973 @@ impl Renderer {
+@@ -1924 +1997 @@ impl Renderer {
 -    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
 +    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>, replay_mask: Option<&ReplayMaskPass>) {
-@@ -1987,0 +2037,22 @@ impl Renderer {
+@@ -1969,2 +2042,3 @@ impl Renderer {
+-            pass.set_index_buffer(world.indices.slice(..), wgpu::IndexFormat::Uint32);
+-            for batch in &world.models[0] {
++            let (indices,batches) = world.visible_batches.as_ref().map_or((&world.indices,&world.models[0]), |b| (&world.visible_indices,b));
++            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
++            for batch in batches {
+@@ -1987,0 +2062,22 @@ impl Renderer {
 +        }
 +        // Capture the occluded mesh only against map geometry. If we wait
 +        // until after the studio passes, back-facing/overlapping parts of a
@@ -8098,7 +8251,7 @@ index de4c4b4..593f097 100644
 +        }
 +        {
 +            let pass=pass!();
-@@ -2188,0 +2260,9 @@ struct LightPass<'a> {
+@@ -2188,0 +2285,9 @@ struct LightPass<'a> {
 +struct ReplayMaskPass<'a> {
 +    outline: &'a crate::replay_outline::ReplayOutline,
 +    vertices: &'a wgpu::Buffer,
@@ -8108,13 +8261,13 @@ index de4c4b4..593f097 100644
 +    resolve: Option<&'a wgpu::TextureView>,
 +}
 +
-@@ -2260,0 +2341,3 @@ pub(crate) struct Upload<'a> {
+@@ -2260,0 +2366,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2345 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2370 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2352,8 @@ impl Upload<'_> {
+@@ -2267,0 +2377,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -8292,13 +8445,29 @@ index 0000000..492ac0d
 +    }
 +}
 diff --git a/crates/gs-render/src/shaders/world.wgsl b/crates/gs-render/src/shaders/world.wgsl
-index 82d900f..4138c98 100644
+index 82d900f..d16ade2 100644
 --- a/crates/gs-render/src/shaders/world.wgsl
 +++ b/crates/gs-render/src/shaders/world.wgsl
 @@ -7 +7 @@ struct Frame {
 -    // x: time (s), z: zmax
 +    // x: time (s), y: optional replay shadow lift, z: zmax
-@@ -132,0 +133,7 @@ fn fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+@@ -60,0 +61,15 @@ fn vs_main(in: VertexIn) -> VertexOut {
++// A compiled sky face identifies a skybox opening, not a physical wall
++// at that face's distance. Match the distant cubemap depth while retaining
++// the exact angular coverage and perspective-correct direction of the BSP.
++@vertex
++fn vs_sky(in: VertexIn) -> VertexOut {
++    var out: VertexOut;
++    let world = (model.transform * vec4<f32>(in.pos, 1.0)).xyz;
++    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
++    out.clip.z = out.clip.w;
++    out.uv = in.uv;
++    out.lm = in.lm;
++    out.world = world;
++    return out;
++}
++
+@@ -132,0 +148,7 @@ fn fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 +// A replay-only shadow curve that preserves zero, full light and chromatic
 +// detail. Native views keep strength zero. Apply to lightmaps (including
 +// decals), not the HUD, sky, or emissive/fullbright surfaces.
@@ -8306,21 +8475,117 @@ index 82d900f..4138c98 100644
 +    return mix(c, sqrt(max(c, vec3<f32>(0.0))), frame.params.y);
 +}
 +
-@@ -138 +145 @@ fn fs_lit(in: VertexOut) -> @location(0) vec4<f32> {
+@@ -138 +160 @@ fn fs_lit(in: VertexOut) -> @location(0) vec4<f32> {
 -    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
-@@ -149 +156 @@ fn fs_lit_alpha_test(in: VertexOut) -> @location(0) vec4<f32> {
+@@ -149 +171 @@ fn fs_lit_alpha_test(in: VertexOut) -> @location(0) vec4<f32> {
 -    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
-@@ -180 +187 @@ fn fs_decal(in: VertexOut) -> @location(0) vec4<f32> {
+@@ -180 +202 @@ fn fs_decal(in: VertexOut) -> @location(0) vec4<f32> {
 -    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
+diff --git a/crates/gs-render/src/world.rs b/crates/gs-render/src/world.rs
+index cc2f8e0..71febac 100644
+--- a/crates/gs-render/src/world.rs
++++ b/crates/gs-render/src/world.rs
+@@ -87,0 +88,56 @@ pub struct WorldMesh {
++    /// Original world-face index ranges, retained for recorded BSP visibility.
++    pub world_faces: Vec<(usize, Batch)>,
++}
++
++/// World faces selected by the camera leaf's compiled potentially-visible set.
++/// Leaf zero, missing/truncated visibility, and invalid leafs conservatively
++/// retain the full world (e.g. spectator views outside playable space).
++pub fn pvs_world_faces(bsp: &Bsp, leaf: usize) -> Option<Vec<bool>> {
++    let source = bsp.leafs.get(leaf)?;
++    if leaf == 0 || source.vis_offset < 0 || bsp.visibility.is_empty() { return None; }
++    let bytes = bsp.visibility.get(usize::try_from(source.vis_offset).ok()?..)?;
++    let len = (bsp.models.first()?.vis_leafs.max(0) as usize).div_ceil(8);
++    if len == 0 { return None; }
++    // Reject malformed/truncated RLE instead of treating absent bits as
++    // invisible (the generic decompressor zero-fills truncated rows).
++    let mut row = Vec::with_capacity(len);
++    let mut stream = bytes.iter().copied();
++    while row.len() < len {
++        let b = stream.next()?;
++        if b != 0 { row.push(b); }
++        else {
++            let count = usize::from(stream.next()?);
++            if count == 0 { return None; }
++            row.resize((row.len() + count).min(len), 0);
++        }
++    }
++    let mut visible = vec![false; bsp.faces.len()];
++    let mut marked = false;
++    for (i, l) in bsp.leafs.iter().enumerate().skip(1) {
++        let bit = i - 1;
++        if i != leaf && !row.get(bit >> 3).is_some_and(|b| b & (1 << (bit & 7)) != 0) { continue; }
++        let start = usize::from(l.first_mark_surface);
++        let end = start + usize::from(l.num_mark_surfaces);
++        for &face in bsp.mark_surfaces.get(start..end)? {
++            if let Some(flag) = visible.get_mut(usize::from(face)) { *flag = true; marked = true; }
++        }
++    }
++    marked.then_some(visible)
++}
++
++/// Compact visible face indices in original material order: same number of
++/// material draws as the full world, not a draw call for every BSP polygon.
++pub fn compact_world_faces(faces: &[(usize, Batch)], indices: &[u32], visible: &[bool]) -> (Vec<u32>, Vec<Batch>) {
++    let mut compact = Vec::new();
++    let mut batches: Vec<Batch> = Vec::new();
++    for (fi, face) in faces {
++        if !visible.get(*fi).copied().unwrap_or(false) { continue; }
++        let start = compact.len() as u32;
++        compact.extend_from_slice(&indices[face.indices.start as usize..face.indices.end as usize]);
++        let end = compact.len() as u32;
++        match batches.last_mut() {
++            Some(b) if b.kind == face.kind && b.texture == face.texture && b.level == face.level => b.indices.end = end,
++            _ => batches.push(Batch { indices: start..end, ..face.clone() }),
++        }
++    }
++    (compact, batches)
+@@ -96 +152 @@ impl WorldMesh {
+-        let mut mesh = Self { vertices: Vec::new(), indices: Vec::new(), models: Vec::with_capacity(bsp.models.len()) };
++        let mut mesh = Self { vertices: Vec::new(), indices: Vec::new(), models: Vec::with_capacity(bsp.models.len()), world_faces: Vec::new() };
+@@ -119,0 +176 @@ impl WorldMesh {
++                if index == 0 { mesh.world_faces.push((fi, Batch { kind, texture, indices: start..end, level })); }
+@@ -223,0 +281,29 @@ mod tests {
++    #[test]
++    fn pvs_compaction_preserves_material_batches_and_face_indices() {
++        let face = |texture, indices| Batch { kind: SurfaceKind::Lit, texture, indices, level: None };
++        let faces = vec![(3, face(0, 0..3)), (0, face(0, 3..6)), (1, face(0, 6..9)), (2, face(1, 9..12))];
++        let (indices, batches) = compact_world_faces(&faces, &(0..12).collect::<Vec<_>>(), &[true, true, true, false]);
++        assert_eq!(indices, (3..12).collect::<Vec<_>>());
++        assert_eq!(batches.len(), 2);
++        assert_eq!(batches[0].indices, 0..6);
++        assert_eq!(batches[1].indices, 6..9);
++    }
++
++    #[test]
++    fn real_dust_sky_and_wall_faces_share_camera_pvs() {
++        // Optional authorized local fixture; no proprietary map committed.
++        let Ok(path) = std::env::var("REPLAY_DUST2_BSP") else { return };
++        let bsp = Bsp::parse(&std::fs::read(path).unwrap()).unwrap();
++        let spatial = gs_world::World::from_bsp(&bsp);
++        for (origin, sky, wall) in [
++            ([-324.98914, 1311.3085, -74.96875], 3931, 3944),
++            ([-832.0, -800.0, 181.03125], 4670, 4669),
++        ] {
++            let leaf = spatial.point_leaf(origin);
++            let visible = pvs_world_faces(&bsp, leaf).unwrap();
++            assert!(visible[sky] && visible[wall]);
++            assert!(visible.iter().any(|v| !v));
++        }
++        assert!(pvs_world_faces(&bsp, 0).is_none());
++    }
++
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..576fc00
+index 0000000..f5377dd
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,448 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -8507,7 +8772,7 @@ index 0000000..576fc00
 +
 +### Public examples
 +
-+Open any of 13 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
++Open any of 14 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
@@ -8630,7 +8895,7 @@ index 0000000..576fc00
 +
 +### Expanded example catalog and phone layout
 +
-+The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes compressed transfer bytes.
++The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes transfer bytes (compressed archive size where applicable).
 +
 +On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 +
@@ -8735,12 +9000,46 @@ index 0000000..576fc00
 +once; panning and scaling do not regenerate BSP geometry. Seeking resets
 +the focus to the new recorded positions. Planted C4 maintains a fixed-size
 +icon with a gentle red pulse rather than expanding rings.
++
++
++### Sky depth and BSP visibility
++
++Original sky surfaces define the directional opening to the distant skybox,
++rather than occluding nearer/farther lit geometry at the brush's local depth.
++The renderer places those surfaces at the background depth and selects
++world-model faces from the camera leaf's compiled potentially visible set
++(PVS). Selected material batches are compacted only when the camera leaf
++changes. Missing or malformed visibility and cameras outside valid leaves
++use the conservative full-world fallback. This preserves BSP geometry rather
++than filling gaps with invented surfaces. Tested on actual Dust II poses
++with both WebGPU and WebGL 2.
++
++### Weapon deployment
++
++Real weapon-model transitions from continuous living player states now trigger
++the stock viewmodel's named draw/deploy animation when explicit timing is
++absent. Recorded POV weapon animations and valid prediction/fire/reload
++activity take precedence. No new deploy is inferred for a manual spectator
++switch, reconnect, death, discontinuity, or a stock/custom asset swap of the
++same weapon. Estimated timing is based on the recorded switch timestamp and
++model sequence duration; seeking and rewinding do not retrigger animations
++at the new playback time. Third-person sequences remain recorded evidence.
++
++### Nuke example
++
++The f0rest FASTCUP HLTV recording from 16 September 2022 is a ranked match
++with the former professional player, not a tournament match. Its original
++archived DEM (155,474,023 bytes, about 148 MiB) is fetched directly from the
++exact [Internet Archive member](https://archive.org/details/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos)
++with a pinned size and SHA-256; no demo is mirrored. The archive's transfer can
++be slow. Stock de_nuke CRC matches the recorded map. The original source link
++remains available in the examples list.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..e976843
+index 0000000..b991a0f
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,1874 @@
+@@ -0,0 +1,1875 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
@@ -9282,6 +9581,7 @@ index 0000000..e976843
 +      if(prediction.eventTime!==null)renderData.viewAnimationEventTime=String(prediction.eventTime);
 +    }
 +    if(camera?.knifeView&&animation&&!camera.recorded){renderData.viewAnimationSource=camera.knifeView.source;renderData.viewAnimationEventTime=String(camera.knifeView.time);}
++    if(camera?.weaponDeploy&&animation){renderData.viewAnimationSource=camera.weaponDeploy.source;renderData.viewAnimationEventTime=String(camera.weaponDeploy.time);}
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
@@ -12859,10 +13159,10 @@ index 0000000..f49d3cd
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..1dd6a4d
+index 0000000..02ebdb4
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,153 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
 +// repositories; no recordings or custom map assets are mirrored by Replay Lab.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
@@ -12884,6 +13184,11 @@ index 0000000..1dd6a4d
 +  asset(stockRoot+"maps/de_dust2.wad",728628,"bc9fccbcbfdbf3151d97fec55e490bd263a9ce2fb7194517e16ab2a569a98233"),
 +  asset(stockRoot+"wads/cs_dust.wad",1055884,"f6f5b83318d5445a0c44b1c783dfcb04dba568e5670c9271cf1f93071787fa19"),
 +];
++// Internet Archive serves this exact original archived member with CORS.
++// The uncompressed DEM is pinned to the independently archived recording hash.
++const f0restNukeDemo=asset(
++  "https://ia601002.us.archive.org/view_archive.php?archive=/7/items/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos/match8981956/8981956_8923620-2209162010-de_nuke.7z&file=8981956_8923620-2209162010-de_nuke.dem",
++  155474023,"44fe2d9fc7a699729447c3814dacfc397a8bedd5268cca6ba203f69f6ef5059a");
 +export const examples=[
 + {id:"navi-fx-dust2",label:"Na’Vi vs Frag eXecutors",detail:"Dust II · HLTV · IEM 5 (2011)",map:"de_dust2",startAt:114.2,slot:6,
 +  demo:asset("https://raw.githubusercontent.com/VitalyArt/hltv-demo-parser/1a52b126e735281bd8cb6e47f575eaa2b68deb70/test/phpunit/unit/demos/navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",18416422,"8c926054b1fe232d2b62a19575276d3225c2286e7ff579792add4ed4f2ee1fbc"),
@@ -12915,7 +13220,9 @@ index 0000000..1dd6a4d
 + {id:"assault-awp",label:"Assault · AWP scope",detail:"Assault · Recorded POV · sniper optics",map:"cs_assault",slot:1,startAt:1075.377563,
 +  demo:zipDemo("ClearDemos/zoomsens.zip",299381,"8db9a986c01e213826a4f37034ca524afe53c43638725b3122149730c9a61aa3",{"offset":42,"packedBytes":299259,"method":8,"bytes":1418655,"sha256":"b9eeca8a0d93cd0f8cefd4f70b4238dce9b968cde443e398bb6b4b9cc2f50a26"}),filename:"assault-awp.dem",source:udsSource+"ClearDemos/zoomsens.zip"},
 + {id:"assault-reload",label:"Assault · Weapon reloads",detail:"Assault · Recorded POV · weapon animation",map:"cs_assault",slot:1,startAt:34.916723,
-+  demo:zipDemo("ClearDemos/normalreloadtime.zip",1137220,"6440ecbc5c941e1225b3c8321abe46087698e16f8fccb79dd3ed81d24e7be43a",{"offset":50,"packedBytes":1137082,"method":8,"bytes":8121002,"sha256":"f7a463b402ed284ce3e78ea46479bdf06e56486a1c907de5ab20c43e223045a7"}),filename:"assault-reload.dem",source:udsSource+"ClearDemos/normalreloadtime.zip"}
++  demo:zipDemo("ClearDemos/normalreloadtime.zip",1137220,"6440ecbc5c941e1225b3c8321abe46087698e16f8fccb79dd3ed81d24e7be43a",{"offset":50,"packedBytes":1137082,"method":8,"bytes":8121002,"sha256":"f7a463b402ed284ce3e78ea46479bdf06e56486a1c907de5ab20c43e223045a7"}),filename:"assault-reload.dem",source:udsSource+"ClearDemos/normalreloadtime.zip"},
++ {id:"f0rest-nuke-2022",label:"f0rest · FASTCUP ranked",detail:"Nuke · HLTV · 16 Sep 2022",map:"de_nuke",startAt:250,slot:3,
++  demo:f0restNukeDemo,filename:"8981956_8923620-2209162010-de_nuke.dem",source:"https://archive.org/details/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos"}
 +];
 +export function findExample(id){return examples.find(e=>e.id===id)||null;}
 +// Legacy links use elapsed seconds from the first decoded (possibly sign-on)
@@ -12935,7 +13242,9 @@ index 0000000..1dd6a4d
 +  if(!autoplay)url.searchParams.set("paused","1");return url;
 +}
 +export async function fetchPinned(file,{signal,onProgress=()=>{},fetcher=fetch}={}){
-+  if(!file||!Number.isInteger(file.bytes)||file.bytes<1||file.bytes>128*1024*1024||!/^https:\/\/(?:raw\.githubusercontent\.com\/|media\.githubusercontent\.com\/media\/)/.test(file.url)||!(/^[a-f0-9]{64}$/).test(file.sha256))throw Error("Invalid example resource");
++  const exactArchiveMember=file?.url===f0restNukeDemo.url&&file.bytes===f0restNukeDemo.bytes&&file.sha256===f0restNukeDemo.sha256;
++  const githubResource=Number.isInteger(file?.bytes)&&file.bytes>=1&&file.bytes<=128*1024*1024&&/^https:\/\/(?:raw\.githubusercontent\.com\/|media\.githubusercontent\.com\/media\/)/.test(file.url)&&/^[a-f0-9]{64}$/.test(file.sha256);
++  if(!exactArchiveMember&&!githubResource)throw Error("Invalid example resource");
 +  const res=await fetcher(file.url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
 +  if(!res.ok)throw Error("Source returned HTTP "+res.status);
 +  if(!res.body?.getReader)throw Error("Streaming download is unavailable");
@@ -13009,10 +13318,10 @@ index 0000000..1dd6a4d
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..58a8334
+index 0000000..7a41bb8
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,735 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -13586,6 +13895,7 @@ index 0000000..58a8334
 +  if(!pov||pov.intermission||Number.isFinite(pov.health)&&pov.health<=0||
 +    recordedCameraPlayer(pov)!==pov.slot||
 +    !event||event.source!=="recordedLocalPrediction"||event.slot!==pov.slot||!Number.isFinite(now)||!Number.isFinite(event.time)||event.time>now||
++    Number.isFinite(pov.weaponDeployTime)&&event.time<pov.weaponDeployTime-0.12||
 +    !Number.isInteger(event.sequence)||event.sequence<0||event.sequence>127||!Number.isInteger(event.body)||event.body<0||event.body>255||
 +    typeof event.weapon!=="string"||String(pov.viewModel??"").toLowerCase()!==`models/v_${event.weapon}.mdl`)return original;
 +  if(Number.isFinite(pov.weaponAnimationTime)?event.time<=pov.weaponAnimationTime:now-event.time>0.8)return original;
@@ -18912,6 +19222,77 @@ index 0000000..b58ff89
 +  }
 + }assert.equal(checked,info.indexedRecords);console.log('PASS independently compared every indexed file record',file,info);r.free();
 +}
+diff --git a/web/test-deploy-animation-browser.mjs b/web/test-deploy-animation-browser.mjs
+new file mode 100644
+index 0000000..40e94ce
+--- /dev/null
++++ b/web/test-deploy-animation-browser.mjs
+@@ -0,0 +1,65 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++const backend=process.env.BACKEND||'webgpu',base=process.env.REPLAY_URL||'http://127.0.0.1:8805/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const assets=['/tmp/deploy-animation-assets','/tmp/radio-assets','/tmp/sky-render-fix/assets'];
++const args=backend==='webgl2'?['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-webgpu']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/tmp/radio-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args});
++const errors=[];
++async function open(file,time,slot){
++ const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const name=r.request().url().slice(root.length);let body;for(const a of assets){body=await fs.readFile(a+'/'+name).catch(()=>null);if(body)break;}return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});
++ await p.goto(base);await p.locator('#demo').setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await seek(p,time);
++ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
++ await p.locator('#view3').click();
++ await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:60000});
++ assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ return p;
++}
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);}
++async function select(p,slot){await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.waitForFunction(s=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null')?.firstPersonPlayer===s,slot,{timeout:30000});}
++const get=p=>p.locator('#view3d').evaluate(v=>({time:+v.dataset.replayFrameTime,anim:JSON.parse(v.dataset.viewAnimation||'null'),camera:JSON.parse(v.dataset.cameraPose||'null'),source:v.dataset.viewAnimationSource}));
++async function moment(p,t,seq,label,source='estimatedWeaponDeploy'){
++ await seek(p,t);
++ await p.waitForFunction(([t,seq,label,source])=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'null'),a=JSON.parse(v.dataset.viewAnimation||'null');return Math.abs(+v.dataset.replayFrameTime-t)<.025&&a?.sequence===seq&&v.dataset.viewAnimationSource===source&&(!label||c?.weaponDeploy?.label===label)&&a.frame>0;},[t,seq,label,source],{timeout:30000});
++ return get(p);
++}
++async function normal(p,t,seq=null){
++ await seek(p,t);
++ await p.waitForFunction(([t,seq])=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'null'),a=JSON.parse(v.dataset.viewAnimation||'null');return Math.abs(+v.dataset.replayFrameTime-t)<.025&&c&&!c.weaponDeploy&&a&&(seq===null||a.sequence===seq);},[t,seq],{timeout:30000});
++ return get(p);
++}
++try{
++ let p=await open('/tmp/dust-radio.dem',91.15,5);
++ const a=await moment(p,91.15,5,'draw'),b=await moment(p,91.4,5,'draw');
++ assert(Math.abs(a.camera.weaponDeploy.time-91.0063705444336)<1e-6);assert(b.anim.frame>a.anim.frame);
++ await p.locator('#canvas3d').screenshot({path:'/tmp/deploy-deagle-'+backend+'.png'});
++ await normal(p,92.2);
++ await moment(p,91.15,5,'draw');const rewind=await get(p);assert(Math.abs(rewind.anim.frame-a.anim.frame)<.001);
++ await normal(p,93.2);await select(p,6);assert(!(await get(p)).camera.weaponDeploy);await select(p,5);assert(!(await get(p)).camera.weaponDeploy);
++ await seek(p,94.15);await select(p,7);const knife=await moment(p,94.15,3,'draw');
++ assert(Math.abs(knife.camera.weaponDeploy.time-94.02911376953125)<1e-6);assert(!knife.camera.knifeView);await p.locator('#canvas3d').screenshot({path:'/tmp/deploy-knife-'+backend+'.png'});
++ await seek(p,133.6);await select(p,5);const ak=await moment(p,133.6,2,'draw');
++ assert(Math.abs(ak.camera.weaponDeploy.time-133.41845703125)<1e-6);
++ // Actual recorded fire before native one-second draw completes must win.
++ const fire=await normal(p,134.0585,4);assert(fire.anim.event);assert(!fire.camera.weaponDeploy);
++ await p.close();
++ // Exact client recording: Deagle's cmd7 draw is recorded on the original
++ // model switch; preserve native sequence/time/refdef, not estimated deploy.
++ p=await open('/tmp/dust2-special-radio.dem',4973.72,null);
++ const povA=await moment(p,4973.72,5,null,'recordedWeaponAnimation');
++ const povB=await moment(p,4973.94,5,null,'recordedWeaponAnimation');
++ assert(povA.camera.recorded&&povB.camera.recorded);assert(!povA.camera.weaponDeploy&&!povB.camera.weaponDeploy);assert(povB.anim.frame>povA.anim.frame);
++ await p.locator('#canvas3d').screenshot({path:'/tmp/deploy-pov-recorded-'+backend+'.png'});await p.close();
++ if(process.env.TRAIN==='1'){
++  p=await open('/tmp/train-radio.dem',1347.975,1);
++  const k=await moment(p,1347.975,3,'draw'),he=await moment(p,1348.16,3,'deploy');
++  assert(Math.abs(k.camera.weaponDeploy.time-1347.9010009765625)<.001);
++  assert(Math.abs(he.camera.weaponDeploy.time-1348.02099609375)<.001);
++  await p.locator('#canvas3d').screenshot({path:'/tmp/deploy-train-he-'+backend+'.png'});await p.close();
++ }
++ assert.deepEqual(errors,[]);
++ console.log('PASS',backend,{deagle:[a.anim.frame,b.anim.frame,rewind.anim.frame],knife:knife.anim,ak:ak.anim,fire:fire.anim,pov:[povA.anim.frame,povB.anim.frame],train:process.env.TRAIN==='1'});
++}finally{await browser.close();}
 diff --git a/web/test-director-browser.mjs b/web/test-director-browser.mjs
 new file mode 100644
 index 0000000..a28680d
@@ -19340,17 +19721,23 @@ index 0000000..2993e15
 +}finally{await browser.close()}
 diff --git a/web/test-examples.mjs b/web/test-examples.mjs
 new file mode 100644
-index 0000000..4f522e7
+index 0000000..828038d
 --- /dev/null
 +++ b/web/test-examples.mjs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,36 @@
 +import assert from "node:assert/strict";
 +import {examples,findExample,fetchPinned,fetchExampleDemo,mergeExampleWads} from "./replay-examples.js";
-+assert.equal(examples.length,13);
-+assert.equal(new Set(examples.map(e=>e.id)).size,13);
++assert.equal(examples.length,14);
++assert.equal(new Set(examples.map(e=>e.id)).size,14);
 +assert(new Set(examples.map(e=>e.map)).size>=5);
 +assert.equal(findExample("https://example.com/evil.dem"),null);
-+assert(examples.every(e=>e.demo.url.startsWith("https://raw.githubusercontent.com/")&&e.demo.sha256.length===64));
++const nuke=findExample("f0rest-nuke-2022");
++assert(nuke&&nuke.map==="de_nuke"&&nuke.slot===3);
++assert(examples.every(e=>(e.demo.url.startsWith("https://raw.githubusercontent.com/")||e===nuke)&&e.demo.sha256.length===64));
++for(const file of [{...nuke.demo,url:nuke.demo.url+"&other=1"},{...nuke.demo,bytes:nuke.demo.bytes-1},{...nuke.demo,sha256:"0".repeat(64)}]){
++ await assert.rejects(fetchPinned(file,{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
++}
++await assert.rejects(fetchPinned(nuke.demo,{fetcher:async()=>{throw Error("archive source accepted");}}),/archive source accepted/);
 +const bytes=new Uint8Array([0,2,7,9]),sha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
 +const resource={url:"https://raw.githubusercontent.com/example/test/abc/example.dem",bytes:4,sha256:sha};
 +let progress=0;
@@ -19376,7 +19763,7 @@ index 0000000..4f522e7
 +console.log("PASS bounded ZIP member inflate, archive and member integrity, WAD merge bounds");
 diff --git a/web/test-expanded-examples-browser.mjs b/web/test-expanded-examples-browser.mjs
 new file mode 100644
-index 0000000..996dc80
+index 0000000..38f348e
 --- /dev/null
 +++ b/web/test-expanded-examples-browser.mjs
 @@ -0,0 +1,35 @@
@@ -19406,7 +19793,7 @@ index 0000000..996dc80
 +   const started=Date.now();await page.goto(new URL("?example="+e.id+"&paused=1",url).href);
 +   await page.waitForFunction(map=>document.querySelector("#mapname").textContent===map&&document.querySelector("#view3d").dataset.cameraPose&&document.querySelector("#view3d").dataset.backend,e.map,{timeout:150000});
 +   const pose=JSON.parse(await page.locator("#view3d").getAttribute("data-camera-pose")),clock=Number(await page.locator("#view3d").getAttribute("data-replay-frame-time"));
-+   assert(pose.origin.every(Number.isFinite)&&pose.angles.every(Number.isFinite));assert(pose.recorded,"POV camera should use recorded refdef");
++   assert(pose.origin.every(Number.isFinite)&&pose.angles.every(Number.isFinite));if(e.id==="f0rest-nuke-2022")assert(!pose.recorded,"HLTV camera should use observed player");else assert(pose.recorded,"POV camera should use recorded refdef");
 +   if(Number.isFinite(e.startAt))assert(Math.abs(clock-e.startAt)<.2,"exact selected cue "+e.id+" "+clock+" vs "+e.startAt);
 +   assert(got.some(([u,s])=>u===e.demo.url&&s===200),"original example request "+e.id);
 +   console.log("PASS",e.id,"map",e.map,"frame",clock,"backend",await page.locator("#view3d").getAttribute("data-backend"),"status",await page.locator("#status").textContent(),"ms",Date.now()-started);
@@ -19415,6 +19802,28 @@ index 0000000..996dc80
 + }
 + assert.deepEqual(errors,[]);
 +}finally{await browser.close();}
+diff --git a/web/test-f0rest-nuke-browser.mjs b/web/test-f0rest-nuke-browser.mjs
+new file mode 100644
+index 0000000..d3b79ac
+--- /dev/null
++++ b/web/test-f0rest-nuke-browser.mjs
+@@ -0,0 +1,16 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const u='https://ia601002.us.archive.org/view_archive.php?archive=/7/items/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos/match8981956/8981956_8923620-2209162010-de_nuke.7z&file=8981956_8923620-2209162010-de_nuke.dem';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM??'/tmp/radio-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++try {
++ const p=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];p.on('pageerror',e=>errors.push(e.message));
++ // Test only: serve the verified full archive member locally at /f0rest-fixture.dem.
++ // Keep the production pinned size/hash check intact.
++ await p.addInitScript(exact=>{const original=window.fetch.bind(window);window.fetch=(input,init)=>typeof input==="string"&&input===exact?original("/f0rest-fixture.dem",init):original(input,init)},u);
++
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),local=key.startsWith('maps/de_nuke.')?'/tmp/nuke-example/'+key.split('/').pop():'/tmp/radio-assets/'+key;const body=await fs.readFile(local).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key.endsWith('.json')?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL??'http://127.0.0.1:8791/');assert.equal(await p.locator('.example-open').count(),14);await p.locator('#examplesFilter').fill('f0rest');assert.equal(await p.locator('.example-card:visible').count(),1);await p.locator('[data-example="f0rest-nuke-2022"]').click();
++ await p.waitForFunction(()=>document.querySelector('#mapname').textContent==='de_nuke'&&document.querySelector('#view3d').dataset.cameraPose&&document.querySelector('#view3d').dataset.backend,null,{timeout:150000});
++ await p.keyboard.press('Space'); const result=await p.evaluate(()=>({status:document.querySelector('#status').textContent,view:{...document.querySelector('#view3d').dataset},body:document.body.innerText.slice(0,3000)}));
++ console.log(result);assert(result.status.includes('CRC matches'));assert.equal(result.view.backend,'webgpu');assert(result.body.includes('f0rest'));assert.deepEqual(errors,[]);await p.screenshot({path:'/tmp/f0rest-nuke-browser.png'});console.log('PASS browser catalog discovery and actual example click, test-only local stream of exact archive bytes, stock BSP CRC, HLTV observed f0rest, WebGPU');
++}finally{await browser.close()}
 diff --git a/web/test-fastcup-director-browser.mjs b/web/test-fastcup-director-browser.mjs
 new file mode 100644
 index 0000000..349341d
@@ -23392,6 +23801,55 @@ index 0000000..1167878
 +assert.equal(t.at(5).observedHealthLoss[2],155,"rewind stable");
 +assert.equal(t.at(13).observedHealthLoss[2],160,"checkpoint replay stable");
 +console.log('PASS observed health loss (not attributed damage), dedup, respawn, reset, reconnect, checkpoint and stale armor clear');
+diff --git a/web/test-sky-depth-pvs-browser.mjs b/web/test-sky-depth-pvs-browser.mjs
+new file mode 100644
+index 0000000..2f8ccb4
+--- /dev/null
++++ b/web/test-sky-depth-pvs-browser.mjs
+@@ -0,0 +1,35 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--use-angle=swiftshader","--enable-unsafe-swiftshader"]});
++const poses=JSON.parse(await fs.readFile(process.env.REPLAY_CAMERA_FIXTURES??new URL("./test-sky-depth-pvs-fixtures.json",import.meta.url),"utf8")).filter((p,i,a)=>a.findIndex(q=>Math.hypot(...q.pos.map((v,j)=>v-p.pos[j]))<24&&Math.abs(q.ang[1]-p.ang[1])<10)===i).slice(0,8);
++const results=[];
++try{
++ for(const backend of ["webgpu","webgl2"])for(const type of ["base","new"]){
++  const page=await browser.newPage({viewport:{width:960,height:540}}),errors=[];page.on("pageerror",e=>errors.push(String(e.message)));
++  await page.route(root+"**",async route=>{
++   const name=route.request().url().slice(root.length);
++   const p=name==="manifest.json"?"/tmp/radio-assets/manifest.json":name.startsWith("maps/")?"/tmp/radio-assets/"+name:/^gfx\/env\/des(rt|bk|lf|ft|up|dn)\.tga$/.test(name)?"/tmp/sky-render-fix/assets/"+name:null;
++   const body=p?await fs.readFile(p).catch(()=>null):null;
++   return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}:{status:404});
++  });
++  await page.goto((process.env.REPLAY_COMPARE_URL??"http://127.0.0.1:8798/")+type+"/");
++  await page.evaluate(async({root,backend})=>{
++   document.body.innerHTML='<canvas id="testCanvas" width="960" height="540" style="width:960px;height:540px;position:fixed;top:0;left:0"></canvas>';
++   const api=await import("./view3d.js"), manifest=await fetch(root+"manifest.json").then(r=>r.json());
++   const bsp=await fetch(root+"maps/de_dust2.bsp").then(r=>r.arrayBuffer()),wad=await fetch(root+"maps/de_dust2.wad").then(r=>r.arrayBuffer());
++   const view=await api.createView(document.querySelector("#testCanvas"),"de_dust2",bsp,wad,"des",manifest,backend,"main");
++   window.drawPose=async p=>{view.gamma(2.7,1.5);view.shadowLift(.75);return view.render({time:p.t,players:[],entities:[],lighting:{zmax:p.zmax},directorCamera:{origin:p.pos,angles:p.ang,fov:90}},0,true);};
++  },{root,backend});
++  for(let i=0;i<poses.length;i++){
++   await page.evaluate(p=>window.drawPose(p),poses[i]);await page.waitForTimeout(100);
++   const path=(process.env.REPLAY_SCREENSHOT_DIR??"/tmp/sky-render-fix/")+backend+"-"+type+"-"+i+".png";
++   await page.locator("#testCanvas").screenshot({path});
++  }
++  assert.deepEqual(errors,[]);
++  console.log(backend,type,poses.length);results.push({backend,type,poses:poses.length,errors});
++  await page.close();
++ }
++}finally{await browser.close();}
++await fs.writeFile((process.env.REPLAY_SCREENSHOT_DIR??"/tmp/sky-render-fix/")+"browser-results.json",JSON.stringify(results));
+diff --git a/web/test-sky-depth-pvs-fixtures.json b/web/test-sky-depth-pvs-fixtures.json
+new file mode 100644
+index 0000000..173886d
+--- /dev/null
++++ b/web/test-sky-depth-pvs-fixtures.json
+@@ -0,0 +1 @@
++[{"t": 183.81322479248, "slot": 9, "pos": [-324.9891357421875, 1311.3084716796875, -74.96875], "ang": [-0.2982240691781044, 268.4099426269531, 0], "zmax": 8192, "leaf": 303, "bad": 1, "skyRays": 5, "examples": [[3931, 3944, 737.6, 760.7, "SandTrim"]]}, {"t": 429.8132247924777, "slot": 7, "pos": [-832, -800, 181.03125], "ang": [0, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.7, 360.7, "SandTrim"]]}, {"t": 434.61322479247764, "slot": 7, "pos": [-832, -800, 181.03125], "ang": [0, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.7, 360.7, "SandTrim"]]}, {"t": 439.4132247924776, "slot": 7, "pos": [-832, -800, 181.03125], "ang": [0, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.7, 360.7, "SandTrim"]]}, {"t": 444.21322479247755, "slot": 7, "pos": [-832, -800, 181.03125], "ang": [0, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.7, 360.7, "SandTrim"]]}, {"t": 881.0132247924909, "slot": 13, "pos": [1119, 3055.96875, 181.03125], "ang": [4.52581787109375, 262.5740661621094, 0], "zmax": 8192, "leaf": 9, "bad": 1, "skyRays": 12, "examples": [[260, 406, 1348.2, 1479.2, "-0csSandWall"]]}, {"t": 895.4132247924914, "slot": 9, "pos": [-1339.748291015625, 2689.623291015625, 187.4154815673828], "ang": [19.27130126953125, 223.00743103027344, 0], "zmax": 8192, "leaf": 371, "bad": 1, "skyRays": 11, "examples": [[2544, 2555, 1004.7, 1227.6, "SandTrim"]]}, {"t": 986.6132247924949, "slot": 4, "pos": [1313.375, 3006.03125, 181.03125], "ang": [4.1693115234375, 270.076904296875, 0], "zmax": 8192, "leaf": 9, "bad": 1, "skyRays": 17, "examples": [[525, 871, 1246.3, 1716.1, "SandTrim"]]}, {"t": 991.413224792495, "slot": 4, "pos": [1314.53125, 3006.0625, 181.03125], "ang": [4.2022705078125, 270.054931640625, 0], "zmax": 8192, "leaf": 9, "bad": 1, "skyRays": 17, "examples": [[525, 871, 1246.7, 1717.1, "SandTrim"]]}, {"t": 1023.8132247924963, "slot": 7, "pos": [894.3333129882812, 2695.035888671875, 149.03125], "ang": [2.4224853515625, 339.3607482910156, 0], "zmax": 8192, "leaf": 16, "bad": 1, "skyRays": 16, "examples": [[414, 409, 1248.1, 1356.1, "SandTrim"]]}, {"t": 1164.2132247925015, "slot": 7, "pos": [-832, -800, 181.03125], "ang": [0, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.7, 360.7, "SandTrim"]]}, {"t": 1251.8132247925048, "slot": 7, "pos": [1336.855712890625, 1141.6712646484375, 53.03125], "ang": [-1.3934313654899597, 88.73462677001953, 0], "zmax": 8192, "leaf": 718, "bad": 1, "skyRays": 8, "examples": [[260, 247, 1223.4, 1291.7, "-0csSandWall"]]}, {"t": 1457.0132247925126, "slot": 13, "pos": [-1392.1326904296875, 2087.1337890625, 53.03125], "ang": [2.332763671875, 235.95968627929688, 0], "zmax": 8192, "leaf": 531, "bad": 1, "skyRays": 9, "examples": [[2544, 2564, 549.1, 1017.9, "-0SandRock2"]]}, {"t": 1580.6132247925173, "slot": 3, "pos": [1303.0748291015625, 2990.840576171875, 181.03125], "ang": [4.44268798828125, 270.20892333984375, 0], "zmax": 8192, "leaf": 10, "bad": 1, "skyRays": 16, "examples": [[525, 871, 1224.0, 1704.3, "SandTrim"]]}, {"t": 1722.2132247925226, "slot": 13, "pos": [-1024, -896, 181.03125], "ang": [13.5296630859375, 74.4488525390625, 0], "zmax": 8192, "leaf": 1135, "bad": 1, "skyRays": 4, "examples": [[4670, 4669, 508.6, 556.7, "SandTrim"]]}, {"t": 1909.4132247925297, "slot": 11, "pos": [-831.875, -799.96875, 181.03125], "ang": [0.032958984375, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.6, 359.7, "SandTrim"]]}, {"t": 1914.21322479253, "slot": 11, "pos": [-831.875, -799.96875, 181.03125], "ang": [0.032958984375, 9.99755859375, 0], "zmax": 8192, "leaf": 1121, "bad": 1, "skyRays": 11, "examples": [[4670, 4669, 326.6, 359.7, "SandTrim"]]}, {"t": 2249.0132247925044, "slot": 7, "pos": [-1760, 2675.78125, 85.03125], "ang": [2.96484375, 248.3499755859375, 0], "zmax": 8192, "leaf": 451, "bad": 1, "skyRays": 15, "examples": [[2544, 2564, 961.0, 965.5, "-0SandRock2"]]}, {"t": 2253.8132247925037, "slot": 7, "pos": [-1760, 2719.9169921875, 85.03125], "ang": [2.64459228515625, 251.10499572753906, 0], "zmax": 8192, "leaf": 451, "bad": 1, "skyRays": 15, "examples": [[2544, 2564, 992.1, 1131.3, "-0SandRock2"]]}, {"t": 2289.813224792498, "slot": 5, "pos": [1270.93310546875, 2866.26513671875, 181.03125], "ang": [4.762481689453125, 276.0592346191406, 0], "zmax": 8192, "leaf": 7, "bad": 1, "skyRays": 16, "examples": [[414, 406, 1165.7, 1219.1, "-0csSandWall"]]}]
+\ No newline at end of file
 diff --git a/web/test-smoke-pixels-browser.mjs b/web/test-smoke-pixels-browser.mjs
 new file mode 100644
 index 0000000..ac9d18f
