@@ -253,3 +253,21 @@ and volume remain intact. Playback never fetches music, voice, or arbitrary
 demo paths. Source files still have their original limits (e.g. 11,025 Hz/8-bit
 steps and spray; 22,050 Hz/8- or 16-bit gunshots); resampling cannot recover
 frequencies or quantization detail absent from the source.
+
+### Knife animation reconstruction
+
+Knife playback preserves recorded local weapon-animation sequences and explicit
+knife.sc animation events. HLTV recordings may omit those local events while
+still carrying knife weapon sounds and third-person model sequences. In that
+case, the first-person view selects a stock knife animation from the recorded
+sound cue at its original time. A player-hit slash or stab sound identifies the
+attack family; shared swing-miss and wall sounds do not identify the mouse
+button, so those use a generic estimated slash pose (the diagnostic attack type
+remains unknown). Third-person playback preserves recorded shooting sequences
+and frame fractions; only an omitted attack pose on a knife-aim sequence may
+use the recorded cue to select the corresponding stock standing/crouching
+attack sequence. No additional sound or muzzle flash is synthesized.
+
+Run `node web/test-knife-cues.mjs` for cue-selection regressions, and
+`REPLAY_DEM=... REPLAY_ASSETS=... node web/test-knife-browser.mjs` against the
+recorded Dust II fixture for first-person and third-person playback checks.
