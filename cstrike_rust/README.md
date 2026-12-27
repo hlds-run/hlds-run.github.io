@@ -184,7 +184,7 @@ HLTV camera recoil is an optional, bounded visual transition from recorded fire 
 
 ### Public examples
 
-Open any of 13 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public repository files only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
+Open any of 14 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 
 Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 
@@ -307,7 +307,7 @@ Both map modes use a single C4 pictogram; the planted marker pulses with the rep
 
 ### Expanded example catalog and phone layout
 
-The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes compressed transfer bytes.
+The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes transfer bytes (compressed archive size where applicable).
 
 On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
 
@@ -412,3 +412,37 @@ full 2D map remains unzoomed. The static map raster is cached and oversampled
 once; panning and scaling do not regenerate BSP geometry. Seeking resets
 the focus to the new recorded positions. Planted C4 maintains a fixed-size
 icon with a gentle red pulse rather than expanding rings.
+
+
+### Sky depth and BSP visibility
+
+Original sky surfaces define the directional opening to the distant skybox,
+rather than occluding nearer/farther lit geometry at the brush's local depth.
+The renderer places those surfaces at the background depth and selects
+world-model faces from the camera leaf's compiled potentially visible set
+(PVS). Selected material batches are compacted only when the camera leaf
+changes. Missing or malformed visibility and cameras outside valid leaves
+use the conservative full-world fallback. This preserves BSP geometry rather
+than filling gaps with invented surfaces. Tested on actual Dust II poses
+with both WebGPU and WebGL 2.
+
+### Weapon deployment
+
+Real weapon-model transitions from continuous living player states now trigger
+the stock viewmodel's named draw/deploy animation when explicit timing is
+absent. Recorded POV weapon animations and valid prediction/fire/reload
+activity take precedence. No new deploy is inferred for a manual spectator
+switch, reconnect, death, discontinuity, or a stock/custom asset swap of the
+same weapon. Estimated timing is based on the recorded switch timestamp and
+model sequence duration; seeking and rewinding do not retrigger animations
+at the new playback time. Third-person sequences remain recorded evidence.
+
+### Nuke example
+
+The f0rest FASTCUP HLTV recording from 16 September 2022 is a ranked match
+with the former professional player, not a tournament match. Its original
+archived DEM (155,474,023 bytes, about 148 MiB) is fetched directly from the
+exact [Internet Archive member](https://archive.org/details/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos)
+with a pinned size and SHA-256; no demo is mirrored. The archive's transfer can
+be slow. Stock de_nuke CRC matches the recorded map. The original source link
+remains available in the examples list.
