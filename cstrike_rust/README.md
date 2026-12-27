@@ -295,18 +295,22 @@ In offline replays, dense reconstructed grenade smoke now occludes the posed pla
 
 ### Match timeline, statistics and render scheduling
 
-Numbered score-backed round segments, team-colored kills, and recorded C4 plant markers
-with striped countdown intervals. Unscored outcomes remain separate from numbered match
+Numbered score-backed round segments, team-colored kills, and striped recorded C4
+countdown intervals. Click the interval itself to seek to its plant time; there are
+no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
 rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
 shows scored round history between the teams and explicitly distinguishes unavailable armor,
 clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
 intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
 
-Both radar modes use a single readable C4 pictogram; the planted marker pulses with the
-replay clock and no duplicate label or world-entity marker is drawn.
+The 3D radar is off by default; enable the larger overlay in settings or with B,
+or use the full 2D map. The overlay has no caption or generic overlapping site labels.
+Both map modes use a single C4 pictogram; the planted marker pulses with the replay clock.
 
 ### Expanded example catalog and phone layout
 
 The added POV recordings are the public clean/test fixtures from [UnrealDemoRepository](https://github.com/UnrealKaraulov/UnrealDemoRepository/tree/1555ca717f5d909a3d0bb1a4912bf8fb914fb047), plus the [GoldSrc demo graph movement recording](https://github.com/miyakejima/goldsrc-dem-graph/blob/1feafbc922b5a83bf6204065cafa5434b6931a8c/realdem.dem). ZIPs and exact DEM members are both pinned by size and SHA-256; only the selected member is inflated in the browser. The Dust II 2×2 example directly fetches [TheBestPlan’s archived BSP](https://github.com/TheBestPlan/cs16-maps/tree/9d79e0b75d0c38d9c10cdb3528753ea3ee7fa5cf/counter-strike/de_dust2_2x2), CRC-matched to the recorded map, and merges the approved stock Dust II WAD and cs_dust WAD locally. The map is credited to its original author MeDioN; no custom files are mirrored. The download-size label describes compressed transfer bytes.
 
 On phones, portrait playback maintains a widescreen 16:9 field and moves the spectator details and two rosters below the game. Landscape uses the available scene with compact, separated score, radar, feed, player and transport regions. HUD raster size follows the CSS viewport and up to 2× device pixel ratio without increasing the 3D render scale.
+
+The compact 3D radar is hidden by default to preserve the game view, particularly on phones.

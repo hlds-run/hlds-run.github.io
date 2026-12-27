@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/2513a3216459745fd43cff96/style.css" />
+    <link rel="stylesheet" href="./releases/4efcbb544327f176ef620dfb/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -53,7 +53,6 @@
             <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
             <div id="classicTarget" hidden></div>
             <div id="radarBox" hidden>
-              <div class="radarCaption">RADAR</div>
               <canvas
                 id="radarCanvas"
                 aria-label="Live recorded player positions"
@@ -229,9 +228,8 @@
               <label
                 >Radar
                 <select id="radarSize" aria-label="Radar size">
-                  <option value="small">Small</option>
+                  <option value="off" selected>Off</option>
                   <option value="large">Large</option>
-                  <option value="off">Off</option>
                 </select></label
               >
                 <label>Overview geometry <select id="radarGeometry" aria-label="Overview geometry"><option value="playable">Playable floors</option><option value="all">All surfaces</option></select></label>
@@ -353,6 +351,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/2513a3216459745fd43cff96/app.js"></script>
+    <script type="module" src="./releases/4efcbb544327f176ef620dfb/app.js"></script>
   </body>
 </html>
