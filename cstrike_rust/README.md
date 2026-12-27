@@ -54,7 +54,17 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   Live HLTV requires a separate datagram gateway and browser transport adapter.
 
 The local DEM and BSP never leave the browser. The decoder runs in a disposable worker
-with an input-size limit, decoding budget, cancellation and timeout. When supported,
+with a 1 GiB local DEM limit, bounded 8 MiB upload chunks, a 1.5 million
+entity-frame guard, cancellation and an inactivity watchdog. The file is read
+in the worker rather than copying the complete buffer through the UI thread.
+Large recordings still require sufficient browser memory; unsupported or
+malformed records can be rejected independently of file size. A size-stress
+test uses a sparse fixture created with `python3 web/test-large-demo-fixture.py
+source.dem large.dem --size-mib 1024`: the original playable packets remain
+unchanged and padding is placed after the final section terminator. The
+browser test opens the 1 GiB fixture, seeks, cancels and reopens the same file,
+then opens the original recording; it rejects a synthetic file above 1 GiB.
+This verifies size handling, not the memory footprint of a full 1 GiB match. When supported,
 3D initialization, asset decoding, model skinning and rendering run in a separate
 OffscreenCanvas worker. Only one frame request is in flight; newer frame requests
 replace the pending presentation. Model downloads/uploads are bounded to six at a
