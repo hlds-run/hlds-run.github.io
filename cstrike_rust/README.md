@@ -196,3 +196,14 @@ Event Inspector occurrence rows can be expanded to inspect safe typed packet fie
 Local POV prediction command 6 records can supply a client-script cue at the native associated playback frame and recorded delay, with source provenance distinct from server event messages. Recognized weapon scripts use the existing approved game-SFX choice table; the original random sample/pitch variant is not recorded. Original refdef remains authoritative. Local predicted weapon events can supply the native script's animation sequence when the event is newer than the last direct weapon-animation record, rather than holding an outdated idle/reload pose through recorded shots. A direct animation at the same or later time wins, and original frame JSON is unchanged. The event's original random sequence variant is not recorded; the stable native choice table is used. An exact duplicate network event or an actual nearby matching local weapon sample takes precedence. Unrecognized or unassociated events remain inspector data, not inferred effects.
 
 The protocol inspector retains original `svc_event`, `svc_event_reliable` and `svc_pings` packet grouping with source packet sequence and payload offset. Client event entries include their original packet ordinal, presence flags and selected numeric `event_t` delta fields/mask, kept separately from decoded zero-base arguments. Ping entries retain both the zero-based wire slot and the displayed one-based player slot. Packet details expose a compact ping or selected-field table and individual event seeking; full typed JSON remains exportable. No raw payload bytes are exported. Independent original-packet validation checks 6,025 event entries, 35,137 selected numeric values and 4,263 ping entries from the three pinned fixtures. The 5,096 previously time-grouped packet occurrences are individually associated. Across 366,009 indexed occurrence views (overlapping groups), 343,315 have exact association or a stored snapshot, 22,694 are explicitly excluded, and none are time-grouped or unavailable. These fixture results do not imply universal field availability or support for arbitrary recordings.
+
+
+### Fullscreen transport and spectator labels
+
+Native fullscreen and the viewport-filling fallback retain the match HUD, radar
+and weapon display. The seek bar and transport fade after 2.5 seconds of pointer
+inactivity, reappear on mouse movement or touch, and stay available during
+scrubbing, keyboard focus, or open controls. X-ray labels name both visible
+and occluded on-screen players; only depth-occluded model fragments receive
+the outline. Recorded ladder, trigger and other invisible BSP brush entities
+stay hidden even when transmitted by the demo.
