@@ -271,3 +271,20 @@ attack sequence. No additional sound or muzzle flash is synthesized.
 Run `node web/test-knife-cues.mjs` for cue-selection regressions, and
 `REPLAY_DEM=... REPLAY_ASSETS=... node web/test-knife-browser.mjs` against the
 recorded Dust II fixture for first-person and third-person playback checks.
+
+
+### Recorded Auto Director and frame-rate preference
+
+The transport bar's **Auto Director** button (D) follows the actual stored
+target changes or recorded camera cuts; selecting a player or manual camera
+disables it. Explicit recorded tracks such as Fastcup's flag-zero
+`svc_director EVENT(primary,0)` target selections enable it by default for
+HLTV recordings unless the user has selected a player or a shared link names
+a specific slot. Generic HLTV highlight events are available through the
+manual director switch but do not by themselves imply an exact automatic
+camera track. The recorded timeline remains authoritative; this does not
+fabricate coverage for kills the original director did not show.
+
+FPS limit defaults to **Off**; 30/60/120 remain optional, locally persisted
+browser settings. The actual frame rate is still limited by the browser's
+refresh scheduling, device and renderer.
