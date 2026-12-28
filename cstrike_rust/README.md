@@ -750,3 +750,13 @@ weapon-specific gap, length and opacity regardless of observed movement
 or shots. Actual recorded impacts, trajectories, zoom and events are
 unchanged. Neither option reconstructs physical mouse input. The toolbar
 and Observer settings stay synchronized.
+
+### Sound ESP
+
+Enable Sound ESP in Observer settings or press Z in first-person 3D.
+Small labeled, fading rings show the original spatial packet or known
+recorded script sound locations, through geometry. They do not establish
+whether the observed player could actually hear the sound. Centered radio,
+local-only audio and inferred effects are excluded. At most 14 markers are
+visible, with a 1.15 replay-second lifetime and deterministic round/seek
+boundaries. Original audio and radar settings are independent.

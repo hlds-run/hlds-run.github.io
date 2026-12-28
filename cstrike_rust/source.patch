@@ -9409,10 +9409,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..5268735
+index 0000000..f6d2cf8
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,552 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9953,12 +9953,25 @@ index 0000000..5268735
 +resting weapon-specific value; it does not alter recorded shots, bullet
 +impacts or scope zoom. Both controls are independent and off by default.
 +They are presentation aids, not reconstruction of unrecorded mouse input.
++
++### Sound ESP
++
++Enable Sound ESP in Observer settings or with Z in first-person 3D. A
++small fading ring marks the recorded spatial source of a footstep, shot,
++reload, grenade, pickup, impact, door, spray or ambient cue; it can be
++seen through geometry and does not indicate actual audibility. Dashed
++rings identify known client-script events with recorded positions. Local
++centered audio, radio, arbitrary resources and inferred events do not
++produce spatial markers. The lifetime is 1.15 replay seconds, bounded to
++14 visible markers; seeks and round transitions are deterministic. No
++markers are shown in 2D, clean HUD, chase or free-camera mode.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..6f32ff8
+index 0000000..10b00e0
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2198 @@
+@@ -0,0 +1,2205 @@
++import {SoundEspIndex,drawSoundEsp} from "./replay-sound-esp.js";
 +import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
 +import {preciseClock,speedLabel} from "./replay-time.js";
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
@@ -10057,6 +10070,7 @@ index 0000000..6f32ff8
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
++let soundEspEnabled=false,soundEspReceipts=[],soundEspIndex=null;
 +let radarRoundStarts=[],lastVisibleRadar="auto",soundRadar=new SoundRadarIndex(),radarFovIndex=new RadarFovIndex();
 +const chatHistory=createChatHistory($("chatHistory"),$("chatHistoryToggle"),{
 +  formatTime:t=>preciseClock(t-(meta?.start??0)),bounds:()=>meta,
@@ -10636,7 +10650,8 @@ index 0000000..6f32ff8
 +    delete $("view3d").dataset.viewAnimationEventTime;
 +    clearAimHistoryData($("hudAim"));clearAimHistoryData($("hudUnderlay"));
 +    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true, scopeStyle, null, false, null, $("hudUnderlay"));
-+    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments"])delete $("hudAim").dataset[key];
++    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","soundEspCount","soundEspMarkers"])delete $("hudAim").dataset[key];
++    delete $("hudUnderlay").dataset.soundEspCount;delete $("hudUnderlay").dataset.soundEspMarkers;
 +    return;
 +  }
 +  const hudState=timeline.at(snapshot.time);
@@ -10687,7 +10702,7 @@ index 0000000..6f32ff8
 +        angles: chosen.angles,fov:radarFieldOfView,
 +      },markers,snapshot.entities||[],snapshot.time,radarFrameOptions);
 +    const hud=$("hudAim"),underlay=$("hudUnderlay");
-+    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks"];
++    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks","soundEspCount","soundEspMarkers"];
 +    const aimKey=`${snapshot.time}:${chosen.slot}:${aimHistoryMs}`;
 +    if(aimHistoryEnabled&&!third&&hudMode!=="clean"&&chosen.slot>0&&snapshot.aimHistory?.slot!==chosen.slot&&!playing&&!pending&&aimHistoryRetry!==aimKey){aimHistoryRetry=aimKey;urgentFrame=true;request();}
 +    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic",safeArea=>{
@@ -10698,6 +10713,7 @@ index 0000000..6f32ff8
 +      if(hudMode!=="clean"){
 +        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
 +        drawXray(underlay,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
++        if(soundEspEnabled&&!third&&camera?.firstPersonPlayer>0&&chosen.solid!==0&&chosen.health!==0)drawSoundEsp(underlay,camera,soundEspIndex?.at(snapshot.time,radarFrameOptions.roundCutoff)||[],safeArea);
 +        if(!third)drawActionProgress(underlay,actionProgress);
 +        if(aimHistoryEnabled&&!third&&chosen.solid!==0&&chosen.health!==0)drawAimHistory(underlay,snapshot,camera,chosen.slot,aimHistoryMs,!replayPunch);
 +      }
@@ -10840,7 +10856,7 @@ index 0000000..6f32ff8
 +  updateSprayControls();
 +  inspector.reset();
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
-+  timeline = new HudTimeline();radarRoundStarts=[];soundRadar=new SoundRadarIndex();radarFovIndex=new RadarFovIndex();
++  timeline = new HudTimeline();soundEspReceipts=[];soundEspIndex=null;radarRoundStarts=[];soundRadar=new SoundRadarIndex();radarFovIndex=new RadarFovIndex();
 +  bombIndex={phases:[],actions:[]};updateBombHeader(null,0,null,[]);
 +  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=chase=false;directorTouched=false;
 +  freeCameraUi();syncCameraControl();
@@ -10968,7 +10984,7 @@ index 0000000..6f32ff8
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-+    recordedMessages.setMessages(m.displayMessages||[]);soundRadar=new SoundRadarIndex(m.sounds||[]);
++    recordedMessages.setMessages(m.displayMessages||[]);soundEspReceipts=m.sounds||[];soundEspIndex=soundEspEnabled?new SoundEspIndex(soundEspReceipts):null;soundRadar=new SoundRadarIndex(soundEspReceipts);
 +    timeline = new HudTimeline(events);radarRoundStarts=radarRoundBoundaries(timeline);radarFovIndex=new RadarFovIndex(events);bombIndex=buildBombTimeline(timeline,m.sounds||[],m.plantEvidence||[]);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    const directorAvailable=!!meta.hltv&&director.available;
@@ -11924,6 +11940,8 @@ index 0000000..6f32ff8
 +$("noSpreadSetting").onchange=e=>setNoSpread(e.target.checked);
 +$("noSpread").onchange=e=>setNoSpread(e.target.checked);
 +syncAimReviewControls();
++function setSoundEsp(enabled){soundEspEnabled=enabled;$("soundEspToggle").checked=enabled;if(enabled&&!soundEspIndex)soundEspIndex=new SoundEspIndex(soundEspReceipts);else if(!enabled)soundEspIndex=null;draw();shortcutToggle("Sound ESP",enabled);}
++$("soundEspToggle").onchange=e=>setSoundEsp(e.target.checked);
 +$("gazeBeams").onchange=(e)=>{replayGazeBeams=e.target.checked;draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
 +$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
@@ -12059,7 +12077,7 @@ index 0000000..6f32ff8
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -12125,6 +12143,7 @@ index 0000000..6f32ff8
 +  if(e.code==="KeyC"&&mode3d){e.preventDefault();if(!e.repeat)cycleCamera();return;}
 +  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
++  if(e.code==="KeyZ"&&mode3d){e.preventDefault();if(!e.repeat)setSoundEsp(!soundEspEnabled);return;}
 +  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
 +  if(key==="b"){e.preventDefault();$("radarSize").value=effectiveRadarSize()==="off"?(radarDisplay(lastVisibleRadar,compactRadarLayout.matches).size==="off"?(compactRadarLayout.matches?"small":"auto"):lastVisibleRadar):"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",effectiveRadarSize()!=="off");return;}
 +  if(key==="i"){e.preventDefault();if(!meta.hltv)shortcutToggle("POV analysis",povAnalysis.toggle());else shortcutNotice("No original HLTV input");return;}
@@ -12286,10 +12305,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..5d0ccea
+index 0000000..750987c
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,428 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -12544,6 +12563,7 @@ index 0000000..5d0ccea
 +                <small id="aimHistoryStatus" class="muted">Off</small>
 +                <label title="Off uses recorded pre-shake local POV angles and a stable simulated eye when available. It disables optional HLTV camera recoil and bob. Raw mouse input is not recorded.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
++                <label title="Mark recorded spatial sound sources in first-person 3D, including through geometry. Not an audibility simulation. (Z)">Sound ESP <input id="soundEspToggle" type="checkbox" aria-keyshortcuts="Z" /></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
@@ -12719,7 +12739,7 @@ index 0000000..5d0ccea
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..f5826f4
+index 0000000..5fec2f8
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12732,7 +12752,7 @@ index 0000000..f5826f4
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-aim-history.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
++  'replay-radar.js','replay-aim-history.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -18341,6 +18361,109 @@ index 0000000..f931651
 +    const keys=Object.keys(schemata);$('snapshotSchemas').hidden=!keys.length;$('snapshotSchemas').open=false;$('snapshotSchemaFields').textContent=JSON.stringify(schemata,null,2);
 +    $('snapshotPreviousPage').disabled=data.offset===0;$('snapshotNextPage').disabled=data.offset+entities.length>=data.filteredEntities;$('snapshotExport').disabled=false;
 +  }
++}
+diff --git a/web/replay-sound-esp.js b/web/replay-sound-esp.js
+new file mode 100644
+index 0000000..b9a02c2
+--- /dev/null
++++ b/web/replay-sound-esp.js
+@@ -0,0 +1,97 @@
++// Replay-only sound landmarks. A recorded packet or script event supplies the
++// location; these markers are not a claim about what the observed player heard.
++import {isEffectPath,isMovementEffect,isPickupEffect} from './replay-audio.js';
++import {angleBasis} from './replay-aim-history.js';
++const LIFE=1.15,MAX_SCAN=512,MAX_CANDIDATES=64,MAX_DRAW=14;
++const vec=v=>Array.isArray(v)&&v.length===3&&v.every(n=>Number.isFinite(n)&&Math.abs(n)<1e6);
++const dot=(a,b)=>a.reduce((s,n,i)=>s+n*b[i],0);
++const labels={step:'Footstep',ladder:'Ladder',jump:'Jump',water:'Water',shot:'Shot',weapon:'Weapon',reload:'Reload',knife:'Knife',grenade:'Grenade',flash:'Flash',smoke:'Smoke',bomb:'C4',explosion:'Explosion',pickup:'Pickup',impact:'Impact',spray:'Spray',door:'Door',button:'Switch',ambient:'Ambient',other:'Sound'};
++const colors={step:'#70e2ff',ladder:'#70e2ff',jump:'#70e2ff',water:'#70e2ff',shot:'#ffbf6c',weapon:'#eacb8d',reload:'#eacb8d',knife:'#ffbf6c',grenade:'#f6867a',flash:'#f1f4ff',smoke:'#c4d2d7',bomb:'#ff746d',explosion:'#ff746d',pickup:'#90e6ab',impact:'#e4b7f5',spray:'#d1a2ed',door:'#a8c0ed',button:'#a8c0ed',ambient:'#b8a6e8',other:'#c1d0df'};
++function classify(path){
++ const [dir,name]=path.slice(6,-4).split('/');
++ if(isMovementEffect(path))return /^pl_ladder/.test(name)?'ladder':/^pl_jump/.test(name)?'jump':/^pl_(?:slosh|wade|swim)/.test(name)?'water':'step';
++ if(dir==='ambience')return 'ambient';
++ if(dir==='doors'||dir==='plats')return 'door';
++ if(dir==='buttons')return 'button';
++ if(isPickupEffect(path)||dir==='items')return 'pickup';
++ if(dir==='player')return name.includes('sprayer')?'spray':'impact';
++ if(/^(?:c4_|bomb)/.test(name))return 'bomb';
++ if(/^(?:flashbang|flash)/.test(name))return 'flash';
++ if(/(?:smokegrenade|sg_explode|sggrenade)/.test(name))return 'smoke';
++ if(/(?:explode|explosion|grenade|gren_|hegren|debris)/.test(name))return /explode|explosion/.test(name)?'explosion':'grenade';
++ if(dir==='debris')return 'impact';
++ if(dir==='weapons'){
++  if(/^knife/.test(name))return 'knife';
++  if(/reload|clip|bolt|slide|shell|pump|draw|deploy|silencer|zoom|cock|mag|insert/.test(name))return 'reload';
++  if(/(?:^|[-_])(?:hit|ricochet|impact|bullet|debris)/.test(name))return 'impact';
++  if(/(?:^|[-_])(?:pinpull|throw|bounce)/.test(name))return 'grenade';
++  return /^(?:ak47|aug|awp|deagle|elite|famas|fiveseven|g3sg1|galil|glock(?:18)?|m249|m3|m4a1|mac10|mp5(?:navy)?|p228|p90|scout|sg550|sg552|tmp|ump45|usp|xm1014)(?:[-_](?:unsil|sil))?[-_]?\d+$/.test(name)?'shot':'weapon';
++ }
++ return 'other';
++}
++export function soundEspReceipt(e){
++ if(!e||e.kind!=='sound'||e.estimated||!Number.isFinite(e.time)||!vec(e.origin)||!e.origin.some(n=>n!==0)||!isEffectPath(e.path)||e.path.startsWith('sound/radio/')||!Number.isFinite(e.attenuation)||e.attenuation<=0||e.attenuation>4||!Number.isFinite(e.volume)||e.volume<=0||e.volume>1||!Number.isFinite(e.pitch)||e.pitch<=0||(e.flags&224)!==0)return null;
++ const source=(e.serviceId===6||e.serviceId===29)&&!e.source?'packet':e.source==='clientEvent'&&e.eventProvenance!=='recordedLocalPrediction'&&e.path.startsWith('sound/weapons/')?'recordedScript':null;
++ if(!source)return null;
++ const category=classify(e.path);
++ return {time:e.time,origin:e.origin,source,category,entity:e.entity,channel:e.channel,path:e.path,volume:e.volume};
++}
++function upper(rows,t){let l=0,h=rows.length;while(l<h){const m=(l+h)>>1;if(rows[m].time<=t)l=m+1;else h=m;}return l;}
++export class SoundEspIndex{
++ constructor(receipts=[]){this.events=receipts.map(soundEspReceipt).filter(Boolean).sort((a,b)=>a.time-b.time);}
++ at(time,roundCutoff=-Infinity){
++  if(!Number.isFinite(time))return [];
++  const cutoff=Math.max(time-LIFE,Number.isFinite(roundCutoff)?roundCutoff:-Infinity),seen=new Set(),out=[];
++  for(let i=upper(this.events,time)-1,scan=0;i>=0&&this.events[i].time>=cutoff&&scan++<MAX_SCAN&&out.length<MAX_CANDIDATES;i--){
++   const e=this.events[i],age=time-e.time;if(age>=LIFE)continue;
++   const key=[e.time,e.entity,e.channel,e.path,...e.origin].join('/');if(seen.has(key))continue;seen.add(key);
++   out.push({...e,age,alpha:Math.pow(1-age/LIFE,.85)*(.55+.45*e.volume)});
++  }
++  return out;
++ }
++}
++// Same projection as the Rust renderer: horizontal FOV widens above 4:3's
++// 1.5 threshold. Use the actual submitted camera, including optional stable aim.
++export function soundEspPoint(origin,camera,w,h){
++ if(!vec(origin)||!vec(camera?.origin)||!vec(camera?.angles)||!Number.isFinite(camera.fov)||camera.fov<1||camera.fov>179||!(w>0&&h>0))return null;
++ const b=angleBasis(camera.angles),d=origin.map((v,i)=>v-camera.origin[i]),z=dot(d,b.forward);if(z<4)return null;
++ const projectionFov=camera.projectionFov??camera.fov;if(!Number.isFinite(projectionFov)||projectionFov<=0||projectionFov>=179)return null;
++ const aspect=w/h,tan=Math.tan(projectionFov*Math.PI/360)*(aspect>1.5?aspect*.75:1),nx=dot(d,b.right)/z/tan,ny=dot(d,b.up)/z/(tan/aspect);
++ if(!Number.isFinite(nx)||!Number.isFinite(ny)||Math.abs(nx)>1||Math.abs(ny)>1)return null;
++ const x=w*(.5+.5*nx),y=h*(.5-.5*ny);
++ if(camera.fov<=44&&Math.hypot(x-w/2,y-h/2)>h*7/16)return null;
++ return [x,y];
++}
++export function visibleSoundEsp(events,camera,w,h,pixel=1){
++ const out=[];for(const e of events){const p=soundEspPoint(e.origin,camera,w,h);if(!p)continue;
++  // Repeated shots/steps at almost the same visible spot should not flood the
++  // scene. Keep the newest marker of each type in an 18 CSS-pixel neighborhood.
++  if(out.some(a=>a.category===e.category&&Math.hypot(a.x-p[0],a.y-p[1])<18*pixel))continue;
++  out.push({...e,x:p[0],y:p[1]});if(out.length>=MAX_DRAW)break;
++ }
++ return out.reverse();
++}
++export function drawSoundEsp(canvas,camera,events,safeArea=null){
++ const w=canvas.width,h=canvas.height,pixel=w/Math.max(1,canvas.clientWidth||w),c=canvas.getContext('2d'),rows=visibleSoundEsp(events,camera,w,h,pixel);
++ if(!rows.length){canvas.dataset.soundEspCount='0';canvas.dataset.soundEspMarkers='[]';return;}
++ c.save();
++ if(camera.fov<=44){c.beginPath();c.arc(w/2,h/2,h*7/16,0,Math.PI*2);c.clip();}
++ c.textAlign='center';c.textBaseline='bottom';c.font=`600 ${10*pixel}px system-ui`;c.lineJoin='round';
++ const labelPlans=new Map(),placed=[];
++ for(const row of [...rows].reverse()){const {x,y,category,age}=row,r=(5+8*age/LIFE)*pixel,label=labels[category]||labels.other,half=c.measureText(label).width*.5+3*pixel;const tx=Math.max(half,Math.min(w-half,x));let ty=y-r-3*pixel;
++  if(ty<13*pixel||safeArea&&tx+half>safeArea.left&&tx-half<safeArea.right&&ty>=safeArea.top&&ty-12*pixel<=safeArea.bottom)ty=Math.min(h-2*pixel,y+r+13*pixel);
++  const box={left:tx-half,right:tx+half,top:ty-12*pixel,bottom:ty+2*pixel};if(placed.some(b=>box.left<b.right&&box.right>b.left&&box.top<b.bottom&&box.bottom>b.top))continue;placed.push(box);labelPlans.set(row,{label,tx,ty});
++ }
++ for(const row of rows){
++  const {x,y,category,source,alpha,age}=row,color=colors[category]||colors.other,r=(5+8*age/LIFE)*pixel;
++  const close=safeArea&&x>=safeArea.left-r&&x<=safeArea.right+r&&y>=safeArea.top-r&&y<=safeArea.bottom+r;
++  c.globalAlpha=alpha*(close?.55:1);c.lineWidth=1.05*pixel;c.strokeStyle=color;c.fillStyle=color;
++  c.setLineDash(source==='recordedScript'?[2*pixel,2*pixel]:[]);
++  c.beginPath();c.arc(x,y,r,0,Math.PI*2);c.stroke();c.setLineDash([]);
++  c.beginPath();c.arc(x,y,1.3*pixel,0,Math.PI*2);c.fill();
++  const labelPlan=labelPlans.get(row);if(labelPlan){const {label,tx,ty}=labelPlan;c.globalAlpha=alpha*(close?.55:1);c.lineWidth=2.2*pixel;c.strokeStyle='#101820';c.strokeText(label,tx,ty);c.fillText(label,tx,ty);}
++ }
++ c.restore();canvas.dataset.soundEspCount=String(rows.length);
++ // Kept bounded and useful for comparing the rendered landmarks to actual DEM receipts.
++ canvas.dataset.soundEspMarkers=JSON.stringify(rows.map(r=>({time:r.time,origin:r.origin,category:r.category,source:r.source,path:r.path,entity:r.entity,x:Math.round(r.x/pixel*100)/100,y:Math.round(r.y/pixel*100)/100})));
 +}
 diff --git a/web/replay-sound-radar.js b/web/replay-sound-radar.js
 new file mode 100644
@@ -29648,6 +29771,65 @@ index 0000000..6d175d7
 + assert.equal(JSON.parse(r.snapshot_entities(999999999,0,'')).available,false);assert.equal(JSON.parse(r.snapshot_at(Number.NaN,0,'')).available,false);
 + console.log('PASS source packet provenance, schema-limited entity fields, stored clock and lazy paging',file,{frames:checked,sourceValid,matched,adjusted,entityChecked,renderPlayersCompared:compared});r.free();
 +}
+diff --git a/web/test-sound-esp-browser.mjs b/web/test-sound-esp-browser.mjs
+new file mode 100644
+index 0000000..16eb5e7
+--- /dev/null
++++ b/web/test-sound-esp-browser.mjs
+@@ -0,0 +1,21 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import {chromium} from 'playwright';
++const run=promisify(execFile),{REPLAY_URL,REPLAY_ASSETS,REPLAY_POV,REPLAY_HLTV,CHROMIUM}=process.env;assert(REPLAY_URL&&REPLAY_ASSETS&&REPLAY_POV&&REPLAY_HLTV&&CHROMIUM);
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const manifest=JSON.parse(await fs.readFile(REPLAY_ASSETS+'/manifest.json'));const pending=new Map();
++async function asset(key){if(key==='manifest.json')return Buffer.from(JSON.stringify(manifest));if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const p=path.join(REPLAY_ASSETS,key);try{return await fs.readFile(p)}catch{}if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(p),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',p]);const b=await fs.readFile(p);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);}
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});
++const errors=[];
++const camera=p=>p.locator('#view3d').evaluate(v=>JSON.parse(v.dataset.cameraPose));const wait=(p,f,a)=>p.waitForFunction(f,a,{timeout:120000});
++const reticle=p=>p.locator('#hudAim').evaluate(c=>({image:c.toDataURL(),spread:c.dataset.crosshairSpread,aim:c.dataset.aim}));
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);await wait(p,t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.03,t);}
++async function open(file,time,slot,options={}){const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=await asset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(REPLAY_URL);assert(!(await p.locator('#soundEspToggle').isChecked()));await p.locator('#demo').setInputFiles(file);await wait(p,()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled);if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await seek(p,time);return p;}
++const markers=p=>p.locator('#hudAim').evaluate(c=>JSON.parse(c.dataset.soundEspMarkers||'[]'));
++async function toggle(p,value){await p.locator('#observerSettings > summary').click();if(value)await p.locator('#soundEspToggle').check();else await p.locator('#soundEspToggle').uncheck();await p.locator('#observerSettings > summary').click();}
++async function waitMarkers(p,types){await wait(p,types=>{const a=JSON.parse(document.querySelector('#hudAim').dataset.soundEspMarkers||'[]');return types.every(t=>a.some(e=>e.category===t))&&a.length<=14;},types);return markers(p);}
++try{
++ const p=await open(REPLAY_HLTV,109.375,9);assert.equal(await p.locator('#hudAim').getAttribute('data-sound-esp-count'),null);await toggle(p,true);const a=await waitMarkers(p,['step','shot']);const shot=a.find(e=>e.category==='shot');assert.equal(shot.source,'recordedScript');assert.equal(shot.time,109.26126861572266);assert.deepEqual(shot.origin,[-396.78125,-809.09375,135.125]);
++ const size=await p.locator('#hudAim').evaluate(c=>[c.clientWidth,c.clientHeight]);assert(a.every(e=>e.x>=0&&e.x<=size[0]&&e.y>=0&&e.y<=size[1]&&e.time<=109.375));
++ await p.screenshot({path:'/tmp/sound-esp-hltv.png'});await seek(p,110.8);await seek(p,109.375);assert.deepEqual(await waitMarkers(p,['step','shot']),a,'exact seek/rewind');
++ await p.keyboard.press('z');await wait(p,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);assert.equal(await p.locator('#soundEspToggle').isChecked(),false);await p.keyboard.press('z');await waitMarkers(p,['step','shot']);
++ await p.locator('#freeCameraToggle').click();await wait(p,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);await p.locator('#freeCameraToggle').click();await waitMarkers(p,['step','shot']);await p.locator('#view2').click();assert(await p.locator('#view3d').isHidden());await p.locator('#view3').click();await waitMarkers(p,['step','shot']);await p.close();console.log('PASS real HLTV source positions, actual footstep and shot, rewind, keyboard, mode switches');
++ const q=await open(REPLAY_POV,4948.98486328125,null,{viewport:{width:390,height:844},deviceScaleFactor:3,hasTouch:true,isMobile:true});await toggle(q,true);const b=await waitMarkers(q,['flash']);const flash=b.find(e=>e.category==='flash');assert.equal(flash.time,4948.767578125);assert.deepEqual(flash.origin,[366,2166,-121]);assert.equal(flash.source,'packet');await q.screenshot({path:'/tmp/sound-esp-pov-mobile.png'});await q.setViewportSize({width:844,height:390});await waitMarkers(q,['flash']);assert(await q.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await toggle(q,false);await wait(q,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);await q.close();assert.deepEqual(errors,[]);console.log('PASS actual POV flash packet, mobile portrait/landscape, independent Off');
++}finally{await browser.close()}
+diff --git a/web/test-sound-esp-recording.mjs b/web/test-sound-esp-recording.mjs
+new file mode 100644
+index 0000000..bb7d80e
+--- /dev/null
++++ b/web/test-sound-esp-recording.mjs
+@@ -0,0 +1,8 @@
++import {Replay,initSync} from './pkg/cstrike_web.js';import fs from 'node:fs';import assert from 'node:assert/strict';import {SoundEspIndex,visibleSoundEsp} from './replay-sound-esp.js';import {recordedModelAngles} from './replay-aim-history.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});for(const [file,t,slot,want] of [[process.env.REPLAY_HLTV,109.375,9,['step','shot']],[process.env.REPLAY_POV,4948.98486328125,13,['flash','grenade']]]){
++ assert(file);const r=new Replay(fs.readFileSync(file));while(!r.step(4096)){};const m=JSON.parse(r.metadata()),sounds=JSON.parse(r.sound_events()),idx=new SoundEspIndex(sounds),f=JSON.parse(r.frame(t));const p=m.hltv?f.players.find(p=>p.slot===slot):f.pov;
++ const camera=m.hltv?{origin:p.origin.map((v,i)=>v+(i===2?(p.hull===1?12:17):0)),angles:recordedModelAngles(p.angles),fov:p.fov??90}:{origin:p.origin,angles:p.angles,fov:p.fov??90};
++ const active=idx.at(t),visible=visibleSoundEsp(active,camera,1390,567);for(const type of want)assert(visible.some(e=>e.category===type),type);
++ for(const row of active){assert(row.time<=t&&t-row.time<1.15);assert(sounds.some(e=>e.time===row.time&&e.entity===row.entity&&e.path===row.path&&JSON.stringify(e.origin)===JSON.stringify(row.origin)));}
++ assert.equal(idx.at(t,t+.001).length,0);assert.deepEqual(idx.at(t),active);assert(idx.events.every(e=>!e.path.includes('/radio/')&&['packet','recordedScript'].includes(e.source)));
++ console.log('PASS',m.hltv?'HLTV':'POV',idx.events.length,'actual positional cues',visible.map(e=>e.category));r.free();}
+diff --git a/web/test-sound-esp.mjs b/web/test-sound-esp.mjs
+new file mode 100644
+index 0000000..a3bcc14
+--- /dev/null
++++ b/web/test-sound-esp.mjs
+@@ -0,0 +1,12 @@
++import assert from 'node:assert/strict';
++import {SoundEspIndex,soundEspReceipt,soundEspPoint,visibleSoundEsp} from './replay-sound-esp.js';
++const entry={time:1,kind:'sound',serviceId:6,path:'sound/player/pl_step1.wav',channel:4,entity:2,origin:[100,0,0],pitch:100,attenuation:.8,volume:.5,flags:0,static:false};
++assert.equal(soundEspReceipt(entry).category,'step');assert.equal(soundEspReceipt(entry).source,'packet');
++for(const [path,category] of [['sound/player/pl_ladder1.wav','ladder'],['sound/player/sprayer.wav','spray'],['sound/items/gunpickup2.wav','pickup'],['sound/weapons/ak47-1.wav','shot'],['sound/weapons/m4a1_clipin.wav','reload'],['sound/weapons/knife_slash1.wav','knife'],['sound/weapons/c4_beep1.wav','bomb'],['sound/ambience/dog6.wav','ambient']])assert.equal(soundEspReceipt({...entry,path})?.category,category,path);
++const gun={...entry,time:1.2,serviceId:undefined,source:'clientEvent',path:'sound/weapons/ak47-1.wav',origin:[100,20,0]};assert.equal(soundEspReceipt(gun).source,'recordedScript');
++for(const invalid of [{origin:[0,0,0]},{origin:[0,NaN,0]},{attenuation:0},{volume:0},{pitch:0},{flags:32},{flags:64},{flags:128},{kind:'stop'},{path:'sound/radio/ct_fireinhole.wav'},{path:'sound/music/song.wav'},{serviceId:undefined,source:'recordedLocal'},{serviceId:undefined,source:'recordedReload'},{serviceId:undefined,source:'clientEvent',eventProvenance:'recordedLocalPrediction',path:'sound/weapons/ak47-1.wav'},{estimated:true}])assert.equal(soundEspReceipt({...entry,...invalid}),null,JSON.stringify(invalid));
++assert.equal(soundEspReceipt({...entry,serviceId:29,static:true,path:'sound/ambience/dog6.wav'}).category,'ambient');
++const idx=new SoundEspIndex([entry,entry,gun]);assert.equal(idx.at(.9).length,0);assert.equal(idx.at(1.1).length,1);assert.equal(idx.at(1.2).length,2);assert.equal(idx.at(1.2,1.1).length,1);assert.equal(idx.at(2.36).length,0);assert.deepEqual(idx.at(1.2),idx.at(1.2));assert(idx.at(1.6)[0].alpha<idx.at(1.2)[0].alpha);
++const camera={origin:[0,0,0],angles:[0,0,0],fov:90};assert.deepEqual(soundEspPoint([100,0,0],camera,1920,1080),[960,540]);assert(soundEspPoint([100,-20,0],camera,1920,1080)[0]>960);assert(soundEspPoint([100,0,20],camera,1920,1080)[1]<540);assert.equal(soundEspPoint([-100,0,0],camera,1920,1080),null);assert.equal(soundEspPoint([2,0,0],camera,1920,1080),null);assert.equal(soundEspPoint([100,1000,0],camera,1920,1080),null);assert.equal(soundEspPoint([100,15,0],{...camera,fov:20},1920,1080),null);const wide=soundEspPoint([100,-20,0],camera,1920,1080),zoom=soundEspPoint([100,-20,0],{...camera,projectionFov:2*Math.atan(.5)*180/Math.PI},1920,1080);assert(Math.abs(zoom[0]-960-2*(wide[0]-960))<1e-8);
++assert.equal(visibleSoundEsp(idx.at(1.2),camera,1920,1080).length,2);const dense=new SoundEspIndex(Array.from({length:400},(_,i)=>({...entry,time:.8+i*.0001,entity:i,origin:[100,i-200,0]})));assert(dense.at(1).length<=64);assert(visibleSoundEsp(dense.at(1),camera,1920,1080).length<=14);
++console.log('PASS sound ESP: exact positional provenance, categories, future/round/lifetime exclusion, projection, scope, density bounds');
 diff --git a/web/test-sound-radar.mjs b/web/test-sound-radar.mjs
 new file mode 100644
 index 0000000..24bd483
