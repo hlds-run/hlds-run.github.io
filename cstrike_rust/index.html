@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/00b912923cab7ea41146e8c2/style.css" />
+    <link rel="stylesheet" href="./releases/f2625c8fb5a27b947a734911/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -57,7 +57,7 @@
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
-            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · O to exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
+            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · C / O: exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
             <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
               <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
               <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
@@ -78,6 +78,17 @@
           </div>
           <div id="feed" aria-live="off"></div>
           <div id="recordedChat" class="recorded-chat" aria-label="Recorded chat" hidden></div>
+          <section id="chatHistory" class="chat-history" role="region" aria-label="Recorded chat history" hidden>
+            <div class="chat-history-head"><strong>Recorded chat</strong><small id="chatHistoryStatus"></small><button type="button" id="chatHistoryClose" aria-label="Close chat history">×</button></div>
+            <div class="chat-history-tools">
+              <select id="chatHistoryScope" aria-label="Chat history scope"><option value="past">Up to playhead</option><option value="all">All recorded</option></select>
+              <button type="button" id="chatHistoryOlder" aria-label="Older messages">‹ Older</button>
+              <button type="button" id="chatHistoryNewer" aria-label="Newer messages">Newer ›</button>
+              <button type="button" id="chatHistoryLatest" aria-label="Latest messages">Latest</button>
+            </div>
+            <div id="chatHistoryList" class="chat-history-scroll" aria-label="Recorded messages, scroll for older lines" tabindex="0"></div>
+            <div class="chat-history-foot">Read only · click a timestamp to seek <span>· Dimmed = after playhead</span></div>
+          </section>
           <div id="recordedHudText" class="recorded-hud-text" aria-label="Recorded HUD messages" hidden></div>
           <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
           <div id="empty">Open a demo to watch recorded players.</div>
@@ -186,9 +197,9 @@
               <button id="view2" aria-pressed="true">2D</button>
               <button id="view3" disabled aria-pressed="false">3D</button>
             </div>
-            <button id="chase" hidden aria-pressed="false">Chase camera</button>
+            <button id="chase" hidden aria-pressed="false">Cycle camera</button>
             <button type="button" id="freeCameraToggle" hidden aria-pressed="false">Free camera</button>
-            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" title="Follow recorded camera targets (D). Selecting a player switches to manual.">Auto Director</button>
+            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
             <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
             <details id="observerSettings">
               <summary>Observer</summary>
@@ -232,6 +243,9 @@
                 <label title="Estimated marks and metal impact sparks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks / impacts <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
                 <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
                 <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
+                <label title="Show a fading trajectory with tiny dots at recorded viewing samples, not physical mouse input. First-person only; local POV uses refdef, HLTV uses recorded model angles.">Aim history <input id="aimHistoryToggle" type="checkbox" /></label>
+                <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
+                <small id="aimHistoryStatus" class="muted">Off</small>
                 <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
                 <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
                 <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
@@ -378,6 +392,7 @@
             </details>
             <button id="protocolToggle" disabled>Events</button>
             <button id="shareMoment" type="button" hidden disabled aria-label="Share moment">Share</button>
+            <button id="chatHistoryToggle" type="button" aria-label="Chat history" aria-controls="chatHistory" aria-expanded="false" disabled>Chat</button>
             <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
             <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
             ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
@@ -402,6 +417,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/00b912923cab7ea41146e8c2/app.js"></script>
+    <script type="module" src="./releases/f2625c8fb5a27b947a734911/app.js"></script>
   </body>
 </html>

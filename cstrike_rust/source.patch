@@ -2715,10 +2715,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..7085dd0
+index 0000000..1e1124f
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2396 @@
+@@ -0,0 +1,2404 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2738,6 +2738,7 @@ index 0000000..7085dd0
 +use gs_protocol::structs::EventArgs;
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
++mod replay_aim_history;
 +mod replay_buy_zones;
 +mod replay_inventory;
 +mod replay_demo_file;
@@ -2935,6 +2936,7 @@ index 0000000..7085dd0
 +    clock: f64,
 +    steps: usize,
 +    frame_index: Vec<(f64, usize)>,
++    aim_history_cache: replay_aim_history::AimHistoryCache,
 +    pov_animations: Vec<(f64, i32, i32, i32)>,
 +    pov_fovs: Vec<(f64, f32)>,
 +    pov_deploy_transitions: Vec<(f64,i32)>,
@@ -2962,6 +2964,7 @@ index 0000000..7085dd0
 +            clock: 0.,
 +            steps: 0,
 +            frame_index: Vec::new(),
++            aim_history_cache: replay_aim_history::AimHistoryCache::default(),
 +            pov_animations: Vec::new(),
 +            pov_fovs: Vec::new(),
 +            pov_deploy_transitions:Vec::new(),
@@ -3019,7 +3022,7 @@ index 0000000..7085dd0
 +    /// Drop only derived indexes built while watching the prefix. Source
 +    /// snapshots, protocol receipts and original event records remain intact.
 +    pub fn finish_preview(&mut self){
-+        self.frame_index.clear();self.pov_animations.clear();self.pov_fovs.clear();self.pov_deploy_transitions.clear();
++        self.frame_index.clear();self.aim_history_cache.clear();self.pov_animations.clear();self.pov_fovs.clear();self.pov_deploy_transitions.clear();
 +        self.replay_effect_index=None;self.replay_decal_index.clear();self.replay_break_index.clear();self.pov_screen_fades.clear();
 +        self.estimated_decal_index.clear();
 +    }
@@ -3647,6 +3650,11 @@ index 0000000..7085dd0
 +        self.estimated_decal_index=replay_surface_marks::estimate(&mut self.player.world,&bsp);
 +        Ok(json!({"available":true,"count":self.estimated_decal_index.len(),
 +            "metalImpactCount":self.estimated_decal_index.iter().filter(|e|e["surfaceMaterial"]=="estimatedMetalTextureName").count()}).to_string())
++    }
++    /// Optional lightweight stored angle history. Caller first obtains the
++    /// current frame so the existing replay clock index is available.
++    pub fn aim_history(&mut self,time:f64,duration:u32,slot:i32)->String {
++        self.aim_history_cache.history(&mut self.player.world,&self.frame_index,time,duration,slot).to_string()
 +    }
 +    pub fn frame(&mut self, time: f64) -> String {
 +        self.ensure_effect_index();
@@ -5113,6 +5121,74 @@ index 0000000..7085dd0
 +    fn teleport_discontinuity_is_not_interpolated() {
 +        assert!(safe_displacement([0.; 3], [16., 12., 32.]));
 +        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
++    }
++}
+diff --git a/crates/cstrike-web/src/replay_aim_history.rs b/crates/cstrike-web/src/replay_aim_history.rs
+new file mode 100644
+index 0000000..9af8941
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_aim_history.rs
+@@ -0,0 +1,62 @@
++//! Bounded on-demand history of stored refdef and model-angle samples. No
++//! protocol events, effects, animation, or complete frame JSON is rebuilt.
++use super::{i32_at,xyz,cd,di,e,rp};
++use gs_hltv::world::{World,CLIENTDATA_SIZE};
++use serde_json::{json,Value};
++use std::collections::{HashMap,VecDeque};
++
++#[derive(Default)]
++pub struct AimHistoryCache { samples:HashMap<usize,Value>, order:VecDeque<usize> }
++impl AimHistoryCache {
++    pub fn clear(&mut self){self.samples.clear();self.order.clear();}
++    fn sample(&mut self,world:&mut World,id:usize)->Option<&Value>{
++        if !self.samples.contains_key(&id){
++            let f=world.frame(id)?;let time=f64::from(f.time);let seq=f.seqnr;
++            let local=world.player_num+1;
++            let pov=(!world.is_hltv).then(||{
++                let info=f.demo_info.as_ref()?;
++                let origin=xyz(&info[..],di::REF_PARAMS+rp::VIEWORG)?;
++                let angles=xyz(&info[..],di::REF_PARAMS+rp::VIEWANGLES)?;
++                let punch=xyz(&info[..],di::REF_PARAMS+rp::PUNCHANGLE).filter(|p|p.iter().all(|n|n.abs()<=45.));
++                let health=i32_at(&info[..],di::REF_PARAMS+0x8c);
++                let intermission=i32_at(&info[..],di::REF_PARAMS+0x44)!=0;
++                let spectator=i32_at(&info[..],di::REF_PARAMS+0x4c)!=0;
++                let view_entity=i32_at(&info[..],di::REF_PARAMS+0xb0);
++                let valid=|id:i32|id>=1&&id<=world.max_clients;
++                let mut client=[0u8;CLIENTDATA_SIZE];let has=world.client_data(id,&mut client);
++                let mode=has.then(||i32_at(&client,cd::IUSER)).filter(|n|(0..=6).contains(n));
++                let target=has.then(||i32_at(&client,cd::IUSER+4)).filter(|n|valid(*n));
++                let own=!spectator&&!intermission&&health>0&&mode.is_none_or(|m|m==0)&&(view_entity==local||view_entity<=0);
++                let camera=if intermission{None}else if own{Some(local)}else if mode==Some(4){target.filter(|id|*id!=local)}else if mode.is_some_and(|m|(1..=6).contains(&m)){None}else if valid(view_entity)&&view_entity!=local{Some(view_entity)}else{None};
++                Some(json!({"origin":origin,"angles":angles,"punch":punch,"slot":camera,"own":own,"local":local,"health":health,"intermission":intermission,"spectator":spectator,"signature":[view_entity,mode,target,spectator,intermission]}))
++            }).flatten();
++            let identity_index=world.player_history.partition_point(|(s,_)|*s<=seq);
++            let ids=identity_index.checked_sub(1).and_then(|i|world.player_history.get(i)).map(|(_,p)|p.iter().map(|(_,_,uid)|*uid).collect::<Vec<_>>()).unwrap_or_default();
++            let max=world.max_clients;
++            let players=world.uncompressed(id)?.ents.into_iter().filter_map(|ent|{
++                let b=&ent[..];let slot=i32_at(b,e::NUMBER);
++                if slot<1||slot>max||i32_at(b,e::MODELINDEX)<=0||i16::from_le_bytes([b[e::SOLID],b[e::SOLID+1]])==0{return None;}
++                Some(json!({"slot":slot,"origin":xyz(b,e::ORIGIN)?,"angles":xyz(b,e::ANGLES)?,"uid":ids.get((slot-1)as usize),"hull":i32_at(b,e::USEHULL)}))
++            }).collect::<Vec<_>>();
++            if self.order.len()>=384{if let Some(old)=self.order.pop_front(){self.samples.remove(&old);}}
++            self.order.push_back(id);self.samples.insert(id,json!({"time":time,"pov":pov,"players":players}));
++        }
++        self.samples.get(&id)
++    }
++    pub fn history(&mut self,world:&mut World,index:&[(f64,usize)],time:f64,duration:u32,slot:i32)->Value{
++        let duration=duration.clamp(100,1500);if !time.is_finite()||slot<1||slot>world.max_clients{return json!({"rows":[],"sampled":false,"storedCount":0});}
++        // Preserve every genuine stored view sample in the bounded duration.
++        // If a nonstandard recording has more than 320 samples in 1.5 s,
++        // explicitly mark uniform decimation; never interpolate invented input.
++        let end=index.partition_point(|(t,_)|*t<=time);
++        let start=time-f64::from(duration)/1000.;let begin=index[..end].partition_point(|(t,_)|*t<start);
++        let count=end-begin;let sampled=count>320;
++        let selected=if sampled{(0..320).map(|i|begin+i*(count-1)/319).collect::<Vec<_>>()}else{(begin..end).collect()};
++        let rows=selected.into_iter().filter_map(|i|{
++            let sample=self.sample(world,index[i].1)?;
++            let model=sample["players"].as_array()?.iter().find(|p|p["slot"].as_i64()==Some(i64::from(slot)));
++            Some(json!({"time":sample["time"],"pov":sample["pov"],"model":model}))
++        }).collect::<Vec<_>>();
++        json!({"rows":rows,"sampled":sampled,"storedCount":count})
 +    }
 +}
 diff --git a/crates/cstrike-web/src/replay_buy_zones.rs b/crates/cstrike-web/src/replay_buy_zones.rs
@@ -9309,10 +9385,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..5c00244
+index 0000000..68faa17
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,528 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9495,7 +9571,7 @@ index 0000000..5c00244
 +
 +Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
 +
-+HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef already contains the recorded camera movement and is never modified.
++HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef contains the recorded camera movement; the opt-in Camera recoil Off view subtracts valid recorded local punch only.
 +
 +### Public examples
 +
@@ -9589,7 +9665,7 @@ index 0000000..5c00244
 +
 +### Recorded Auto Director and frame-rate preference
 +
-+The transport bar's **Auto Director** button (D) follows the actual stored
++The transport bar's **Auto Director** button (A; D is also supported outside free camera) follows the actual stored
 +target changes or recorded camera cuts; selecting a player or manual camera
 +disables it. Explicit recorded tracks such as Fastcup's flag-zero
 +`svc_director EVENT(primary,0)` target selections enable it by default for
@@ -9598,6 +9674,12 @@ index 0000000..5c00244
 +manual director switch but do not by themselves imply an exact automatic
 +camera track. The recorded timeline remains authoritative; this does not
 +fabricate coverage for kills the original director did not show.
++
++The camera control and physical C key cycle first-person, chase, and free
++spectator camera. If a local POV omits the currently observed player's
++world entity, chase is unavailable for that frame and the control advances
++to free camera without inventing a model or switching to an unrelated actor.
++O toggles free camera directly; A/D are movement keys in free camera.
 +
 +FPS limit defaults to **Off**; 30/60/120 remain optional, locally persisted
 +browser settings. The actual frame rate is still limited by the browser's
@@ -9825,17 +9907,28 @@ index 0000000..5c00244
 +are not recorded shots or hits and require a checksum-matching BSP.
 +
 +**Camera recoil:** default On preserves the original POV refdef exactly. Off subtracts only a valid recorded refdef punchangle from the identified living recording player’s first-person camera. Input movement, eye position, bob, roll/idle/shake, weapon animation and camera identity are unchanged; it does not recover raw mouse movement. Third-person/director/nonlocal recorded cameras remain unchanged; HLTV retains its separate event-based estimate.
++
++**Recorded chat history:** click a transient recorded chat line or the Chat
++history control (Y). This read-only viewer uses the same sanitized decoded
++text and never sends messages. Up to playhead is the default; All recorded
++explicitly dims messages after the playhead. The scroll area has bounded
++100-message pages and timestamp buttons seek to playable messages.
++
++### Recorded aim trajectory
++
++Enable Aim history in Observer settings, with a duration of 100–1500 replay milliseconds. Thin fading segments connect recorded view directions to the current camera center. Tiny dots identify actual recorded frames, not interpolated positions. Native local POV uses refdef (optionally without valid recorded punch); HLTV uses stored model angles, not physical mouse input. The history stops at discontinuities and is not evidence of cheating by itself.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..559d59f
+index 0000000..14d9542
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2122 @@
+@@ -0,0 +1,2182 @@
++import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
 +import {preciseClock,speedLabel} from "./replay-time.js";
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
 +import {createDemoMetadata} from "./replay-demo-metadata.js";
 +import {createFreeCamera} from "./replay-free-camera.js";
-+import {createReplayMessages} from "./replay-messages.js";
++import {createReplayMessages,createChatHistory} from "./replay-messages.js";
 +import {createPovAnalysis} from "./replay-pov-analysis.js";
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
@@ -9874,7 +9967,29 @@ index 0000000..559d59f
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
-+const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden);
++const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||!$("chatHistory").hidden);
++const cameraModeLabels={"in-eye":"First-person",chase:"Chase camera",free:"Free camera"};
++function cameraMode(){return freeCamera.active?"free":chase?"chase":"in-eye";}
++function canChase(){
++  const target=followTarget(frame,selected,true);
++  return !!target&&Array.isArray(target.origin)&&target.origin.length===3&&target.origin.every(Number.isFinite)&&Array.isArray(target.angles)&&target.angles.length===3&&target.angles.every(Number.isFinite);
++}
++function nextCameraMode(){
++  const current=cameraMode();
++  // A local POV may contain only the refdef, not its own world entity.
++  // Never substitute a different player or invent the missing chase pose.
++  return current==="free"?"in-eye":current==="chase"||!canChase()?"free":"chase";
++}
++function syncCameraControl(){
++  const current=cameraMode(),next=nextCameraMode(),button=$("chase"),viewer=$("viewer");
++  const label="Camera: "+cameraModeLabels[current]+" · Next: "+cameraModeLabels[next];
++  setControl(button,"camera",label,"C");
++  if(button.disabled!==!frame)button.disabled=!frame;
++  const pressed=String(current==="chase");
++  if(button.getAttribute("aria-pressed")!==pressed)button.setAttribute("aria-pressed",pressed);
++  if(viewer.dataset.cameraMode!==current)viewer.dataset.cameraMode=current;
++  if(viewer.dataset.nextCameraMode!==next)viewer.dataset.nextCameraMode=next;
++}
 +function freeCameraUi(){
 +  const active=freeCamera.active;
 +  $("viewer").dataset.freeCamera=String(active);
@@ -9883,25 +9998,37 @@ index 0000000..559d59f
 +}
 +function leaveFreeCamera(){
 +  if(!freeCamera.active)return;
-+  freeCamera.stop();freeCameraUi();applyHudMode();
++  freeCamera.stop();freeCameraUi();applyHudMode();syncCameraControl();
 +}
-+function toggleFreeCamera(){
++function setManualCamera(mode){
 +  if(!mode3d||!frame)return;
-+  if(freeCamera.active){leaveFreeCamera();shortcutNotice("Player follow");}
-+  else{
++  if(mode==="chase"&&!canChase())mode="free";
++  if(mode==="free"){
++    if(freeCamera.active)return;
 +    let rendered=null;try{rendered=JSON.parse($("view3d").dataset.cameraPose||"null");}catch{}
 +    const target=observedTarget(frame,selected,chase);
 +    if(!freeCamera.start(rendered,target)){shortcutNotice("No camera pose available");return;}
-+    setDirectorEnabled(false);chase=false;$("chase").setAttribute("aria-pressed","false");
-+    freeCameraUi();applyHudMode();shortcutNotice("Free camera");
++    setDirectorEnabled(false);chase=false;
++    freeCameraUi();applyHudMode();
++  }else{
++    leaveFreeCamera();setDirectorEnabled(false);chase=mode==="chase";
 +  }
-+  updateAudioListener();updateHUD();draw();
++  syncCameraControl();updateHUD();updateAudioListener();draw();
++  shortcutNotice(cameraModeLabels[cameraMode()]);
 +}
++function cycleCamera(){setManualCamera(nextCameraMode());}
++function toggleFreeCamera(){setManualCamera(freeCamera.active?"in-eye":"free");}
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let radarRoundStarts=[],lastVisibleRadar="auto",soundRadar=new SoundRadarIndex(),radarFovIndex=new RadarFovIndex();
-+const recordedMessages=createReplayMessages($("recordedChat"),$("recordedHudText"));
++const chatHistory=createChatHistory($("chatHistory"),$("chatHistoryToggle"),{
++  formatTime:t=>preciseClock(t-(meta?.start??0)),bounds:()=>meta,
++  onSeek:t=>{stop();seek(t);},
++  onOpen:()=>{freeCamera.cancelInputs();cancelFrameStep();showRecordedMessages();fullscreenControlsAwake();},
++});
++const recordedMessages=createReplayMessages($("recordedChat"),$("recordedHudText"),chatHistory);
++for(const id of ["chatHistoryToggle","chatHistoryClose"])$(id).addEventListener("click",()=>showRecordedMessages());
 +function showRecordedMessages(){recordedMessages.draw(time,{chat:$("chatMessagesToggle").checked&&$("viewer").dataset.hudMode!=="clean",hud:$("hudMessagesToggle").checked&&$("viewer").dataset.hudMode!=="clean"});}
 +// Match the compact layout and touch-first devices, independent of pixel density.
 +const compactRadarLayout = matchMedia("(max-width: 700px), (max-width: 1000px) and (max-height: 480px), (pointer: coarse)");
@@ -9964,6 +10091,9 @@ index 0000000..559d59f
 +  replayBob = true,
 +  replayFlash = true,
 +  replayPunch = true,
++  aimHistoryEnabled = false,
++  aimHistoryMs = AIM_HISTORY_DEFAULT,
++  aimHistoryRetry = "",
 +  replayEstimatedDecals = true,
 +  radarSize = "auto",
 +  rosterMode = "full",
@@ -10012,7 +10142,7 @@ index 0000000..559d59f
 +      if(!tap)stepHoldAt=now;
 +      pending=true;
 +      urgentFrame=false;
-+      worker.postMessage({kind:"step",time,direction,rate:tap?.rate??speed,heldDelta,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end});
++      worker.postMessage({kind:"step",time,direction,rate:tap?.rate??speed,heldDelta,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end,...aimHistoryRequest()});
 +    }
 +  }
 +  scheduleFrameStep();
@@ -10210,7 +10340,7 @@ index 0000000..559d59f
 +  $("canvas").hidden = value;
 +  $("view2").setAttribute("aria-pressed", String(!value));
 +  $("view3").setAttribute("aria-pressed", String(value));
-+  $("chase").hidden = !value;
++  $("chase").hidden = !value;syncCameraControl();
 +  $("xrayToggle").hidden = !value;
 +  $("lighting").hidden = !value;
 +  $("hudModeLabel").hidden = !value;
@@ -10385,7 +10515,13 @@ index 0000000..559d59f
 +      pov: true,
 +    };
 +  }
-+  if(meta?.hltv&&snapshot)return resolveHltvFollow(snapshot,slot,timeline.at(snapshot.time).teams,third);
++  // Chase the actor the original client actually observes, if its world
++  // entity was included. Keep the original POV selection as the in-eye anchor.
++  if(third&&local&&(!slot||slot===local.slot)){
++    const cameraSlot=recordedCameraPlayer(local);
++    return cameraSlot==null?null:snapshot.players?.find(p=>p.slot===cameraSlot);
++  }
++  if(meta?.hltv&&snapshot)return resolveHltvFollow(snapshot,slot,third?{}:timeline.at(snapshot.time).teams,third);
 +  return slot
 +    ? snapshot?.players?.find((p) => p.slot === slot)
 +    : snapshot?.players?.[0];
@@ -10427,6 +10563,7 @@ index 0000000..559d59f
 +  if(banner.hidden!==hidden)banner.hidden=hidden;
 +  const title=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
 +  if(banner.textContent!==title)banner.textContent=title;
++  syncCameraControl();
 +}
 +async function render3d() {
 +  if (!view3d || !mode3d || !frame) return;
@@ -10457,6 +10594,7 @@ index 0000000..559d59f
 +    delete $("view3d").dataset.replayFrameTime;
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
++    clearAimHistoryData($("hudAim"));clearAimHistoryData($("hudUnderlay"));
 +    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true, scopeStyle, null, false, null, $("hudUnderlay"));
 +    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments"])delete $("hudAim").dataset[key];
 +    return;
@@ -10509,7 +10647,9 @@ index 0000000..559d59f
 +        angles: chosen.angles,fov:radarFieldOfView,
 +      },markers,snapshot.entities||[],snapshot.time,radarFrameOptions);
 +    const hud=$("hudAim"),underlay=$("hudUnderlay");
-+    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments"];
++    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks"];
++    const aimKey=`${snapshot.time}:${chosen.slot}:${aimHistoryMs}`;
++    if(aimHistoryEnabled&&!third&&hudMode!=="clean"&&chosen.slot>0&&snapshot.aimHistory?.slot!==chosen.slot&&!playing&&!pending&&aimHistoryRetry!==aimKey){aimHistoryRetry=aimKey;urgentFrame=true;request();}
 +    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic",safeArea=>{
 +      for(const key of overlayKeys){delete hud.dataset[key];delete underlay.dataset[key];}
 +      const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
@@ -10519,9 +10659,14 @@ index 0000000..559d59f
 +        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
 +        drawXray(underlay,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
 +        if(!third)drawActionProgress(underlay,actionProgress);
++        if(aimHistoryEnabled&&!third&&chosen.solid!==0&&chosen.health!==0)drawAimHistory(underlay,snapshot,camera,chosen.slot,aimHistoryMs,!replayPunch);
 +      }
 +    },underlay);
 +    for(const key of overlayKeys)if(key in underlay.dataset)hud.dataset[key]=underlay.dataset[key];
++    const aimSource=underlay.dataset.aimHistorySource;
++    const aimHint=!aimHistoryEnabled?"Off":aimSource==="recordedModelPose"?(replayPunch?"Recorded model angles; current camera may include visual recoil.":"Recorded model angles."):aimSource==="recordedObserverRefdef"?"Recorded observer camera angles.":aimSource==="recordedRefdef"?"Recorded local camera angles.":"No continuous first-person angle history.";
++    const aimText=aimHint+(underlay.dataset.aimHistorySampled==="true"?" · Sampled to 320 stored frames.":"");
++    if($("aimHistoryStatus").textContent!==aimText)$("aimHistoryStatus").textContent=aimText;
 +    const cameraLabel=freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
 +    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
 +  } catch (e) {
@@ -10634,6 +10779,7 @@ index 0000000..559d59f
 +}
 +function clear() {
 +  resetRosterDamage();
++  aimHistoryRetry="";
 +  playerActions.update(null,null,null);povAnalysis.update(null,null,null);
 +  cancelFrameStep();
 +  recordedSettingsEvidence=null;
@@ -10645,7 +10791,7 @@ index 0000000..559d59f
 +  meta = null;previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
 +  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
 +  frame = null;
-+  recordedMessages.setMessages([]);
++  recordedMessages.setMessages([]);chatHistory.reset();
 +  events = [];
 +  effectAssets = [];
 +  sprayInventory={count:0,hashes:[]};sprayArchiveBytes=null;manualSprays.clear();sprayRosterSignature="";
@@ -10656,7 +10802,8 @@ index 0000000..559d59f
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
 +  timeline = new HudTimeline();radarRoundStarts=[];soundRadar=new SoundRadarIndex();radarFovIndex=new RadarFovIndex();
 +  bombIndex={phases:[],actions:[]};updateBombHeader(null,0,null,[]);
-+  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;directorTouched=false;
++  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=chase=false;directorTouched=false;
++  freeCameraUi();syncCameraControl();
 +  $("directorAuto").hidden=$("directorAuto").disabled=true;$("directorAuto").setAttribute("aria-pressed","false");
 +  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
 +  clientIndex = new Map();
@@ -10924,7 +11071,7 @@ index 0000000..559d59f
 +    }
 +    if (m.request >= drawnReq) {
 +      drawnReq = m.request;
-+      const changed = !frame || frame.time !== m.frame.time;
++      const changed = !frame || frame.time !== m.frame.time || (aimHistoryEnabled&&m.frame.aimHistory!==undefined);
 +      frame = changed ? m.frame : frame;
 +      if(examplePlan&&!examplePlan.positionValidated&&frame){
 +        examplePlan.positionValidated=true;
@@ -10993,6 +11140,11 @@ index 0000000..559d59f
 +      status("Map unavailable. Add a local BSP. " + e.message);
 +  }
 +}
++function aimHistoryRequest(){
++ if(!aimHistoryEnabled||chase||directorView||freeCamera.active)return {};
++ const target=observedTarget(frame,selected,false);
++ return {aimHistoryMs,aimHistorySlot:target?.slot||selected||0,aimHistoryPov:meta?.hltv===false&&(!selected||selected===meta.localSlot)};
++}
 +function request() {
 +  if (!meta || pending) return;
 +  // Manual seeks, pause and map invalidations remain exact. Backpressure
@@ -11002,7 +11154,7 @@ index 0000000..559d59f
 +  urgentFrame = false;
 +  pending = true;
 +  requestedTime = time;
-+  worker.postMessage({ kind: "frame", time, request: ++req });
++  worker.postMessage({ kind: "frame", time, request: ++req,...aimHistoryRequest() });
 +}
 +function seek(t, continuous = false) {
 +  if (!meta) return;
@@ -11234,6 +11386,8 @@ index 0000000..559d59f
 +  updateSprayRoster(scoreboardAllRows);
 +  for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
 +  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
++  if(chase&&!directorEnabled&&!freeCamera.active&&!canChase())chase=false;
++  syncCameraControl();
 +  const followed = observedTarget(frame, selected, chase);
 +  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
 +  playerActions.update(meta,frame,followed,chase||!!directorView);povAnalysis.update(meta,frame,followed,chase||!!directorView,state);
@@ -11321,15 +11475,6 @@ index 0000000..559d59f
 +  }
 +  const displaySelection=selected?displayedSlot:0;
 +  if($("classicPlayer").value!==String(displaySelection))$("classicPlayer").value = String(displaySelection);
-+  const localOnly =
-+    frame.pov &&
-+    (!selected || selected === frame.pov.slot) &&
-+    !visible.has(frame.pov.slot);
-+  if($("chase").disabled!==!!localOnly)$("chase").disabled = !!localOnly;
-+  if (localOnly) {
-+    chase = false;
-+    $("chase").setAttribute("aria-pressed", "false");
-+  }
 +  const followedStats = followed ? stats[followed.slot] : null;
 +  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
 +  // HUD names and packet equipment must not mutate the recorded render target.
@@ -11597,13 +11742,7 @@ index 0000000..559d59f
 +    schedule3d();
 +  };
 +$("freeCameraToggle").onclick=toggleFreeCamera;
-+$("chase").onclick = () => {
-+  leaveFreeCamera();setDirectorEnabled(false);
-+  chase = !chase;
-+  updateDirector();
-+  $("chase").setAttribute("aria-pressed", String(chase));
-+  schedule3d();
-+};
++$("chase").onclick=cycleCamera;
 +$("cancel").onclick = () => {
 +  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;clearExampleUrl();status("Example download cancelled.");return;}
 +  ++generation;
@@ -11730,6 +11869,8 @@ index 0000000..559d59f
 +$("directorAuto").onclick=()=>toggleDirector(!directorEnabled);
 +$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
 +$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
++$("aimHistoryToggle").onchange=e=>{aimHistoryEnabled=e.target.checked;aimHistoryRetry="";$("aimHistoryMs").disabled=!aimHistoryEnabled;if(aimHistoryEnabled){urgentFrame=true;request();}draw();};
++$("aimHistoryMs").onchange=e=>{aimHistoryMs=aimHistoryLength(e.target.value);aimHistoryRetry="";e.target.value=aimHistoryMs;if(aimHistoryEnabled){urgentFrame=true;request();}draw();};
 +$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
 +$("gazeBeams").onchange=(e)=>{replayGazeBeams=e.target.checked;draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
@@ -11764,7 +11905,7 @@ index 0000000..559d59f
 +function controlsBusy(){
 +  return fullscreenPointerHeld||fullscreenPointerOverControls||
 +    !!fullscreenControls.querySelector(":focus-visible,details[open]")||
-+    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden;
++    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden||chatHistory.open;
 +}
 +function fullscreenControlsAwake(){
 +  clearTimeout(fullscreenIdleTimer);
@@ -11866,7 +12007,7 @@ index 0000000..559d59f
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -11880,10 +12021,18 @@ index 0000000..559d59f
 +}
 +function shortcutToggle(label,value){shortcutNotice(label+(value?" on":" off"));}
 +function playerNotice(){const player=currentRows.find(p=>p.slot===selected);shortcutNotice(player?player.name:"Auto follow");}
-+function isTextControl(e){return e.target?.matches?.("input,textarea,select,[contenteditable=true]");}
++function isTextControl(e){return e.target?.matches?.("input,textarea,select")||e.target?.isContentEditable;}
 +function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 +function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
++  // Native keyboard scrolling/focus and select controls work in the history.
++  // Escape closes it before any fullscreen or camera action.
++  if(chatHistory.open){
++    if(e.key==="Escape"||e.code==="KeyY"&&!isTextControl(e)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
++      e.preventDefault();chatHistory.close();showRecordedMessages();
++    }
++    return;
++  }
 +  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
 +  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl)return;
 +  const key=e.key.toLowerCase();
@@ -11898,7 +12047,8 @@ index 0000000..559d59f
 +    return;
 +  }
 +  if(!meta)return;
-+  if(mode3d&&key==="o"){e.preventDefault();if(!e.repeat)toggleFreeCamera();return;}
++  if(e.code==="KeyY"){e.preventDefault();if(!e.repeat)chatHistory.show(true);return;}
++  if(mode3d&&e.code==="KeyO"){e.preventDefault();if(!e.repeat)toggleFreeCamera();return;}
 +  if(freeCamera.keyDown(e))return;
 +  if(e.code==="Space"){e.preventDefault();if(!e.repeat){toggle();shortcutNotice(playing?"Play":"Paused");}return;}
 +  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();const delta=(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1);seek(time+delta);shortcutNotice((delta>0?"+":"−")+Math.abs(delta)+" s");return;}
@@ -11917,8 +12067,10 @@ index 0000000..559d59f
 +  if(key==="end"){e.preventDefault();seek(meta.end);shortcutNotice("End of recording");return;}
 +  if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
 +  if(key==="v"){e.preventDefault();if(mode3d){$("view2").click();shortcutNotice("2D overview");}else if(!$("view3").disabled){shortcutNotice("Loading 3D…");void Promise.resolve(open3d()).then(()=>shortcutNotice(mode3d?"3D view":"3D unavailable"));}else shortcutNotice("3D unavailable");return;}
-+  if(key==="d"){e.preventDefault();if(!$("directorAuto").disabled)toggleDirector(!directorEnabled);else shortcutNotice("No recorded director");return;}
-+  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();shortcutNotice(chase?"Chase camera":"First-person camera");return;}
++  if(!freeCamera.active&&["KeyA","KeyD"].includes(e.code)){
++    e.preventDefault();if(!e.repeat){if(!$("directorAuto").disabled)toggleDirector(!directorEnabled);else shortcutNotice("No recorded director");}return;
++  }
++  if(e.code==="KeyC"&&mode3d){e.preventDefault();if(!e.repeat)cycleCamera();return;}
 +  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
 +  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
 +  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
@@ -12082,10 +12234,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..bcf71d8
+index 0000000..e7d0006
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,422 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -12145,7 +12297,7 @@ index 0000000..bcf71d8
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
 +          <div id="view3d" hidden>
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
-+            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · O to exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
++            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · C / O: exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
 +            <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
 +              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
 +              <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
@@ -12166,6 +12318,17 @@ index 0000000..bcf71d8
 +          </div>
 +          <div id="feed" aria-live="off"></div>
 +          <div id="recordedChat" class="recorded-chat" aria-label="Recorded chat" hidden></div>
++          <section id="chatHistory" class="chat-history" role="region" aria-label="Recorded chat history" hidden>
++            <div class="chat-history-head"><strong>Recorded chat</strong><small id="chatHistoryStatus"></small><button type="button" id="chatHistoryClose" aria-label="Close chat history">×</button></div>
++            <div class="chat-history-tools">
++              <select id="chatHistoryScope" aria-label="Chat history scope"><option value="past">Up to playhead</option><option value="all">All recorded</option></select>
++              <button type="button" id="chatHistoryOlder" aria-label="Older messages">‹ Older</button>
++              <button type="button" id="chatHistoryNewer" aria-label="Newer messages">Newer ›</button>
++              <button type="button" id="chatHistoryLatest" aria-label="Latest messages">Latest</button>
++            </div>
++            <div id="chatHistoryList" class="chat-history-scroll" aria-label="Recorded messages, scroll for older lines" tabindex="0"></div>
++            <div class="chat-history-foot">Read only · click a timestamp to seek <span>· Dimmed = after playhead</span></div>
++          </section>
 +          <div id="recordedHudText" class="recorded-hud-text" aria-label="Recorded HUD messages" hidden></div>
 +          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 +          <div id="empty">Open a demo to watch recorded players.</div>
@@ -12274,9 +12437,9 @@ index 0000000..bcf71d8
 +              <button id="view2" aria-pressed="true">2D</button>
 +              <button id="view3" disabled aria-pressed="false">3D</button>
 +            </div>
-+            <button id="chase" hidden aria-pressed="false">Chase camera</button>
++            <button id="chase" hidden aria-pressed="false">Cycle camera</button>
 +            <button type="button" id="freeCameraToggle" hidden aria-pressed="false">Free camera</button>
-+            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" title="Follow recorded camera targets (D). Selecting a player switches to manual.">Auto Director</button>
++            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
 +            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
@@ -12320,6 +12483,9 @@ index 0000000..bcf71d8
 +                <label title="Estimated marks and metal impact sparks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks / impacts <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
 +                <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
 +                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
++                <label title="Show a fading trajectory with tiny dots at recorded viewing samples, not physical mouse input. First-person only; local POV uses refdef, HLTV uses recorded model angles.">Aim history <input id="aimHistoryToggle" type="checkbox" /></label>
++                <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
++                <small id="aimHistoryStatus" class="muted">Off</small>
 +                <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
@@ -12466,6 +12632,7 @@ index 0000000..bcf71d8
 +            </details>
 +            <button id="protocolToggle" disabled>Events</button>
 +            <button id="shareMoment" type="button" hidden disabled aria-label="Share moment">Share</button>
++            <button id="chatHistoryToggle" type="button" aria-label="Chat history" aria-controls="chatHistory" aria-expanded="false" disabled>Chat</button>
 +            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
 +            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
 +            ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
@@ -12495,7 +12662,7 @@ index 0000000..bcf71d8
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..6705c59
+index 0000000..f5826f4
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12508,7 +12675,7 @@ index 0000000..6705c59
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
++  'replay-radar.js','replay-aim-history.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -12625,6 +12792,97 @@ index 0000000..89b767b
 +    else console.error(e);
 +  }
 +};
+diff --git a/web/replay-aim-history.js b/web/replay-aim-history.js
+new file mode 100644
+index 0000000..81860c2
+--- /dev/null
++++ b/web/replay-aim-history.js
+@@ -0,0 +1,85 @@
++// A trajectory of recorded viewing directions, not reconstructed mouse input.
++export const AIM_HISTORY_DEFAULT=500;
++export const aimHistoryLength=value=>Math.max(100,Math.min(1500,Math.round(Number(value)||AIM_HISTORY_DEFAULT)));
++const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
++const rad=n=>n*Math.PI/180,clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
++const dot=(a,b)=>a.reduce((s,n,i)=>s+n*b[i],0);
++const distance=(a,b)=>Math.hypot(...a.map((n,i)=>n-b[i]));
++export function angleBasis(angles){const [p,y,r]=angles.map(rad),sp=Math.sin(p),cp=Math.cos(p),sy=Math.sin(y),cy=Math.cos(y),sr=Math.sin(r),cr=Math.cos(r);return {forward:[cp*cy,cp*sy,-sp],right:[-sr*sp*cy+cr*sy,-sr*sp*sy-cr*cy,-sr*cp],up:[cr*sp*cy+sr*sy,cr*sp*sy-sr*cy,cr*cp]};}
++// GoldSrc player model stores -1/3 of the model eye pitch; match renderer.
++export function recordedModelAngles(a){if(!vector(a))return null;const p=((a[0]+180)%360+360)%360-180;return [clamp(-3*p,-89,89),a[1],a[2]];}
++const refdefAngles=(p,removePunch)=>vector(p?.angles)?(removePunch&&p.own&&vector(p.punch)&&p.punch.every(n=>Math.abs(n)<=45)?p.angles.map((n,i)=>n-p.punch[i]):p.angles):null;
++export function projectAimDirection(angles,camera,w,h){
++ if(!vector(angles)||!vector(camera?.angles)||!Number.isFinite(camera.fov)||camera.fov<1||camera.fov>179||!(w>0&&h>0))return null;
++ const direction=angleBasis(angles).forward,basis=angleBasis(camera.angles),z=dot(direction,basis.forward);if(z<=.025)return null;
++ const aspect=w/h,tan=Math.tan(rad(camera.fov)*.5)*(aspect>1.5?aspect*.75:1),x=dot(direction,basis.right)/z/tan,y=dot(direction,basis.up)/z/(tan/aspect);
++ if(!Number.isFinite(x)||!Number.isFinite(y))return null;
++ return [w*(.5+.5*x),h*(.5-.5*y)];
++}
++function signature(p){return [p.viewEntity,p.observerMode??0,p.observerTarget??null,!!p.spectator,!!p.intermission];}
++function normalizedSignature(a,own){if(!Array.isArray(a))return null;return own?[a[0],0,null,!!a[3],!!a[4]]:[a[0],a[1]??0,a[2]??null,!!a[3],!!a[4]];}
++function currentPose(frame,slot,camera){
++ const p=frame.pov,m=frame.players?.find(x=>x.slot===slot),uid=frame.roster?.find(x=>x.slot===slot)?.userId??null;
++ if(camera.recorded&&p?.cameraPlayer===slot){
++  const own=slot===p.slot&&['recordedViewEntity','recordedLocalPlayer'].includes(p.cameraPlayerSource)&&!p.spectator&&!p.intermission&&p.health>0&&(p.observerMode==null||p.observerMode===0);
++  if(own||['recordedObserverTarget','recordedViewEntity'].includes(p.cameraPlayerSource))return {source:own?'recordedRefdef':'recordedObserverRefdef',origin:p.origin,angles:p.angles,punch:p.refdefPunch,own,signature:normalizedSignature(signature(p),own),uid};
++  if(p.cameraPlayerSource==='estimatedObserverEye'&&vector(m?.origin)&&vector(m?.angles)&&m.solid!==0)return {source:'recordedModelPose',origin:m.origin,angles:recordedModelAngles(m.angles),uid,signature:normalizedSignature(signature(p),false),cameraOrigin:p.origin,modelEye:true};
++  return null;
++ }
++ return m&&m.solid!==0?{source:'recordedModelPose',origin:m.origin,angles:recordedModelAngles(m.angles),uid}:null;
++}
++function samplePose(row,current,slot,removePunch){
++ const p=row.pov,m=row.model;
++ if(current.source!=='recordedModelPose'){
++  if(!p||p.slot!==slot||p.intermission||p.own!==current.own||JSON.stringify(normalizedSignature(p.signature,p.own))!==JSON.stringify(current.signature))return null;
++  if(!p.own&&m?.slot===slot&&m.uid!=null&&current.uid!=null&&m.uid!==current.uid)return null;
++  return {origin:p.origin,angles:refdefAngles(p,removePunch)};
++ }
++ if(!m||m.slot!==slot||m.uid!=null&&current.uid!=null&&m.uid!==current.uid)return null;
++ if(current.modelEye){if(!p||p.intermission||!vector(p.origin)||JSON.stringify(normalizedSignature(p.signature,false))!==JSON.stringify(current.signature))return null;const eye=[m.origin[0],m.origin[1],m.origin[2]+(m.hull===1?12:17)];if(distance(eye,p.origin)>24)return null;}
++ return {origin:m.origin,angles:recordedModelAngles(m.angles)};
++}
++// Reverse walk from the exact current camera. Stop on the first invalid
++// sample, identity/camera cut, teleport, long gap, or round boundary. Never
++// join disconnected tracks, even when seeking directly into the middle.
++export function aimHistoryPoints(frame,camera,slot,duration,removePunch=false){
++ if(!frame||!camera||camera.firstPersonPlayer!==slot||frame.aimHistory?.slot!==slot)return null;
++ const current=currentPose(frame,slot,camera);if(!current||!vector(current.origin)||!vector(current.angles))return null;
++ const now=frame.time,seconds=aimHistoryLength(duration)/1000,cut=Math.max(now-seconds,Number.isFinite(frame.roundResetTime)?frame.roundResetTime:-Infinity);
++ // The newest endpoint is the actual presented camera/reticle, including
++ // any optional event-based HLTV visual recoil. Older samples are raw
++ // stored refdef/model directions; never imply an unrecorded recoil trace.
++ const currentAngles=vector(camera.angles)?camera.angles:(current.source==='recordedModelPose'?current.angles:refdefAngles(current,removePunch)),points=[{time:now,angles:currentAngles}],frameMarks=[];
++ let prev={time:now,origin:current.origin};
++ for(const row of [...(frame.aimHistory.rows||[])].reverse()){
++  if(!Number.isFinite(row.time)||row.time<cut||row.time>now+.001)break;
++  if(row.time>prev.time+.00001)continue;
++  const sample=samplePose(row,current,slot,removePunch);
++  if(!sample||!vector(sample.angles)||!vector(sample.origin)||prev.time-row.time>.14||distance(prev.origin,sample.origin)>128)break;
++  frameMarks.push({time:row.time,angles:sample.angles});
++  if(row.time>=prev.time-.00001)continue;
++  points.push({time:row.time,angles:sample.angles});prev={time:row.time,origin:sample.origin};
++ }
++ return {source:current.source,points,frameMarks,seconds,sampled:!!frame.aimHistory.sampled,storedCount:frame.aimHistory.storedCount};
++}
++export function drawAimHistory(canvas,frame,camera,slot,duration,removePunch=false){
++ clearAimHistoryData(canvas);
++ const history=aimHistoryPoints(frame,camera,slot,duration,removePunch);if(!history)return;
++ const {points,seconds,source}=history,c=canvas.getContext('2d'),w=canvas.width,h=canvas.height,ratio=w/Math.max(1,canvas.clientWidth||w);
++ let count=0;const projected=[];let newest=null;c.save();c.lineCap='round';c.lineJoin='round';
++ if(camera.fov<=44){c.beginPath();c.arc(w/2,h/2,h*7/16,0,Math.PI*2);c.clip();}
++ for(let i=points.length-1;i>0;i--){const a=projectAimDirection(points[i].angles,camera,w,h),b=projectAimDirection(points[i-1].angles,camera,w,h);if(!a||!b||Math.hypot(a[0]-b[0],a[1]-b[1])>Math.hypot(w,h)*.7)continue;
++  const fade=clamp(1-(frame.time-(points[i].time+points[i-1].time)/2)/seconds,0,1);if(fade<=0||Math.hypot(a[0]-b[0],a[1]-b[1])<.15)continue;
++  c.strokeStyle=`rgba(210,240,255,${.18+.63*fade})`;c.lineWidth=(.45+.85*fade)*ratio;c.beginPath();c.moveTo(...a);c.lineTo(...b);c.stroke();count++;const segment=[a,b].map(p=>p.map(n=>Math.round(n/ratio*100)/100));if(projected.length<8)projected.push(segment);newest=segment;
++ }
++ // Draw a tiny dot only for real stored samples, never the interpolated endpoint.
++ let marks=0;
++ for(const row of [...history.frameMarks].reverse()){
++  const p=projectAimDirection(row.angles,camera,w,h),fade=clamp(1-(frame.time-row.time)/seconds,0,1);
++  if(!p||fade<=0||p[0]<0||p[0]>w||p[1]<0||p[1]>h)continue;
++  if(camera.fov<=44&&Math.hypot(p[0]-w/2,p[1]-h/2)>h*7/16)continue;
++  c.fillStyle=`rgba(222,246,255,${.22+.68*fade})`;c.beginPath();c.arc(p[0],p[1],(.60+.35*fade)*ratio,0,Math.PI*2);c.fill();marks++;
++ }
++ c.restore();canvas.dataset.aimHistoryFrameMarks=String(marks);canvas.dataset.aimHistorySource=source;canvas.dataset.aimHistorySampled=String(history.sampled);canvas.dataset.aimHistoryStoredCount=String(history.storedCount??points.length);canvas.dataset.aimHistorySegments=String(count);if(newest&&projected.at(-1)!==newest)projected.push(newest);canvas.dataset.aimHistoryPoints=JSON.stringify(projected);canvas.dataset.aimHistoryHead=JSON.stringify(projectAimDirection(camera.angles,camera,w,h).map(n=>Math.round(n/ratio*100)/100));
++}
++export function clearAimHistoryData(canvas){for(const key of ['aimHistorySource','aimHistorySegments','aimHistoryPoints','aimHistorySampled','aimHistoryStoredCount','aimHistoryHead','aimHistoryFrameMarks'])delete canvas.dataset[key];}
 diff --git a/web/replay-audio.js b/web/replay-audio.js
 new file mode 100644
 index 0000000..f8c7bdf
@@ -16389,10 +16647,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-messages.js b/web/replay-messages.js
 new file mode 100644
-index 0000000..9a46a9a
+index 0000000..9a996c9
 --- /dev/null
 +++ b/web/replay-messages.js
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,159 @@
 +// Recorded demo text only. Never interpret HTML, links, commands or markup.
 +// Native localized tokens are mapped where known; unknown tokens are preserved.
 +const localize={
@@ -16441,7 +16699,73 @@ index 0000000..9a46a9a
 + return {chat:chat.reverse(),hud:hud.reverse()};
 +}
 +function opacity(e,age){const dur=duration(e),fade=Math.max(0,Math.min(dur,Number.isFinite(e.fadeOut)?e.fadeOut:.4));return fade?Math.max(0,Math.min(1,(dur-age)/fade)):1;}
-+export function createReplayMessages(chatRoot,hudRoot){
++const CHAT_PAGE_SIZE=100;
++// Bounded native scroll pages, with an explicit future-history mode. Only
++// displayText()-sanitized recorded messages are passed here; never parse HTML.
++export function createChatHistory(panel,toggle,{formatTime,onSeek,onOpen=()=>{},bounds=()=>null}={}){
++ const list=panel.querySelector('#chatHistoryList'),scope=panel.querySelector('#chatHistoryScope'),
++  status=panel.querySelector('#chatHistoryStatus'),older=panel.querySelector('#chatHistoryOlder'),
++  newer=panel.querySelector('#chatHistoryNewer'),latest=panel.querySelector('#chatHistoryLatest'),closeButton=panel.querySelector('#chatHistoryClose');
++ let rows=[],time=0,end=0,follow=true,signature='',shown=[];
++ const limit=()=>scope.value==='all'?rows.length:upperBound(rows,time);
++ function update({force=false,scroll='keep'}={}){
++  if(panel.hidden)return;
++  const past=upperBound(rows,time),n=limit(),prevEnd=end;
++  if(follow||end>n)end=n;
++  if(end>n)end=n;
++  const start=Math.max(0,end-CHAT_PAGE_SIZE);
++  const nextSignature=scope.value+':'+start+':'+end;
++  if(force||signature!==nextSignature){
++   const oldTop=list.scrollTop,atBottom=list.scrollHeight-list.clientHeight-oldTop<16;
++   signature=nextSignature;shown=[];
++   if(end===0){const e=document.createElement('p');e.className='chat-history-empty';e.textContent=rows.length?'No recorded chat before the playhead.':'No recorded chat in this demo.';list.replaceChildren(e);}
++   else{
++    const fragment=document.createDocumentFragment(),range=bounds();
++    for(let i=start;i<end;i++){
++     const e=rows[i],item=document.createElement('div'),stamp=document.createElement('button'),text=document.createElement('span');
++     item.className='chat-history-row';stamp.type='button';stamp.className='chat-history-time';stamp.dataset.time=String(e.time);
++     const seekable=!range||e.time>=range.start&&e.time<=range.end;
++     stamp.textContent=range&&e.time<range.start?'Sign-on':range&&e.time>range.end?'Pending':formatTime(e.time);
++     stamp.disabled=!seekable;stamp.title=seekable?'Seek to this message':'Outside the current playable range';
++     stamp.addEventListener('click',()=>onSeek(e.time));
++     text.className='chat-history-text';text.textContent=e.text;
++     item.append(stamp,text);fragment.append(item);shown.push([item,i]);
++    }
++    list.replaceChildren(fragment);
++   }
++   if(scroll==='start')list.scrollTop=0;
++   else if(scroll==='end'||follow&&(atBottom||prevEnd!==end))list.scrollTop=list.scrollHeight;
++   else list.scrollTop=oldTop;
++  }
++  for(const [item,i] of shown){
++   const future=i>=past;if(item.dataset.future===String(future))continue;item.dataset.future=String(future);
++   const stamp=item.firstElementChild;if(!stamp.disabled){stamp.title=future?'After playhead · seek to this message':'Seek to this message';stamp.setAttribute('aria-label',(future?'After playhead, ':'')+'Seek to '+stamp.textContent);}
++  }
++  const label=end?`${start+1}–${end} of ${n} · ${scope.value==='all'?past+' before playhead':'up to playhead'}`:scope.value==='all'?'No recorded chat':'No chat yet';
++  if(status.textContent!==label)status.textContent=label;
++  panel.dataset.total=String(rows.length);panel.dataset.past=String(past);panel.dataset.start=String(start);panel.dataset.end=String(end);
++  older.disabled=start===0;newer.disabled=end>=n;latest.disabled=follow&&end===n;
++ }
++ function show(value){
++  if(!value){panel.hidden=true;toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-pressed','false');return false;}
++  if(toggle.disabled)return false;
++  panel.hidden=false;toggle.setAttribute('aria-expanded','true');toggle.setAttribute('aria-pressed','true');
++  scope.value='past';follow=true;end=limit();signature='';onOpen();update({force:true,scroll:'end'});closeButton.focus({preventScroll:true});return true;
++ }
++ function close(restore=true){const wasOpen=!panel.hidden;show(false);if(wasOpen&&restore&&!toggle.disabled)toggle.focus({preventScroll:true});}
++ toggle.addEventListener('click',()=>panel.hidden?show(true):close());
++ closeButton.addEventListener('click',()=>close());
++ scope.addEventListener('change',()=>{follow=true;end=limit();update({force:true,scroll:'end'});});
++ older.addEventListener('click',()=>{const start=Math.max(0,end-CHAT_PAGE_SIZE);if(start){follow=false;end=start;update({scroll:'end'});}});
++ newer.addEventListener('click',()=>{end=Math.min(limit(),end+CHAT_PAGE_SIZE);follow=end===limit();update({scroll:follow?'end':'start'});});
++ latest.addEventListener('click',()=>{follow=true;end=limit();update({force:true,scroll:'end'});});
++ list.addEventListener('scroll',()=>{if(list.scrollHeight-list.clientHeight-list.scrollTop>24&&follow){follow=false;latest.disabled=false;}});
++ return {get open(){return !panel.hidden;},show,close,setIndex(index){
++  rows=index.chat;toggle.disabled=false;signature='';if(!panel.hidden)update({force:true,scroll:follow?'end':'keep'});
++ },reset(){close(false);toggle.disabled=true;rows=[];shown=[];end=0;follow=true;signature='';list.replaceChildren();},
++ draw(t){if(Number.isFinite(t))time=t;update();}};
++}
++export function createReplayMessages(chatRoot,hudRoot,history=null){
 + let index=messageIndex([]),signature='',nodes=[];
 + // A server can issue simultaneous HUD channels at identical positions.
 + // Preserve the recorded anchors where possible and move older overlapping
@@ -16466,12 +16790,13 @@ index 0000000..9a46a9a
 +  }
 + }
 + if(typeof ResizeObserver==='function')new ResizeObserver(layoutHud).observe(hudRoot);
-+ function setMessages(rows){index=messageIndex(rows);signature='';nodes=[];chatRoot.replaceChildren();hudRoot.replaceChildren();chatRoot.hidden=hudRoot.hidden=true;chatRoot.dataset.receipts=String(index.chat.length);hudRoot.dataset.receipts=String(index.hud.length);}
++ function setMessages(rows){index=messageIndex(rows);signature='';nodes=[];chatRoot.replaceChildren();hudRoot.replaceChildren();chatRoot.hidden=hudRoot.hidden=true;chatRoot.dataset.receipts=String(index.chat.length);hudRoot.dataset.receipts=String(index.hud.length);history?.setIndex(index);}
 + function draw(time,{chat=true,hud=true}={}){
-+  const active=displayedAt(index,time),ch=chat?active.chat:[],hu=hud?active.hud:[],sig=JSON.stringify([ch.map(e=>[e.time,e.text]),hu.map(e=>[e.time,e.text,e.source,e.channel])]);
++  history?.draw(time);
++  const active=displayedAt(index,time),ch=chat&&!history?.open?active.chat:[],hu=hud?active.hud:[],sig=JSON.stringify([ch.map(e=>[e.time,e.text]),hu.map(e=>[e.time,e.text,e.source,e.channel])]);
 +  const changed=signature!==sig;
 +  if(changed){signature=sig;nodes=[];
-+   chatRoot.replaceChildren(...ch.map(e=>{const el=document.createElement('div');el.textContent=e.text;el.className='recorded-chat-line';return el;}));
++   chatRoot.replaceChildren(...ch.map(e=>{const el=document.createElement(history?'button':'div');el.textContent=e.text;el.className='recorded-chat-line';if(history){el.type='button';el.title='Open recorded chat history (Y)';el.setAttribute('aria-controls','chatHistory');el.addEventListener('click',()=>history.show(true));}return el;}));
 +   hudRoot.replaceChildren(...hu.map(e=>{const el=document.createElement('div');el.textContent=e.text;el.className='recorded-hud-line';el.dataset.source=e.source;
 +    const clamp=n=>Math.min(.95,Math.max(.05,n));const x=Number.isFinite(e.x)?e.x:-1,y=Number.isFinite(e.y)?e.y:.35;
 +    el.style.left=100*(x<0?.5:clamp(x))+'%';el.style.top=100*(y<0?.5:clamp(y))+'%';
@@ -18086,10 +18411,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..ace154c
+index 0000000..77d6320
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,703 @@
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
@@ -18118,6 +18443,7 @@ index 0000000..ace154c
 +  sound: '<path d="M3 9v6h4l5 4V5L7 9zM15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/>',
 +  mute: '<path d="M3 9v6h4l5 4V5L7 9zM16 9l6 6m0-6-6 6"/>',
 +  reset: '<path d="M3 11a9 9 0 1 1 2.9 6.6M3 4v7h7"/>',
++  chat: '<path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-5 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M7 9h10M7 13h7"/>',
 +  scoreboard: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 9v11m6-11v11M3 14h18"/>',
 +  help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 1 1 5 2.3c-1.4 1-2.1 1.4-2.1 3.2m0 3h.01"/>',
 +  skull: '<path d="M5 11a7 7 0 1 1 14 0c0 3-1.6 4.9-4 5.7V20H9v-3.3C6.6 15.9 5 14 5 11zM10 20v-2m4 2v-2"/><circle cx="9" cy="11" r="1.3" fill="currentColor"/><circle cx="15" cy="11" r="1.3" fill="currentColor"/>',
@@ -18209,13 +18535,14 @@ index 0000000..ace154c
 +    next: ["nextKill", "Next kill", "N"],
 +    prevRound: ["previousRound", "Previous round", "["],
 +    nextRound: ["nextRound", "Next round", "]"],
-+    chase: ["camera", "Chase camera", "C"],
++    chase: ["camera", "Cycle camera", "C"],
 +    freeCameraToggle: ["cube", "Free spectator camera", "O"],
 +    xrayToggle: ["xray", "X-Ray", "X"],
 +    localResourcesToggle: ["map", "Local map resources"],
 +    reset: ["users", "All players", "Escape"],
 +    fullscreen: ["fullscreen", "Fullscreen", "F"],
 +    scoreboardToggle: ["scoreboard", "Scoreboard", "Tab"],
++    chatHistoryToggle: ["chat", "Recorded chat history", "Y"],
 +    trailsToggle: ["target", "Grenade trails", "G"],
 +    helpToggle: ["help", "Keyboard shortcuts", "?"],
 +    soundToggle: ["sound", "Sound on", "M"],
@@ -18997,10 +19324,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..2e27c94
+index 0000000..2004bff
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2426 @@
+@@ -0,0 +1,2468 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -21427,6 +21754,48 @@ index 0000000..2e27c94
 + #viewer:is(:fullscreen,.immersive):has(.demo-meta-anchor:not([hidden])):has(#radarBox:not([hidden])) .pov-analysis.compact-float{top:calc(max(5px,env(safe-area-inset-top)) + 126px);}
 + #demoMetaPopup{max-height:calc(100dvh - 60px);}
 +}
++
++/* Read-only native-scrolling replay chat. Closed history consumes no hit area. */
++.recorded-chat-line{pointer-events:auto;cursor:pointer;text-align:left;border:0;border-radius:2px;min-height:0;width:100%;font-weight:500;line-height:1.25;color:#f6dfa5;background:#0b141bbb;padding:1px 4px;overflow-wrap:anywhere;white-space:pre-wrap;}
++.recorded-chat-line:hover,.recorded-chat-line:focus-visible{background:#202c36ed;outline:1px solid #e6c576;}
++.chat-history[hidden]{display:none!important;}
++.chat-history{
++ --chat-history-bottom:clamp(8px,14%,90px);position:absolute;z-index:20;left:clamp(8px,18%,260px);bottom:var(--chat-history-bottom);
++ width:min(440px,65%);height:min(350px,calc(100% - var(--chat-history-bottom) - 8px));min-height:0;
++ display:flex;flex-direction:column;pointer-events:auto;overflow:hidden;
++ border:1px solid #8b7847;border-radius:7px;background:#10171bea;
++ color:#f6dfa5;text-shadow:0 1px 2px #000;box-shadow:0 6px 24px #0008;
++ font-size:12px;
++}
++.chat-history-head{display:flex;align-items:center;gap:8px;min-width:0;padding:5px 8px;border-bottom:1px solid #655b3b;background:#20251fdc;}
++.chat-history-head strong{font-size:13px;font-weight:650;white-space:nowrap;color:#f6dfa5;}
++.chat-history-head small{color:#c3bfa8;min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;}
++.chat-history-head button{min-width:28px;min-height:28px;height:28px;padding:0;flex:none;font-size:20px;line-height:1;}
++.chat-history-tools{display:flex;align-items:center;gap:4px;padding:4px 6px;border-bottom:1px solid #565746;}
++.chat-history-tools select{flex:1;min-width:0;}
++.chat-history-tools button,.chat-history-tools select{min-height:28px;padding:2px 6px;font-size:11px;white-space:nowrap;}
++.chat-history-scroll{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;padding:3px 6px;scrollbar-color:#88784a #16201f;}
++.chat-history-row{display:flex;align-items:baseline;gap:7px;border-bottom:1px solid #aeb8a512;padding:3px 1px;line-height:1.35;}
++.chat-history-time{min-width:68px;min-height:20px;flex:none;padding:2px 3px;border:0;background:#293124;color:#f6ca7b;border-radius:3px;font-size:10px;line-height:1.4;font-variant-numeric:tabular-nums;}
++.chat-history-time:not(:disabled):hover,.chat-history-time:focus-visible{background:#62512a;color:#fff4bb;}
++.chat-history-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;}
++.chat-history-row[data-future="true"] .chat-history-text{opacity:.55;}
++.chat-history-row[data-future="true"] .chat-history-time{color:#c1baa0;border-left:2px dashed #81794b;}
++.chat-history-empty{color:#b9baa5;margin:6px;line-height:1.4;}
++.chat-history-foot{flex:none;padding:4px 7px;border-top:1px solid #565746;font-size:10px;color:#c3bfa8;}
++.viewer:is(:fullscreen,.immersive) .chat-history{bottom:calc(var(--hud-controls,66px) + 10px);height:min(350px,calc(100% - var(--hud-controls,66px) - 85px));}
++@media(max-width:700px) and (orientation:portrait){
++ #viewer .chat-history,#viewer:is(:fullscreen,.immersive) .chat-history{inset:4px;max-width:none;width:auto;height:auto;}
++ .chat-history-tools button,.chat-history-tools select,.chat-history-head button{min-height:32px;}
++ .chat-history-row{padding-block:5px;}
++ .chat-history-time{min-height:32px;}
++}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer .chat-history{left:5px;bottom:5px;width:min(64%,410px);height:calc(100% - 10px);}
++ #viewer:is(:fullscreen,.immersive) .chat-history{bottom:calc(var(--mobile-hud-bottom,5px) + 4px);height:min(255px,calc(100% - var(--mobile-hud-bottom,5px) - 28px));}
++ .chat-history-head{padding-block:2px;}.chat-history-foot{display:none;}.chat-history-row{padding-block:2px;}.chat-history-time{min-height:26px;}
++ .chat-history-tools{padding-block:2px;}.chat-history-tools button,.chat-history-tools select{min-height:25px;}
++}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -21488,6 +21857,61 @@ index 0000000..3496542
 +const c=new Proxy({arcs:0}, {get(o,k){if(k==="arc")return ()=>o.arcs++;return k in o?o[k]:(()=>{});},set(o,k,v){o[k]=v;return true;}});
 +drawRadarBomb(c,100,100,16,"planted",0);assert.equal(c.arcs,0);
 +console.log("PASS smooth zoom, immediate safe zoom-out, rewind reset, fixed C4 without rings",spread,next.zoom);
+diff --git a/web/test-aim-history-browser.mjs b/web/test-aim-history-browser.mjs
+new file mode 100644
+index 0000000..2d1fb5e
+--- /dev/null
++++ b/web/test-aim-history-browser.mjs
+@@ -0,0 +1,12 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';
++const {REPLAY_URL='http://127.0.0.1:8800/',REPLAY_ASSETS,REPLAY_POV,REPLAY_DEM,REPLAY_POV_TIME='4974.084863281316',REPLAY_HLTV_TIME='91.51322479248046',CHROMIUM,REPLAY_SCREENSHOTS='/tmp'}=process.env;assert.ok(REPLAY_ASSETS&&REPLAY_POV&&REPLAY_DEM);
++const base='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});const errors=[];
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,t,{timeout:60000});}
++async function open(file,t,slot){const p=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:2});p.on('pageerror',e=>errors.push(e.message));await p.route(base+'**',async r=>{const name=r.request().url().slice(base.length),body=await fs.readFile(REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});await p.goto(REPLAY_URL);await p.locator('#demo').setInputFiles(file);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:120000});await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,t,{timeout:60000});return p;}
++async function trail(p,source){await p.waitForFunction(source=>document.querySelector('#hudAim').dataset.aimHistorySource===source&&+document.querySelector('#hudAim').dataset.aimHistorySegments>1,source,{timeout:20000});return p.evaluate(()=>{const e=document.querySelector('#hudAim'),d=e.dataset;return {source:d.aimHistorySource,count:+d.aimHistorySegments,points:d.aimHistoryPoints,head:JSON.parse(d.aimHistoryHead),size:[e.clientWidth,e.clientHeight],stored:+d.aimHistoryStoredCount,marks:+d.aimHistoryFrameMarks,sampled:d.aimHistorySampled};});}
++async function toggle(p,value){await p.locator('#observerSettings > summary').click();const check=p.locator('#aimHistoryToggle');if(value)await check.check();else await check.uncheck();await p.locator('#observerSettings > summary').click();}
++function verify(h){assert.ok(h.count>1&&h.stored>=h.count-1);assert.equal(h.sampled,'false');assert.ok(h.marks>0&&h.marks<=h.stored);assert.ok(Math.abs(h.head[0]-h.size[0]/2)<.6&&Math.abs(h.head[1]-h.size[1]/2)<.6,JSON.stringify(h));}
++try{for(const [file,t,slot,source] of [[REPLAY_POV,+REPLAY_POV_TIME,null,'recordedRefdef'],[REPLAY_DEM,+REPLAY_HLTV_TIME,5,'recordedModelPose']]){const p=await open(file,t,slot);assert.equal(await p.locator('#aimHistoryToggle').isChecked(),false);assert.equal(await p.locator('#aimHistoryMs').isDisabled(),true);assert.equal(await p.locator('#hudAim').getAttribute('data-aim-history-source'),null);await toggle(p,true);const a=await trail(p,source);verify(a);console.log(source,a);await p.screenshot({path:`${REPLAY_SCREENSHOTS}/aim-history-${source}.png`});await seek(p,t+.7);await seek(p,t);const b=await trail(p,source);assert.deepEqual(a,b,'seek and rewind must reproduce same trail');await p.locator('#observerSettings > summary').click();await p.locator('#aimHistoryMs').fill('1500');await p.locator('#aimHistoryMs').dispatchEvent('change');await p.locator('#observerSettings > summary').click();await p.waitForFunction(a=>+document.querySelector('#hudAim').dataset.aimHistoryStoredCount>a,a.stored);verify(await trail(p,source));if(source==='recordedRefdef'){
++ await seek(p,4997.19189453125);const recoilOn=await trail(p,source);await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('off');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdefPunchRemoved');const recoilOff=await trail(p,source);verify(recoilOff);assert.notEqual(recoilOn.points,recoilOff.points,'recoil removal should change recorded trajectory');await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('on');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdef');assert.deepEqual(await trail(p,source),recoilOn);console.log('PASS aim trajectory with recorded camera punch removed and restored');await seek(p,4921.584863281261);const noReticle=await trail(p,source);assert.equal(await p.locator('#hudAim').getAttribute('data-aim'),'none');verify(noReticle);console.log('no stock reticle',noReticle.count);await seek(p,t);await trail(p,source);
++ }else{await p.locator('#chase').click();await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.locator('#chase').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.cameraMode==='free');await p.locator('#chase').click();await trail(p,source);}
++ await p.locator('#freeCameraToggle').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.freeCamera==='true');await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.locator('#freeCameraToggle').click();await trail(p,source);await toggle(p,false);await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.close();}assert.deepEqual(errors,[]);console.log('PASS actual POV and HLTV trajectory, exact current reticle endpoint, seek/rewind, milliseconds, no free camera, opt-in Off.');}finally{await browser.close()}
+diff --git a/web/test-aim-history-recording.mjs b/web/test-aim-history-recording.mjs
+new file mode 100644
+index 0000000..cf38cf6
+--- /dev/null
++++ b/web/test-aim-history-recording.mjs
+@@ -0,0 +1,11 @@
++import {Replay,initSync} from './pkg/cstrike_web.js';import fs from 'node:fs';import assert from 'node:assert/strict';import {aimHistoryPoints,recordedModelAngles} from './replay-aim-history.js';
++const {REPLAY_POV,REPLAY_DEM,REPLAY_POV_TIME='4974.084863281316',REPLAY_HLTV_TIME='91.51322479248046'}=process.env;assert.ok(REPLAY_POV&&REPLAY_DEM);initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++for(const [file,t,slot,recorded] of [[REPLAY_POV,+REPLAY_POV_TIME,13,true],[REPLAY_DEM,+REPLAY_HLTV_TIME,5,false]]){
++ const replay=new Replay(fs.readFileSync(file));while(!replay.step(256)){};const frame=JSON.parse(replay.frame(t)),m=frame.players.find(p=>p.slot===slot),camera={firstPersonPlayer:slot,recorded,angles:recorded?frame.pov.angles:recordedModelAngles(m.angles),fov:90};
++ let start=performance.now();const history=JSON.parse(replay.aim_history(t,1500,slot)),cold=performance.now()-start;
++ assert.equal(history.sampled,false);assert.equal(history.rows.length,history.storedCount);assert.ok(history.rows.length>=3&&history.rows.length<=320);assert.ok(history.rows.every(r=>r.time>=t-1.5&&r.time<=t));
++ frame.aimHistory={slot,...history};const trajectory=aimHistoryPoints(frame,camera,slot,1500);assert.equal(trajectory.source,recorded?'recordedRefdef':'recordedModelPose');assert.ok(trajectory.points.length>2);
++ const times=[];let total=0;for(let i=0;i<120;i++){start=performance.now();const json=replay.aim_history(t+i/60,1500,slot);times.push(performance.now()-start);total+=json.length;}
++ assert.deepEqual(JSON.parse(replay.aim_history(t,1500,slot)),history,'rewind must return identical raw history');
++ console.log(recorded?'POV':'HLTV',{exactStored:history.storedCount,continuousPoints:trajectory.points.length,coldMs:cold,medianMs:times.sort((a,b)=>a-b)[60],meanPayloadBytes:total/120});replay.free();
++}
+diff --git a/web/test-aim-history.mjs b/web/test-aim-history.mjs
+new file mode 100644
+index 0000000..3aa17e2
+--- /dev/null
++++ b/web/test-aim-history.mjs
+@@ -0,0 +1,14 @@
++import assert from 'node:assert/strict';import {aimHistoryLength,aimHistoryPoints,projectAimDirection,recordedModelAngles} from './replay-aim-history.js';
++assert.equal(aimHistoryLength(0),500);assert.equal(aimHistoryLength(3),100);assert.equal(aimHistoryLength(5000),1500);assert.deepEqual(recordedModelAngles([350,20,0]),[30,20,0]);
++const camera={firstPersonPlayer:1,recorded:true,angles:[0,0,0],fov:90};assert.deepEqual(projectAimDirection([0,0,0],camera,1920,1080),[960,540]);assert.ok(projectAimDirection([0,10,0],camera,1920,1080)[0]<960);assert.ok(projectAimDirection([10,0,0],camera,1920,1080)[1]>540);assert.equal(projectAimDirection([0,180,0],camera,1920,1080),null);assert.ok(Math.abs(projectAimDirection([0,-179,0],{...camera,angles:[0,179,0]},1920,1080)[0]-960)<30);
++const row=(time,angles=[1,10,0],origin=[0,0,0],patch={})=>({time,pov:{slot:1,own:true,angles,punch:[1,0,0],origin,signature:[1,0,null,false,false],...patch},model:{slot:1,uid:10,angles:[0,0,0],origin,hull:0}});
++const frame={time:2,roundResetTime:0,pov:{cameraPlayer:1,cameraPlayerSource:'recordedViewEntity',slot:1,health:100,spectator:false,intermission:false,viewEntity:1,observerMode:0,origin:[0,0,0],angles:[0,0,0],refdefPunch:[0,0,0]},roster:[{slot:1,userId:10}],aimHistory:{slot:1,rows:[row(1.7),row(1.8),row(1.9)]}};
++let h=aimHistoryPoints(frame,camera,1,500);assert.equal(h.source,'recordedRefdef');assert.equal(h.points.length,4);assert.deepEqual(h.frameMarks.map(r=>r.time),[1.9,1.8,1.7]);assert.equal(aimHistoryPoints({...frame,aimHistory:{slot:1,rows:[...frame.aimHistory.rows,row(2)]}},camera,1,500).frameMarks.length,4);assert.deepEqual(h.points[1].angles,[1,10,0]);assert.deepEqual(aimHistoryPoints(frame,camera,1,500,true).points[1].angles,[0,10,0]);
++assert.equal(aimHistoryPoints({...frame,aimHistory:{slot:2,rows:[]}},camera,1,500),null);
++assert.equal(aimHistoryPoints({...frame,aimHistory:{slot:1,rows:[row(1.7),row(1.8),row(1.9,[0,0,0],[129,0,0])]}},camera,1,500).points.length,1);
++assert.equal(aimHistoryPoints({...frame,aimHistory:{slot:1,rows:[row(1.7),row(1.8)]}},camera,1,500).points.length,1);
++assert.equal(aimHistoryPoints({...frame,roundResetTime:1.85},camera,1,500).points.length,2);
++assert.equal(aimHistoryPoints({...frame,aimHistory:{slot:1,rows:[row(1.7),row(1.8),row(1.9,[0,0,0],[0,0,0],{signature:[2,0,null,false,false]})]}},camera,1,500).points.length,1);
++const modelFrame={time:2,players:[{slot:1,solid:2,origin:[0,0,0],angles:[350,20,0]}],roster:frame.roster,aimHistory:{slot:1,rows:[{time:1.95,model:{slot:1,uid:10,origin:[0,0,0],angles:[350,10,0]}},{time:1.98,model:{slot:1,uid:10,origin:[0,0,0],angles:[350,12,0]}}]}};
++h=aimHistoryPoints(modelFrame,{...camera,recorded:false},1,500);assert.equal(h.source,'recordedModelPose');assert.deepEqual(h.points[0].angles,camera.angles);assert.deepEqual(h.points[1].angles,[30,12,0]);assert.equal(aimHistoryPoints({...modelFrame,roster:[{slot:1,userId:11}]},{...camera,recorded:false},1,500).points.length,1);
++console.log('PASS renderer projection, raw model pitch, exact endpoint, recorded own recoil subtraction, UID/camera cut/teleport/gap/round resets');
 diff --git a/web/test-aim-layer-browser.mjs b/web/test-aim-layer-browser.mjs
 new file mode 100644
 index 0000000..b75ca74
@@ -22374,6 +22798,89 @@ index 0000000..e9a0b10
 + assert.match(buyZoneLegend(d),/projected 200u spawn radius/);console.log(name,map.mapCrc,d.method,d.areas.length);
 +}
 +console.log('PASS exact map brush/team geometry and documented stock fallback projection');
+diff --git a/web/test-camera-cycle-browser.mjs b/web/test-camera-cycle-browser.mjs
+new file mode 100644
+index 0000000..731f46b
+--- /dev/null
++++ b/web/test-camera-cycle-browser.mjs
+@@ -0,0 +1,77 @@
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++import {execFile} from 'node:child_process';
++import {promisify} from 'node:util';
++import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS,cache=process.env.REPLAY_CACHE||assets;
++const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json')),pending=new Map();
++async function getAsset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ for(const dir of [assets,cache])try{return await fs.readFile(path.join(dir,key));}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{const dest=path.join(cache,key);await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());
++ return pending.get(key);
++}
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const errors=[];
++async function open(file,options={}){
++ const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:150000});await p.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:60000});await p.locator('#view3').click();await p.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose,null,{timeout:90000});return p;
++}
++const current=p=>p.locator('#viewer').getAttribute('data-camera-mode');
++const next=p=>p.locator('#viewer').getAttribute('data-next-camera-mode');
++const director=p=>p.locator('#directorAuto').getAttribute('aria-pressed');
++const pose=p=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++async function state(p,mode){
++ await p.waitForFunction(m=>{const v=document.querySelector('#viewer'),p=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return v.dataset.cameraMode===m&&(m==='free'?p.directorSource==='freeCamera':m==='chase'?p.firstPersonPlayer===null&&p.directorSource!=='freeCamera':Number.isInteger(p.firstPersonPlayer));},mode,{timeout:45000});
++ assert.match(await p.locator('#chase').getAttribute('aria-label'),new RegExp(mode==='free'?'Free camera':mode==='chase'?'Chase camera':'First-person'));
++}
++function physical(p,key,code,repeat=false,selector='body'){return p.locator(selector).evaluate((el,e)=>{el.dispatchEvent(new KeyboardEvent('keydown',{...e,bubbles:true,cancelable:true}));},{key,code,repeat});}
++try{
++ let p=await open(process.env.REPLAY_HLTV);
++ if(await director(p)==='true')await p.locator('#directorAuto').click();
++ await state(p,'in-eye');
++ assert.equal(await next(p),'chase');
++ // Russian layout: physical C sends Cyrillic с; hold/repeating C does not skip.
++ await physical(p,'с','KeyC');await state(p,'chase');assert.equal(await director(p),'false');
++ await physical(p,'с','KeyC',true);assert.equal(await current(p),'chase');
++ await p.keyboard.press('c');await state(p,'free');assert.equal(await director(p),'false');
++ const t=await p.locator('#view3d').getAttribute('data-replay-frame-time'),start=await pose(p);
++ // KeyA remains a strafe, not Auto Director.
++ await p.keyboard.down('a');await p.waitForTimeout(300);await p.keyboard.up('a');await p.waitForFunction(origin=>Math.hypot(...JSON.parse(document.querySelector('#view3d').dataset.cameraPose).origin.map((v,i)=>v-origin[i]))>2,start.origin);
++ assert.equal(await director(p),'false');assert.equal(await current(p),'free');assert.equal(await p.locator('#view3d').getAttribute('data-replay-frame-time'),t);
++ await physical(p,'с','KeyC');await state(p,'in-eye');
++ if(await p.locator('#directorAuto').isEnabled()){
++  await physical(p,'ф','KeyA');assert.equal(await director(p),'true');
++  await physical(p,'ф','KeyA',true);assert.equal(await director(p),'true');
++  await p.keyboard.press('a');assert.equal(await director(p),'false');
++  await p.keyboard.press('d');assert.equal(await director(p),'true');await p.keyboard.press('a');assert.equal(await director(p),'false');
++ }
++ await physical(p,'с','KeyC',false,'#speed');assert.equal(await current(p),'in-eye');
++ await physical(p,'ф','KeyA',false,'#speed');assert.equal(await director(p),'false');
++ await p.evaluate(()=>{const e=document.createElement('span');e.id='testEditable';e.contentEditable='true';document.body.append(e);});
++ await physical(p,'с','KeyC',false,'#testEditable');assert.equal(await current(p),'in-eye');await physical(p,'ф','KeyA',false,'#testEditable');assert.equal(await director(p),'false');
++ // Existing O, toolbar, and player selection use the same presentation state.
++ await p.keyboard.press('o');await state(p,'free');await p.keyboard.press('o');await state(p,'in-eye');
++ await p.locator('#chase').click();await state(p,'chase');
++ await p.locator('#chase').click();await state(p,'free');
++ await p.locator('.roster .player:not([disabled])').first().click();await state(p,'in-eye');assert.equal(await director(p),'false');
++ await p.locator('#fullscreen').click();await p.waitForFunction(()=>document.fullscreenElement||document.querySelector('#viewer').classList.contains('immersive'));
++ await p.keyboard.press('c');await state(p,'chase');await p.keyboard.press('c');await state(p,'free');await p.keyboard.press('c');await state(p,'in-eye');
++ await p.locator('#fullscreen').click();await p.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector('#viewer').classList.contains('immersive'));await p.close();
++ console.log('PASS actual HLTV: full cycle, physical Cyrillic keys, repeat safety, A/D context, text controls, toolbar/selection/fullscreen');
++ // Real POV on a phone-sized viewport (desktop browser emulation).
++ p=await open(process.env.REPLAY_POV,{viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:2});
++ await state(p,'in-eye');
++ const first=await next(p);
++ await p.locator('#mobileMore').click();
++ await p.locator('#chase').click();await state(p,first);
++ if(first==='chase'){await p.locator('#chase').click();await state(p,'free');}
++ assert.equal(await p.locator('#freeCameraPad').isVisible(),true);assert.equal(await p.locator('#freeCameraHint').isVisible(),true);
++ if(await p.locator('#freeCameraToggle').isVisible()){await p.locator('#freeCameraToggle').click();await state(p,'in-eye');}else{await p.locator('#chase').click();await state(p,'in-eye');}
++ assert.equal(await p.locator('#freeCameraPad').isHidden(),true);
++ await p.close();assert.deepEqual(errors,[]);
++ console.log('PASS actual POV, 390x844 touch layout, camera cycle with next='+first+', no actor fabrication, touch controls and return to in-eye');
++}finally{await browser.close();}
 diff --git a/web/test-card-cleanup-browser.mjs b/web/test-card-cleanup-browser.mjs
 new file mode 100644
 index 0000000..e768ff8
@@ -22393,6 +22900,74 @@ index 0000000..e768ff8
 + const text=await page.locator("#observedStats").textContent();assert(!/buy.?zone|Light\s+\d+%|\bADR\b/i.test(text),text);assert.equal(await page.locator("#observedStats [data-local-visual=flashlight]").count(),0);
 + assert.equal(await page.locator("#radarCanvas").getAttribute("data-buy-zones"),"2","keep the new map buy zones");
 + assert.deepEqual(errors,[]);console.log("PASS actual POV status receipts retained in decoder, irrelevant HUD chips omitted, map buy zones retained",buy.time,light.time,text);
++}finally{await browser.close();}
+diff --git a/web/test-chat-history-browser.mjs b/web/test-chat-history-browser.mjs
+new file mode 100644
+index 0000000..e23eb3a
+--- /dev/null
++++ b/web/test-chat-history-browser.mjs
+@@ -0,0 +1,62 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import {chromium} from 'playwright';
++import {initSync,Replay} from './pkg/cstrike_web.js';import {messageIndex,displayedAt} from './replay-messages.js';
++const {REPLAY_HLTV,REPLAY_POV,REPLAY_URL,REPLAY_ASSETS,CHROMIUM,REPLAY_SCREENSHOTS='/tmp'}=process.env;assert(REPLAY_HLTV&&REPLAY_POV&&REPLAY_URL&&REPLAY_ASSETS&&CHROMIUM);
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const seek=async(p,t)=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++const count=(p)=>p.locator('#chatHistory .chat-history-row').count(),data=p=>p.locator('#chatHistory').evaluate(e=>({...e.dataset}));
++const errors=[];
++try{
++ for(const [type,file] of [['HLTV',REPLAY_HLTV],['POV',REPLAY_POV]]){
++  const r=new Replay(await fs.readFile(file));while(!r.step(4096)){}const idx=messageIndex(JSON.parse(r.display_messages())),meta=JSON.parse(r.metadata());r.free();
++  const after=idx.chat.filter(e=>e.time>=meta.playbackStart&&e.time<=meta.end-.2);assert(after.length>5);
++  const event=after[Math.floor(after.length/3)],t=event.time+.1,expected=displayedAt(idx,t),past=idx.chat.filter(e=>e.time<=t).length;
++  const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));
++  await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=await fs.readFile(REPLAY_ASSETS+'/'+key).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++  await p.goto(REPLAY_URL);assert(await p.locator('#chatHistory').isHidden());assert(await p.locator('#chatHistoryToggle').isDisabled());await p.locator('#demo').setInputFiles(file);
++  await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#chatHistoryToggle').disabled,null,{timeout:120000});
++  await p.locator('#view2').click();await seek(p,t);
++  await p.waitForFunction(()=>!document.querySelector('#recordedChat').hidden);
++  assert((await p.locator('#recordedChat').textContent()).includes(expected.chat.at(-1).text));
++  await p.locator('#recordedChat .recorded-chat-line').first().click();
++  assert(await p.locator('#chatHistory').isVisible());assert(await p.locator('#recordedChat').isHidden());assert.equal(await p.locator('#chatHistoryToggle').getAttribute('aria-expanded'),'true');
++  assert.equal(+(await data(p)).past,past);assert.equal(await count(p),Math.min(100,past));assert.equal(await p.locator('.chat-history-row[data-future="true"]').count(),0);
++  await p.locator('#chatHistoryScope').selectOption('all');const all=await data(p);assert.equal(+all.total,idx.chat.length);assert.equal(+all.end,idx.chat.length);assert.equal(await count(p),Math.min(100,idx.chat.length));assert(await p.locator('.chat-history-row[data-future="true"]').count()>0);
++  if(idx.chat.length>100){await p.locator('#chatHistoryOlder').click();const old=await data(p);assert.equal(+old.end,idx.chat.length-100);assert((await count(p))<=100);await p.locator('#chatHistoryNewer').click();assert.equal(+(await data(p)).end,idx.chat.length);}
++  const row=p.locator('.chat-history-row [data-time]:not([disabled])').first(),jump=Number(await row.getAttribute('data-time'));await row.click();assert(Math.abs(Number(await p.locator('#seek').inputValue())-jump)<.15);assert(await p.locator('#chatHistory').isVisible());
++  await p.locator('#chatHistoryScope').selectOption('past');assert.equal(await p.locator('.chat-history-row[data-future="true"]').count(),0);
++  // A separately disabled transient overlay does not disable history.
++  await p.locator('#chatMessagesToggle').evaluate(e=>{e.checked=false;e.dispatchEvent(new Event('change',{bubbles:true}));});await p.keyboard.press('Escape');assert(await p.locator('#chatHistory').isHidden());assert(await p.locator('#recordedChat').isHidden());await p.keyboard.press('y');assert(await p.locator('#chatHistory').isVisible());
++  await p.locator('#chatHistoryList').focus();const oldTime=await p.locator('#seek').inputValue();await p.keyboard.press('ArrowDown');assert.equal(await p.locator('#seek').inputValue(),oldTime);
++  // Text and bounded DOM, with hostile strings interpreted only as literal text.
++  const safe=await p.evaluate(async()=>{const {createChatHistory,messageIndex}=await import('./replay-messages.js'),panel=document.querySelector('#chatHistory').cloneNode(true),toggle=document.createElement('button');panel.hidden=true;let clicked=0;const h=createChatHistory(panel,toggle,{formatTime:String,onSeek:()=>clicked++});h.setIndex(messageIndex(Array.from({length:10000},(_,i)=>({time:i,kind:'chat',source:'SayText',format:i===9999?'<img src=x onerror=alert(1)>':'literal '+i}))));h.draw(10000);h.show(true);return {rows:panel.querySelectorAll('.chat-history-row').length,imgs:panel.querySelectorAll('img').length,literal:panel.querySelector('.chat-history-row:last-child .chat-history-text').textContent,clicked};});assert.deepEqual(safe,{rows:100,imgs:0,literal:'<img src=x onerror=alert(1)>',clicked:0});
++  await p.locator('#chatHistoryScope').selectOption('all');await p.locator('#chatHistory').screenshot({path:`${REPLAY_SCREENSHOTS}/chat-${type}-desktop.png`});
++  for(const [name,width,height] of [['portrait',390,844],['landscape',844,390]]){
++   await p.setViewportSize({width,height});await p.locator('.field').scrollIntoViewIfNeeded();
++   const box=await p.locator('#chatHistory').boundingBox(),field=await p.locator('.field').boundingBox(),scroll=await p.locator('#chatHistoryList').evaluate(e=>({h:e.clientHeight,total:e.scrollHeight}));assert(box.x>=field.x-1&&box.y>=field.y-1&&box.x+box.width<=field.x+field.width+1&&box.y+box.height<=field.y+field.height+1,JSON.stringify({name,box,field}));assert(scroll.h>22&&scroll.total>scroll.h);
++   await p.locator('#chatHistory').screenshot({path:`${REPLAY_SCREENSHOTS}/chat-${type}-${name}.png`});
++  }
++  await p.locator('#chatHistoryClose').click();await p.setViewportSize({width:1280,height:800});
++  await p.locator('#fullscreen').click();await p.locator('#chatHistoryToggle').click();assert(await p.locator('#chatHistory').isVisible());
++  await p.waitForTimeout(2800);assert.notEqual(await p.locator('#viewer').getAttribute('data-controls-idle'),'true');await p.locator('#chatHistory').screenshot({path:`${REPLAY_SCREENSHOTS}/chat-${type}-fullscreen.png`});
++  await p.keyboard.press('Escape');assert(await p.locator('#chatHistory').isHidden());assert(await p.locator('#viewer').evaluate(e=>document.fullscreenElement===e||e.classList.contains('immersive')));
++  // Scrollable panel must not move the spectator camera or hijack time.
++  if(type==='HLTV'){
++   await p.locator('#fullscreen').click();await p.locator('#view3').click();
++   await p.waitForFunction(()=>!!document.querySelector('#view3d').dataset.cameraPose,null,{timeout:120000});
++   await p.locator('#freeCameraToggle').click();
++   await p.waitForFunction(()=>document.querySelector('#viewer').dataset.freeCamera==='true');
++   await p.locator('#chatHistoryToggle').click();
++   await p.waitForFunction(()=>!document.querySelector('#chatHistory').hidden);
++   const pose=()=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++   const a=await pose();await p.locator('#chatHistoryList').focus();await p.keyboard.down('w');await p.waitForTimeout(140);await p.keyboard.up('w');const b=await pose();assert.deepEqual(a.origin,b.origin);
++   await p.locator('#chatHistoryList').hover();await p.mouse.wheel(0,-300);assert.deepEqual((await pose()).angles,b.angles);
++   await p.locator('#chatHistoryClose').click();assert(await p.locator('#chatHistory').isHidden());
++   await p.locator('#canvas3d').click({position:{x:650,y:180}});await p.keyboard.down('w');await p.waitForTimeout(140);await p.keyboard.up('w');
++   await p.waitForFunction(a=>JSON.stringify(JSON.parse(document.querySelector('#view3d').dataset.cameraPose).origin)!==JSON.stringify(a),b.origin);
++  }
++  await p.close();console.log('PASS',type,'recorded chat history',idx.chat.length,'up to',past,'bounded pages, click to seek, independent display, keyboard, mobile portrait/landscape, fullscreen, literal HTML');
++ }
++ assert.deepEqual(errors,[]);
 +}finally{await browser.close();}
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
@@ -31349,10 +31924,10 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..ccbeab6
+index 0000000..168254b
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,161 @@
 +import {overviewDetails} from "./replay-overview-details.js";
 +import {stepTime} from "./replay-time.js";
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
@@ -31370,6 +31945,14 @@ index 0000000..ccbeab6
 +  if(group==="Director"||group==="Service"&&["51","55"].includes(String(id)))ensure("director",()=>decoder.director_events(),rows=>fieldsIndex.ingestDirector(rows));
 +  if(group==="Service"&&["6","16","29"].includes(String(id)))ensure("sounds",()=>decoder.protocol_sound_metadata(),rows=>fieldsIndex.ingestSounds(rows));
 +  if(group==="Service"&&!["6","16","23","29","51","55"].includes(String(id))&&/^\d+$/.test(String(id)))ensure("service:"+id,()=>decoder.protocol_service_metadata(Number(id)),rows=>fieldsIndex.ingestServices(rows));
++}
++function frameWithAimHistory(time,m){
++ const frame=JSON.parse(decoder.frame(time));
++ if(m.aimHistoryMs&&typeof decoder.aim_history==="function"){
++  const slot=m.aimHistoryPov&&Number.isInteger(frame.pov?.cameraPlayer)?frame.pov.cameraPlayer:m.aimHistorySlot;
++  if(Number.isInteger(slot)&&slot>0)frame.aimHistory={slot,...JSON.parse(decoder.aim_history(frame.time,m.aimHistoryMs,slot))};
++ }
++ return frame;
 +}
 +self.onmessage = async ({ data: m }) => {
 +  try {
@@ -31431,7 +32014,7 @@ index 0000000..ccbeab6
 +      if(decoding&&previewEnd!==null&&m.time>=previewEnd-4)wantsMorePreview=true;
 +      self.postMessage({
 +        kind: "frame",
-+        frame: JSON.parse(decoder.frame(previewEnd===null?m.time:Math.min(previewEnd,m.time))),
++        frame: frameWithAimHistory(previewEnd===null?m.time:Math.min(previewEnd,m.time),m),
 +        request: m.request,
 +      });
 +    }
@@ -31474,7 +32057,7 @@ index 0000000..ccbeab6
 +      const end=Math.min(m.end,previewEnd??Infinity);
 +      const time=stepTime(m.time,m.direction,m.rate,(t,d)=>decoder.adjacent_frame_time(t,d),m.start,end,m.heldDelta);
 +      if(decoding&&previewEnd!==null&&time>=previewEnd-4)wantsMorePreview=true;
-+      self.postMessage({kind:"frame",frame:JSON.parse(decoder.frame(time)),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
++      self.postMessage({kind:"frame",frame:frameWithAimHistory(time,m),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
 +    }
 +    if (m.kind === "map") {
 +      const bytes = new Uint8Array(m.bytes);

@@ -727,3 +727,15 @@ angle/position motion and native weapon pose stay unchanged. Remote
 observer/chase/director cameras are not reinterpreted, and HLTV retains
 the separate optional event-based estimate. This is not a reconstruction
 of physical mouse input.
+
+### Aim history, camera cycling and recorded chat
+
+Observer Aim history is opt-in and uses a fading 0.45–1.30 CSS-pixel
+trajectory with tiny dots at actual recorded frames, for 100–1500 replay
+milliseconds. Interpolated endpoints are not marked as recorded frames.
+Native POV refdef and HLTV model angles are distinguished; the feature is
+not raw input reconstruction or an automatic cheat detection verdict.
+C cycles first-person, chase and free cameras, skipping unavailable chase
+poses; A toggles Auto Director outside free flight, O toggles free flight.
+Recorded chat history opens by clicking chat or pressing Y, with bounded
+pages, all-recorded scope and timestamp navigation.
