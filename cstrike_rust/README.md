@@ -22,6 +22,37 @@ clears the marks. Endpoint time is the decoder clock, not a claim about
 recorded frame precision. Candidate review tools and acceptance criteria are
 documented in `web/UX-PRINCIPLES.md` within the source patch.
 
+### Extended Review workspace
+
+- **Movement telemetry:** horizontal/vertical speed, speed delta and graph,
+  frames on ground (stored POV observations and observed milliseconds, never
+  engine ticks), last ground-to-air transition, recorded Duck/Jump actions
+  and rising-edge intervals. HLTV speed is derived from stored origins; FOG
+  and physical input are unavailable. Optional panel, independent of HUD.
+- **Aim telemetry:** measured angular speed between continuous stored samples,
+  yaw/pitch deltas and seekable sample graph; recorded/model-derived sources
+  identified. No interpolated endpoint or estimated recoil in the measurement.
+- **Visibility history:** explicit 3-second sampled static-BSP world trace
+  against a CRC-matching map, cone/near-aim/fire timestamps; fire is not
+  target-linked, dynamic geometry and perception are not modeled.
+- **Historical poses and MDL hitboxes:** stored trajectory points and bounded
+  reconstructed ghost wireframes, real loaded-model hitbox extents in the
+  rendered client pose; not server-side hit registration.
+- **Sound evidence:** filtered recent spatial recorded/script-derived sound
+  receipts, precise timestamps, origins, modeled distance cutoff (not proof
+  of hearing), click to seek.
+- **Moments:** local notes/bookmarks with exact playback-clock position and
+  player selection; public recordings support shareable moment links.
+- **Fullscreen context menu:** right-click opens the eight-sector shortcut
+  wheel. The center opens nested menus; Shift+F10 opens the conventional
+  keyboard menu, narrow screens fall back to the list. Existing control
+  state, fullscreen idle hiding and free-camera left drag are preserved.
+
+Optional telemetry is hidden in Match and Clean. The analysis controls remain
+in Review; phone portrait uses an in-flow telemetry tray below the existing
+viewer controls, while short landscape uses compact metrics rather than
+covering the center of the video. No new permanent match toolbar controls.
+
 ## Status
 
 ### Cinema viewing interface
