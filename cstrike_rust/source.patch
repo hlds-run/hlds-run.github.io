@@ -9353,10 +9353,10 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..d487072
+index 0000000..1445b90
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2033 @@
+@@ -0,0 +1,2036 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
 +import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom,createRoundPreview} from "./replay-ui.js";
@@ -9372,6 +9372,7 @@ index 0000000..d487072
 +  bombPlantMarkers,
 +  buildBombTimeline,
 +  bombDisplayAt,
++  plantViewPose,
 +  replayTimelineSegments,
 +  roundEventSummary,
 +  eventIndex,
@@ -9953,11 +9954,12 @@ index 0000000..d487072
 +    css:[size.cssWidth,size.cssHeight],center:[Math.floor(size.hudSize.width/2)/size.hudSize.width,Math.floor(size.hudSize.height/2)/size.hudSize.height]};
 +  const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot&&!third
 +    ?localPredictionPose(snapshot.pov,latestEvent(localPredictionIndex,chosen.slot,snapshot.time),snapshot.time):null;
++  const planting=plantViewPose(bombIndex,hudState,{...snapshot,pov:prediction?.pov??snapshot.pov},chosen,third);
 +  drawing3d = instance;
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -9976,6 +9978,7 @@ index 0000000..d487072
 +    }
 +    if(camera?.knifeView&&animation&&!camera.recorded){renderData.viewAnimationSource=camera.knifeView.source;renderData.viewAnimationEventTime=String(camera.knifeView.time);}
 +    if(camera?.weaponDeploy&&animation){renderData.viewAnimationSource=camera.weaponDeploy.source;renderData.viewAnimationEventTime=String(camera.weaponDeploy.time);}
++    if(planting.animation&&animation?.sequence===planting.animation.sequence&&!camera?.weaponDeploy){renderData.viewAnimationSource=planting.animation.source;renderData.viewAnimationEventTime=String(planting.animation.time);}
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
 +    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
@@ -14242,10 +14245,10 @@ index 0000000..78bbaf1
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..e3e3a59
+index 0000000..57cb031
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,895 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -15037,6 +15040,41 @@ index 0000000..e3e3a59
 +  for(const p of phases)if(p.fuse===null&&typical!==null)p.estimatedFuse=typical;
 +  for(const a of animationPlants){if(!phases.some(p=>p.time===a.end)||timeline.peek(a.start).teams[a.slot]!=="TERRORIST")continue;actions.push({...a,kind:"plant",confirmed:true,estimated:true});}
 +  return {phases,actions:actions.sort((a,b)=>a.start-b.start)};
++}
++// The stock first-person C4 has an actual skeletal pressbutton sequence
++// (#3, 101 frames at 33 FPS). HLTV transmits the third-person attack, not
++// this local sequence. Use the same verified plant start as the keypad audio;
++// do not restart on a camera change, render, or seek.
++export function plantViewPose(index,state,snapshot,chosen,third=false){
++  const original={players:snapshot.players,pov:snapshot.pov,animation:null};
++  const now=snapshot.time,slot=chosen?.slot;
++  if(third||!Number.isInteger(slot)||slot<1||chosen.solid===0||chosen.health===0||!Number.isFinite(now))return original;
++  const recorded=chosen.pov===true,local=snapshot.pov;
++  if(recorded?local?.viewModel!=="models/v_c4.mdl":chosen.weapon!=="models/p_c4.mdl")return original;
++  const evidence=index.actions.findLast(a=>a.kind==="plant"&&a.slot===slot&&a.confirmed&&a.source==="recorded C4 animation (estimated start)"&&a.start<=now&&now<a.end&&a.end-a.start>=2.7&&a.end-a.start<=3.4);
++  // A local progress timer can also establish a canceled attempt. Only use
++  // it for the real local C4 view, never for a spectator's unrelated timer.
++  const bar=recorded&&local.slot===slot&&state.teams?.[slot]==="TERRORIST"&&!state.bomb?.planted?state.progress?.[slot]:null;
++  const progress=bar&&progressAt(state,slot,now);
++  const timer=progress&&bar.total>=2.7&&bar.total<=3.4?{start:bar.start,end:bar.end}:null;
++  const action=timer||evidence;
++  if(!action||!Number.isFinite(action.start)||now<action.start||now-action.start>100/33)return original;
++  const source=timer?"recordedPlantProgressAnimation":"reconstructedPlantAnimation";
++  const animation={source,time:action.start,sequence:3};
++  if(recorded){
++    // Never override a current recorded client animation (including cancel
++    // or draw). Missing timing can be recovered from actual plant evidence.
++    const t=local.weaponAnimationTime,seq=local.weaponAnimation;
++    if(Number.isFinite(t)&&(seq===3||t>=action.start-.12)||Number.isInteger(seq)&&seq!==0&&seq!==3)return original;
++    if(Number.isFinite(local.weaponDeployTime)&&local.weaponDeployTime>action.start+.12)return original;
++    return {...original,pov:{...local,weaponAnimation:3,weaponAnimationTime:action.start,weaponBody:local.weaponBody??0},animation};
++  }
++  const actor=snapshot.players?.find(p=>p.slot===slot);
++  if(!actor||actor.weapon!=="models/p_c4.mdl"||Number.isFinite(actor.weaponDeployTime)&&actor.weaponDeployTime>action.start+.12)return original;
++  const event=actor.viewEvent;
++  if(event?.weapon==="c4"&&Number.isInteger(event.sequence)&&Number.isFinite(event.time)&&event.time>=action.start-.12&&event.time<=now)return original;
++  const viewEvent={weapon:"c4",sequence:3,time:action.start,body:0,source,estimated:true};
++  return {...original,players:snapshot.players.map(p=>p===actor?{...p,viewEvent}:p),animation};
 +}
 +export function bombDisplayAt(index,state,now,observedSlot){
 +  const phase=index.phases.findLast(p=>p.time<=now&&now<p.end);
@@ -23855,6 +23893,60 @@ index 0000000..9272878
 +  for(const a of starts){const cues=recovered.filter(x=>x.entity===a.slot&&x.time>=a.start&&x.time<a.end);assert.equal(cues.length,7);}
 +  console.log("PASS real",f,"frames",meta.frames,"plants",starts.length,"keypad cues",recovered.length,"first",recovered[0]);r.free();
 +}
+diff --git a/web/test-plant-view-browser.mjs b/web/test-plant-view-browser.mjs
+new file mode 100644
+index 0000000..3a41dc3
+--- /dev/null
++++ b/web/test-plant-view-browser.mjs
+@@ -0,0 +1,25 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/', assets=process.env.REPLAY_ASSETS,backend=process.env.BACKEND||'webgpu';
++const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();
++const getAsset=async key=>{
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);
++};
++const args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++try{
++ const p=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(process.env.REPLAY_DEMO);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled&&document.querySelectorAll('.timeline-objective-action[data-action=plant]').length>1,null,{timeout:240000});
++ const start=+await p.locator('.timeline-objective-action[data-action=plant]').first().getAttribute('data-time'),slot=+process.env.PLANT_SLOT;
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ const seek=async t=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++ await seek(start+1.25);await p.locator(`.player[data-slot="${slot}"]:not([disabled])`).click();await p.locator('#view3').click();
++ const moment=async dt=>{const t=start+dt;await seek(t);await p.waitForFunction(({t,slot})=>{const v=document.querySelector('#view3d'),a=JSON.parse(v.dataset.viewAnimation||'null'),c=JSON.parse(v.dataset.cameraPose||'null');return Math.abs(+v.dataset.replayFrameTime-t)<.04&&a?.sequence===3&&a.frame>0&&c?.firstPersonPlayer===slot&&v.dataset.viewAnimationSource==='reconstructedPlantAnimation'}, {t,slot},{timeout:90000});return p.locator('#view3d').evaluate(v=>({time:+v.dataset.replayFrameTime,anim:JSON.parse(v.dataset.viewAnimation),source:v.dataset.viewAnimationSource,start:+v.dataset.viewAnimationEventTime}));};
++ const a=await moment(1.25);await p.locator('#canvas3d').screenshot({path:`/tmp/plant-${backend}-1.png`});const b=await moment(1.65);await p.locator('#canvas3d').screenshot({path:`/tmp/plant-${backend}-2.png`});const c=await moment(2.45);await p.locator('#canvas3d').screenshot({path:`/tmp/plant-${backend}-3.png`});const rewind=await moment(1.25);
++ assert.equal(a.start,start);assert(a.anim.frame<b.anim.frame&&b.anim.frame<c.anim.frame);assert(Math.abs(a.anim.frame-rewind.anim.frame)<.03);assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ await seek(start+3.3);await p.waitForFunction(t=>{const v=document.querySelector('#view3d');return Math.abs(+v.dataset.replayFrameTime-t)<.04&&v.dataset.viewAnimationSource!=='reconstructedPlantAnimation';},start+3.3,{timeout:60000});assert.deepEqual(errors,[]);
++ console.log('PASS actual demo native pressbutton',backend,start,slot,a,b,c,rewind);
++}finally{await browser.close()}
+diff --git a/web/test-plant-view.mjs b/web/test-plant-view.mjs
+new file mode 100644
+index 0000000..3e59cb6
+--- /dev/null
++++ b/web/test-plant-view.mjs
+@@ -0,0 +1,17 @@
++import assert from 'node:assert/strict';import fs from 'node:fs';
++import {plantViewPose} from './replay-hud.js';import {withPlantKeypadSounds} from './replay-audio.js';
++const plant={kind:'plant',slot:4,start:10,end:13,confirmed:true,source:'recorded C4 animation (estimated start)'},index={actions:[plant],phases:[{time:13,origin:[0,0,0]}]};
++const actor={slot:4,weapon:'models/p_c4.mdl',solid:2,health:100,weaponDeployTime:8},other={slot:5,weapon:'models/p_c4.mdl',solid:2};
++const snapshot={time:11.5,players:[actor,other]},state={};const p=plantViewPose(index,state,snapshot,actor);
++assert.equal(p.players[0].viewEvent.sequence,3);assert.equal(p.players[0].viewEvent.time,10);assert.equal(p.players[1],other);assert.equal(actor.viewEvent,undefined);assert.equal(p.animation.source,'reconstructedPlantAnimation');
++for(const x of [9.9,13,14])assert.equal(plantViewPose(index,state,{...snapshot,time:x},actor).animation,null);
++assert.equal(plantViewPose(index,state,snapshot,other).animation,null);assert.equal(plantViewPose(index,state,snapshot,actor,true).animation,null);assert.equal(plantViewPose(index,state,snapshot,{...actor,health:0}).animation,null);
++const native={...actor,viewEvent:{weapon:'c4',sequence:3,time:10.1}};assert.equal(plantViewPose(index,state,{...snapshot,players:[native]},native).animation,null);
++const chosen={...actor,pov:true};const local={slot:4,viewModel:'models/v_c4.mdl',weaponAnimation:0,weaponAnimationTime:8};
++assert.equal(plantViewPose(index,state,{...snapshot,pov:local},chosen).pov.weaponAnimation,3);
++const exact={...local,weaponAnimation:3,weaponAnimationTime:10.04};assert.equal(plantViewPose(index,state,{...snapshot,pov:exact},chosen).pov,exact);
++const timerState={teams:{4:'TERRORIST'},progress:{4:{time:10,start:10,end:13,total:3}}};assert.equal(plantViewPose({actions:[]},timerState,{...snapshot,pov:local},chosen).animation.source,'recordedPlantProgressAnimation');
++assert.equal(plantViewPose({actions:[]},{...timerState,progress:{}},{...snapshot,pov:local},chosen).animation,null);
++const cues=withPlantKeypadSounds([],index);assert.equal(cues.length,7);assert(cues.every(e=>Math.abs((e.time-p.animation.time)*33-Math.round((e.time-p.animation.time)*33))<1e-8));
++if(process.env.C4_MDL){const b=fs.readFileSync(process.env.C4_MDL),offset=b.readInt32LE(168)+3*176;assert.equal(b.toString('ascii',offset,offset+11),'pressbutton');assert.equal(b.readFloatLE(offset+32),33);assert.equal(b.readInt32LE(offset+56),101);}
++console.log('PASS native C4 sequence, shared audio timestamps, seek, camera isolation, recorded priority and POV timer');
 diff --git a/web/test-playable-radar-browser.mjs b/web/test-playable-radar-browser.mjs
 new file mode 100644
 index 0000000..67437ec

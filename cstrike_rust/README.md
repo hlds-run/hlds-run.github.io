@@ -563,3 +563,14 @@ hover, does not alter the current roster/state and remains separate from
 wheel/pinch zoom and drag seeks. On touch devices, long-press a round to
 open the same preview without seeking; tap outside or Escape to dismiss.
 No unrecorded hits or fabricated player stats are inferred.
+
+### First-person C4 planting animation
+The approved native `v_c4.mdl` `pressbutton` sequence has 101 frames at
+33 FPS. For HLTV, a confirmed plant and recorded third-person planting
+pose establish an estimated animation start; the original skeletal hand
+motion and seven keypad sound cues share that clock. Actual recorded
+viewmodel animation takes precedence. Local POV can recover missing
+animation timing from recorded C4 progress. The pose is evaluated from
+replay time, not from camera selection or render time; it does not persist
+into another weapon, a different player, or after the plant. HLTV attempts
+without sufficient recorded evidence remain unconfirmed.
