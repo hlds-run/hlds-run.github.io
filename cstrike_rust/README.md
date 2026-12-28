@@ -587,3 +587,14 @@ catalog, the viewer uses a stock team death model (as with native
 and timing. The visual substitution is identified by `modelFallback`;
 nonstandard sequence indices use the stock generic death pose. No custom
 model URL is fetched and no corpse is fabricated from a kill message alone.
+
+### Destructible map brushes
+Recorded `TE_BREAKMODEL` events now persist independently of short-lived
+fragment effects until the recorded round decal reset. On a matching BSP
+CRC, a unique `func_breakable` is matched by its event center, size and
+configured gib model; its original brush is removed from the render and
+occlusion lists. The event also drives the original studio fragment model
+and native-derived deterministic client simulation (the original client
+RNG is not transmitted). Unmatched/ambiguous objects and mismatched map
+revisions are not removed. Absence from a POV packet alone is not proof
+of destruction. Rewind and the next recorded reset restore the brush.
