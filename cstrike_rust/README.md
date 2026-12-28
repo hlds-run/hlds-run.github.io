@@ -770,3 +770,13 @@ projection without modifying the recorded FOV, scope state, radar, aiming
 angles or playback time. World overlays (including recorded aim history and
 Sound ESP) follow the magnified projection; the reticle remains screen-sized.
 A new recording resets the presentation zoom.
+
+### Experimental HLTV recoil estimate
+
+HLTV model angles may already include server punch; the original usercmd
+view angles are not available. The optional default-off HLTV recoil
+estimate (with No Recoil) displays an amber estimated pre-punch direction
+between uniquely matched consecutive recorded AK47 shot anchors with a
+continuous actor and no conflicting recorded boundaries. It does not
+replace the camera, crosshair, recorded trail or events. The estimate
+vanishes when evidence is insufficient, including after the last shot.
