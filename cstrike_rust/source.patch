@@ -9451,10 +9451,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..c8ac321
+index 0000000..013db02
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,577 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10020,12 +10020,25 @@ index 0000000..c8ac321
 +the HUD and reticle remain screen-sized. This magnifies view-model geometry
 +along with the world, so the model can leave the viewport at high magnification.
 +A new recording resets magnification.
++
++### Experimental HLTV recoil estimate
++
++No Recoil removes the replay renderer's extra shake, but server model angles
++can already include game punch. Exact input is not present in HLTV. The
++optional HLTV recoil estimate (default off, No Recoil required) displays
++an amber estimated direction marker between uniquely matched consecutive
++AK47 shots with valid event punch anchors and a continuous recorded actor.
++The bounded reverse-decay approximation leaves the actual camera, reticle,
++recorded aim history and shot events untouched. It vanishes when evidence
++is insufficient, including after the final shot; do not treat it as raw
++mouse input or a cheat-detection verdict.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..1a68c5d
+index 0000000..118f93a
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2208 @@
+@@ -0,0 +1,2220 @@
++import {drawHltvRecoilEstimate} from "./replay-hltv-recoil-overlay.js";
 +import {createViewportZoom} from "./replay-viewport-zoom.js";
 +import {SoundEspIndex,drawSoundEsp} from "./replay-sound-esp.js";
 +import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
@@ -10198,6 +10211,8 @@ index 0000000..1a68c5d
 +  replayBob = true,
 +  replayFlash = true,
 +  replayPunch = true,
++  hltvRecoilEstimateEnabled = false,
++  hltvRecoilRetry = "",
 +  replayNoSpread = false,
 +  aimHistoryEnabled = false,
 +  aimHistoryMs = AIM_HISTORY_DEFAULT,
@@ -10707,6 +10722,7 @@ index 0000000..1a68c5d
 +    delete $("view3d").dataset.viewAnimationSource;
 +    delete $("view3d").dataset.viewAnimationEventTime;
 +    clearAimHistoryData($("hudAim"));clearAimHistoryData($("hudUnderlay"));
++    for(const canvas of [$("hudAim"),$("hudUnderlay")])for(const key of ["hltvRecoilEstimateSource","hltvRecoilEstimatePoint","hltvRecoilEstimateOffset"])delete canvas.dataset[key];
 +    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true, scopeStyle, null, false, null, $("hudUnderlay"));
 +    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","soundEspCount","soundEspMarkers"])delete $("hudAim").dataset[key];
 +    delete $("hudUnderlay").dataset.soundEspCount;delete $("hudUnderlay").dataset.soundEspMarkers;
@@ -10760,7 +10776,9 @@ index 0000000..1a68c5d
 +        angles: chosen.angles,fov:radarFieldOfView,
 +      },markers,snapshot.entities||[],snapshot.time,radarFrameOptions);
 +    const hud=$("hudAim"),underlay=$("hudUnderlay");
-+    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks","soundEspCount","soundEspMarkers"];
++    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks","soundEspCount","soundEspMarkers","hltvRecoilEstimateSource","hltvRecoilEstimatePoint","hltvRecoilEstimateOffset"];
++    const recoilKey=`${snapshot.time}:${chosen.slot}`;
++    if(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv&&!third&&hudMode!=="clean"&&chosen.slot>0&&snapshot.hltvRecoilEstimate?.slot!==chosen.slot&&!playing&&!pending&&hltvRecoilRetry!==recoilKey){hltvRecoilRetry=recoilKey;urgentFrame=true;request();}
 +    const aimKey=`${snapshot.time}:${chosen.slot}:${aimHistoryMs}`;
 +    if(aimHistoryEnabled&&!third&&hudMode!=="clean"&&chosen.slot>0&&snapshot.aimHistory?.slot!==chosen.slot&&!playing&&!pending&&aimHistoryRetry!==aimKey){aimHistoryRetry=aimKey;urgentFrame=true;request();}
 +    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic",safeArea=>{
@@ -10773,10 +10791,13 @@ index 0000000..1a68c5d
 +        drawXray(underlay,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
 +        if(soundEspEnabled&&!third&&camera?.firstPersonPlayer>0&&chosen.solid!==0&&chosen.health!==0)drawSoundEsp(underlay,camera,soundEspIndex?.at(snapshot.time,radarFrameOptions.roundCutoff)||[],safeArea);
 +        if(!third)drawActionProgress(underlay,actionProgress);
++        if(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv&&!third&&chosen.solid!==0&&chosen.health!==0)drawHltvRecoilEstimate(underlay,camera,snapshot.hltvRecoilEstimate?.estimate);
 +        if(aimHistoryEnabled&&!third&&chosen.solid!==0&&chosen.health!==0)drawAimHistory(underlay,snapshot,camera,chosen.slot,aimHistoryMs,!replayPunch);
 +      }
 +    },underlay,replayNoSpread);
 +    for(const key of overlayKeys)if(key in underlay.dataset)hud.dataset[key]=underlay.dataset[key];
++    const recoilHint=!hltvRecoilEstimateEnabled?"Off":replayPunch||!meta?.hltv?"Requires HLTV and No Recoil.":underlay.dataset.hltvRecoilEstimateSource?"Estimated AK47 pre-punch direction; camera remains recorded.":"No matching consecutive shot anchors.";
++    if($("hltvRecoilEstimateStatus").textContent!==recoilHint)$("hltvRecoilEstimateStatus").textContent=recoilHint;
 +    const aimSource=underlay.dataset.aimHistorySource;
 +    const aimHint=!aimHistoryEnabled?"Off":aimSource==="recordedModelPose"?(replayPunch?"Recorded model angles; current camera may include visual recoil.":"Recorded model angles."):aimSource==="recordedClientAngles"?"Recorded pre-shake client angles.":aimSource==="recordedObserverRefdef"?"Recorded observer camera angles.":aimSource==="recordedRefdef"?"Recorded local camera angles.":"No continuous first-person angle history.";
 +    const aimText=aimHint+(underlay.dataset.aimHistorySampled==="true"?" · Sampled to 320 stored frames.":"");
@@ -10893,7 +10914,7 @@ index 0000000..1a68c5d
 +}
 +function clear() {
 +  resetRosterDamage();
-+  aimHistoryRetry="";
++  aimHistoryRetry="";hltvRecoilRetry="";
 +  playerActions.update(null,null,null);povAnalysis.update(null,null,null);
 +  cancelFrameStep();
 +  recordedSettingsEvidence=null;
@@ -11185,7 +11206,7 @@ index 0000000..1a68c5d
 +    }
 +    if (m.request >= drawnReq) {
 +      drawnReq = m.request;
-+      const changed = !frame || frame.time !== m.frame.time || (aimHistoryEnabled&&m.frame.aimHistory!==undefined);
++      const changed = !frame || frame.time !== m.frame.time || (aimHistoryEnabled&&m.frame.aimHistory!==undefined)||(hltvRecoilEstimateEnabled&&m.frame.hltvRecoilEstimate!==undefined);
 +      frame = changed ? m.frame : frame;
 +      if(examplePlan&&!examplePlan.positionValidated&&frame){
 +        examplePlan.positionValidated=true;
@@ -11255,9 +11276,9 @@ index 0000000..1a68c5d
 +  }
 +}
 +function aimHistoryRequest(){
-+ if(!aimHistoryEnabled||chase||directorView||freeCamera.active)return {};
-+ const target=observedTarget(frame,selected,false);
-+ return {aimHistoryMs,aimHistorySlot:target?.slot||selected||0,aimHistoryPov:meta?.hltv===false&&(!selected||selected===meta.localSlot)};
++ if(chase||directorView||freeCamera.active)return {};
++ const target=observedTarget(frame,selected,false),slot=target?.slot||selected||0;
++ return {...(aimHistoryEnabled?{aimHistoryMs,aimHistorySlot:slot,aimHistoryPov:meta?.hltv===false&&(!selected||selected===meta.localSlot)}:{}),...(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv?{hltvRecoilSlot:slot}:{})};
 +}
 +function request() {
 +  if (!meta || pending) return;
@@ -11990,13 +12011,16 @@ index 0000000..1a68c5d
 +  $("noSpread").checked=replayNoSpread;
 +  $("cameraPunch").value=replayPunch?"on":"off";
 +  $("noSpreadSetting").checked=replayNoSpread;
++  $("hltvRecoilEstimateToggle").checked=hltvRecoilEstimateEnabled;
++  $("hltvRecoilEstimateToggle").disabled=replayPunch||!meta?.hltv;
 +}
-+function setNoRecoil(value){replayPunch=!value;syncAimReviewControls();draw();shortcutToggle("No Recoil",value);}
++function setNoRecoil(value){replayPunch=!value;syncAimReviewControls();if(value&&hltvRecoilEstimateEnabled&&meta?.hltv){hltvRecoilRetry="";urgentFrame=true;request();}draw();shortcutToggle("No Recoil",value);}
 +function setNoSpread(value){replayNoSpread=value;syncAimReviewControls();draw();shortcutToggle("No Spread",value);}
 +$("cameraPunch").onchange=e=>setNoRecoil(e.target.value==="off");
 +$("noRecoil").onchange=e=>setNoRecoil(e.target.checked);
 +$("noSpreadSetting").onchange=e=>setNoSpread(e.target.checked);
 +$("noSpread").onchange=e=>setNoSpread(e.target.checked);
++$("hltvRecoilEstimateToggle").onchange=e=>{hltvRecoilEstimateEnabled=e.target.checked;hltvRecoilRetry="";if(hltvRecoilEstimateEnabled){urgentFrame=true;request();}draw();};
 +syncAimReviewControls();
 +function setSoundEsp(enabled){soundEspEnabled=enabled;$("soundEspToggle").checked=enabled;if(enabled&&!soundEspIndex)soundEspIndex=new SoundEspIndex(soundEspReceipts);else if(!enabled)soundEspIndex=null;draw();shortcutToggle("Sound ESP",enabled);}
 +$("soundEspToggle").onchange=e=>setSoundEsp(e.target.checked);
@@ -12363,10 +12387,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f62d4e6
+index 0000000..4eecdfb
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,435 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -12576,7 +12600,7 @@ index 0000000..f62d4e6
 +            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
 +            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
 +            <div id="aimReviewControls" role="group" aria-label="Aim review" hidden>
-+              <label title="Use recorded pre-shake local POV angles and simulated eye; disable estimated HLTV recoil and camera bob. Model angles are not raw mouse input."><input id="noRecoil" type="checkbox" /> No Recoil</label>
++              <label title="Use recorded pre-shake local POV angles and simulated eye; disable added HLTV recoil and camera bob. Recorded HLTV model angles may already contain server punch; raw input is unavailable."><input id="noRecoil" type="checkbox" /> No Recoil</label>
 +              <label title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged."><input id="noSpread" type="checkbox" /> No Spread</label>
 +            </div>
 +            <details id="observerSettings">
@@ -12625,6 +12649,8 @@ index 0000000..f62d4e6
 +                <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
 +                <small id="aimHistoryStatus" class="muted">Off</small>
 +                <label title="Off uses recorded pre-shake local POV angles and a stable simulated eye when available. It disables optional HLTV camera recoil and bob. Raw mouse input is not recorded.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
++                <label title="Estimated pre-punch marker, supported for AK47 only between uniquely matched consecutive HLTV shots. Requires No Recoil. Does not alter recorded camera or input history; no extrapolation after last shot.">HLTV recoil estimate <input id="hltvRecoilEstimateToggle" type="checkbox" disabled /></label>
++                <small class="muted" id="hltvRecoilEstimateStatus">Off</small>
 +                <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
 +                <label title="Mark recorded spatial sound sources in first-person 3D, including through geometry. Not an audibility simulation. (Z)">Sound ESP <input id="soundEspToggle" type="checkbox" aria-keyshortcuts="Z" /></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
@@ -12802,7 +12828,7 @@ index 0000000..f62d4e6
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..57f5c0b
+index 0000000..b64b345
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12815,7 +12841,7 @@ index 0000000..57f5c0b
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-aim-history.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
++  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -15606,6 +15632,120 @@ index 0000000..78bbaf1
 +  }
 +  assertActive(signal,active);
 +  return {textures:loaded,sky:replacedSky,model:manifest.model.name,local:!!file};
++}
+diff --git a/web/replay-hltv-recoil-overlay.js b/web/replay-hltv-recoil-overlay.js
+new file mode 100644
+index 0000000..a047ebf
+--- /dev/null
++++ b/web/replay-hltv-recoil-overlay.js
+@@ -0,0 +1,16 @@
++import {projectAimDirection} from './replay-aim-history.js';
++// An amber alternate marker only: never replace the camera or actual reticle.
++export function drawHltvRecoilEstimate(canvas,camera,estimate){
++ if(!estimate||estimate.slot!==camera?.firstPersonPlayer||camera.recorded||!camera.stableAim)return;
++ const c=canvas.getContext('2d'),w=canvas.width,h=canvas.height,ratio=w/Math.max(1,canvas.clientWidth||w);
++ const angles=camera.angles.map((v,i)=>v-estimate.offset[i]);
++ const point=projectAimDirection(angles,{...camera,fov:camera.projectionFov??camera.fov},w,h);
++ if(!point||point[0]<0||point[0]>w||point[1]<0||point[1]>h)return;
++ canvas.dataset.hltvRecoilEstimateSource=estimate.source;
++ canvas.dataset.hltvRecoilEstimatePoint=JSON.stringify(point.map(n=>n/ratio));
++ canvas.dataset.hltvRecoilEstimateOffset=JSON.stringify(estimate.offset);
++ const [x,y]=point,cx=w/2,cy=h/2;if(Math.hypot(x-cx,y-cy)<3*ratio)return;
++ c.save();c.strokeStyle='#ffbe68';c.fillStyle='#ffcf91';c.lineWidth=1.15*ratio;c.setLineDash([2*ratio,3*ratio]);c.beginPath();c.moveTo(cx,cy);c.lineTo(x,y);c.stroke();c.setLineDash([]);
++ const r=4*ratio;c.beginPath();c.moveTo(x,y-r);c.lineTo(x+r,y);c.lineTo(x,y+r);c.lineTo(x-r,y);c.closePath();c.stroke();
++ c.font=`600 ${9*ratio}px system-ui`;c.textBaseline='middle';c.shadowColor='#000';c.shadowBlur=2*ratio;c.fillText('Est.',x+6*ratio,y);c.restore();
++}
+diff --git a/web/replay-hltv-recoil.js b/web/replay-hltv-recoil.js
+new file mode 100644
+index 0000000..e1dd509
+--- /dev/null
++++ b/web/replay-hltv-recoil.js
+@@ -0,0 +1,86 @@
++// Optional *estimated* pre-punch direction for continuous AK47 fire.
++// GoldSrc PM_CheckParameters adds then exposes cmd angles + decayed punch;
++// the AK event transmits the pre-KickBack pitch/yaw. Without usercmd msec,
++// punch roll, and post-last-shot state there is no exact inverse. This module
++// never changes camera, recorded trajectory, shot, or player input data.
++const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
++const wrap=n=>((n+180)%360+360)%360-180;
++const distance=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
++const upper=(list,t)=>{let lo=0,hi=list.length;while(lo<hi){const m=(lo+hi)>>>1;if(list[m].time<=t)lo=m+1;else hi=m;}return lo;};
++const AK='events/ak47.sc',MODEL='models/p_ak47.mdl';
++const validPunch=p=>vector(p)&&p[2]===0&&Math.hypot(p[0],p[1])<=8;
++export function reversePunchEstimate(time,first,next){
++ if(!Number.isFinite(time)||!first||!next||!validPunch(first.punch)||!validPunch(next.punch)||!(next.time-first.time>=.075&&next.time-first.time<=.125)||time<first.time||time>next.time)return null;
++ if(time===first.time)return first.punch.slice();
++ const magnitude=Math.hypot(next.punch[0],next.punch[1]);
++ if(magnitude<.01)return null; // zero endpoint can't establish earlier magnitude/direction
++ // Continuous approximation of native discrete PM_DropPunchAngle: dL/dt = -10 - 0.5*L.
++ // Direction is fixed only until the next perturbation; bounded to a single shot interval.
++ const length=(magnitude+20)*Math.exp(.5*(next.time-time))-20;
++ if(!Number.isFinite(length)||length>10)return null;
++ return next.punch.map(n=>n*length/magnitude);
++}
++function anchor(row,raw){
++ if(row.script!==AK||row.weapon!=='ak47'||!row.fire||!validPunch(row.viewPunch)||!vector(row.sound?.origin))return null;
++ const matches=raw.filter(r=>r.script===AK&&r.serviceId===3&&r.argumentsPresent&&r.argumentsWirePresent&&Math.abs(r.time-row.time)<.00001&&(!r.delay||Math.abs(r.delay)<.00001)&&vector(r.arguments?.angles)&&vector(r.arguments?.origin)&&distance(r.arguments.origin,row.sound.origin)<.001&&Array.isArray(r.arguments.integerParameters)&&r.arguments.integerParameters.length===2&&r.arguments.integerParameters.every((n,i)=>Number.isInteger(n)&&Math.abs(n/100-row.viewPunch[i])<.00001));
++ if(matches.length!==1)return null;const r=matches[0];return {time:row.time,angles:r.arguments.angles,origin:r.arguments.origin,punch:row.viewPunch,packetSequence:r.sourcePacketSequence};
++}
++function matchPose(a,rows){
++ const candidates=rows.filter(r=>r.time<=a.time+.00001&&r.time>=a.time-.026&&r.model&&vector(r.model.angles)&&vector(r.model.origin)&&distance(r.model.origin,a.origin)<2&&Math.hypot(3*wrap(r.model.angles[0]-a.angles[0]),wrap(r.model.angles[1]-a.angles[1]))<=.15);
++ if(candidates.length!==1)return null;return candidates[0];
++}
++function add(map,slot,row){if(!map.has(slot))map.set(slot,[]);map.get(slot).push(row);}
++// Raw protocol rows have packet-relative entity indexes, not necessarily a
++// resolved slot. Join only to a unique native normalized event by script,
++// packet time, exact origin and encoded punch. A missing receipt is not evidence.
++export class HltvRecoilEstimate {
++ constructor(events=[],protocol=[],hud=[]){
++  this.events=new Map();this.boundaries=new Map();this.global=[];this.cache=new Map();
++  const raw=new Map();for(const r of protocol)if(r.script===AK)add(raw,r.time,r);
++  for(const e of events)if(Number.isInteger(e.slot)&&Number.isFinite(e.time)&&e.fire){const a=anchor(e,raw.get(e.time)||[]);add(this.events,e.slot,{time:e.time,anchor:a});}
++  for(const list of this.events.values())list.sort((a,b)=>a.time-b.time);
++  const health=new Map(),weapon=new Map();
++  for(const e of [...hud].sort((a,b)=>a.time-b.time)){
++   if(!Number.isFinite(e.time))continue;
++   if(e.kind==='roundOutcome'||e.kind==='roundStart'||e.kind==='health'&&e.slot===0){this.global.push(e);continue;}
++   const slot=e.kind==='death'?e.victim:e.slot;if(!Number.isInteger(slot)||slot<=0)continue;
++   let boundary=['identity','team','death','damageReceived','spectating'].includes(e.kind)||e.kind==='attributes'&&!!(e.flags&1);
++   if(e.kind==='health'){const old=health.get(slot);boundary=e.health===0||old!==undefined&&old!==e.health;health.set(slot,e.health);}
++   if(e.kind==='activeWeapon'){const old=weapon.get(slot);boundary=old!==undefined&&old!==e.weaponId;weapon.set(slot,e.weaponId);}
++   if(boundary)add(this.boundaries,slot,e);
++  }
++ }
++ pair(time,slot,readRows){
++  const list=this.events.get(slot)||[],i=upper(list,time)-1;
++  // At the last exact anchor use the *previous* proven interval, never
++  // invent a post-last-shot correction or jump to a later burst.
++  const a=list[i],b=list[i+1];let first=a?.anchor,next=b?.anchor;
++  if(time===a?.time&&(!next||!reversePunchEstimate(time+.000001,first,next))){first=list[i-1]?.anchor;next=a.anchor;}
++  const correction=reversePunchEstimate(time,first,next);if(!correction)return null;
++  const key=`${slot}:${first.time}:${next.time}`;let certificate=this.cache.get(key);
++  if(certificate===undefined){
++   certificate=null;
++   const start=first.time-.027,end=next.time+.001;
++   const hasBoundary=list=>{const i=upper(list,start);return i<list.length&&list[i].time<=end;};
++   if(!hasBoundary(this.global)&&!hasBoundary(this.boundaries.get(slot)||[])){
++    const result=readRows(next.time+.001,Math.ceil((end-start)*1000),slot),rows=result?.rows||[];
++    const m1=matchPose(first,rows),m2=matchPose(next,rows);
++    if(!result?.sampled&&m1&&m2&&m1.time<m2.time&&m1.model.uid>0&&m1.model.uid===m2.model.uid){
++     const interval=rows.filter(r=>r.time>=m1.time&&r.time<=next.time+.001);
++     let continuous=interval.length>=2&&interval[0]===m1&&interval.at(-1).time>=m2.time;
++     for(let j=0;j<interval.length&&continuous;j++){
++      const p=interval[j],q=interval[j-1];continuous=p.model?.uid===m1.model.uid&&p.model.hull===m1.model.hull&&vector(p.model.origin)&&vector(p.model.angles)&&(!q||p.time>q.time&&p.time-q.time<=.04&&distance(p.model.origin,q.model.origin)<=128);
++     }
++     if(continuous)certificate={uid:m1.model.uid,matchedSampleTimes:[m1.time,m2.time],packetTimes:[first.time,next.time]};
++    }
++   }
++   if(this.cache.size>=256)this.cache.delete(this.cache.keys().next().value);this.cache.set(key,certificate);
++  }
++  return certificate?{source:'estimatedHltvAk47ReversePunchDecay',slot,offset:correction,...certificate}:null;
++ }
++ at(frame,slot,readRows){
++  const p=frame?.players?.find(p=>p.slot===slot),id=frame?.roster?.find(p=>p.slot===slot)?.userId;
++  if(!p||p.solid===0||p.weapon!==MODEL||id==null)return null;
++  const estimate=this.pair(frame.time,slot,readRows);return estimate?.uid===id&&!(Number.isFinite(frame.roundResetTime)&&frame.roundResetTime>estimate.packetTimes[0])?estimate:null;
++ }
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
@@ -24991,6 +25131,43 @@ index 0000000..ebd3f6c
 + assert.equal(await non.locator(".headshot").count(),0,"non-headshot must not receive the icon");
 + assert.deepEqual(errors,[]);console.log("PASS genuine pinned Valve headshot symbol rendered on actual DeathMsg, absent on non-headshot");
 +}finally{await browser.close();}
+diff --git a/web/test-hltv-recoil-browser.mjs b/web/test-hltv-recoil-browser.mjs
+new file mode 100644
+index 0000000..047829a
+--- /dev/null
++++ b/web/test-hltv-recoil-browser.mjs
+@@ -0,0 +1,8 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';
++const {REPLAY_DEM,REPLAY_ASSETS,REPLAY_URL='http://127.0.0.1:8772/',REPLAY_SCREENSHOTS='/tmp',CHROMIUM}=process.env;assert.ok(REPLAY_DEM&&REPLAY_ASSETS);const base='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const slot=8,absolute=2465.146986328125,sample={time:2464.77099609375};
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});const errors=[];
++try{const p=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1});p.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});await p.route(base+'**',async r=>{const name=r.request().url().slice(base.length),body=await fs.readFile(REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(REPLAY_URL);await p.locator('#demo').setInputFiles(REPLAY_DEM);await p.waitForFunction(()=>+document.querySelector('#seek').max>3400&&!document.querySelector('#view3').disabled,null,{timeout:180000});console.log('decoded');
++async function seek(t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.0008,t,{timeout:40000})}
++await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},sample.time);await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.001,sample.time,{timeout:60000});assert.equal(await p.locator('#hltvRecoilEstimateToggle').isChecked(),false);assert.equal(await p.locator('#hltvRecoilEstimateToggle').isDisabled(),true);await p.locator('#noRecoil').check();await p.locator('#noSpread').check();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').stableAim===true&&document.querySelector("#hudAim").dataset.crosshairSpread==="fixed");assert.equal(await p.locator('#hltvRecoilEstimateToggle').isDisabled(),false);
++const get=()=>p.evaluate(()=>{const d=document.querySelector('#hudAim').dataset,c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose);return{angles:c.angles,origin:c.origin,source:d.hltvRecoilEstimateSource??null,point:d.hltvRecoilEstimatePoint??null,offset:d.hltvRecoilEstimateOffset??null,actualAim:d.aim,spread:d.crosshairSpread};});const before=await get();assert.equal(before.source,null);await p.locator('#observerSettings > summary').click();await p.locator('#hltvRecoilEstimateToggle').check();await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource==='estimatedHltvAk47ReversePunchDecay',null,{timeout:30000});const during=await get();assert.deepEqual(during.angles,before.angles);assert.deepEqual(during.origin,before.origin);assert.equal(during.actualAim,before.actualAim);assert.equal(during.spread,before.spread);console.log('marker during OHKAY actual AK burst',during);await p.screenshot({path:REPLAY_SCREENSHOTS+'/recoil-estimate-marker.png'});if(await p.locator('#viewportZoom').count()){const size=await p.locator('#hudAim').evaluate(c=>[c.clientWidth,c.clientHeight]);await p.locator('#canvas3d').evaluate(el=>el.dispatchEvent(new WheelEvent('wheel',{deltaY:-240,cancelable:true,bubbles:true})));await p.waitForFunction(()=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'{}');return c.viewportZoom>1.5&&Math.abs(c.viewportZoom-Number(v.dataset.viewportZoomTarget))<.001;});const z=await get(),factor=await p.locator('#view3d').evaluate(v=>JSON.parse(v.dataset.cameraPose).viewportZoom),a=JSON.parse(during.point),b=JSON.parse(z.point);assert.deepEqual(z.angles,during.angles);for(let i=0;i<2;i++)assert(Math.abs(b[i]-size[i]/2-(a[i]-size[i]/2)*factor)<.5);await p.locator('[data-zoom-reset]').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').viewportZoom===1);assert.deepEqual(await get(),during);console.log('PASS estimated marker registered to perspective zoom and reset');}
++await seek(absolute);await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource);assert.equal((await get()).source,null);await seek(sample.time);await p.waitForFunction(()=>document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource==='estimatedHltvAk47ReversePunchDecay');assert.deepEqual(await get(),during);await p.locator('#noRecoil').uncheck();await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource);await p.locator('#noRecoil').check();await p.waitForFunction(()=>document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource==='estimatedHltvAk47ReversePunchDecay');await p.locator('#chase').click();await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.hltvRecoilEstimateSource);assert.deepEqual(errors,[]);console.log('PASS default off, exact recorded camera unchanged, deterministic marker, no extrapolation after last shot, No Recoil and first-person only');await fs.writeFile(REPLAY_SCREENSHOTS+'/recoil-overlay-receipt.json',JSON.stringify({before,during},null,2));}finally{await browser.close()}
+diff --git a/web/test-hltv-recoil.mjs b/web/test-hltv-recoil.mjs
+new file mode 100644
+index 0000000..6ad3ce3
+--- /dev/null
++++ b/web/test-hltv-recoil.mjs
+@@ -0,0 +1,17 @@
++import assert from 'node:assert/strict';import {HltvRecoilEstimate,reversePunchEstimate} from './replay-hltv-recoil.js';
++// A known 100 Hz native decay trajectory, exact pre-shot endpoint. The
++// continuous inverse is close but explicitly approximate at finite msec.
++const start=[-2.2,.7,0],step=.01,forward=[start];for(let i=1;i<=10;i++){let p=forward.at(-1),n=Math.hypot(...p);forward.push(p.map(v=>v*Math.max(0,n-(10+n*.5)*step)/n));}
++const first={time:0,punch:[0,0,0]},next={time:.1,punch:forward[10]};let maxError=0;for(let i=1;i<=10;i++)maxError=Math.max(maxError,Math.hypot(...reversePunchEstimate(i*step,first,next).map((v,j)=>v-forward[i][j])));assert.ok(maxError<.01);assert.equal(reversePunchEstimate(.101,first,next),null);assert.equal(reversePunchEstimate(.05,first,{time:.2,punch:[-1,0,0]}),null);assert.equal(reversePunchEstimate(.05,first,{time:.1,punch:[0,0,0]}),null);
++// Raw receipts carry packet-relative entity ids. Only a unique join to the
++// normalized slot and a uniquely matching stored model sample validates pair.
++const slot=8,uid=9,weapon='models/p_ak47.mdl',a={time:1,angles:[0,10,0],origin:[0,0,0],punch:[0,0,0]},b={time:1.1,angles:[.5,20,0],origin:[0,0,0],punch:[-1,.2,0]};
++const event=x=>({slot,time:x.time,script:'events/ak47.sc',weapon:'ak47',fire:true,viewPunch:x.punch,sound:{origin:x.origin}}),raw=x=>({time:x.time,script:'events/ak47.sc',serviceId:3,argumentsPresent:true,argumentsWirePresent:true,arguments:{angles:x.angles,origin:x.origin,integerParameters:x.punch.slice(0,2).map(n=>n*100)}});
++const rows=Array.from({length:14},(_,i)=>({time:+(.98+i*.01).toFixed(2),model:{slot,uid,hull:0,origin:[0,0,0],angles:i===1?a.angles:i===11?b.angles:[.25,10+i*.7,0]}}));
++const frame=(time,extra={})=>({time,players:[{slot,weapon,solid:3,...extra}],roster:[{slot,userId:uid}]});const read=()=>({sampled:false,rows});
++// In real packets the matching model samples precede the event by a small
++// bounded interval; the correction uses packet timestamps as approximate anchors.
++const index=new HltvRecoilEstimate([event(a),event(b)],[raw(a),raw(b)]);const valid=index.at(frame(1.05),slot,read);assert.ok(valid);assert.equal(valid.source,'estimatedHltvAk47ReversePunchDecay');assert.deepEqual(valid.matchedSampleTimes,[.99,1.09]);assert.deepEqual(index.at(frame(1.05),slot,read),valid);assert.equal(index.at(frame(1.101),slot,read),null);assert.equal(index.at(frame(.999),slot,read),null);assert.equal(index.at({...frame(1.05),roundResetTime:1.04},slot,read),null);assert.equal(index.at(frame(1.05,{weapon:'models/p_m4a1.mdl'}),slot,read),null);assert.equal(index.at(frame(1.05,{solid:0}),slot,read),null);assert.equal(index.at({...frame(1.05),roster:[{slot,userId:uid+1}]},slot,read),null);
++for(const bad of [{raw:[raw(a),raw(a),raw(b)]},{hud:[{kind:'health',slot,time:.9,health:100},{kind:'health',slot,time:1.04,health:90}]},{hud:[{kind:'roundOutcome',time:1.04}]},{events:[event(a),{slot,time:1.05,script:'events/deagle.sc',weapon:'deagle',fire:true},event(b)]},{rows:rows.map((r,i)=>i===8?{...r,model:{...r.model,uid:10}}:r)},{rows:rows.map((r,i)=>i===8?{...r,model:{...r.model,origin:[129,0,0]}}:r)},{rows:rows.filter((r,i)=>i<4||i>9)},{rows:rows.map((r,i)=>i===2?{...r,model:{...r.model,angles:a.angles}}:r)}]){
++ const x=new HltvRecoilEstimate(bad.events??[event(a),event(b)],bad.raw??[raw(a),raw(b)],bad.hud??[]);assert.equal(x.at(frame(1.05),slot,()=>({sampled:false,rows:bad.rows??rows})),null);}
++console.log('PASS synthetic PM decay',maxError,'deg; unique source join and motion samples; gap, teleport, identity, weapon, health, round and final-shot guards.');
 diff --git a/web/test-hud-metadata-browser.mjs b/web/test-hud-metadata-browser.mjs
 new file mode 100644
 index 0000000..9888c20
@@ -32560,16 +32737,18 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..168254b
+index 0000000..c18fba7
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,171 @@
++import {HltvRecoilEstimate} from "./replay-hltv-recoil.js";
 +import {overviewDetails} from "./replay-overview-details.js";
 +import {stepTime} from "./replay-time.js";
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {collectPlantEvidence} from "./replay-hud.js";
 +import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
++let recoilIndex,recoilClientEvents=[],recoilHudEvents=[],recoilHltv=false;
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,decoding=false,previewEnd=null,wantsMorePreview=false,
 +  ready = init();
 +function fieldsFor(group,id){
@@ -32584,6 +32763,14 @@ index 0000000..168254b
 +}
 +function frameWithAimHistory(time,m){
 + const frame=JSON.parse(decoder.frame(time));
++ if(m.hltvRecoilSlot>0){
++  const slot=m.hltvRecoilSlot;let estimate=null;
++  if(recoilHltv&&!decoding&&typeof decoder.aim_history==='function'){
++   if(!recoilIndex)recoilIndex=new HltvRecoilEstimate(recoilClientEvents,JSON.parse(decoder.protocol_client_metadata()),recoilHudEvents);
++   estimate=recoilIndex.at(frame,slot,(t,ms,slot)=>JSON.parse(decoder.aim_history(t,ms,slot)));
++  }
++  frame.hltvRecoilEstimate={slot,estimate};
++ }
 + if(m.aimHistoryMs&&typeof decoder.aim_history==="function"){
 +  const slot=m.aimHistoryPov&&Number.isInteger(frame.pov?.cameraPlayer)?frame.pov.cameraPlayer:m.aimHistorySlot;
 +  if(Number.isInteger(slot)&&slot>0)frame.aimHistory={slot,...JSON.parse(decoder.aim_history(frame.time,m.aimHistoryMs,slot))};
@@ -32599,15 +32786,15 @@ index 0000000..168254b
 +      decoder = m.file ? await uploadDemo(m.file,DemoInput,(read,total)=>self.postMessage({kind:"progress",phase:"reading",read,total}))
 +        : new Replay(new Uint8Array(m.bytes));
 +      self.postMessage({kind:"progress",phase:"decoding",meta:{frames:0}});
-+      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;
++      fieldsIndex=new ProtocolFieldIndex();loadedFields=new Set();localPredictionIndex=null;recoilIndex=null;recoilClientEvents=[];recoilHudEvents=[];recoilHltv=false;
 +      decoding=true;previewEnd=null;wantsMorePreview=false;
 +      let complete=false,previewSent=false,nextProgress=0,nextPreview=0;
 +      const plantCache=new Map();
-+      const snapshot=(kind,meta)=>{const events=JSON.parse(decoder.events());return {
++      const snapshot=(kind,meta)=>{const events=JSON.parse(decoder.events()),clientEvents=JSON.parse(decoder.client_events());if(kind==="loaded"&&meta.hltv){recoilIndex=null;recoilClientEvents=clientEvents;recoilHudEvents=events;recoilHltv=true;}return {
 +        kind,meta,events,localHudEvents:JSON.parse(decoder.local_hud_events()),
 +        displayMessages:JSON.parse(decoder.display_messages()),
 +        plantEvidence:collectPlantEvidence(events,t=>JSON.parse(decoder.frame(Math.max(meta.start,t))),plantCache),
-+        sounds:JSON.parse(decoder.sound_events()),clientEvents:JSON.parse(decoder.client_events()),
++        sounds:JSON.parse(decoder.sound_events()),clientEvents,
 +        inventory:kind==="loaded"?JSON.parse(decoder.protocol_inventory()):[],
 +        wireSummary:kind==="loaded"?JSON.parse(decoder.wire_summary()):null,
 +        effectAssets:JSON.parse(decoder.effect_assets()),sprayInventory:JSON.parse(decoder.spray_inventory()),
