@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..7c71c9d
+index 0000000..40656e6
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1428 @@
+@@ -0,0 +1,1449 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -734,6 +734,20 @@ index 0000000..7c71c9d
 +    r.iter()
 +        .all(|n| n.is_finite() && n.abs() < 1e6)
 +        .then_some(r)
++}
++
++/// Native V_CalcNormalRefdef adds this exact angular term to the already
++/// constructed living local camera. Never use clientdata punch (different
++/// sample source), command angles, or inferred target association instead.
++fn local_refdef_punch(local:&Value,camera_player:Option<u64>)->Option<Vec3>{
++    let slot=local["slot"].as_u64().filter(|n|(1..=32).contains(n))?;
++    if camera_player!=Some(slot)||local["spectator"]!=false||local["intermission"]!=false
++        ||!local["health"].as_i64().is_some_and(|h|h>0)
++        ||!local["observerMode"].as_i64().is_none_or(|m|m==0)
++        ||!matches!(local["cameraPlayerSource"].as_str(),Some("recordedLocalPlayer"|"recordedViewEntity")){
++        return None;
++    }
++    vec3(&local["refdefPunch"]).filter(|p|p.iter().all(|v|v.abs()<=45.)).map(Vec3::from)
 +}
 +
 +/// Smooth only the recorded animation fraction between matching samples. Do not
@@ -1241,9 +1255,13 @@ index 0000000..7c71c9d
 +        // Native V_CalcNormalRefdef positions/orients the weapon from
 +        // the input angles before adding punch to the eye's view angles.
 +        let input_view_angles=view_angles;
-+        // The local POV's refdef already contains its camera punch. Never add
-+        // it twice. HLTV only records event offsets, not the full spectator
-+        // camera's continuous punch state; a bounded visual transition is optional.
++        // On preserves the exact recorded refdef. Off removes only the
++        // recorded additive engine punch of the native living recorder, not
++        // other camera motion (roll, idle, shake, input angles).
++        let recorded_punch=if recorded_pov{local_refdef_punch(local,camera_player)}else{None};
++        let removed_punch=recorded_punch.filter(|_|frame["replayPunch"]==false);
++        if let Some(punch)=removed_punch{view_angles-=punch;}
++        // HLTV only records event offsets, not continuous spectator punch.
 +        let mut replay_punch=Vec3::ZERO;
 +        if !recorded_pov&&!third_person&&alive&&frame["replayPunch"]!=false {
 +            let event=&target["viewEvent"];
@@ -1323,7 +1341,8 @@ index 0000000..7c71c9d
 +        }
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"}});
++            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
++            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array())});
 +        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]==false{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
 +        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
 +        if director_pose.is_some(){
@@ -1810,7 +1829,9 @@ index 0000000..7c71c9d
 +                    // positions; reconstruct only the orientation term when
 +                    // the observed position differential supports it.
 +                    if let Some(punch)=vec3(&local["refdefPunch"]).filter(|p|p.iter().all(|v|v.abs()<=45.)){
-+                        let pre=view.angles-Vec3::from(punch);
++                        // Use the original recorded camera basis even when
++                        // the observer has already removed punch from the eye.
++                        let pre=input_view_angles-Vec3::from(punch);
 +                        let client=vec3(&local["clientAngles"]).map(Vec3::from);
 +                        let basis=if spectator_eye{pre}else{client.unwrap_or(pre)};
 +                        let cross=vec3(&local["crosshairAngles"]).filter(|p|p.iter().all(|v|v.abs()<=90.)).map(Vec3::from).unwrap_or(Vec3::ZERO);
@@ -9288,10 +9309,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1310389
+index 0000000..5c00244
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,512 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9802,6 +9823,8 @@ index 0000000..1310389
 +player aim using team-colored, depth-tested world-space ribbons, with a posed
 +explicit muzzle attachment when available or an estimated eye origin. They
 +are not recorded shots or hits and require a checksum-matching BSP.
++
++**Camera recoil:** default On preserves the original POV refdef exactly. Off subtracts only a valid recorded refdef punchangle from the identified living recording player’s first-person camera. Input movement, eye position, bob, roll/idle/shake, weapon animation and camera identity are unchanged; it does not recover raw mouse movement. Third-person/director/nonlocal recorded cameras remain unchanged; HLTV retains its separate event-based estimate.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
 index 0000000..559d59f
@@ -12059,7 +12082,7 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..cd20d33
+index 0000000..bcf71d8
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,407 @@
@@ -12297,7 +12320,7 @@ index 0000000..cd20d33
 +                <label title="Estimated marks and metal impact sparks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks / impacts <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
 +                <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
 +                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
-+                <label title="Optional HLTV camera recoil from recorded virtual fire events. Recorded POV camera remains unchanged.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
++                <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
@@ -26381,6 +26404,66 @@ index 0000000..63166cd
 +assert.equal(radarActors({...frame,pov:{...pov,intermission:true}}),frame.players);
 +assert.equal(radarActors({players:frame.players}),frame.players);
 +console.log('PASS local simulation position in radar, no substitution for HLTV or remote/intermission camera');
+diff --git a/web/test-pov-recoil-browser.mjs b/web/test-pov-recoil-browser.mjs
+new file mode 100644
+index 0000000..5a88b88
+--- /dev/null
++++ b/web/test-pov-recoil-browser.mjs
+@@ -0,0 +1,54 @@
++import fs from 'node:fs/promises';
++import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++const {REPLAY_POV,REPLAY_HLTV,REPLAY_ASSETS,REPLAY_URL,CHROMIUM,REPLAY_SCREENSHOTS='/tmp',BACKEND='webgpu'}=process.env;assert(REPLAY_POV&&REPLAY_HLTV&&REPLAY_ASSETS&&REPLAY_URL&&CHROMIUM);
++const {initSync,Replay}=await import('./pkg/cstrike_web.js');initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const errors=[];
++const near=(a,b,tol=.003)=>{assert(a&&b&&a.length===b.length);a.forEach((v,i)=>assert(Math.abs(v-b[i])<tol,JSON.stringify({a,b,i,tol})));};
++const get=p=>p.locator('#view3d').evaluate(v=>({time:+v.dataset.replayFrameTime,camera:JSON.parse(v.dataset.cameraPose||'null'),animation:v.dataset.viewAnimation}));
++const wait=(p,fn,arg)=>p.waitForFunction(fn,arg,{timeout:120000});
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);await wait(p,t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.03,t);}
++async function open(file,time,slot){
++ const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await fs.readFile(REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});
++ await p.goto(REPLAY_URL);await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},BACKEND);
++ await p.locator('#demo').setInputFiles(file);await wait(p,()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled);
++ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
++ await p.locator('#view3').click();await seek(p,time);
++ assert.equal(await p.locator('#view3d').getAttribute('data-backend'),BACKEND);return p;
++}
++async function toggle(p,value,source){await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption(value);if(source)await wait(p,s=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource===s,source);await p.locator('#observerSettings > summary').click();}
++async function decode(file){const r=new Replay(await fs.readFile(file));while(!r.step(4096)){};return r;}
++try{
++ const r=await decode(REPLAY_POV);let p=await open(REPLAY_POV,4997.19189453125,null);
++ await wait(p,()=>{const q=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return q.recorded&&q.gunOrigin&&q.gunAngles&&q.recordedPunch?.some(v=>Math.abs(v)>1.);});
++ const on=await get(p),raw=JSON.parse(r.frame(on.time)).pov;
++ assert.equal(raw.usercmd.buttons&1,1,'real recorded Attack action');assert(raw.slot===raw.cameraPlayer&&raw.health>0);assert.equal(on.camera.firstPersonPlayer,raw.slot);
++ near(on.camera.angles,raw.angles);near(on.camera.origin,raw.origin);near(on.camera.gunOrigin,raw.gunOrigin);near(on.camera.recordedPunch,raw.refdefPunch);assert.equal(on.camera.removedPunch,null);
++ const onPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-on.png`});
++ await toggle(p,'off','recordedRefdefPunchRemoved');const off=await get(p);
++ assert.equal(off.time,on.time);near(off.camera.angles,raw.angles.map((v,i)=>v-raw.refdefPunch[i]));near(off.camera.removedPunch,raw.refdefPunch);
++ near(off.camera.origin,on.camera.origin);near(off.camera.gunOrigin,on.camera.gunOrigin);near(off.camera.gunAngles,on.camera.gunAngles);assert.equal(off.animation,on.animation);assert.equal(off.camera.firstPersonPlayer,on.camera.firstPersonPlayer);
++ const offPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-off.png`});assert.notDeepEqual(onPixels,offPixels);
++ await toggle(p,'on','recordedRefdef');const restored=await get(p);near(restored.camera.angles,on.camera.angles);near(restored.camera.gunAngles,on.camera.gunAngles);assert.equal(restored.camera.removedPunch,null);
++ const restoredPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-restored.png`});assert.deepEqual(restoredPixels,onPixels,'restore exact original pixels');
++ // Another real firing sample with both pitch and yaw components, plus rewind.
++ await seek(p,5079.93896484375);const yawOn=await get(p),yaw=JSON.parse(r.frame(yawOn.time)).pov;assert(Math.abs(yaw.refdefPunch[0])>1&&Math.abs(yaw.refdefPunch[1])>.5);await toggle(p,'off','recordedRefdefPunchRemoved');const yawOff=await get(p);near(yawOff.camera.angles,yaw.angles.map((v,i)=>v-yaw.refdefPunch[i]));
++ await seek(p,4997.19189453125);const rewind=await get(p);near(rewind.camera.angles,off.camera.angles);near(rewind.camera.gunAngles,off.camera.gunAngles);
++ await p.locator('#chase').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').firstPersonPlayer===null);const chaseOff=await get(p);assert.equal(chaseOff.camera.removedPunch,null);await toggle(p,'on','none');const chaseOn=await get(p);near(chaseOn.camera.origin,chaseOff.camera.origin);near(chaseOn.camera.angles,chaseOff.camera.angles);
++ console.log('PASS',BACKEND,'real POV attack/recoil pitch+yaw, camera/weapon identity, exact pixel restore, rewind, chase unchanged',{time:on.time,recorded:raw.angles,punch:raw.refdefPunch,off:off.camera.angles,yawPunch:yaw.refdefPunch});await p.close();r.free();
++ p=await open(REPLAY_HLTV,114.82,6);await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate');const hOn=await get(p);await toggle(p,'off','none');const hOff=await get(p);near(hOff.camera.angles,hOn.camera.angles.map((v,i)=>v-hOn.camera.punch[i]));assert.equal(hOff.camera.removedPunch,null);await toggle(p,'on','eventVisualEstimate');near((await get(p)).camera.angles,hOn.camera.angles);await p.close();console.log('PASS',BACKEND,'HLTV event-based estimate unchanged');
++ if(process.env.REPLAY_REMOTE){
++  const rr=await decode(process.env.REPLAY_REMOTE);p=await open(process.env.REPLAY_REMOTE,646.25,null);
++  await wait(p,()=>{const q=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return q.recorded&&q.firstPersonPlayer===14;});
++  const remoteOn=await get(p),rawRemote=JSON.parse(rr.frame(remoteOn.time)).pov;
++  assert.equal(rawRemote.slot,3);assert.equal(rawRemote.cameraPlayer,14);assert.equal(rawRemote.observerMode,4);assert(!rawRemote.health);
++  near(remoteOn.camera.angles,rawRemote.angles);assert.equal(remoteOn.camera.recordedPunch,null);
++  await toggle(p,'off','recordedRefdef');const remoteOff=await get(p);
++  assert.equal(remoteOff.camera.firstPersonPlayer,14);assert.equal(remoteOff.camera.removedPunch,null);near(remoteOff.camera.angles,remoteOn.camera.angles);near(remoteOff.camera.origin,remoteOn.camera.origin);
++  await p.close();rr.free();console.log('PASS',BACKEND,'real remote spectator refdef and identity unchanged');
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close();}
 diff --git a/web/test-pov-recording.mjs b/web/test-pov-recording.mjs
 new file mode 100644
 index 0000000..3d1efc7
