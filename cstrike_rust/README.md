@@ -739,3 +739,13 @@ C cycles first-person, chase and free cameras, skipping unavailable chase
 poses; A toggles Auto Director outside free flight, O toggles free flight.
 Recorded chat history opens by clicking chat or pressing Y, with bounded
 pages, all-recorded scope and timestamp navigation.
+
+### No Recoil and No Spread
+
+The 3D toolbar provides independent, default-off review controls. No Recoil
+uses the local recorded refdef punch removal and disables the optional HLTV
+recoil estimate. No Spread fixes the displayed crosshair at its resting
+weapon-specific gap, length and opacity regardless of observed movement
+or shots. Actual recorded impacts, trajectories, zoom and events are
+unchanged. Neither option reconstructs physical mouse input. The toolbar
+and Observer settings stay synchronized.
