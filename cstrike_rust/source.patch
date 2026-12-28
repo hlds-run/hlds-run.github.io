@@ -9451,16 +9451,47 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..013db02
+index 0000000..fd00c9d
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,608 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
 +pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT license are preserved.
 +
 +## Status
++
++### Cinema viewing interface
++
++The compact transport and integrated round timeline are always the primary
++navigation. Three viewing profiles share the same recording, playhead, player
++selection, camera mode, zoom, and playback speed:
++
++- **Match** — normal broadcast viewing, quick 2D/3D, X-ray, camera, director,
++  scoreboard and playback controls.
++- **Review** — promotes No Recoil, No Spread, Aim history and Sound ESP to a
++  dedicated strip; the Match and Review analysis-option values are remembered
++  independently for the current browser session. They are off by default.
++- **Clean** — hides observer HUD, X-ray, labels, radar and review aids; restores
++  the previous profile's settings when returning to it. Recorded world effects
++  and audio remain part of the demo.
++
++**Layers** groups players, radar/grenades and HUD visibility. The same panel
++has Watch (camera and player selection, round actions, chat/share/help),
++Review (analysis controls and duration), and Settings (display, audio and
++local assets). Settings → Advanced → Experimental contains the optional HLTV
++recoil estimate; Settings → Advanced → Recorded data contains the event
++inspector and recorded settings. Configuration inputs are moved, not cloned,
++so shortcuts and every existing renderer/decoder action use the same state.
++
++On phones, the Controls button opens a touch-sized sheet with the same four
++groups. Portrait uses an undistorted 16:9 video followed by transport and a
++selected-player card; the roster is expandable. Landscape fits transport into
++the viewport, places the compact player card away from the reticle, and
++moves secondary actions to the sheet. Fullscreen retains idle-hide behavior.
++The 3D viewport remains independent of the timeline and radar wheel gestures.
++
 +
 +- Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
 +- 2D BSP geometry, historical roster and identities, recorded team/score/health/death/FOV/attribute
@@ -9617,7 +9648,7 @@ index 0000000..013db02
 +
 +### Compact mobile playback and contextual scoreboard
 +
-+On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **More** buttons reveal them without reloading the recording; playback, kill navigation, speed, 2D/3D, scoreboard, observer settings and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. The POV timeline begins at the first stored frame matched to an actual Playback-directory network packet (sequence and view bytes), not a sign-on snapshot or the server clock origin. Older absolute decoder timestamps remain available to protocol inspection. Both radar canvases use the recorded local simulation position when the recording is in the player’s own view; CRC-matching maps include these positions as reachability seeds, including disconnected KZ platforms. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
++On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **Controls** buttons reveal examples and grouped actions without reloading the recording; playback, kill navigation, speed, 2D/3D and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. The POV timeline begins at the first stored frame matched to an actual Playback-directory network packet (sequence and view bytes), not a sign-on snapshot or the server clock origin. Older absolute decoder timestamps remain available to protocol inspection. Both radar canvases use the recorded local simulation position when the recording is in the player’s own view; CRC-matching maps include these positions as reachability seeds, including disconnected KZ platforms. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
 +
 +Fullscreen uses native element fullscreen where available. If unavailable or rejected, immersive view fills the visible browser viewport while leaving browser chrome to the browser. The same fullscreen button or Escape exits that fallback; no recording or playback state changes.
 +
@@ -9627,7 +9658,7 @@ index 0000000..013db02
 +
 +**Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events or exact hit positions. For a local POV, only original zero-delay command-6 events with a valid same-frame local refdef and recorded viewheight are eligible; client-view angles stay in their recorded convention. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
 +
-+**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
++**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Settings → HD textures & local resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 +
 +**ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events. For eligible local command-6 fire events, the viewer estimates the shell attachment from the original event-time refdef, matching stock viewmodel and preceding recorded/derived model animation, not the current playback pose. Its own-eye cosmetic appearance uses a deterministic native-range midpoint and the selected hand, and is omitted on an unmatched BSP. Original attachment results, client RNG and collision timing are not recorded.
 +
@@ -9635,7 +9666,7 @@ index 0000000..013db02
 +
 +**X-ray occlusion:** capture player triangles against the world/opaque-brush depth before drawing any studio models; subtract visible player coverage during composition. Visible model triangles cannot generate self-occlusion contours. Name labels are restricted to actors whose sampled bounds are entirely obstructed by map geometry. Partly hidden models can retain only the genuinely occluded contour.
 +
-+Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
++Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Settings → Advanced → Rendering & map fidelity → Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
 +
 +HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef contains the recorded camera movement; the opt-in No Recoil view uses valid pre-shake recorded local client angles and simulated eye position where available.
 +
@@ -9643,7 +9674,7 @@ index 0000000..013db02
 +
 +Open any of 14 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
-+Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
++Recorded HLTV director commands are decoded as typed data in Event Inspector. Watch → Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
 +HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose an active NVG toggle and nonzero train HUD position; flashlight battery and buy-zone status are retained only in Inspector, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 +
@@ -10034,10 +10065,11 @@ index 0000000..013db02
 +mouse input or a cheat-detection verdict.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..118f93a
+index 0000000..51a7139
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2220 @@
+@@ -0,0 +1,2250 @@
++import {installReplayLayout} from "./replay-layout.js";
 +import {drawHltvRecoilEstimate} from "./replay-hltv-recoil-overlay.js";
 +import {createViewportZoom} from "./replay-viewport-zoom.js";
 +import {SoundEspIndex,drawSoundEsp} from "./replay-sound-esp.js";
@@ -10140,6 +10172,7 @@ index 0000000..118f93a
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
++let replayLayout=null, xrayNamesEnabled=true;
 +let soundEspEnabled=false,soundEspReceipts=[],soundEspIndex=null;
 +let radarRoundStarts=[],lastVisibleRadar="auto",soundRadar=new SoundRadarIndex(),radarFovIndex=new RadarFovIndex();
 +const chatHistory=createChatHistory($("chatHistory"),$("chatHistoryToggle"),{
@@ -10443,7 +10476,7 @@ index 0000000..118f93a
 +  $("scopeStyleLabel").hidden = true;
 +  $("handLabel").hidden = true;
 +  $("classicPlayerLabel").hidden = true;
-+  $("viewer").dataset.hudMode = "broadcast";
++  $("viewer").dataset.hudMode = replayLayout?.profile==="clean"?"clean":"broadcast";
 +  $("radarBox").hidden = true;
 +  $("observedPlayer").hidden = true;
 +  setControl($("reset"), "users", "All players", "Escape");
@@ -10788,7 +10821,7 @@ index 0000000..118f93a
 +      $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
 +      if(hudMode!=="clean"){
 +        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
-+        drawXray(underlay,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
++        drawXray(underlay,camera,snapshot.players||[],xrayEnabled&&xrayNamesEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
 +        if(soundEspEnabled&&!third&&camera?.firstPersonPlayer>0&&chosen.solid!==0&&chosen.health!==0)drawSoundEsp(underlay,camera,soundEspIndex?.at(snapshot.time,radarFrameOptions.roundCutoff)||[],safeArea);
 +        if(!third)drawActionProgress(underlay,actionProgress);
 +        if(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv&&!third&&chosen.solid!==0&&chosen.health!==0)drawHltvRecoilEstimate(underlay,camera,snapshot.hltvRecoilEstimate?.estimate);
@@ -10872,12 +10905,10 @@ index 0000000..118f93a
 +function setExamplesExpanded(expanded){
 +  $("examplesSection").dataset.expanded=String(expanded);$("examplesToggle").setAttribute("aria-expanded",String(expanded));$("examplesToggle").textContent=expanded?"Hide examples ▴":"Examples ▾";
 +}
-+function setToolbarExpanded(expanded){
-+  $("replayToolbar").dataset.expanded=String(expanded);$("mobileMore").setAttribute("aria-expanded",String(expanded));$("mobileMore").textContent=expanded?"Less ▴":"More ▾";
-+  if(!expanded)for(const id of ["lighting","audioSettings"]){$(id).open=false;}
-+}
 +function setPlayerReady(ready){
-+  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);updateShareButton();
++  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);
++  if(!ready)replayLayout?.close();
++  updateShareButton();
 +}
 +function updateShareButton(){
 +  const button=$("shareMoment");if(!button)return;
@@ -10900,7 +10931,6 @@ index 0000000..118f93a
 +  if(mode==="pov"){$("povMap").textContent=meta.map;$("povElapsed").textContent="00:00";$("povDuration").textContent="/ "+clock(meta.end-meta.start);}
 +}
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
-+$("mobileMore").onclick=()=>setToolbarExpanded($("replayToolbar").dataset.expanded!=="true");
 +function stop() {
 +  audioWarmGeneration++;audioWarming=false;
 +  previewBuffering=false;
@@ -11325,7 +11355,7 @@ index 0000000..118f93a
 +}
 +function applyHudMode() {
 +  const size = effectiveRadarSize();
-+  $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
++  $("viewer").dataset.hudMode = mode3d || replayLayout?.profile==="clean" ? hudMode : "broadcast";
 +  $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
 +  $("classicTarget").hidden = !mode3d || hudMode !== "classic" || freeCamera.active;
 +  $("radarBox").hidden = !mode3d || hudMode === "clean" || size === "off";
@@ -11517,7 +11547,7 @@ index 0000000..118f93a
 +  const rows=allRows.filter(p=>["TERRORIST","CT"].includes(p.team));
 +  scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
 +  keySlots=assignObserverKeys(rows);
-+  currentRows=rows;
++  currentRows=rows;replayLayout?.updatePlayers(rows,selected);
 +  updateSprayRoster(scoreboardAllRows);
 +  for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
 +  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
@@ -12029,6 +12059,8 @@ index 0000000..118f93a
 +$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
 +$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
 +$("hudMode").onchange = (e) => {
++  if(e.target.value==="clean"&&replayLayout?.profile!=="clean"){replayLayout.selectProfile("clean");return;}
++  if(replayLayout?.profile==="clean"&&e.target.value!=="clean"){const chosen=e.target.value;replayLayout.selectProfile(lastViewingProfile);e.target.value=chosen;}
 +  hudMode = e.target.value;
 +  applyHudMode();
 +  draw();
@@ -12056,7 +12088,7 @@ index 0000000..118f93a
 +const fullscreenActive=()=>document.fullscreenElement===$("viewer")||$("viewer").classList.contains("immersive");
 +function controlsBusy(){
 +  return fullscreenPointerHeld||fullscreenPointerOverControls||
-+    !!fullscreenControls.querySelector(":focus-visible,details[open]")||
++    !!fullscreenControls.querySelector(":focus-visible,#observerSettings[open]")||
 +    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden||chatHistory.open;
 +}
 +function fullscreenControlsAwake(){
@@ -12177,6 +12209,7 @@ index 0000000..118f93a
 +function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 +function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
++  if(replayLayout?.handleKey(e))return;
 +  // Native keyboard scrolling/focus and select controls work in the history.
 +  // Escape closes it before any fullscreen or camera action.
 +  if(chatHistory.open){
@@ -12231,7 +12264,7 @@ index 0000000..118f93a
 +  if(key==="i"){e.preventDefault();if(!meta.hltv)shortcutToggle("POV analysis",povAnalysis.toggle());else shortcutNotice("No original HLTV input");return;}
 +  if(key==="k"){e.preventDefault();shortcutToggle("Player actions",playerActions.toggle());return;}
 +  if(key==="p"){e.preventDefault();const hidden=$("viewer").classList.toggle("hide-player-keys");shortcutToggle("Player keys",!hidden);return;}
-+  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));shortcutToggle("HUD",hudMode!=="clean");return;}
++  if(key==="h"){e.preventDefault();replayLayout.selectProfile(replayLayout.profile==="clean"?lastViewingProfile:"clean");return;}
 +  if(/^[0-9]$/.test(key)&&keySlots.has(key)){
 +    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible)){choosePlayer(slot);playerNotice();}else shortcutNotice("Player unavailable");
 +  }
@@ -12254,6 +12287,34 @@ index 0000000..118f93a
 +});
 +document.addEventListener("visibilitychange", () => {
 +  if (document.hidden){releaseFrameStep();if(playing)stop();}
++});
++// Only review presentation options are profile-specific. Match and Review
++// remember their own values during the session; Clean is strictly visual.
++// Time, target, 2D/3D, zoom, decoder, audio, and shared layer choices survive.
++let lastViewingProfile="match";
++const defaultReviewProfile={aimHistory:false,noRecoil:false,noSpread:false,soundEsp:false,rays:false,estimate:false,hud:"broadcast"};
++const profileState=new Map([["review",{...defaultReviewProfile}]]);
++function applyViewingProfile(next,previous){
++  if(previous!=="clean")profileState.set(previous,{aimHistory:aimHistoryEnabled,noRecoil:!replayPunch,noSpread:replayNoSpread,soundEsp:soundEspEnabled,rays:replayGazeBeams,estimate:hltvRecoilEstimateEnabled,hud:hudMode});
++  if(next!=="clean")lastViewingProfile=next;
++  const saved=profileState.get(next)||defaultReviewProfile;
++  const state=next==="clean"?{...defaultReviewProfile,hud:"clean"}:saved;
++  aimHistoryEnabled=state.aimHistory;replayPunch=!state.noRecoil;replayNoSpread=state.noSpread;
++  soundEspEnabled=state.soundEsp;replayGazeBeams=state.rays;hltvRecoilEstimateEnabled=state.estimate;
++  soundEspIndex=soundEspEnabled?new SoundEspIndex(soundEspReceipts):null;
++  $("aimHistoryToggle").checked=aimHistoryEnabled;$("aimHistoryMs").disabled=!aimHistoryEnabled;
++  $("soundEspToggle").checked=soundEspEnabled;$("gazeBeams").checked=replayGazeBeams;
++  hudMode=state.hud;$("hudMode").value=hudMode;
++  aimHistoryRetry="";hltvRecoilRetry="";syncAimReviewControls();applyHudMode();
++  if(meta&&(aimHistoryEnabled||hltvRecoilEstimateEnabled)){urgentFrame=true;request();}
++  draw();if(meta)shortcutNotice(next[0].toUpperCase()+next.slice(1)+" profile");
++}
++replayLayout=installReplayLayout({
++  onProfile:applyViewingProfile,
++  onNameLabels:value=>{xrayNamesEnabled=value;draw();},
++  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
++  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
++  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();}
 +});
 +restart();
 +
@@ -12828,7 +12889,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..b64b345
+index 0000000..ccb32e9
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12842,7 +12903,7 @@ index 0000000..b64b345
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-layout.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -16932,6 +16993,191 @@ index 0000000..e149d07
 +    exportJson(this.currentPage,"replay-"+safe(this.currentPage.group)+"-"+safe(this.currentPage.name)+"-"+(this.currentPage.offset+1)+".json");
 +  }
 +}
+diff --git a/web/replay-layout.js b/web/replay-layout.js
+new file mode 100644
+index 0000000..41cf334
+--- /dev/null
++++ b/web/replay-layout.js
+@@ -0,0 +1,179 @@
++import {setControl} from "./replay-ui.js";
++
++const get=id=>document.getElementById(id);
++const element=(tag,attrs={},text="")=>{
++ const node=document.createElement(tag);
++ for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);
++ if(text)node.textContent=text;
++ return node;
++};
++const button=(id,label)=>element("button",{id,type:"button"},label);
++const labelOf=id=>get(id)?.closest("label");
++const group=(root,title,open=false)=>{
++ const details=element("details",{class:"layout-group"}),summary=element("summary",{},title),body=element("div",{class:"layout-group-body"});
++ details.open=open;details.append(summary,body);root.append(details);return body;
++};
++const row=(root,id,title)=>{
++ const control=get(id);if(!control)return;
++ const item=element("div",{class:"layout-action"});item.append(element("span",{},title),control);root.append(item);
++};
++const move=(root,...nodes)=>root.append(...nodes.filter(Boolean));
++const checkbox=(root,id,title,checked,onChange)=>{
++ const input=element("input",{id,type:"checkbox"});input.checked=checked;
++ const label=element("label",{},title);label.append(input);root.append(label);input.addEventListener("change",()=>onChange(input.checked));return input;
++};
++const note=(root,text)=>root.append(element("small",{class:"layout-note"},text));
++
++// A single source of truth for every existing control: move, never clone.
++// Defaults and playback state stay in app.js, this module owns disclosure,
++// responsive placement and which profile's quick tools are on screen.
++export function installReplayLayout({onProfile,onNameLabels,onKeyLabels,onKillfeed,onChoosePlayer}){
++ const viewer=get("viewer"),toolbar=get("replayToolbar"),controls=viewer.querySelector(".controls");
++ const settings=get("observerSettings"),panel=settings.querySelector(".settings-popover"),summary=settings.querySelector("summary");
++ const oldAdvanced=panel.querySelector(".observer-advanced");
++ const profiles=element("div",{id:"profileSwitch",class:"profile-switch",role:"group","aria-label":"Viewing profile"});
++ const profileButtons=new Map();
++ for(const [key,title,description] of [["match","Match","Watch the recorded match"],["review","Review","Review aim, camera and recorded effects"],["clean","Clean","Immersive view without observer overlays"]]){
++  const b=button("profile-"+key,title);b.dataset.profile=key;b.title=description;b.setAttribute("aria-pressed",String(key==="match"));profiles.append(b);profileButtons.set(key,b);
++ }
++ const layers=button("layersToggle","Layers");setControl(layers,"layers","Overlay layers");layers.setAttribute("aria-controls","controlPanel");
++ const more=get("mobileMore");more.textContent="Controls";more.setAttribute("aria-controls","controlPanel");more.setAttribute("aria-label","Replay controls");
++ const reviewStrip=element("div",{id:"reviewStrip",class:"review-strip",role:"group","aria-label":"Review quick tools",hidden:""});
++ const reviewLabel=element("span",{class:"review-strip-title"},"Review");
++ reviewStrip.append(reviewLabel);controls.append(reviewStrip);
++ panel.id="controlPanel";panel.classList.add("layout-panel");panel.setAttribute("role","region");panel.setAttribute("aria-label","Replay controls");
++ const top=element("div",{class:"layout-panel-top"}),heading=element("strong",{},"Controls"),closeButton=button("controlPanelClose","×");
++ closeButton.setAttribute("aria-label","Close controls");top.append(heading,closeButton);
++ const tabs=element("div",{class:"layout-tabs",role:"group","aria-label":"Control groups"});top.append(tabs);
++ const pages=element("div",{class:"layout-pages"}),pageMap={},tabMap={};
++ for(const [id,title] of [["watch","Watch"],["layers","Layers"],["review","Review"],["settings","Settings"]]){
++  const b=button("control-tab-"+id,title);b.dataset.controlTab=id;b.setAttribute("aria-controls","control-page-"+id);tabs.append(b);tabMap[id]=b;
++  const page=element("section",{id:"control-page-"+id,class:"layout-page","aria-label":title});pages.append(page);pageMap[id]=page;
++ }
++ // Build detached groups while legacy controls are still in their original
++ // DOM. This also preserves file inputs, selection, and registered listeners.
++ const watch=pageMap.watch, navigation=group(watch,"Playback & camera",true);
++ const playerPicker=element("select",{id:"watchPlayerSelect","aria-label":"Follow recorded player"});playerPicker.append(new Option("Auto follow","0"));
++ const pickerLabel=element("label",{},"Follow player");pickerLabel.append(playerPicker);navigation.append(pickerLabel);
++ playerPicker.addEventListener("change",()=>{onChoosePlayer(Number(playerPicker.value));close();});
++ const cycle=button("watchCameraCycle","Cycle camera");cycle.onclick=()=>{get("chase").click();close();};
++ navigation.append(cycle);
++ const watchProfile=element("select",{id:"watchProfileSelect","aria-label":"Viewing profile in controls"});
++ for(const [key,title] of [["match","Match"],["review","Review"],["clean","Clean"]])watchProfile.append(new Option(title,key));
++ const watchProfileLabel=element("label",{},"Viewing profile");watchProfileLabel.append(watchProfile);navigation.prepend(watchProfileLabel);
++ watchProfile.onchange=()=>{selectProfile(watchProfile.value);close();};
++
++ const syncCycle=()=>{const c=get("chase");cycle.hidden=c.hidden;cycle.disabled=c.disabled;cycle.textContent="Camera: "+({"in-eye":"First-person",chase:"Chase",free:"Free"}[viewer.dataset.cameraMode]||"First-person");};
++ new MutationObserver(syncCycle).observe(viewer,{attributes:true,attributeFilter:["data-camera-mode"]});
++ new MutationObserver(syncCycle).observe(get("chase"),{attributes:true,attributeFilter:["disabled","hidden"]});
++ syncCycle();
++ const actions=element("div",{class:"layout-action-pair"});row(actions,"prevRound","Previous round");row(actions,"nextRound","Next round");navigation.append(actions);
++ row(navigation,"freeCameraToggle","Free camera");row(navigation,"reset","Auto follow / all players");
++ move(navigation,panel.querySelector(".director-controls"),labelOf("classicPlayer"));
++ const match=group(watch,"Match & sharing",true);
++ const scoreShortcut=button("watchScoreboard","Open scoreboard");scoreShortcut.onclick=()=>{get("scoreboardToggle").click();close();};match.append(scoreShortcut);
++ row(match,"chatHistoryToggle","Recorded chat");row(match,"shareMoment","Share moment");row(match,"helpToggle","Keyboard shortcuts");
++
++ const players=group(pageMap.layers,"Players",true);
++ const xray=checkbox(players,"xrayLayerToggle","X-ray silhouettes",false,()=>get("xrayToggle").click());
++ const names=checkbox(players,"xrayNameToggle","X-ray player names",true,onNameLabels);
++ const keys=checkbox(players,"playerKeysToggle","Roster key labels",true,onKeyLabels);
++ move(players,labelOf("rosterMode"));
++ const map=group(pageMap.layers,"Map & grenades",true);
++ move(map,labelOf("radarSize"));row(map,"trailsToggle","Grenade trails");
++ move(map,labelOf("radarSoundRange"));
++ const hud=group(pageMap.layers,"HUD & messages");
++ checkbox(hud,"killfeedToggle","Kill feed",true,onKillfeed);
++ move(hud,labelOf("chatMessagesToggle"),labelOf("hudMessagesToggle"),labelOf("hudMode"));
++ // Clean is a profile, not a second style in the HUD selector. The value
++ // remains available for the application’s existing state contract.
++ hud.querySelector('option[value="clean"]')?.setAttribute("hidden","");
++ const analysis=group(pageMap.review,"Aim & camera",true);
++ const quickHome=element("div",{id:"reviewQuickHome",class:"review-quick-home"});
++ const quick=[get("aimReviewControls"),labelOf("aimHistoryToggle"),labelOf("soundEspToggle")];move(quickHome,...quick);analysis.append(quickHome);
++ move(analysis,labelOf("aimHistoryMs"),get("aimHistoryStatus"),labelOf("gazeBeams"),labelOf("povAnalysisToggle"));
++ const motion=group(pageMap.review,"Viewmodel");move(motion,labelOf("weaponBob"),labelOf("rightHand"),labelOf("scopeStyle"));
++ note(analysis,"Review tools change presentation only. HLTV does not contain raw mouse input.");
++ const options=pageMap.settings;
++ const display=group(options,"Display",true);move(display,labelOf("fpsLimit"),labelOf("barsSize"));
++ const lighting=get("lighting");lighting.classList.add("layout-nested");lighting.querySelector("summary").textContent="Lighting & anti-aliasing";lighting.querySelector("summary").classList.remove("icon-control");move(display,lighting);
++ const audioQuick=get("soundToggle");
++ const audio=get("audioSettings");audio.classList.add("layout-nested");audio.querySelector("summary").textContent="Audio & sound packs";audio.querySelector("summary").classList.remove("icon-control");options.append(audio);
++ // Mute stays in hot access, volume and source configuration remain here.
++ const hd=group(options,"HD textures & local resources");
++ move(hd,labelOf("hdTextures"),get("hdTexturesStatus"),labelOf("hdTextureFile"),get("hdTextureClear"),panel.querySelector(".local-resources"));
++ const advanced=group(options,"Advanced");
++ const rendering=group(advanced,"Rendering & map fidelity");
++ move(rendering,labelOf("gpuBackend"),labelOf("renderThread"),labelOf("radarGeometry"),labelOf("bulletMarks"),get("bulletMarksHint"),labelOf("flashMode"));
++ const technical=group(advanced,"Recorded data");
++ row(technical,"protocolToggle","Event inspector");
++ // The dynamic recorded settings and input overlay controls still find their
++ // original container. Keep it in the chosen hierarchy.
++ const priorControls=[labelOf("cameraPunch"),labelOf("noSpreadSetting")];
++ for(const item of priorControls)if(item)item.hidden=true; // legacy synced aliases, never duplicate live controls
++ const experimental=group(advanced,"Experimental");
++ move(experimental,labelOf("hltvRecoilEstimateToggle"),get("hltvRecoilEstimateStatus"));
++ note(experimental,"Estimates are not recorded input. The original replay is unchanged.");
++ move(technical,oldAdvanced);
++ // Keep original dynamic controls available. Player actions belong in Layers
++ // but may only be created after the first frame; reparent that one row.
++ const dynamic=()=>{const line=labelOf("playerActionsToggle");if(line&&line.parentElement!==hud)hud.prepend(line);};
++ dynamic();new MutationObserver(dynamic).observe(oldAdvanced,{childList:true});
++ panel.replaceChildren(top,pages);
++ // Existing transport/seek timeline remains the only timeline.
++ const transport=element("div",{class:"cinema-transport"}),main=element("div",{class:"cinema-main-actions"}),view=element("div",{class:"cinema-view-actions"});
++ move(transport,get("prev"),get("play"),get("next"),get("time"),get("speed").closest("label"),audioQuick);
++ move(main,profiles,get("scoreboardToggle"));
++ move(view,toolbar.querySelector(".view-switch"),get("chase"),get("directorAuto"),get("xrayToggle"),layers,settings,more,get("fullscreen"));
++ toolbar.replaceChildren(transport,main,view);
++ // Mobile roster is a disclosure rather than permanently obscuring the
++ // replay. Desktop keeps existing full or compact roster preferences.
++ const deck=viewer.querySelector(".spectator-deck"),roster=button("rosterDisclosure","Players");
++ roster.setAttribute("aria-controls","rosterCT rosterT");roster.setAttribute("aria-expanded","false");deck.append(roster);
++ viewer.dataset.mobileRosterOpen="false";roster.onclick=()=>{const open=viewer.dataset.mobileRosterOpen!=="true";viewer.dataset.mobileRosterOpen=String(open);roster.setAttribute("aria-expanded",String(open));roster.textContent=open?"Hide players":"Players";};
++ let profile="match",tab="settings",opener=summary;
++ function showTab(next){
++  tab=next;
++  for(const [key,p] of Object.entries(pageMap)){p.hidden=key!==tab;tabMap[key].setAttribute("aria-pressed",String(key===tab));}
++  heading.textContent=tab==="layers"?"Overlay layers":tab==="settings"?"Settings":tab==="review"?"Review tools":"Replay controls";
++  panel.querySelector(".layout-pages").scrollTop=0;
++ }
++ function syncOpen(){const value=String(settings.open);summary.setAttribute("aria-expanded",value);more.setAttribute("aria-expanded",value);layers.setAttribute("aria-expanded",String(settings.open&&tab==="layers"));if(!settings.open)for(const d of panel.querySelectorAll("details[open]"))if(d.classList.contains("layout-nested"))d.open=false;}
++ function close(focus=false){settings.open=false;syncOpen();if(focus&&opener?.isConnected)opener.focus({preventScroll:true});}
++ function open(next,source){if(settings.open&&tab===next&&opener===source){close();return;}opener=source;showTab(next);settings.open=true;syncOpen();}
++ layers.onclick=()=>open("layers",layers);
++ more.onclick=()=>open("watch",more);
++ summary.onclick=e=>{e.preventDefault();open("settings",summary);};
++ closeButton.onclick=()=>close(true);
++ for(const [id,b] of Object.entries(tabMap))b.onclick=()=>{showTab(id);syncOpen();};
++ document.addEventListener("pointerdown",e=>{if(settings.open&&!settings.contains(e.target)&&!layers.contains(e.target)&&!more.contains(e.target))close();});
++ settings.addEventListener("toggle",syncOpen);
++ const synchronizeXray=()=>{xray.checked=get("xrayToggle").getAttribute("aria-pressed")==="true";};
++ new MutationObserver(synchronizeXray).observe(get("xrayToggle"),{attributes:true,attributeFilter:["aria-pressed"]});
++ synchronizeXray();
++ const syncKeys=()=>{keys.checked=!viewer.classList.contains("hide-player-keys");};
++ new MutationObserver(syncKeys).observe(viewer,{attributes:true,attributeFilter:["class"]});syncKeys();
++ function selectProfile(next){
++  if(!profileButtons.has(next)||profile===next)return false;
++  const previous=profile;profile=next;viewer.dataset.profile=next;watchProfile.value=next;
++  for(const [id,b] of profileButtons)b.setAttribute("aria-pressed",String(id===next));
++  reviewStrip.hidden=next!=="review";move(next==="review"?reviewStrip:quickHome,...quick);
++  onProfile(next,previous);return true;
++ }
++ for(const [id,b] of profileButtons)b.onclick=()=>{close();selectProfile(id);};
++ const watchPanelActions=[get("chatHistoryToggle"),get("protocolToggle"),get("helpToggle"),get("shareMoment")];
++ for(const b of watchPanelActions)b.addEventListener("click",()=>close());
++ viewer.dataset.profile="match";showTab("settings");syncOpen();
++ // Settings and controls keep native keyboard behavior. Global playback
++ // shortcuts must not steal Tab/Space while the sheet has keyboard focus.
++ let playerSignature="";
++ return {selectProfile,close,updatePlayers(rows,selected){
++  const list=rows.filter(p=>p.visible),signature=JSON.stringify(list.map(p=>[p.slot,p.name,p.hotkey]));
++  if(signature!==playerSignature){playerSignature=signature;playerPicker.replaceChildren(new Option("Auto follow","0"),...list.map(p=>new Option((p.hotkey!=null?p.hotkey+" · ":"")+p.name,String(p.slot))));}
++  const value=String(selected||0);if(playerPicker.value!==value)playerPicker.value=list.some(p=>String(p.slot)===value)?value:"0";
++ },get profile(){return profile;},handleKey(e){
++  if(e.key==="Escape"&&settings.open){e.preventDefault();close(true);return true;}
++  return settings.open&&(settings.contains(e.target)||e.target===layers||e.target===more)
++    ||e.key==="Tab"&&profiles.contains(e.target)&&e.target.matches(":focus-visible");
++ }};
++}
 diff --git a/web/replay-messages.js b/web/replay-messages.js
 new file mode 100644
 index 0000000..9a996c9
@@ -18801,10 +19047,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..77d6320
+index 0000000..4587995
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,696 @@
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
@@ -18828,6 +19074,7 @@ index 0000000..77d6320
 +  users: '<circle cx="9" cy="7" r="3"/><path d="M3 20v-3a6 6 0 0 1 12 0v3M16 4a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v2"/>',
 +  fullscreen: '<path d="M9 3H3v6m12-6h6v6m0 6v6h-6M3 15v6h6"/>',
 +  exitFullscreen: '<path d="M3 9h6V3m12 6h-6V3m0 18v-6h6M9 21v-6H3"/>',
++  layers: '<path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/>',
 +  settings: '<circle cx="12" cy="12" r="3.25"/><path d="M10.29 4.59 L10.45 2.22 L13.55 2.22 L13.71 4.59 A7.6 7.6 0 0 1 16.03 5.55 L17.82 3.99 L20.01 6.18 L18.45 7.97 A7.6 7.6 0 0 1 19.41 10.29 L21.78 10.45 L21.78 13.55 L19.41 13.71 A7.6 7.6 0 0 1 18.45 16.03 L20.01 17.82 L17.82 20.01 L16.03 18.45 A7.6 7.6 0 0 1 13.71 19.41 L13.55 21.78 L10.45 21.78 L10.29 19.41 A7.6 7.6 0 0 1 7.97 18.45 L6.18 20.01 L3.99 17.82 L5.55 16.03 A7.6 7.6 0 0 1 4.59 13.71 L2.22 13.55 L2.22 10.45 L4.59 10.29 A7.6 7.6 0 0 1 5.55 7.97 L3.99 6.18 L6.18 3.99 L7.97 5.55 A7.6 7.6 0 0 1 10.29 4.59Z"/>',
 +  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
 +  sound: '<path d="M3 9v6h4l5 4V5L7 9zM15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/>',
@@ -18941,7 +19188,7 @@ index 0000000..77d6320
 +  };
 +  for (const [id, args] of Object.entries(controls)) setControl($(id), ...args);
 +  for (const [id, iconName, label] of [
-+    ["observerSettings", "settings", "Observer settings"],
++    ["observerSettings", "settings", "Settings"],
 +    ["lighting", "sun", "Lighting settings"],
 +    ["audioSettings", "sound", "Sound effects"],
 +  ])
@@ -18960,14 +19207,6 @@ index 0000000..77d6320
 +    container.title = label;
 +    container.classList.add("icon-control");
 +  }
-+  const settings = ["observerSettings","lighting","audioSettings"].map($).filter(Boolean);
-+  for (const panel of settings) panel.addEventListener("toggle", () => {
-+    if (panel.open) for (const other of settings) if (other !== panel) other.open = false;
-+  });
-+  document.addEventListener("pointerdown", (e) => {
-+    for (const panel of settings)
-+      if (panel.open && !panel.contains(e.target)) panel.open = false;
-+  });
 +  $("localResourcesToggle").addEventListener("click", () => {
 +    const panel = $("localMapResources");
 +    panel.hidden = !panel.hidden;
@@ -19791,10 +20030,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..816ba54
+index 0000000..a4c0cad
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2493 @@
+@@ -0,0 +1,2713 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -22288,6 +22527,226 @@ index 0000000..816ba54
 + #viewer #viewportZoom [data-zoom-increase],#viewer #viewportZoom [data-zoom-decrease]{display:block;}
 + #viewer #viewportZoom button{min-width:32px;min-height:28px;height:28px;}
 +}
++
++/* Cinema layout. Every setting has one home; the review profile alone
++   promotes its four primary controls. The transport never resizes the
++   fullscreen render surface. */
++#replayMain[data-replay-ready="true"] {max-width:1760px;padding:8px 14px 12px;}
++#replayMain[data-replay-ready="true"]>header {align-items:center;margin-bottom:4px;}
++#replayMain[data-replay-ready="true"]>header>div {display:flex;align-items:center;gap:12px;min-width:0;}
++#replayMain[data-replay-ready="true"]>header h1 {font-size:17px;margin:0;font-weight:650;}
++#replayMain[data-replay-ready="true"]>header p,#replayMain[data-replay-ready="true"]>.keys,#replayMain[data-replay-ready="true"]>.note,#replayMain[data-replay-ready="true"]>footer {display:none;}
++#replayMain[data-replay-ready="true"] .import {margin-bottom:5px;flex-wrap:nowrap;gap:8px;}
++#replayMain[data-replay-ready="true"] .import>.file {width:34px;height:34px;min-height:34px;flex:none;}
++#replayMain[data-replay-ready="true"] #status {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;}
++#replayMain[data-replay-ready="true"] .examples {margin-bottom:5px;}
++#replayMain[data-replay-ready="true"] .examples[data-expanded="false"] {padding:0;background:transparent;border:none;}
++#replayMain[data-replay-ready="true"] .examples[data-expanded="false"] .examples-heading {justify-content:flex-end;}
++#replayMain[data-replay-ready="true"] .examples[data-expanded="false"] .examples-heading>strong,#replayMain[data-replay-ready="true"] .examples[data-expanded="false"] .examples-heading>small {display:none;}
++#replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field {height:clamp(340px,calc(100dvh - 185px),850px);}
++#viewer .controls {background:#151b23;border-color:#303943;padding:5px 10px 7px;}
++#viewer .toolbar {display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;margin-top:3px;}
++#viewer .cinema-transport,#viewer .cinema-main-actions,#viewer .cinema-view-actions {display:flex;align-items:center;gap:4px;min-width:0;}
++#viewer .cinema-transport {flex:1 1 auto;}
++#viewer .cinema-main-actions,#viewer .cinema-view-actions {flex:0 0 auto;}
++#viewer .toolbar .icon-control,#viewer .toolbar #play,#viewer .toolbar #soundToggle {width:34px;min-width:34px;height:34px;min-height:34px;padding:0;border-color:transparent;background:transparent;color:#c9d4df;border-radius:5px;}
++#viewer .toolbar .icon-control:hover,#viewer .toolbar #play:hover,#viewer .toolbar #soundToggle:hover {background:#303e4d;border-color:#405366;}
++#viewer .toolbar .icon-control[aria-pressed="true"],#viewer .toolbar #play:not(:disabled),#viewer .toolbar summary[aria-expanded="true"] {background:#253c52;color:#e3f2ff;border-color:#39536d;}
++#viewer .toolbar .icon-control>.ui-icon {width:19px;height:19px;}
++#viewer .toolbar #time {margin:0 5px;white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums;}
++#viewer .toolbar .speed-label {font-size:0;}
++#viewer .toolbar .speed-label select,#viewer .toolbar .view-switch button,#viewer .toolbar #directorAuto {min-height:34px;height:34px;padding:2px 8px;font-size:12px;background:#1a222d;border-color:#394653;}
++#viewer .toolbar .view-switch {margin:0;gap:2px;}
++#viewer .toolbar .view-switch [aria-pressed="true"],#viewer .toolbar #directorAuto[aria-pressed="true"] {background:#2b4662;color:#deefff;}
++#viewer .profile-switch {display:flex;align-items:center;gap:2px;padding:2px;background:#0e151d;border:1px solid #2e3b4a;border-radius:7px;}
++#viewer .profile-switch button {font-size:12px;font-weight:650;min-height:30px;padding:3px 11px;background:transparent;border:1px solid transparent;color:#a8b7c8;border-radius:4px;}
++#viewer .profile-switch button[aria-pressed="true"] {background:#2a435b;border-color:#415d75;color:#e6f4ff;}
++#viewer .profile-switch button:hover {color:#ebf3fa;background:#233749;}
++#viewer .toolbar #mobileMore {display:none;}
++#viewer .review-strip {display:flex;align-items:center;justify-content:center;gap:10px;padding:5px 0 0;border-top:1px solid #303943;margin-top:5px;flex-wrap:wrap;}
++#viewer .review-strip[hidden] {display:none!important;}
++#viewer .review-strip-title {font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:#8daac4;font-weight:700;}
++#viewer .review-strip label {font-size:12px;display:inline-flex;align-items:center;gap:5px;min-height:28px;cursor:pointer;white-space:nowrap;color:#c8d4e0;}
++#viewer .review-strip label:has(input:checked) {color:#a5d1f6;}
++#viewer .review-strip input[type=checkbox],#viewer .layout-panel input[type=checkbox] {width:16px;height:16px;flex:none;accent-color:#5e9ccc;margin:0;}
++#viewer .hide-killfeed #feed,#viewer.hide-killfeed #feed {display:none!important;}
++#viewer[data-profile="clean"] #feed,#viewer[data-profile="clean"] .roster,#viewer[data-profile="clean"] #observedPlayer,#viewer[data-profile="clean"] #directorIndicator {display:none!important;}
++#viewer .layout-panel {width:min(380px,calc(100vw - 24px));max-height:min(65dvh,520px);overflow:hidden;display:flex;flex-direction:column;gap:0;padding:0;right:0;bottom:calc(100% + 7px);background:#121a23;border:1px solid #415367;border-radius:10px;box-shadow:0 12px 35px #000b;z-index:35;}
++#viewer .layout-panel-top {flex:none;display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;padding:10px 12px 8px;border-bottom:1px solid #2d3b49;}
++#viewer .layout-panel-top strong {font-size:14px;color:#e4edf5;}
++#viewer #controlPanelClose {width:32px;height:32px;min-height:32px;padding:0;background:transparent;border:0;font-size:22px;line-height:1;}
++#viewer .layout-tabs {grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;padding:3px;background:#0d141c;border-radius:5px;}
++#viewer .layout-tabs button {min-width:0;padding:5px 2px;min-height:33px;font-size:12px;border:0;border-radius:4px;background:transparent;color:#acbdcd;}
++#viewer .layout-tabs button[aria-pressed="true"] {background:#2b4662;color:#e9f4ff;}
++#viewer .layout-pages {min-height:0;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;padding:9px 12px 12px;}
++#viewer .layout-page {display:grid;gap:7px;min-width:0;}
++#viewer .layout-page[hidden],#viewer .layout-panel [hidden] {display:none!important;}
++#viewer .layout-group,#viewer #observerSettings .layout-nested {display:block;position:static;background:#18222d;border:1px solid #2e3b49;border-radius:6px;padding:0;margin:0;overflow:hidden;}
++#viewer .layout-group>summary,#viewer #observerSettings .layout-nested>summary {cursor:pointer;list-style:none;padding:10px;font-size:12px;font-weight:650;min-height:36px;color:#d4dfeb;background:none;display:flex;justify-content:space-between;align-items:center;}
++#viewer .layout-group>summary::-webkit-details-marker,#viewer .layout-nested>summary::-webkit-details-marker {display:none;}
++#viewer .layout-group>summary::after,#viewer .layout-nested>summary::after {content:"›";font-size:16px;color:#9eb0c3;}
++#viewer .layout-group[open]>summary::after,#viewer .layout-nested[open]>summary::after {transform:rotate(90deg);}
++#viewer .layout-group-body,#viewer #observerSettings .layout-nested>.settings-popover {display:grid;gap:7px;padding:3px 10px 10px;min-width:0;}
++#viewer #observerSettings .layout-nested>.settings-popover {position:static;inset:auto;width:auto;max-height:none;overflow:visible;background:none;border:0;box-shadow:none;border-radius:0;}
++#viewer #observerSettings .layout-nested:not([open])>.settings-popover {display:none;}
++#viewer .layout-panel label {font-size:12px;line-height:1.35;white-space:normal;min-height:32px;gap:8px;}
++#viewer .layout-panel select {width:auto;max-width:min(61%,195px);min-height:34px;padding:3px 7px;font-size:12px;}
++#viewer .layout-panel input[type=number] {width:85px;min-height:32px;padding:4px;}
++#viewer .layout-panel small {font-size:11px;line-height:1.35;color:#92a6b9;}
++#viewer .layout-action {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:34px;font-size:12px;}
++#viewer .layout-action:has(>[hidden]) {display:none;}
++#viewer .layout-action-pair {display:grid;gap:3px;}
++#viewer .layout-panel .review-quick-home,#viewer .layout-panel #aimReviewControls {display:grid;gap:6px;align-items:stretch;}
++#viewer .layout-panel #aimReviewControls label {display:flex;flex-direction:row-reverse;justify-content:space-between;padding:0;gap:8px;}
++#viewer .layout-panel .director-controls {border:0;padding:0;margin:0;}
++#viewer .layout-panel .file.secondary {min-height:34px;max-width:100%;padding:5px;}
++#viewer .layout-panel .local-resource-buttons {flex-wrap:wrap;}
++#viewer .layout-panel .local-resource-buttons button {font-size:11px;padding:5px 8px;min-height:34px;}
++#viewer #rosterDisclosure {display:none;}
++
++@media(max-width:1100px){
++ #viewer .toolbar .cinema-transport {flex:1 1 270px;}
++ #viewer .toolbar .cinema-main-actions {flex:0 0 auto;}
++ #viewer .toolbar .cinema-view-actions {margin-left:auto;}
++}
++@media (max-width:700px) and (orientation:portrait){
++ #replayMain[data-replay-ready="true"] {padding:5px max(5px,env(safe-area-inset-right)) 8px max(5px,env(safe-area-inset-left));}
++ #replayMain[data-replay-ready="true"]>header>div {gap:5px;}
++ #replayMain[data-replay-ready="true"]>header .brand {display:none;}
++ #replayMain[data-replay-ready="true"]>header h1 {font-size:15px;}
++ #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field {width:100%;height:auto;min-height:0;aspect-ratio:16/9;}
++ #viewer .controls {padding:4px 5px 6px;}
++ #viewer .toolbar {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;}
++ #viewer .cinema-transport {grid-column:1/-1;justify-content:center;flex-wrap:wrap;gap:3px;}
++ #viewer .cinema-transport #time {order:4;flex:1 0 100%;text-align:center;margin:0;font-size:11px;}
++ #viewer .cinema-main-actions {grid-column:1;justify-content:flex-start;gap:2px;flex-wrap:wrap;}
++ #viewer .cinema-view-actions {grid-column:2;justify-content:flex-end;gap:2px;}
++ #viewer .toolbar .icon-control,#viewer .toolbar #play,#viewer .toolbar #soundToggle {min-height:42px;height:42px;min-width:40px;width:40px;}
++ #viewer .toolbar .speed-label select {min-height:42px;height:42px;}
++ #viewer .cinema-view-actions :is(#chase,#directorAuto,#xrayToggle,#layersToggle,#observerSettings>summary) {display:none!important;}
++ #viewer .toolbar #mobileMore {display:inline-flex;align-items:center;min-height:42px;height:42px;font-size:11px;padding:3px 7px;}
++ #viewer .toolbar .view-switch button {min-height:39px;height:39px;padding:2px 6px;font-size:11px;}
++ #viewer .profile-switch {padding:1px;gap:0;}
++ #viewer .profile-switch button {padding:3px 6px;font-size:11px;min-height:39px;}
++ #viewer .cinema-main-actions #scoreboardToggle {min-width:34px;width:34px;}
++ #viewer .layout-panel {position:fixed;inset:auto max(6px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-left));width:auto;max-height:min(72dvh,510px);border-radius:12px;}
++ #viewer .layout-tabs button,#viewer .layout-group>summary,#viewer #observerSettings .layout-nested>summary {min-height:44px;}
++ #viewer .layout-panel label,#viewer .layout-action {min-height:42px;}
++ #viewer .layout-panel input[type=checkbox] {width:20px;height:20px;}
++ #viewer .review-strip {justify-content:flex-start;column-gap:8px;row-gap:2px;}
++ #viewer .review-strip-title {display:none;}
++ #viewer .review-strip label {min-height:36px;font-size:11px;}
++ #viewer .review-strip #aimReviewControls {gap:3px;}
++ #viewer .spectator-deck {padding:4px 5px;gap:4px;}
++ #viewer #rosterDisclosure {display:block;grid-column:1/-1;min-height:38px;font-size:12px;background:#151e29;border-color:#33465a;padding:3px;}
++ #viewer[data-mobile-roster-open="false"] .roster {display:none!important;}
++ #viewer[data-hud-mode="clean"] #rosterDisclosure,#viewer[data-roster-mode="off"] #rosterDisclosure,#viewer[data-solo-pov="true"] #rosterDisclosure {display:none;}
++ #viewer .spectator-deck:has(#observedPlayer[hidden]):has(.roster:empty) #rosterDisclosure {display:none;}
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #replayMain[data-replay-ready="true"] {padding:4px 6px;}
++ #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field {height:max(175px,calc(100dvh - 145px));min-height:0;aspect-ratio:auto;}
++ #viewer .toolbar {gap:3px;flex-wrap:nowrap;}
++ #viewer .cinema-main-actions,#viewer .cinema-view-actions,#viewer .cinema-transport {gap:2px;flex:0 0 auto;}
++ #viewer .cinema-transport {flex:1 1 auto;}
++ #viewer .cinema-view-actions :is(#chase,#directorAuto,#layersToggle,#observerSettings>summary) {display:none!important;}
++ #viewer .toolbar #mobileMore {display:inline-flex;min-height:35px;font-size:11px;padding:2px 7px;}
++ #viewer .toolbar .icon-control,#viewer .toolbar #play,#viewer .toolbar #soundToggle {width:32px;min-width:32px;min-height:35px;height:35px;}
++ #viewer .profile-switch button {min-height:32px;font-size:11px;padding:2px 6px;}
++ #viewer .toolbar #time {font-size:10px;margin:0 2px;max-width:115px;overflow:hidden;text-overflow:ellipsis;}
++ #viewer .toolbar .view-switch button,#viewer .toolbar .speed-label select {padding:2px 5px;font-size:11px;min-height:35px;height:35px;}
++ #viewer .layout-panel {position:fixed;width:min(380px,calc(100vw - 16px));inset:auto max(8px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) auto;max-height:calc(100dvh - 16px);}
++ #viewer .layout-tabs button,#viewer .layout-group>summary {min-height:38px;}
++ #viewer .review-strip {gap:8px;padding-top:2px;margin-top:2px;}
++ #viewer .review-strip label {min-height:24px;font-size:10px;}
++ #viewer[data-mobile-roster-open="false"] .roster {display:none!important;}
++ #viewer[data-mobile-roster-open="false"] {--mobile-roster-height:0px;}
++ #viewer #rosterDisclosure {display:none;}
++}
++@media (max-width:360px) and (orientation:portrait){
++ #viewer .cinema-main-actions,#viewer .cinema-view-actions {grid-column:1/-1;justify-content:center;}
++ #viewer .cinema-transport #time {font-size:10px;}
++}
++@media (prefers-reduced-motion:reduce){#viewer .layout-panel,#viewer .profile-switch {transition:none;}}
++/* Fit desktop Cinema into the visible window instead of requiring a scroll
++   to the transport. Flex changes do not affect fullscreen's absolute field. */
++@media(min-width:701px) and (min-height:481px){
++ #replayMain[data-replay-ready="true"] {height:100dvh;display:flex;flex-direction:column;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive)) {flex:1 1 0;min-height:360px;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.replay-stage {flex:1 1 0;min-height:0;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive)) .field {height:100%;min-height:0;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.scoreline,#replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.controls {flex:0 0 auto;}
++}
++#viewer .layout-panel #watchPlayerSelect {max-width:70%;}
++#viewer .layout-panel #watchCameraCycle {font-size:12px;min-height:36px;padding:4px 8px;text-align:left;}
++#viewer:has(#view3d[hidden]) #reviewStrip {display:none!important;}
++/* A sheet must remain reachable even where the wide desktop settings button
++   is hidden. Native mobile browsing remains responsive and scrollable. */
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .layout-panel #watchPlayerSelect,#viewer .layout-panel #watchCameraCycle {min-height:44px;}
++}
++/* Compact masthead: example disclosure shares the existing file/status row
++   instead of spending a separate line on an almost-empty section. */
++#replayMain[data-replay-ready="true"] {position:relative;}
++#replayMain[data-replay-ready="true"]:has(.examples[data-expanded="false"]) #status {padding-right:100px;}
++#replayMain[data-replay-ready="true"] .examples[data-expanded="false"] {position:absolute;z-index:2;right:14px;top:35px;margin:0;}
++@media (max-width:700px) and (orientation:portrait){
++ #replayMain[data-replay-ready="true"] .examples[data-expanded="false"] {right:max(5px,env(safe-area-inset-right));top:31px;}
++ #viewer .cinema-transport #prev {order:0;}
++ #viewer .cinema-transport #play {order:1;}
++ #viewer .cinema-transport #next {order:2;}
++ #viewer .cinema-transport #soundToggle {order:3;}
++ #viewer .cinema-transport .speed-label {order:4;}
++ #viewer .cinema-transport #time {order:5;flex:0 1 auto;margin:0 1px;font-size:11px;}
++ #viewer #watchProfileSelect {max-width:60%;}
++}
++@media (max-width:360px) and (orientation:portrait){
++ #viewer .cinema-transport #time {flex:1 0 100%;font-size:10px;}
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #replayMain[data-replay-ready="true"] .examples[data-expanded="false"] {right:6px;top:30px;}
++ #replayMain[data-replay-ready="true"] .viewer:not(:is(:fullscreen,.immersive)) .field {height:max(160px,calc(100dvh - 135px));}
++}
++@media (orientation:landscape) and (max-width:700px) and (max-height:480px){
++ #viewer .cinema-main-actions {display:none;}
++ #viewer .cinema-view-actions #xrayToggle {display:none!important;}
++ #viewer .cinema-transport {flex:1 1 auto;}
++ #viewer .toolbar #time {max-width:95px;flex:1 1 50px;}
++ #viewer .toolbar .view-switch {flex:none;}
++ #viewer .toolbar .cinema-view-actions {margin-left:0;}
++}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #replayMain[data-replay-ready="true"] {height:100dvh;display:flex;flex-direction:column;}
++ #replayMain[data-replay-ready="true"]>header {display:none;}
++ #replayMain[data-replay-ready="true"] .examples[data-expanded="false"] {top:5px;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive)) {flex:1 1 0;min-height:0;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.replay-stage {flex:1 1 0;min-height:0;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive)) .field {height:100%;min-height:0;}
++ #replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.scoreline,#replayMain[data-replay-ready="true"]>.viewer:not(:is(:fullscreen,.immersive))>.controls {flex:0 0 auto;}
++}
++#viewer .review-strip label>input {order:-1;}
++/* A short landscape video must never put the tall player card over the aim.
++   The same recorded details remain available in the scoreboard and Watch. */
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer #observedPlayer,#replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedPlayer {left:var(--mobile-safe-l);right:auto;transform:none;width:min(34%,245px);max-width:34%;min-width:0;}
++ #viewer #observedStats,#replayMain[data-replay-ready="true"] #viewer[data-solo-pov="true"] #observedStats {grid-template-columns:minmax(0,1.05fr) 12px minmax(0,1fr);gap:0 3px;padding:3px 4px;font-size:8px;}
++ #viewer #observedStats .follow-side {gap:2px;grid-template-rows:auto auto 1fr;}
++ #viewer #observedStats #observedName {line-height:1.15;font-size:10px;}
++ #viewer #observedStats .follow-hp,#viewer #observedStats .follow-ammo-clip {font-size:13px;}
++ #viewer #observedStats .follow-ammo-reserve {font-size:9px;}
++ #viewer #observedStats .follow-bar {height:3px;}
++ #viewer #observedStats .follow-team-badge {height:21px;width:12px;font-size:7px;}
++ #viewer #observedStats .follow-combat-row,#viewer #observedStats .armor,#viewer #observedStats .follow-gear-row .money {font-size:8px;}
++ #viewer #observedStats .follow-equipment .weapon-glyph {width:min(46px,100%);height:12px;}
++ #viewer #observedStats .follow-gear-items .weapon-glyph.small,#viewer #observedStats .armor .weapon-glyph.small {width:9px;height:9px;}
++ #viewer #observedStats .follow-gear-items {gap:1px;}
++ #viewer .recorded-chat {left:auto;right:9%;bottom:4px;width:min(43%,260px);}
++ #viewer:is(:fullscreen,.immersive) .recorded-chat {bottom:calc(var(--mobile-hud-bottom) + 4px);}
++ #viewer .scoreline .team-label {font-size:0;}
++ #viewer .scoreline .team-label::after {font-size:11px;}
++ #viewer .scoreline .team.ct .team-label::after {content:"CT";}
++ #viewer .scoreline .team.t .team-label::after {content:"T";}
++}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -23513,6 +23972,89 @@ index 0000000..e23eb3a
 +  await p.close();console.log('PASS',type,'recorded chat history',idx.chat.length,'up to',past,'bounded pages, click to seek, independent display, keyboard, mobile portrait/landscape, fullscreen, literal HTML');
 + }
 + assert.deepEqual(errors,[]);
++}finally{await browser.close();}
+diff --git a/web/test-cinema-layout-browser.mjs b/web/test-cinema-layout-browser.mjs
+new file mode 100644
+index 0000000..e268091
+--- /dev/null
++++ b/web/test-cinema-layout-browser.mjs
+@@ -0,0 +1,77 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {execFile} from "node:child_process";
++import {promisify} from "node:util";
++import path from "node:path";
++const run=promisify(execFile),root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",cache=process.env.REPLAY_ASSETS;
++const manifest=JSON.parse(await fs.readFile(cache+"/manifest.json")),pending=new Map();
++async function asset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(cache,key);try{return await fs.readFile(dest);}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run("curl",["-fsSL","--max-time","40","--retry","1",root+key,"-o",dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null;}})());
++ return pending.get(key);
++}
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-swiftshader","--use-angle=swiftshader","--disable-dev-shm-usage",...(process.env.BACKEND==="webgpu"?["--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader"]:["--disable-webgpu"])]});
++const errors=[];
++async function newPage(opts={}){
++ const p=await browser.newPage({viewport:{width:1440,height:900},...opts});p.on("pageerror",e=>{errors.push(e.message);console.log("PAGE ERROR",e.message)});
++ await p.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);await p.evaluate(v=>{globalThis.__testBackend=v;},process.env.BACKEND||"webgl2");await p.waitForSelector("#profileSwitch");
++ return p;
++}
++async function load(p,file,time,slot){
++ await p.locator("#demo").setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled&&!document.querySelector("#view3").disabled,null,{timeout:150000});
++ await p.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},time);
++ if(slot)await p.locator(".player[data-slot='"+slot+"']:not([disabled])").click();
++ await p.locator("#gpuBackend").evaluate(e=>{e.value=globalThis.__testBackend||"webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ await p.locator("#view3").click();await p.waitForFunction(t=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-t)<.04,time,{timeout:120000});assert.equal(await p.locator("#view3d").getAttribute("data-backend"),process.env.BACKEND||"webgl2");
++}
++const screenshot=async(p,n)=>p.screenshot({path:"/tmp/cinema-"+n+".png"});
++try{
++ const p=await newPage();
++ // All original controls survive relocation, and remain unique. Required IDs
++ // are derived from the static template rather than a hand-picked subset.
++ const originalIds=(await fs.readFile("index.html","utf8")).matchAll(/\bid="([^"]+)"/g);
++ for(const [,id] of originalIds)assert.equal(await p.locator('[id="'+id+'"]').count(),1,"Missing or duplicate "+id);
++ console.log("PASS all original control IDs present exactly once");
++ await load(p,process.env.REPLAY_DEM,178.7,5);
++ assert.equal(await p.locator("#viewer").getAttribute("data-profile"),"match");assert(!(await p.locator("#reviewStrip").isVisible()));assert(!(await p.locator("#aimHistoryToggle").isVisible()));
++ await screenshot(p,"desktop-match");
++ await p.locator("#layersToggle").click();assert(await p.locator("#control-page-layers").isVisible());await p.locator("#xrayLayerToggle").check();assert.equal(await p.locator("#xrayToggle").getAttribute("aria-pressed"),"true");
++ await p.locator("#radarSize").selectOption("off");assert(!(await p.locator("#radarBox").isVisible()));await p.locator("#radarSize").selectOption("auto");await p.locator("#xrayNameToggle").uncheck();await p.locator("#xrayNameToggle").check();await screenshot(p,"desktop-layers");
++ await p.keyboard.press("Escape");assert(!(await p.locator("#controlPanel").isVisible()));
++ const tick=await p.locator("#view3d").getAttribute("data-replay-frame-time");
++ await p.locator("#profile-review").click();assert(await p.locator("#reviewStrip").isVisible());await p.locator("#noRecoil").check();await p.locator("#noSpread").check();await p.locator("#aimHistoryToggle").check();await p.locator("#soundEspToggle").check();await screenshot(p,"desktop-review");
++ await p.locator("#profile-match").click();assert(!(await p.locator("#reviewStrip").isVisible()));assert(!(await p.locator("#noRecoil").isChecked()));assert(!(await p.locator("#soundEspToggle").isChecked()));
++ await p.locator("#profile-review").click();assert(await p.locator("#noRecoil").isChecked());assert(await p.locator("#noSpread").isChecked());assert(await p.locator("#aimHistoryToggle").isChecked());assert(await p.locator("#soundEspToggle").isChecked());
++ await p.locator("#profile-clean").click();assert.equal(await p.locator("#viewer").getAttribute("data-hud-mode"),"clean");assert(!(await p.locator(".scoreline").isVisible()));assert(!(await p.locator("#rosterCT").isVisible()));assert(!(await p.locator("#radarBox").isVisible()));assert(!(await p.locator("#reviewStrip").isVisible()));await screenshot(p,"desktop-clean");
++ await p.locator("#profile-review").click();assert(await p.locator("#noRecoil").isChecked());assert.equal(await p.locator("#view3d").getAttribute("data-replay-frame-time"),tick);assert.equal(await p.locator("#viewer").getAttribute("data-hud-mode"),"broadcast");
++ await p.locator("#observerSettings>summary").click();assert(await p.locator("#control-page-settings").isVisible());assert(!(await p.locator("#hltvRecoilEstimateToggle").isVisible()));await p.getByText("Advanced",{exact:true}).click();assert(!(await p.locator("#hltvRecoilEstimateToggle").isVisible()));await p.getByText("Experimental",{exact:true}).click();assert(await p.locator("#hltvRecoilEstimateToggle").isVisible());await screenshot(p,"desktop-experimental");await p.keyboard.press("Escape");
++ await p.locator("#profile-match").click();
++ // Fullscreen remains independent of the playback and panel state.
++ await p.evaluate(()=>{document.querySelector("#viewer").requestFullscreen=undefined;});
++ await p.locator("#fullscreen").click();await p.waitForFunction(()=>document.querySelector("#viewer").classList.contains("immersive"));const canvasBefore=await p.locator("#canvas3d").boundingBox();await p.mouse.move(1100,300);await p.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="true",null,{timeout:6000});await p.locator("#replayToolbar").waitFor({state:"hidden",timeout:2000});assert.deepEqual(await p.locator("#canvas3d").boundingBox(),canvasBefore);await p.mouse.move(1101,301);await p.waitForFunction(()=>document.querySelector("#viewer").dataset.controlsIdle==="false");await p.locator("#fullscreen").click();await p.close();
++ console.log("PASS Match/Review/Clean, preserved review options/time, layers, deep experimental disclosure, fullscreen idle/restore");
++ const mobile=await newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:3});
++ await load(mobile,process.env.REPLAY_POV,4974.084863281316,null);
++ for(const [w,h] of [[390,844],[320,568],[844,390],[568,320]]){
++  await mobile.setViewportSize({width:w,height:h});await mobile.evaluate(()=>window.scrollTo(0,0));await mobile.waitForTimeout(100);
++  const measure=await mobile.evaluate(()=>{const box=e=>e.getBoundingClientRect().toJSON();return{w:innerWidth,h:innerHeight,scrollWidth:document.documentElement.scrollWidth,field:box(document.querySelector(".field")),play:box(document.querySelector("#play")),more:box(document.querySelector("#mobileMore")),full:box(document.querySelector("#fullscreen")),profile:box(document.querySelector("#profileSwitch"))};});
++  console.log("mobile",w,h,JSON.stringify(measure));assert(measure.scrollWidth<=w+1,"horizontal overflow");assert(measure.more.right<=w+1&&measure.full.right<=w+1,"controls off-screen");assert(measure.play.bottom<=h+1&&measure.more.bottom<=h+1&&measure.full.bottom<=h+1,"transport off-screen");
++  if(h>w)assert(Math.abs(measure.field.width/measure.field.height-16/9)<.02);else {const card=await mobile.locator("#observedPlayer").boundingBox();assert(card.x+card.width<measure.field.x+measure.field.width/2,"player card covers central aim");}
++  await screenshot(mobile,"mobile-"+w+"x"+h);
++  await mobile.locator("#mobileMore").tap();assert(await mobile.locator("#control-page-watch").isVisible());await mobile.locator("#control-tab-layers").tap();assert(await mobile.locator("#control-page-layers").isVisible());
++  const r=await mobile.locator("#controlPanel").boundingBox();assert(r.x>=0&&r.y>=0&&r.x+r.width<=w+1&&r.y+r.height<=h+1,"sheet off-screen");await screenshot(mobile,"sheet-"+w+"x"+h);await mobile.locator("#controlPanelClose").tap();
++ }
++ // At the narrowest landscape the profile switch and player choice are
++ // available from the Watch sheet, not squeezed into the primary controls.
++ await mobile.locator("#mobileMore").tap();assert(await mobile.locator("#watchPlayerSelect option").count()>1);
++ await mobile.locator("#watchProfileSelect").selectOption("review");assert(await mobile.locator("#reviewStrip").isVisible());await mobile.locator("#noRecoil").check();await mobile.locator("#noSpread").check();
++ await mobile.locator("#mobileMore").tap();await mobile.locator("#watchProfileSelect").selectOption("clean");assert.equal(await mobile.locator("#viewer").getAttribute("data-hud-mode"),"clean");
++ await mobile.locator("#mobileMore").tap();await mobile.locator("#watchProfileSelect").selectOption("review");assert(await mobile.locator("#noRecoil").isChecked());
++ await mobile.evaluate(()=>{document.querySelector("#viewer").requestFullscreen=undefined;});
++ await mobile.locator("#fullscreen").tap();await mobile.waitForFunction(()=>document.querySelector("#viewer").classList.contains("immersive"));const full=await mobile.locator("#canvas3d").boundingBox();assert(full.width>=568&&full.height>=320);await mobile.locator("#fullscreen").tap();await mobile.waitForFunction(()=>!document.querySelector("#viewer").classList.contains("immersive"));
++ await mobile.close();assert.deepEqual(errors,[]);console.log("PASS responsive DPR3 POV, 4 layouts and usable controls sheet");
 +}finally{await browser.close();}
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644

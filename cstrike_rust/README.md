@@ -5,6 +5,37 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
 
 ## Status
 
+### Cinema viewing interface
+
+The compact transport and integrated round timeline are always the primary
+navigation. Three viewing profiles share the same recording, playhead, player
+selection, camera mode, zoom, and playback speed:
+
+- **Match** — normal broadcast viewing, quick 2D/3D, X-ray, camera, director,
+  scoreboard and playback controls.
+- **Review** — promotes No Recoil, No Spread, Aim history and Sound ESP to a
+  dedicated strip; the Match and Review analysis-option values are remembered
+  independently for the current browser session. They are off by default.
+- **Clean** — hides observer HUD, X-ray, labels, radar and review aids; restores
+  the previous profile's settings when returning to it. Recorded world effects
+  and audio remain part of the demo.
+
+**Layers** groups players, radar/grenades and HUD visibility. The same panel
+has Watch (camera and player selection, round actions, chat/share/help),
+Review (analysis controls and duration), and Settings (display, audio and
+local assets). Settings → Advanced → Experimental contains the optional HLTV
+recoil estimate; Settings → Advanced → Recorded data contains the event
+inspector and recorded settings. Configuration inputs are moved, not cloned,
+so shortcuts and every existing renderer/decoder action use the same state.
+
+On phones, the Controls button opens a touch-sized sheet with the same four
+groups. Portrait uses an undistorted 16:9 video followed by transport and a
+selected-player card; the roster is expandable. Landscape fits transport into
+the viewport, places the compact player card away from the reticle, and
+moves secondary actions to the sheet. Fullscreen retains idle-hide behavior.
+The 3D viewport remains independent of the timeline and radar wheel gestures.
+
+
 - Real protocol 5 / network 48 HLTV demo decoding in Rust/WebAssembly, local to the browser.
 - 2D BSP geometry, historical roster and identities, recorded team/score/health/death/FOV/attribute
   messages, round outcomes, seek, speed, kill and round navigation and mobile controls.
@@ -160,7 +191,7 @@ Stored frame sequence IDs are distinct from source incoming packet sequence numb
 
 ### Compact mobile playback and contextual scoreboard
 
-On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **More** buttons reveal them without reloading the recording; playback, kill navigation, speed, 2D/3D, scoreboard, observer settings and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. The POV timeline begins at the first stored frame matched to an actual Playback-directory network packet (sequence and view bytes), not a sign-on snapshot or the server clock origin. Older absolute decoder timestamps remain available to protocol inspection. Both radar canvases use the recorded local simulation position when the recording is in the player’s own view; CRC-matching maps include these positions as reachability seeds, including disconnected KZ platforms. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
+On a small screen, opening a recording collapses the example list and secondary toolbar controls. The **Examples** and **Controls** buttons reveal examples and grouped actions without reloading the recording; playback, kill navigation, speed, 2D/3D and fullscreen remain directly reachable. Both the HUD and primary controls fit the first viewport at typical phone sizes. A single-player local POV no longer duplicates its lone roster card on small screens; the observed-player HUD gets more room. Local recordings without recorded match evidence display a map and POV playback clock rather than an invented competitive round. The POV timeline begins at the first stored frame matched to an actual Playback-directory network packet (sequence and view bytes), not a sign-on snapshot or the server clock origin. Older absolute decoder timestamps remain available to protocol inspection. Both radar canvases use the recorded local simulation position when the recording is in the player’s own view; CRC-matching maps include these positions as reachability seeds, including disconnected KZ platforms. HLTV and local recordings with recorded team/match evidence retain the match scoreboard.
 
 Fullscreen uses native element fullscreen where available. If unavailable or rejected, immersive view fills the visible browser viewport while leaving browser chrome to the browser. The same fullscreen button or Escape exits that fallback; no recording or playback state changes.
 
@@ -170,7 +201,7 @@ Blood sprites, short particle streams, and destructible-prop fragments use the r
 
 **Bullet marks:** many GoldSrc HLTV recordings contain the client fire event but no original client decal trace. The optional Recorded + estimated setting projects supported recorded visual events onto the first solid static surface of a checksum-matching BSP and rejects placements that may intersect recorded entities or map brushes. It does not simulate damage, penetration, missing random multi-pellet events or exact hit positions. For a local POV, only original zero-delay command-6 events with a valid same-frame local refdef and recorded viewheight are eligible; client-view angles stay in their recorded convention. Actual recorded decals are always kept separate and restored after round resets and seeking. Select Recorded only to disable estimates. A mismatched or unverified BSP never receives estimated marks.
 
-**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Observer → Local map resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
+**Player spray logos:** recorded TE_PLAYERDECAL positions and any recorded customization MD5 history are retained. The Settings → HD textures & local resources panel reports spray placements and known logo digests. A user-selected local `custom.hpk` is read only in the browser: only recorded digest matches are parsed, the WAD image bytes are re-hashed and validated, and unrelated cached images are ignored. If the demo omits custom logo digests or images, a user can explicitly assign a local `tempdecal.wad` to a recorded player slot as an unverified visual replacement. Missing custom images are not fabricated; an ordinary recorded stock decal retains the original native fallback. The matching BSP checksum is required for placement.
 
 **ClCorpse and Brass:** the viewer retains explicit recorded player corpse origin, orientation, studio sequence, bodygroup, and animation offset, and removes corpses at recorded round decal-reset events. It uses the real stock model animation, not a generic death pose. The recorded origin is retained; unrecorded client-only falling and sinking are not reconstructed. Direct recorded Brass shell messages take priority over nearby inferred shell events. For eligible local command-6 fire events, the viewer estimates the shell attachment from the original event-time refdef, matching stock viewmodel and preceding recorded/derived model animation, not the current playback pose. Its own-eye cosmetic appearance uses a deterministic native-range midpoint and the selected hand, and is omitted on an unmatched BSP. Original attachment results, client RNG and collision timing are not recorded.
 
@@ -178,7 +209,7 @@ Blood sprites, short particle streams, and destructible-prop fragments use the r
 
 **X-ray occlusion:** capture player triangles against the world/opaque-brush depth before drawing any studio models; subtract visible player coverage during composition. Visible model triangles cannot generate self-occlusion contours. Name labels are restricted to actors whose sampled bounds are entirely obstructed by map geometry. Partly hidden models can retain only the genuinely occluded contour.
 
-Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
+Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Settings → Advanced → Rendering & map fidelity → Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
 
 HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef already contains the recorded camera movement and is never modified.
 
@@ -186,7 +217,7 @@ HLTV camera recoil is an optional, bounded visual transition from recorded fire 
 
 Open any of 14 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 
-Recorded HLTV director commands are decoded as typed data in Event Inspector. Observer > Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
+Recorded HLTV director commands are decoded as typed data in Event Inspector. Watch → Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 
 HUD metadata includes recorded per-player location/observer flags, original ShowTimer and bomb indicator state, local Health/FOV and status-icon messages, and recipient-local damage received (without an invented attacker or ADR). Generic reload cues are reconstructed only for an explicitly recorded local recipient, never assigned to HLTV players without a slot. The inspector also retains original NVGToggle, FlashBat, Flashlight, Train and HideWeapon fields. The local visual-state timeline respects original client reset and identity changes; it never attributes these recipient-less messages to a player on HLTV. In a recorded local POV, broadcast details expose an active NVG toggle and nonzero train HUD position; flashlight battery and buy-zone status are retained only in Inspector, while Classic honors the recorded hide-all and crosshair/weapon visibility flags for the aim overlay. A recorded NVG-on toggle uses the original default green tint and red crosshair color, plus a reconstructed dynamic light with a fixed midpoint of the native random radius range. The user's adjustment and native random sequence are not recorded; no flashlight beam is inferred. The three public test recordings contain only NVG-off, full battery and zero train position; enabled presentation is exercised with clearly synthetic test messages, not claimed as an observed gameplay sequence.
 
@@ -615,7 +646,7 @@ of destruction. Rewind and the next recorded reset restore the brush.
 A compact badge in the upper scoreline's left corner identifies the whole recording as POV or HLTV,
 independently of the round clock and match scores. Hover or focus for recording details,
 including the file size, protocols, duration, decoded frame count and average recorded
-entity sample rate (not render FPS or actual client frame rate). Click the POV badge, enable `Observer > POV analysis`, or
+entity sample rate (not render FPS or actual client frame rate). Click the POV badge, enable `Review → POV analysis`, or
 press `I` to inspect the recording client's actual `usercmd` action bits,
 command duration, movement requests, command angles, impulse and weapon
 selection; horizontal/vertical simulation velocity, grounded/water state,
@@ -699,7 +730,7 @@ because attacker-attributed damage is missing.
 
 ### Optional view-direction rays
 
-Observer settings → **View direction rays** is off by default. Slim
+Review → **View direction rays** is off by default. Slim
 team-colored world-space rays originate at a posed explicitly named muzzle
 attachment when available, otherwise at the estimated eye position. The
 recorded player pose or explicitly associated refdef supplies direction;
@@ -743,17 +774,16 @@ pages, all-recorded scope and timestamp navigation.
 
 ### No Recoil and No Spread
 
-The 3D toolbar provides independent, default-off review controls. No Recoil
+The Review profile provides independent, default-off review controls. No Recoil
 uses the local recorded pre-shake view and disables synthetic HLTV eye
 recoil and bob. The toggles are checkbox controls. No Spread fixes the displayed crosshair at its resting
 weapon-specific gap, length and opacity regardless of observed movement
 or shots. Actual recorded impacts, trajectories, zoom and events are
-unchanged. Neither option reconstructs physical mouse input. The toolbar
-and Observer settings stay synchronized.
+unchanged. Neither option reconstructs physical mouse input. The same review controls are available through the Review group when not pinned to the Review profile.
 
 ### Sound ESP
 
-Enable Sound ESP in Observer settings or press Z in first-person 3D.
+Enable Sound ESP in the Review profile / Review controls or press Z in first-person 3D.
 Small labeled, fading rings show the original spatial packet or known
 recorded script sound locations, through geometry. They do not establish
 whether the observed player could actually hear the sound. Centered radio,
