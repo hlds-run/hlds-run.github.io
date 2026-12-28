@@ -2539,10 +2539,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..2ded824
+index 0000000..7085dd0
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2394 @@
+@@ -0,0 +1,2396 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2562,6 +2562,7 @@ index 0000000..2ded824
 +use gs_protocol::structs::EventArgs;
 +use wasm_bindgen::prelude::*;
 +mod replay_overview;
++mod replay_buy_zones;
 +mod replay_inventory;
 +mod replay_demo_file;
 +mod replay_snapshots;
@@ -4771,7 +4772,8 @@ index 0000000..2ded824
 +        if let Ok(points)=serde_json::from_str::<Vec<[f32;3]>>(samples){seeds.extend(points.into_iter().take(5000).filter(|p|p.iter().all(|v|v.is_finite()&&v.abs()<1e6)));}
 +    }
 +    let playable=replay_overview::playable(&bsp,&seeds);
-+    Ok(json!({"polygons":polys,"sites":sites,"landmarks":landmarks,"sky":sky,"mapCrc":actual_crc,"playable":playable}).to_string())
++    let buy_zones=replay_buy_zones::buy_zones(&bsp,&entities);
++    Ok(json!({"polygons":polys,"sites":sites,"landmarks":landmarks,"sky":sky,"mapCrc":actual_crc,"playable":playable,"buyZones":buy_zones}).to_string())
 +}
 +
 +#[cfg(test)]
@@ -4936,6 +4938,69 @@ index 0000000..2ded824
 +        assert!(safe_displacement([0.; 3], [16., 12., 32.]));
 +        assert!(!safe_displacement([0.; 3], [129., 0., 0.]));
 +    }
++}
+diff --git a/crates/cstrike-web/src/replay_buy_zones.rs b/crates/cstrike-web/src/replay_buy_zones.rs
+new file mode 100644
+index 0000000..aeb3846
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_buy_zones.rs
+@@ -0,0 +1,57 @@
++//! Buy-area geometry derived from the loaded BSP and the native stock fallback.
++//! No claim about buytime, server plugins, cvars or a player's current access.
++use gs_formats::{bsp::Bsp,entities::Entity};
++use serde_json::{Value,json};
++
++// ReGameDLL_CS at 856e0d2361cf1f07bc004ad1c7f9aa3871030d33:
++// triggers.cpp CBuyZone::Spawn/BuyTouch: team 1=T, 2=CT, 0 (or invalid)=both.
++// multiplay_gamerules.cpp CheckMapConditions + player.cpp OLD_CheckBuyZone:
++// if ANY func_buyzone exists, the fallback is disabled; otherwise a player
++// can signal buy when within strictly 200 units in *3D* of one team spawn.
++// Its orthogonal top-down projection is a circle. That is not a floor-level
++// collision/navigation check or a recording of server-specific buy permission.
++const FALLBACK_RADIUS:f32=200.;
++fn team(e:&Entity)->&'static str {
++    match e.get("team").and_then(|n|n.parse::<i32>().ok()){Some(1)=>"T",Some(2)=>"CT",_=>"both"}
++}
++fn finite(p:[f32;3])->bool {p.iter().all(|v|v.is_finite()&&v.abs()<1e6)}
++pub fn buy_zones(bsp:&Bsp,entities:&[Entity])->Value {
++    let mut explicit=entities.iter().filter(|e|e.classname()=="func_buyzone").peekable();
++    let mut rows=Vec::new();
++    if explicit.peek().is_some(){
++        // In stock CBaseTrigger::InitTrigger the map angle is a movedir,
++        // and SetMovedir clears pev angles. The brush vertices and original
++        // entity origin therefore describe the actual trigger projection.
++        for e in explicit.take(256){
++            let Some(model)=e.brush_model().filter(|&n|n>0)else{continue};
++            let Some(brush)=bsp.models.get(model)else{continue};
++            let origin=e.vec3("origin").unwrap_or([0.;3]);
++            if !finite(origin){continue;}
++            let footprint=super::replay_overview::brush_footprint(bsp,brush,origin);
++            if !footprint.is_empty(){rows.push(json!({"team":team(e),"source":"func_buyzone","model":model,"footprint":footprint}));}
++        }
++        return json!({"method":"bspBrush","areas":rows});
++    }
++    for (class,team) in [("info_player_deathmatch","T"),("info_player_start","CT")]{
++        for origin in entities.iter().filter(|e|e.classname()==class).filter_map(|e|e.vec3("origin")).filter(|p|finite(*p)).take(256){
++            rows.push(json!({"team":team,"source":"stockSpawnRadiusProjection","origin":origin,"radius":FALLBACK_RADIUS}));
++        }
++    }
++    if rows.is_empty(){json!({"method":"unavailable","areas":[]})}else{json!({"method":"stockSpawnRadiusProjection","areas":rows,"radius":FALLBACK_RADIUS})}
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn synthetic_bsp()->Bsp{Bsp{entities:String::new(),planes:vec![],textures:vec![],vertices:vec![],visibility:vec![],nodes:vec![],texinfo:vec![],faces:vec![],lighting:vec![],clipnodes:vec![],leafs:vec![],mark_surfaces:vec![],edges:vec![],surfedges:vec![],models:vec![]}}
++    #[test]
++    fn defaults_only_without_explicit_buyzone(){
++        let bsp=synthetic_bsp();
++        let spawns=gs_formats::entities::parse("{\"classname\" \"info_player_start\" \"origin\" \"13 25 37\"}\n{\"classname\" \"info_player_deathmatch\" \"origin\" \"-44 66 8\"}").unwrap();
++        let v=buy_zones(&bsp,&spawns);assert_eq!(v["method"],"stockSpawnRadiusProjection");
++        assert_eq!(v["areas"].as_array().unwrap().len(),2);assert_eq!(v["areas"][0]["team"],"T");assert_eq!(v["areas"][0]["radius"],200.);assert_eq!(v["areas"][1]["origin"],json!([13.,25.,37.]));
++        let mut explicit=spawns;explicit.extend(gs_formats::entities::parse("{\"classname\" \"func_buyzone\" \"model\" \"*999\"}").unwrap());
++        let v=buy_zones(&bsp,&explicit);assert_eq!(v["method"],"bspBrush");assert_eq!(v["areas"],json!([]));
++    }
++    #[test]fn native_team_number(){for (raw,expected) in [("0","both"),("1","T"),("2","CT"),("3","both"),("-1","both")]{let ent=gs_formats::entities::parse(&format!("{{\"classname\" \"func_buyzone\" \"team\" \"{raw}\"}}")).unwrap();assert_eq!(team(&ent[0]),expected);}}
 +}
 diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
 new file mode 100644
@@ -9068,7 +9133,7 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..3e06263
+index 0000000..2f45c1e
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,503 @@
@@ -9101,7 +9166,7 @@ index 0000000..3e06263
 +  recorded bomb markers and supported effects. The icon-based observer HUD has team-number
 +  hotkeys, tabbed score/details/duels/weapons/economy scoreboard and actual round-outcome strip, K/D ratio and recorded ping,
 +  real team-color X-Ray hidden-player contours using posed body/weapon triangles, depth-tested mask and resolution-aware edge composition (replay only), and responsive fullscreen
-+  layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
++  layout. Missing money, inventory, damage remains unavailable; ADR is intentionally omitted; held weapons do
 +  not imply a complete loadout. Action progress and recorded flash blindness appear only for
 +  an identified recorded recipient.
 +- Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
@@ -9457,10 +9522,10 @@ index 0000000..3e06263
 +### Broadcast player HUD and recorded map ambience
 +
 +The observed-player panel is a compact split broadcast card: player name,
-+HP and health bar, K/D, ADR, armor and helmet on the left; team badge in
++HP and health bar, K/D, armor and helmet on the left; team badge in
 +the middle; active weapon, recorded clip/reserve, stock-capacity magazine bar
 +where applicable, recorded equipment and money on the right. Missing values
-+remain marked unknown (including HLTV clip, armor, ADR and partial inventory),
++remain marked unknown (including HLTV clip, armor and partial inventory),
 +and the local POV uses actual client-hud/weapon-data receipts. No player
 +avatar or country is synthesized. The optional K action panel remains intact.
 +
@@ -9577,7 +9642,7 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..21c6829
+index 0000000..dcf86a2
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,2120 @@
@@ -10640,7 +10705,7 @@ index 0000000..21c6829
 +  }
 +  if (m.kind === "map") {
 +    polys = m.map.polygons;
-+    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable,m.overviewSeeds||[]);
++    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable,m.overviewSeeds||[],m.map.overviewDetails||[],m.map.buyZones||null);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
 +    updateSprayControls();updateHDControls();
@@ -10781,7 +10846,7 @@ index 0000000..21c6829
 +function radarOptions(snapshot){
 +  const solo=meta?.hltv===false&&($("viewer").dataset.soloPov==="true"||/^kz_/i.test(meta.map||""));
 +  const roundCutoff=radarRoundCutoff(radarRoundStarts,snapshot?.time??time,snapshot?.roundResetTime);
-+  return {mode:radarDisplay(radarSize,compactRadarLayout.matches).mode,solo,roundCutoff,
++  return {mode:radarDisplay(radarSize,compactRadarLayout.matches).mode,solo,adaptive:meta?.hltv===true,roundCutoff,
 +    soundRanges:$("radarSoundRange").checked?soundRadar.at(snapshot?.time??time,roundCutoff):[],
 +    sampleTime:snapshot?.sampleTime??snapshot?.time??time,trails:snapshot?.trails||[]};
 +}
@@ -11572,12 +11637,12 @@ index 0000000..21c6829
 +  const lastRestart=roundData.restarts.findLast(t=>t<=time)??-Infinity;
 +  const roundHistory=roundData.segments.filter(r=>r.end<=time&&r.end>lastRestart);
 +  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
-+  const columns={match:["Player","HP","Armor","Equipment","Clip","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Observed HP lost","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
++  const columns={match:["Player","HP","Armor","Equipment","Clip","Money","K / Frags","D","A","+/−","K/D Ratio","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","Recorded damage taken","Observed HP lost","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
 +  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
 +  const missing=meta?.hltv
 +    ?"This HLTV recording does not identify per-player armor, magazine counts, or damage dealt. — means not recorded."
-+    :"Armor and clip are available only for the recorded POV when transmitted. ADR requires attacker-attributed damage, which these messages do not provide.";
-+  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports. ADR requires attacker-attributed damage.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
++    :"Armor and clip are available only for the recorded POV when transmitted. — means not recorded.";
++  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
 +  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.append(roundOutcomeGlyph(r.reason));b.dataset.reason=r.reason??"unknown";b.title=roundOutcomeTitle(r);b.setAttribute("aria-label",b.title);b.onclick=()=>seek(r.end);return b;}));
 +  const playerRow=p=>{
 +    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
@@ -11586,8 +11651,8 @@ index 0000000..21c6829
 +    const weaponName=p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—";
 +    const noMagazine=["knife","hegrenade","flashbang","smokegrenade","c4"].includes(weaponName)||p.clipSource&&p.clip===null;
 +    const clipLabel=p.clip??(noMagazine?"N/A":"—");
-+    const data=scoreboardTab==="match"?[label,p.health??"—",p.armor??"—",weaponName,clipLabel,cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.observedHealthLoss??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",weaponName,clipLabel,p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
++    const data=scoreboardTab==="match"?[label,p.health??"—",p.armor??"—",weaponName,clipLabel,cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%",p.damageReceived?.health??"—",p.observedHealthLoss??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",weaponName,clipLabel,p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
++    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";row.append(td);}
 +    return row;
 +  };
 +  const grouped=[];
@@ -12242,7 +12307,7 @@ index 0000000..cff2fec
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..ea010b9
+index 0000000..6705c59
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12255,7 +12320,7 @@ index 0000000..ea010b9
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
-+  'replay-radar.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
++  'replay-radar.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
@@ -14198,6 +14263,129 @@ index 0000000..f8c7bdf
 +      this.voices.delete(v);
 +      if (this.active.get(key) === v) this.active.delete(key);
 +    }
++  }
++}
+diff --git a/web/replay-buy-zones.js b/web/replay-buy-zones.js
+new file mode 100644
+index 0000000..1de18ad
+--- /dev/null
++++ b/web/replay-buy-zones.js
+@@ -0,0 +1,117 @@
++// Static BSP buy-area geometry, never a live prediction of whether a player
++// can actually purchase. Stock no-brush fallback is the horizontal projection
++// of the native 200-unit 3D distance check around each corresponding spawn.
++const colors={
++  T:{fill:"rgba(246,171,74,0.12)",stroke:"rgba(249,183,91,0.38)"},
++  CT:{fill:"rgba(91,163,251,0.12)",stroke:"rgba(114,179,255,0.38)"},
++  both:{fill:"rgba(174,184,199,0.1)",stroke:"rgba(193,204,217,0.34)"},
++};
++function canvasFor(w,h){return typeof OffscreenCanvas==="function"?new OffscreenCanvas(w,h):Object.assign(document.createElement("canvas"),{width:w,height:h});}
++const point=p=>Array.isArray(p)&&p.length>=2&&p.slice(0,2).every(v=>Number.isFinite(v)&&Math.abs(v)<1e6);
++export function buyZoneLegend(data){
++  if(!data?.areas?.length)return "";
++  return data.method==="stockSpawnRadiusProjection"?"Buy areas · projected 200u spawn radius":"Buy zones · map BSP";
++}
++function polygon(path,poly,project){
++  if(!Array.isArray(poly)||poly.length<3||poly.length>256||!poly.every(point))return false;
++  // Consistent winding for the union with overlapping projected brush faces.
++  const pts=poly.map(project);if(!pts.every(p=>p.every(Number.isFinite)))return false;
++  const area=pts.reduce((a,p,i)=>{const q=pts[(i+1)%pts.length];return a+p[0]*q[1]-q[0]*p[1]},0);
++  if(!Number.isFinite(area)||Math.abs(area)<1e-5)return false;
++  if(area<0)pts.reverse();
++  path.moveTo(...pts[0]);for(const p of pts.slice(1))path.lineTo(...p);path.closePath();return true;
++}
++function circle(path,zone,project){
++  if(!point(zone.origin)||!Number.isFinite(zone.radius)||zone.radius!==200)return false;
++  const p=project(zone.origin),e=project([zone.origin[0]+zone.radius,zone.origin[1],zone.origin[2]]),r=Math.hypot(e[0]-p[0],e[1]-p[1]);
++  if(!p.every(Number.isFinite)||!Number.isFinite(r)||r<=0)return false;
++  path.moveTo(p[0]+r,p[1]);path.arc(p[0],p[1],r,0,Math.PI*2);path.closePath();return true;
++}
++function layers(data,project){
++  const fallback=data?.method==="stockSpawnRadiusProjection",explicit=data?.method==="bspBrush";
++  if(!fallback&&!explicit)return [];
++  const byTeam=new Map();
++  for(const area of (Array.isArray(data.areas)?data.areas:[]).slice(0,512)){
++    if(!Object.hasOwn(colors,area?.team))continue;
++    if(!byTeam.has(area.team))byTeam.set(area.team,{path:new Path2D(),count:0});
++    const row=byTeam.get(area.team);
++    if(fallback&&area.source==="stockSpawnRadiusProjection"){if(circle(row.path,area,project))row.count++;}
++    if(explicit&&area.source==="func_buyzone"&&Array.isArray(area.footprint)){
++      let found=false;for(const poly of area.footprint.slice(0,4096))if(polygon(row.path,poly,project))found=true;
++      if(found)row.count++;
++    }
++  }
++  return [...byTeam].filter(([,row])=>row.count).map(([team,row])=>({...row,team,fallback}));
++}
++// Use the vector overview's own visible-world union. Older raster fallback
++// supplies the same shapes used for its relief, so clip to those instead.
++// This clips the shading to actual displayed map surfaces, not an asserted
++// traversable purchase region; the original geometry is preserved in data.
++function legacyOutline(data,relief){
++  if(!Array.isArray(relief)||!relief.length)return null;
++  const bounds=[];
++  for(const a of data.areas){
++    if(a.source==="func_buyzone"&&Array.isArray(a.footprint))for(const p of a.footprint){if(p.length>=3&&p.every(point)){const xs=p.map(q=>q[0]),ys=p.map(q=>q[1]);bounds.push([Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)]);}}
++    else if(a.source==="stockSpawnRadiusProjection"&&point(a.origin)&&a.radius===200){const [x,y]=a.origin;bounds.push([x-200,y-200,x+200,y+200]);}
++  }
++  const path=new Path2D();let count=0;
++  for(const {poly} of relief){
++    if(!Array.isArray(poly)||poly.length<3||!poly.every(point))continue;
++    const xs=poly.map(p=>p[0]),ys=poly.map(p=>p[1]),a=Math.min(...xs),b=Math.min(...ys),x=Math.max(...xs),y=Math.max(...ys);
++    if(bounds.some(([lx,ly,rx,ry])=>a<=rx&&x>=lx&&b<=ry&&y>=ly)&&polygon(path,poly,p=>p.slice(0,2)))count++;
++  }
++  return count?path:null;
++}
++function maskTransform(project,sx,sy){
++  const o=project([0,0]),x=project([1,0]),y=project([0,1]),transform=[(x[0]-o[0])*sx,(x[1]-o[1])*sy,(y[0]-o[0])*sx,(y[1]-o[1])*sy,o[0]*sx,o[1]*sy];
++  return transform.every(Number.isFinite)?transform:null;
++}
++// The two offscreen layers are reused per canvas, cached for static views,
++// and rebuilt for a changing radar focus. Stroke only the exterior outline:
++// drawing the full path then erasing its filled union prevents internal face
++// seams and repeated overlapping spawn-circle lines.
++export class BuyZoneLayer {
++  constructor(){this.cache=new WeakMap();this.mask=null;}
++  reset(){this.cache=new WeakMap();this.mask=null;}
++  draw(c,project,data,w,h,compact=false,worldOutline=null,relief=null){
++    if(!data?.areas?.length||!w||!h||!project)return 0;
++    const canvas=c.canvas,width=canvas.width,height=canvas.height;
++    if(!width||!height)return 0;
++    if(this.mask?.data!==data||this.mask?.geometry!==(worldOutline||relief)){this.mask={data,geometry:worldOutline||relief,path:worldOutline||legacyOutline(data,relief)};}
++    if(!this.mask.path)return 0;
++    const anchors=[project([0,0]),project([100,100])].flat();if(!anchors.every(Number.isFinite))return 0;
++    // CSS-space metadata depends only on the current affine map transform.
++    const key=[width,height,w,h,compact,...anchors].join("/");
++    let cached=this.cache.get(canvas);
++    if(!cached||cached.width!==width||cached.height!==height){cached={width,height,image:canvasFor(width,height),scratch:canvasFor(width,height),key:null};this.cache.set(canvas,cached);}
++    if(cached.key!==key||cached.data!==data||cached.mask!==this.mask.path){
++      const image=cached.image.getContext("2d"),s=cached.scratch.getContext("2d"),paint=layers(data,project),transform=maskTransform(project,width/w,height/h);
++      if(!transform)return 0;
++      image.setTransform(1,0,0,1,0,0);image.clearRect(0,0,width,height);
++      for(const row of paint){
++        s.setTransform(1,0,0,1,0,0);s.clearRect(0,0,width,height);s.setTransform(width/w,0,0,height/h,0,0);
++        s.globalCompositeOperation="source-over";s.lineWidth=compact?1.55:2.;s.lineJoin="round";
++        s.setLineDash(row.fallback?[3,3]:[]);s.strokeStyle=colors[row.team].stroke;s.stroke(row.path);
++        s.globalCompositeOperation="destination-out";s.fillStyle="#000";s.fill(row.path,"nonzero");
++        s.globalCompositeOperation="source-over";s.fillStyle=colors[row.team].fill;s.fill(row.path,"nonzero");
++        image.drawImage(cached.scratch,0,0);
++      }
++      // One shared mask pass clips all team overlays; no Path2D clone or
++      // duplicate per-team clipping at every moving radar focus.
++      image.globalCompositeOperation="destination-in";image.fillStyle="#000";image.setTransform(...transform);image.fill(this.mask.path,"nonzero");
++      image.globalCompositeOperation="source-over";image.setTransform(1,0,0,1,0,0);
++      cached.key=key;cached.data=data;cached.mask=this.mask.path;cached.count=paint.reduce((sum,row)=>sum+row.count,0);
++    }
++    if(cached.count)c.drawImage(cached.image,0,0,w,h);
++    // Exact brush shapes are self-demonstrating; a radius fallback needs an
++    // explicit qualification even in compact mode. The full map puts the label
++    // beneath the existing elevation legend, clear of the lower rosters.
++    if(cached.count&&data.method==="stockSpawnRadiusProjection"){
++      const label=compact?"200u spawn projection":buyZoneLegend(data);
++      c.save();c.font=`500 ${compact?8:10}px system-ui`;c.textAlign="left";c.textBaseline="bottom";
++      c.fillStyle="rgba(182,195,212,0.76)";c.shadowColor="rgba(0,0,0,0.5)";c.shadowBlur=2;
++      const x=compact?5:12,y=compact?h-4:79;if(c.measureText(label).width<w-2*x)c.fillText(label,x,y);c.restore();
++    }
++    return cached.count;
 +  }
 +}
 diff --git a/web/replay-demo-metadata.js b/web/replay-demo-metadata.js
@@ -16213,12 +16401,48 @@ index 0000000..b8e5c91
 +    for(const [a,b,alpha] of trail.segments){if(![...a,...b,alpha].every(Number.isFinite))continue;c.globalAlpha=Math.max(0,Math.min(1,alpha))*.9;c.beginPath();c.moveTo(a[0]*w,a[1]*h);c.lineTo(b[0]*w,b[1]*h);c.stroke();count++;}
 +  }c.restore();canvas.dataset.grenadeTrailSegments=String(count);
 +}
+diff --git a/web/replay-overview-details.js b/web/replay-overview-details.js
+new file mode 100644
+index 0000000..978fbb8
+--- /dev/null
++++ b/web/replay-overview-details.js
+@@ -0,0 +1,30 @@
++// Read only validated GoldSrc BSP v30 geometry and entity class/model/origin.
++// This is an optional presentation layer; malformed or oversized detail data
++// is omitted, not allowed to prevent replay/map loading.
++export function overviewDetails(bytes){
++  try{
++    const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),i=o=>v.getInt32(o,true),u=o=>v.getUint16(o,true),f=o=>v.getFloat32(o,true);
++    if(v.byteLength<124||i(0)!==30)return [];
++    function lump(n,size){const o=i(4+n*8),len=i(8+n*8);if(o<0||len<0||o+len>v.byteLength||len%size)throw Error('Invalid BSP lump');return {o,n:len/size};}
++    const ent=lump(0,1),verts=lump(3,12),faces=lump(7,20),edges=lump(12,4),surf=lump(13,4),models=lump(14,64),tex=lump(2,1),texinfo=lump(6,40);
++    if(ent.n>2e6||models.n>4096)return [];
++    const source=new TextDecoder().decode(bytes.subarray(ent.o,ent.o+ent.n)),out=[];let total=0;
++    const classForTexture=(face)=>{const index=u(face+10);if(index>=texinfo.n||tex.n<4)return null;const t=i(texinfo.o+index*40+32),count=i(tex.o);if(t<0||t>=count||4+4*(t+1)>tex.n)return null;const off=i(tex.o+4+t*4);if(off<0||off+16>tex.n)return null;const name=new TextDecoder().decode(bytes.subarray(tex.o+off,tex.o+off+16)).split('\0')[0];return /^(TrainTop|CaseTop|CrateTop|MltryCrteTp|SandCrt(?:Lrg|Sm)Tp)/i.test(name)?'obstacle':/^(lab1_stair|Track\d|Tracks02)/i.test(name)?'tread':/^(SandWllDoor|warehousedoor)/i.test(name)?'doorTexture':null;};
++    const classes={func_ladder:'ladder',func_door:'door',func_door_rotating:'door',func_wall:'brush',func_breakable:'brush'};
++    const entities=[{classname:'worldspawn',model:'*0'},...[...source.matchAll(/\{([^{}]*)\}/g)].map(entity=>Object.fromEntries([...entity[1].matchAll(/"([^"\r\n]+)"\s*"([^"\r\n]*)"/g)].map(m=>[m[1],m[2]])))];
++    for(const pairs of entities){
++      const kind=pairs.classname==='worldspawn'?'world':classes[pairs.classname],model=/^\*(\d+)$/.exec(pairs.model||'');if(!kind||!model)continue;
++      const id=+model[1];if(id<0||id>=models.n)continue;const m=models.o+id*64,first=i(m+56),count=i(m+60);if(first<0||count<1||count>(id===0?50000:4096)||first+count>faces.n)continue;
++      const origin=(pairs.origin||'0 0 0').trim().split(/\s+/).map(Number);if(origin.length!==3||!origin.every(Number.isFinite))continue;
++      const polys=[];let min=Infinity,max=-Infinity;
++      for(let j=first;j<first+count;j++){
++        const face=faces.o+j*20,semantic=id===0?classForTexture(face):kind;if(!semantic)continue;const start=i(face+4),n=u(face+8);if(start<0||n<3||n>256||start+n>surf.n)continue;
++        const points=[];
++        for(let k=0;k<n;k++){const signed=i(surf.o+(start+k)*4),edge=Math.abs(signed);if(edge>=edges.n)break;const vertex=u(edges.o+edge*4+(signed<0?2:0));if(vertex>=verts.n)break;const p=origin.map((d,a)=>f(verts.o+vertex*12+a*4)+d);if(!p.every(a=>Number.isFinite(a)&&Math.abs(a)<1e6))break;points.push(p);}
++        if(points.length!==n)continue;let area=0;for(let k=0;k<n;k++){const a=points[k],b=points[(k+1)%n];area+=a[0]*b[1]-b[0]*a[1];min=Math.min(min,a[2]);max=Math.max(max,a[2]);}if(Math.abs(area)>.01){if(id===0){if(out.length<1024)out.push({kind:semantic,model:id,polys:[points],min,max});}else polys.push(points);}else if(id===0&&semantic==='doorTexture'&&out.length<1024){let a=points[0],b=a,d=0;for(const p of points)for(const q of points){const l=(p[0]-q[0])**2+(p[1]-q[1])**2;if(l>d){d=l;a=p;b=q;}}if(d>=64&&d<256**2)out.push({kind:semantic,model:id,polys:[points],segment:[a,b],min,max});}
++        if((total+=n)>100000)return out;
++      }
++      if(polys.length)out.push({kind,model:id,polys,min,max});if(out.length>=1024)break;
++    }return out;
++  }catch{return [];}
++}
 diff --git a/web/replay-player-actions.js b/web/replay-player-actions.js
 new file mode 100644
-index 0000000..8749974
+index 0000000..b54d53a
 --- /dev/null
 +++ b/web/replay-player-actions.js
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,86 @@
 +import {recordedCameraPlayer} from "./replay-hud.js";
 +// Display conventional game-action names, not the recorder's physical binds.
 +// HLTV provides movement poses, not the client's command buttons.
@@ -16252,6 +16476,7 @@ index 0000000..8749974
 +}
 +export function createPlayerActions(){
 + let enabled=false,checkbox,overlay,label,fire,keys={},last="",latest=null;
++ const spoken={W:"Move forward",A:"Strafe left",S:"Move backward",D:"Strafe right",Ctrl:"Crouch",Space:"Jump",M1:"Primary attack",M2:"Secondary attack",E:"Use",R:"Reload"};
 + const make=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n;};
 + function ensure(){
 +  if(overlay)return true;
@@ -16260,37 +16485,42 @@ index 0000000..8749974
 +  const line=make("label","","Player actions");
 +  line.title="Show recorded POV buttons or clearly estimated HLTV movement (K). Conventional labels, not physical binds.";
 +  checkbox=make("input");checkbox.type="checkbox";checkbox.id="playerActionsToggle";line.append(checkbox);settings.prepend(line);
-+  overlay=make("div","player-actions");overlay.id="playerActions";overlay.hidden=true;overlay.setAttribute("aria-label","Observed player game actions");
++  overlay=make("div","player-actions");overlay.id="playerActions";overlay.hidden=true;overlay.setAttribute("role","group");overlay.setAttribute("aria-label","Observed player game actions");
 +  label=make("div","player-actions-source");
 +  const grid=make("div","player-actions-grid");
 +  for(const name of ["W","A","S","D","Ctrl","Space","M1","M2","E","R"]){
-+   const el=make("kbd","player-action-key",name);el.dataset.action=name;el.setAttribute("aria-label",name==="M1"?"Primary attack":name==="M2"?"Secondary attack":name);
++   const el=make("kbd","player-action-key");el.dataset.action=name;el.setAttribute("aria-label",spoken[name]);
 +   keys[name]=el;grid.append(el);
 +  }
-+  fire=make("span","player-actions-fire","Recorded fire event");fire.hidden=true;
++  fire=make("span","player-actions-fire","Fire");fire.hidden=true;
 +  overlay.append(label,grid,fire);field.append(overlay);
++  // The card stays independent; its height is measured only on resize, not
++  // during every replay frame. Hidden/portrait cards reserve no video space.
++  const card=document.querySelector("#observedPlayer");
++  if(card&&typeof ResizeObserver==="function")new ResizeObserver(()=>{
++   const height=card.hidden?0:card.offsetHeight;
++   overlay.style.setProperty("--action-card-height",`${height}px`);
++  }).observe(card);
 +  checkbox.addEventListener("change",()=>{enabled=checkbox.checked;draw();});
 +  return true;
 + }
 + function draw(){
 +  if(!ensure())return;
-+  const card=document.querySelector("#observedPlayer"),viewer=document.querySelector("#viewer"),field=viewer?.querySelector(".field");
-+  const visible=enabled&&!!latest?.[0]&&!!latest?.[1]&&viewer?.dataset.hudMode!=="clean";
++  const viewer=document.querySelector("#viewer"),state=latest?playerActionState(...latest):null;
++  const visible=enabled&&state?.source!=="unavailable"&&!!state&&viewer?.dataset.hudMode!=="clean"&&viewer?.dataset.freeCamera!=="true";
 +  overlay.hidden=!visible;
 +  if(!visible){last="";return;}
-+  // In broadcast mode, reserve a real row in the observed player's card.
-+  // Classic/2D use a compact lower-right floating box, avoiding the reticle.
-+  const inside=card&&!card.hidden;
-+  const parent=inside?card:field;if(parent&&overlay.parentElement!==parent)parent.append(overlay);
-+  overlay.classList.toggle("in-observed-card",!!inside);
-+  const state=playerActionState(...latest),sig=JSON.stringify(state);
-+  if(sig===last)return;last=sig;
-+  overlay.dataset.source=state.source;label.textContent=state.label;
++  const sig=JSON.stringify(state);if(sig===last)return;last=sig;
++  overlay.dataset.source=state.source;label.textContent=state.source==="estimated"?"Estimated":"";
++  label.hidden=state.source!=="estimated";
++  overlay.setAttribute("aria-label",state.source==="recorded"?"Recorded player actions (conventional keyboard labels)":"Estimated movement from recorded poses, not key presses");
 +  overlay.title=state.source==="recorded"?"Exact recorded action flags; key labels are conventional.":state.source==="estimated"?"Direction estimated from motion; Ctrl from the recorded hull. Jump, physical keys and attack buttons are unknown.":"No original input recorded for this player.";
 +  for(const [name,element] of Object.entries(keys)){
-+   const active=state.keys[name];element.dataset.state=active===undefined?"unknown":active?"active":"inactive";
++   const active=state.keys[name],status=active===undefined?"unknown":active?"active":"inactive";
++   element.dataset.state=status;element.textContent=active?name:"";
++   element.setAttribute("aria-label",`${spoken[name]}: ${status}`);
 +  }
-+  fire.hidden=!state.fire;
++  fire.hidden=!state.fire;fire.setAttribute("aria-label","Recorded fire event (not an attack button)");
 + }
 + return {
 +  update(meta,frame,player,third=false){latest=[meta,frame,player,third];draw();},
@@ -16464,10 +16694,12 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..838961c
+index 0000000..550fb4a
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,833 @@
++import {vectorOverview,drawVectorOverview} from "./replay-vector-overview.js";
++import {BuyZoneLayer,buyZoneLegend} from "./replay-buy-zones.js";
 +import {recordedCameraPlayer} from "./replay-hud.js";
 +import {drawSoundRadarRanges} from "./replay-sound-radar.js";
 +// Local entity snapshots in POV demos can contain a zero-origin placeholder.
@@ -16670,7 +16902,7 @@ index 0000000..838961c
 +  const a=project(origin),b=project([origin[0]+radius,origin[1],origin[2]||0]);
 +  return clamp(Math.hypot(a[0]-b[0],a[1]-b[1]),min,max);
 +}
-+function radarCloud(c,x,y,r,alpha,detail){
++function radarCloud(c,x,y,r,alpha){
 +  c.save();c.globalAlpha=.85*alpha;
 +  // A scalloped cloud silhouette, not the generic circular marker used for
 +  // moving grenades. Multiple lobes are deterministic when seeking.
@@ -16683,7 +16915,6 @@ index 0000000..838961c
 +  c.fillStyle="#dbe5f4";silhouette(.75);
 +  c.fillStyle="#a5b2c9";silhouette(0);
 +  c.fillStyle="#e9eef8";c.globalAlpha=.20*alpha;c.beginPath();c.arc(x-.14*r,y-.18*r,.33*r,0,Math.PI*2);c.fill();
-+  if(detail&&r>=11){c.globalAlpha=alpha;c.font="bold 8px system-ui";c.fillStyle="#152131";c.textAlign="center";c.textBaseline="middle";c.fillText("SG",x,y);}
 +  c.restore();
 +}
 +function radarFlash(c,x,y,r,alpha){
@@ -16772,11 +17003,13 @@ index 0000000..838961c
 +  constructor() {
 +    this.polygons = [];
 +    this.sites = [];
++    this.buyZones=null;this.buyZoneLayer=new BuyZoneLayer();
 +    this.landmarks = [];
 +    this.bounds = null;
 +    this.relief = [];
 +    this.heightRange = [0,1];
 +    this.cache = new WeakMap();
++    this.vectorCache = new WeakMap();
 +    this.playerHits = new WeakMap();
 +    this.rasters = 0;
 +    this.playable = null;
@@ -16785,7 +17018,8 @@ index 0000000..838961c
 +    this.focus = null;
 +  }
 +  resetFocus(){this.focus=null;}
-+  setMap(polygons = [], sites = [], landmarks = [], playable = null, routeSamples = []) {
++  setMap(polygons = [], sites = [], landmarks = [], playable = null, routeSamples = [], details = [], buyZones = null) {
++    this.details=details;this.buyZones=buyZones;this.buyZoneLayer.reset();
 +    this.routeSamples=routeSamples.filter(p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)).slice(0,5000);
 +    this.polygons = polygons;
 +    this.sites = sites;
@@ -16801,6 +17035,7 @@ index 0000000..838961c
 +    const radius=playable?this.playable.step*.5+12:0;
 +    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
 +    this.cache = new WeakMap();
++    this.vectorCache = new WeakMap();
 +    this.playerHits = new WeakMap();
 +    this.resetFocus();
 +    this.bounds = null;
@@ -16826,6 +17061,7 @@ index 0000000..838961c
 +    const elevations=this.relief.map(f=>f.z);
 +    const percentile=q=>elevations[Math.floor((elevations.length-1)*q)];
 +    this.heightRange=elevations.length?[percentile(.02),percentile(.98)]:[0,1];
++    this.vector=typeof Path2D==="function"?vectorOverview(polygons,this.playable,this.filtered,this.details):null;
 +
 +  }
 +  projection(width, height, players = [], compact = false) {
@@ -16970,6 +17206,7 @@ index 0000000..838961c
 +    if(!compact&&!solo){
 +      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
 +      for(const point of this.landmarks){
++        if(this.buyZones?.areas?.length&&["ct","t"].includes(point.kind))continue;
 +        const [x,y]=project(point.origin);
 +        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
 +        c.fillStyle=labels[point.kind]||"#d6e0e9";
@@ -16987,6 +17224,39 @@ index 0000000..838961c
 +    this.cache.set(canvas, { image, width, height, solo });
 +    this.rasters++;
 +    return image;
++  }
++  vectorDecorations(c,project,compact,solo){
++    const routeZ=solo?this.routeSamples.map(p=>p[2]):[],[low,high]=routeZ.length>=4?[Math.min(...routeZ),Math.max(...routeZ)]:this.heightRange,span=Math.max(128,high-low);
++    if(solo&&this.routeSamples.length){
++      // These are unique, bounded samples from actual POV positions, not
++      // interpolated path segments. Plot the sampled coverage without joining
++      // visits separated by a respawn, teleport, or overlapping floor.
++      c.save();
++      for(const p of this.routeSamples){
++        const [x,y]=project(p),z=clamp((p[2]-low)/span,0,1);
++        c.fillStyle=`hsl(${Math.round(195-151*z)} 82% 72% / .58)`;
++        c.beginPath();c.arc(x,y,compact?1.05:1.6,0,Math.PI*2);c.fill();
++      }
++      c.restore();
++    }
++    if(!compact&&!solo){
++      const labels={ct:"#8ac9ff",t:"#ffd07b",hostage:"#c3b6ff",rescue:"#72e1a3",vip:"#d5b6ff"};
++      for(const point of this.landmarks){
++        if(this.buyZones?.areas?.length&&["ct","t"].includes(point.kind))continue;
++        const [x,y]=project(point.origin);
++        if(!Number.isFinite(x)||!Number.isFinite(y)) continue;
++        c.fillStyle=labels[point.kind]||"#d6e0e9";
++        c.strokeStyle="#131c2c";c.lineWidth=2;
++        c.beginPath();c.arc(x,y,5,0,Math.PI*2);c.stroke();c.fill();
++        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
++        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
++      }
++      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
++      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
++      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
++      c.fillStyle=gradient;c.fillRect(12,45,100,5);
++      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
++    }
 +  }
 +  drawSites(c,project,compact,w){
 +    for (const site of this.sites) {
@@ -17058,7 +17328,7 @@ index 0000000..838961c
 +    const baseProject = this.projection(w, h, players, compact);
 +    let project=baseProject;
 +    const bomb=effects.findLast(e=>e.kind==="bomb"&&validOrigin(e));
-+    if(compact&&!solo&&baseProject&&this.bounds){
++    if(compact&&!solo&&options.adaptive!==false&&baseProject&&this.bounds){
 +      const points=players.filter(liveActor).map(p=>baseProject(p.origin));
 +      if(bomb?.planted)points.push(baseProject(bomb.origin));
 +      const focus=this.focus=radarFocus(this.focus,w,h,points,time);
@@ -17074,16 +17344,39 @@ index 0000000..838961c
 +    delete canvas.dataset.sectorFov;delete canvas.dataset.recordedFov;
 +    delete canvas.dataset.sectorSource;delete canvas.dataset.displayFov;
 +    canvas.dataset.soundRangeCount="0";
++    canvas.dataset.buyZones="0";canvas.dataset.buyZoneMethod="unavailable";delete canvas.dataset.buyZoneLegend;delete canvas.dataset.buyZoneClip;
 +    if (!project) return;
 +    if (this.bounds) {
-+      // Oversample the compact map once (bounded to ~2M pixels), so a
-+      // zoomed combat area stays crisp without rebuilding BSP raster paths.
-+      const rasterRatio=compact&&!solo?Math.max(ratio,Math.min(ratio*3,1400/Math.max(w,h))):ratio;
-+      const image = this.raster(canvas, w, h, rasterRatio, baseProject, compact, solo);
-+      if(compact&&this.focus){
-+        const {x,y,zoom}=this.focus;
-+        c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);
-+      } else c.drawImage(image, 0, 0, w, h);
++      if(this.vector?.bands.length){
++        // Rasterize the immutable vector paths at the current DPR and a
++        // nearby zoom bucket; translate the cached map when focus pans.
++        // Unlike a low-resolution overview bitmap, the cache is regenerated
++        // as zoom grows. Avoid oversized textures on high-DPI screens.
++        const zoom=compact&&this.focus?this.focus.zoom:1;
++        const bucket=Math.ceil(zoom*8)/8,iw=Math.ceil(w*ratio*bucket),ih=Math.ceil(h*ratio*bucket);
++        if(iw*ih<=5_000_000&&Math.max(iw,ih)<=4096){
++          let tile=this.vectorCache.get(canvas);
++          if(tile?.iw!==iw||tile?.ih!==ih||tile?.solo!==solo||tile?.compact!==compact){
++            const image=typeof OffscreenCanvas==='function'?new OffscreenCanvas(iw,ih):Object.assign(document.createElement('canvas'),{width:iw,height:ih});
++            const ctx=image.getContext('2d');ctx.setTransform(iw/w,0,0,ih/h,0,0);
++            drawVectorOverview(ctx,this.vector,baseProject,this.heightRange,{compact,solo,strokeScale:bucket});
++            this.vectorDecorations(ctx,baseProject,compact,solo);
++            tile={image,iw,ih,solo,compact};this.vectorCache.set(canvas,tile);this.rasters++;
++          }
++          if(compact&&this.focus){const {x,y}=this.focus;c.drawImage(tile.image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);}else c.drawImage(tile.image,0,0,w,h);
++        }else {drawVectorOverview(c,this.vector,project,this.heightRange,{compact,solo});this.vectorDecorations(c,project,compact,solo);}
++        canvas.dataset.staticVector=String(this.vector.bands.length);
++        canvas.dataset.staticVectorDetails=String(this.vector.brushes.length);
++
++      }else{
++        delete canvas.dataset.staticVector;delete canvas.dataset.staticVectorDetails;
++        const rasterRatio=compact&&!solo&&options.adaptive!==false?Math.max(ratio,Math.min(ratio*3,1400/Math.max(w,h))):ratio;
++        const image=this.raster(canvas,w,h,rasterRatio,baseProject,compact,solo);
++        if(compact&&this.focus){const {x,y,zoom}=this.focus;c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);}else c.drawImage(image,0,0,w,h);
++      }
++      const buyCount=!solo?this.buyZoneLayer.draw(c,project,this.buyZones,w,h,compact,this.vector?.bands.length?this.vector.outline:null,this.relief):0;
++      canvas.dataset.buyZones=String(buyCount);
++      if(buyCount){canvas.dataset.buyZoneMethod=this.buyZones.method;canvas.dataset.buyZoneLegend=buyZoneLegend(this.buyZones);canvas.dataset.buyZoneClip=this.vector?.bands.length?"vectorOutline":"relief";}
 +      this.drawSites(c,project,compact,w);
 +    }
 +    const selectedPlayer =
@@ -17127,7 +17420,7 @@ index 0000000..838961c
 +    for(const effect of utility.markers){
 +      const [x,y]=project(effect.origin);
 +      const r=visualRadius(project,effect.origin,effect.radius,compact?9:14,compact?Math.min(34,w*.19):58);
-+      if(effect.kind==="smoke")radarCloud(c,x,y,r*(.75+.25*clamp(effect.age/.45,0,1)),effect.alpha,detail);
++      if(effect.kind==="smoke")radarCloud(c,x,y,r*(.75+.25*clamp(effect.age/.45,0,1)),effect.alpha);
 +      else if(effect.kind==="flash")radarFlash(c,x,y,r,effect.alpha);
 +      else radarBlast(c,x,y,r,effect.alpha,effect.age);
 +    }
@@ -17605,10 +17898,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..4001aa6
+index 0000000..7bde7ce
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,704 @@
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
@@ -17948,13 +18241,12 @@ index 0000000..4001aa6
 +
 +  const statsRow=textNode("","follow-combat-row");
 +  const kd=metric("Kills / deaths","K "+scalar(stats?.kills)+"  D "+scalar(stats?.deaths),"kd");
-+  const adr=metric("ADR","ADR —","follow-adr");adr.title="Average damage per round: attacker-attributed damage not recorded";
 +  const armor=metric("Armor","Armor "+scalar(p.armor),"armor");
 +  // A generic vest/shield is only a field marker. Do not invent a helmet.
 +  armor.prepend(symbol("armorShield","ui-icon follow-armor-icon"));
 +  armor.title=Number.isFinite(p.armor)?"Recorded armor: "+p.armor+(p.helmet===true?" · helmet recorded":p.helmet===false?" · no helmet":" · helmet state not recorded"):"Armor not recorded";
 +  if(p.helmet===true)armor.append(weaponGlyph("assaultsuit",true));
-+  statsRow.append(kd,adr,armor);left.append(statsRow);
++  statsRow.append(kd,armor);left.append(statsRow);
 +
 +  const badge=textNode(team==="UNKNOWN"?(p.pov?"POV":"—"):team,"follow-team-badge");
 +  badge.title=team==="CT"?"Counter-Terrorists":team==="T"?"Terrorists":p.pov?"Recorded POV; team unavailable":"Team not recorded";
@@ -18345,6 +18637,71 @@ index 0000000..8af1e4d
 +    return complete.finish();
 +  }finally{input?.free();}
 +}
+diff --git a/web/replay-vector-overview.js b/web/replay-vector-overview.js
+new file mode 100644
+index 0000000..96b7ddc
+--- /dev/null
++++ b/web/replay-vector-overview.js
+@@ -0,0 +1,59 @@
++// Build immutable, consistently wound world-space paths. All surfaces in a
++// height band are filled together (nonzero winding), so BSP splits never
++// become visible seams. Reachability selects complete BSP faces, never clips them to grid cells.
++const BAND=64;
++function polygon(path,poly){
++  if(poly.length<3||!poly.every(p=>p.length>=3&&p.every(Number.isFinite)))return false;
++  let area=0;for(let i=0;i<poly.length;i++){const a=poly[i],b=poly[(i+1)%poly.length];area+=a[0]*b[1]-b[0]*a[1];}
++  if(Math.abs(area)<.01)return false;
++  for(let i=0;i<poly.length;i++){const p=poly[area>0?i:poly.length-1-i];i?path.lineTo(p[0],p[1]):path.moveTo(p[0],p[1]);}path.closePath();return true;
++}
++function reachableSurface(poly,grid,step,verticalTolerance=48){
++  const xs=poly.map(p=>p[0]),ys=poly.map(p=>p[1]),zs=poly.map(p=>p[2]);
++  const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys),z0=Math.min(...zs),z1=Math.max(...zs);
++  function inside(x,y){let hit=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[i],b=poly[j];if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])hit=!hit;}return hit;}
++  const near=(x,y,n=1)=>{const a=Math.round(x/step),b=Math.round(y/step);for(let dx=-n;dx<=n;dx++)for(let dy=-n;dy<=n;dy++){const z=grid.get(`${a+dx}:${b+dy}`);if(z!==undefined&&z>=z0-verticalTolerance&&z<=z1+verticalTolerance)return true;}return false;};
++  let covered=0,total=0;const stride=Math.max(step,step*Math.ceil(Math.sqrt((x1-x0)*(y1-y0)/(step*step*5000))));
++  for(let y=Math.ceil(y0/stride)*stride;y<=y1;y+=stride)for(let x=Math.ceil(x0/stride)*stride;x<=x1;x+=stride)if(inside(x,y)){total++;if(near(x,y))covered++;}
++  if(total>=5)return covered/total>=.27;
++  return poly.some(p=>near(p[0],p[1],1))||near((x0+x1)/2,(y0+y1)/2,1);
++}
++export function vectorOverview(polygons,playable,filtered,details=[]){
++  const groups=new Map(),outline=new Path2D();let count=0;
++  const grid=filtered?new Map(playable.cells.map(([x,y,z])=>[`${Math.round(x/playable.step)}:${Math.round(y/playable.step)}`,z])):null;
++  for(const poly of polygons){if(!poly.length)continue;if(grid&&!reachableSurface(poly,grid,playable.step))continue;
++    const z=poly.reduce((n,p)=>n+p[2],0)/poly.length,key=Math.floor(z/BAND);if(!Number.isFinite(key))continue;
++    let band=groups.get(key);if(!band)groups.set(key,band={key,z:key*BAND+BAND/2,path:new Path2D(),faces:0});
++    if(polygon(band.path,poly)){polygon(outline,poly);band.faces++;count++;}}
++  const bands=[...groups.values()].filter(b=>b.faces).sort((a,b)=>a.z-b.z);
++  const brushes=[];
++  for(const d of details){const path=new Path2D();let n=0;for(const p of d.polys||[])if((!grid||reachableSurface(p,grid,playable.step,d.kind==='obstacle'?240:48))&&polygon(path,p))n++;if(d.segment&&(!grid||reachableSurface(d.polys[0],grid,playable.step,64))){const [a,b]=d.segment;path.moveTo(a[0],a[1]);path.lineTo(b[0],b[1]);n++;}if(n)brushes.push({...d,path});}
++  return {bands,outline,count,brushes};
++}
++export function drawVectorOverview(c,geometry,project,range,{solo=false,compact=false,strokeScale=1}={}){
++  const o=project([0,0]),x=project([1,0]),y=project([0,1]),scale=Math.abs(x[0]-o[0]);
++  if(!scale||!geometry.bands.length)return;
++  const [low,high]=range,span=Math.max(128,high-low),bound=(v)=>Math.max(0,Math.min(1,v));
++  c.save();c.transform(x[0]-o[0],x[1]-o[1],y[0]-o[0],y[1]-o[1],o[0],o[1]);
++  c.lineWidth=(compact?1.5:2.2)/(scale*strokeScale);c.strokeStyle='#9593a0';c.stroke(geometry.outline);
++  c.lineJoin='round';c.lineCap='round';
++  for(const b of geometry.bands){
++    c.save();
++    const z=bound((b.z-low)/span);
++
++    if(solo){const a=z<.5?[38,66,100]:[47,118,123],d=z<.5?[47,118,123]:[177,146,91],t=z<.5?z*2:(z-.5)*2;c.fillStyle=`rgb(${a.map((v,i)=>Math.round(v+(d[i]-v)*t)).join(',')})`;}
++    else{const base=Math.round(41+z*29);c.fillStyle=`rgb(${base},${base+2},${base+8})`;}
++    c.fill(b.path,'nonzero');c.restore();
++  }
++  // Static BSP detail footprints, not replayed door states. Group obstacle
++  // faces by semantic kind and fill as a union; split faces do not add seams.
++  for(const kind of ['tread','brush','obstacle','door','doorTexture','ladder']){
++    const group=new Path2D();let n=0;for(const brush of geometry.brushes)if(brush.kind===kind){group.addPath(brush.path);n++;}if(!n)continue;
++    c.fillStyle=kind==='ladder'?'#c2b9a2':kind==='door'?'#9b95a9':kind==='obstacle'?'#1a1b22':kind==='tread'?'#4c4a56':'#615b69';
++    c.globalAlpha=kind==='ladder'?.96:kind==='door'?.9:kind==='obstacle'?1:.58;
++    if(kind==='doorTexture'){c.strokeStyle='#a5a0ae';c.globalAlpha=.85;c.lineWidth=(compact?1:1.55)/(scale*strokeScale);c.stroke(group);continue;}
++    if(kind==='obstacle'||kind==='door'){c.strokeStyle='#92909c';c.lineWidth=(compact?1.0:1.5)/(scale*strokeScale);c.stroke(group);}
++    c.fill(group,'nonzero');
++  }
++  c.restore();
++}
 diff --git a/web/replay-weapon-icons.md b/web/replay-weapon-icons.md
 new file mode 100644
 index 0000000..d021b66
@@ -18455,10 +18812,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..9c25a2e
+index 0000000..2e27c94
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2429 @@
+@@ -0,0 +1,2426 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -20451,50 +20808,47 @@ index 0000000..9c25a2e
 +
 +/* Original local POV actions or explicitly labeled HLTV movement estimates.
 +   Conventional key names do not assert the original player's binds. */
-+.player-actions {
-+  position:absolute;right:10px;bottom:10px;z-index:5;pointer-events:none;
-+  width:max-content;max-width:100%;padding:5px 7px;background:#101a27ed;
-+  border:1px solid #54667b;border-radius:4px;color:#dbe5f1;
++#viewer .player-actions {
++  position:absolute;left:50%;bottom:calc(20px + var(--action-card-height,0px));transform:translateX(-50%);
++  z-index:5;pointer-events:none;width:max-content;max-width:100%;padding:0;
++  background:none;border:0;box-shadow:none;color:#f0f3f6;
 +}
-+.player-actions[hidden],.player-actions-fire[hidden]{display:none!important}
-+.player-actions.in-observed-card {
-+  position:relative;right:auto;bottom:auto;z-index:auto;margin:2px 6px 5px auto;
-+  padding:4px 6px;background:#0d141e;border-color:#33465a;
-+}
-+.player-actions-source {font-size:9px;line-height:12px;letter-spacing:.02em;color:#aab8ca;text-align:right}
-+.player-actions[data-source="estimated"] .player-actions-source {color:#ebc577}
++.player-actions[hidden],.player-actions-fire[hidden],.player-actions-source[hidden]{display:none!important}
++.player-actions-source {position:absolute;right:0;bottom:calc(100% + 2px);font:500 9px/12px system-ui;color:#e8c879;text-shadow:0 1px 3px #000;white-space:nowrap;}
 +.player-actions-grid {
-+  display:grid;grid-template-columns:repeat(6,22px);grid-template-rows:repeat(3,19px);
-+  gap:2px;justify-content:end;margin-top:3px;
++  display:grid;grid-template-columns:repeat(6,20px);grid-template-rows:repeat(3,17px);
++  gap:2px;justify-content:center;
 +}
 +.player-action-key {
-+  display:grid;place-items:center;min-width:0;font:700 10px/1 system-ui,sans-serif;
-+  color:#b5c3d4;background:#1a2938;border:1px solid #526276;border-radius:3px;
++  display:grid;place-items:center;min-width:0;font:700 9px/1 system-ui,sans-serif;
++  color:#18222c;background:#bbc4ce33;border:1px solid #e4e9ef60;border-radius:3px;
++  text-shadow:none;
 +}
 +.player-action-key[data-action="W"]{grid-area:1/2}
 +.player-action-key[data-action="A"]{grid-area:2/1}
 +.player-action-key[data-action="S"]{grid-area:2/2}
 +.player-action-key[data-action="D"]{grid-area:2/3}
-+.player-action-key[data-action="M1"]{grid-area:1/5/3/6;border-radius:10px 1px 3px 6px}
-+.player-action-key[data-action="M2"]{grid-area:1/6/3/7;border-radius:1px 10px 6px 3px}
++.player-action-key[data-action="M1"]{grid-area:1/5/3/6;border-radius:9px 2px 3px 5px}
++.player-action-key[data-action="M2"]{grid-area:1/6/3/7;border-radius:2px 9px 5px 3px}
 +.player-action-key[data-action="Ctrl"]{grid-area:3/1/4/2;font-size:8px}
 +.player-action-key[data-action="Space"]{grid-area:3/2/4/5}
 +.player-action-key[data-action="E"]{grid-area:3/5}
 +.player-action-key[data-action="R"]{grid-area:3/6}
-+.player-action-key[data-state="active"]{background:#96e0b3;color:#0c1a17;border-color:#c0f6d5}
-+.player-actions[data-source="estimated"] .player-action-key[data-state="active"]{background:#dfb767;color:#231708;border-color:#ffdb91}
-+.player-action-key[data-state="unknown"]{opacity:.42;border-style:dashed}
-+.player-actions-fire{display:block;color:#ffcf80;font-size:9px;text-align:right;margin-top:3px}
-+.viewer:is(:fullscreen,.immersive) .player-actions:not(.in-observed-card){bottom:calc(var(--hud-controls,70px) + 10px)}
-+.viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .player-actions:not(.in-observed-card){bottom:max(10px,env(safe-area-inset-bottom))}
-+@media(max-width:700px){
-+ .player-actions{right:4px;bottom:4px;padding:3px 4px}
-+ .player-actions.in-observed-card{margin:2px 4px 4px auto;padding:3px 4px}
-+ .player-actions-grid{grid-template-columns:repeat(6,19px);grid-template-rows:repeat(3,16px)}
-+ .player-action-key{font-size:9px}
++.player-action-key[data-state="active"]{background:#e5e9ec;color:#16202a;border-color:#fff}
++.player-actions[data-source="estimated"] .player-action-key[data-state="active"]{background:#e1c38a;color:#251a0c;border-color:#ffe8b6}
++.player-action-key[data-state="unknown"]{opacity:.42;border-style:dashed;background:transparent}
++.player-actions-fire{position:absolute;left:0;bottom:calc(100% + 2px);color:#ffcf80;font:600 9px/12px system-ui;text-shadow:0 1px 3px #000}
++#viewer:is(:fullscreen,.immersive) .player-actions{bottom:calc(var(--hud-controls,70px) + 17px + var(--action-card-height,0px));transition:bottom .24s ease;}
++#viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .player-actions{bottom:calc(max(10px,env(safe-area-inset-bottom)) + 7px + var(--action-card-height,0px));}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .player-actions,#viewer:is(:fullscreen,.immersive) .player-actions,#viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .player-actions{bottom:7px;left:auto;right:7px;transform:none;transition:none;}
++ .player-actions-grid{grid-template-columns:repeat(6,16px);grid-template-rows:repeat(3,14px)}
++ .player-action-key{font-size:8px}
 +}
-+@media(max-width:1000px) and (max-height:480px){
-+ .player-actions-grid{grid-template-columns:repeat(6,19px);grid-template-rows:repeat(2,15px)}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
++ #viewer .player-actions{bottom:auto;top:7px;left:50%;}
++ #viewer:is(:fullscreen,.immersive) .player-actions,#viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] .player-actions{top:auto;left:64%;bottom:calc(var(--mobile-hud-bottom,5px) + 6px + var(--action-card-height,0px));transition:none;}
++ .player-actions-grid{grid-template-columns:repeat(6,17px);grid-template-rows:repeat(2,14px)}
 + .player-action-key[data-action="W"]{grid-area:1/1}
 + .player-action-key[data-action="A"]{grid-area:1/2}
 + .player-action-key[data-action="S"]{grid-area:1/3}
@@ -20506,6 +20860,7 @@ index 0000000..9c25a2e
 + .player-action-key[data-action="E"]{grid-area:2/5}
 + .player-action-key[data-action="R"]{grid-area:2/6}
 +}
++@media(prefers-reduced-motion:reduce){#viewer .player-actions{transition:none!important;}}
 +
 +/* Center broadcast card only: left player/vital statistics, team badge,
 +   right held weapon, exact magazine/reserve and known inventory. The side
@@ -20543,7 +20898,6 @@ index 0000000..9c25a2e
 +  padding-top:2px;color:#b8c5d6;font-size:10px;
 +}
 +#viewer #observedStats .metric.kd::before{content:none;}
-+#viewer #observedStats .follow-adr{color:#c1cedd;}
 +#viewer #observedStats .armor{display:inline-flex;align-items:center;gap:3px;color:#c1cedd;font-size:10px;}
 +#viewer #observedStats .follow-armor-icon{width:12px;height:12px;color:#acbacb;}
 +#viewer #observedStats .follow-team-badge{
@@ -21780,6 +22134,61 @@ index 0000000..0b76b52
 +r.free();
 +if(process.env.REPLAY_POV){const p=new Replay(await fs.readFile(process.env.REPLAY_POV));while(!p.step(1024)){}const meta=JSON.parse(p.metadata()),fx=JSON.parse(p.effect_events());assert(!meta.hltv&&meta.map==='de_dust2');const t=fx.find(e=>e.kind==='breakModel'&&e.model==='models/mil_crategibs.mdl').time,reset=fx.find(e=>e.kind==='decalReset'&&e.time>t);const before=JSON.parse(p.frame(t-.5)),after=JSON.parse(p.frame(t+.2)),moving=JSON.parse(p.frame(t+.8)),later=JSON.parse(p.frame(reset.time-.05)),restored=JSON.parse(p.frame(reset.time+.3));assert.deepEqual(before.breakEvents,[]);assert.equal(after.breakEvents.length,5);assert.equal(later.breakEvents.length,5);assert.deepEqual(restored.breakEvents,[]);assert.deepEqual(JSON.parse(p.frame(t+.2)).breakEvents,after.breakEvents);rows.push({t,before,after,moving,later,restored});console.log('PASS actual POV crate events, reset and rewind',t,reset.time);p.free();}
 +if(process.env.REPLAY_FRAMES)await fs.writeFile(process.env.REPLAY_FRAMES,JSON.stringify(rows));
+diff --git a/web/test-buy-zones-browser.mjs b/web/test-buy-zones-browser.mjs
+new file mode 100644
+index 0000000..fdd0b4b
+--- /dev/null
++++ b/web/test-buy-zones-browser.mjs
+@@ -0,0 +1,25 @@
++import {chromium} from 'playwright';import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++const {REPLAY_URL,REPLAY_ASSETS,REPLAY_FIXTURES,CHROMIUM,REPLAY_SCREENSHOTS='/tmp'}=process.env;assert(REPLAY_URL&&REPLAY_ASSETS&&REPLAY_FIXTURES&&CHROMIUM);
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const manifest=await fs.readFile(REPLAY_ASSETS+'/manifest.json');
++async function read(p){try{return await fs.readFile(REPLAY_ASSETS+'/'+p)}catch{}if(process.env.EXTRA_ASSETS)try{return await fs.readFile(process.env.EXTRA_ASSETS+'/'+p)}catch{}return null;}
++try{
++ for(const row of [{file:'dust.dem',map:'de_dust2',count:2,method:'bspBrush',time:133},{file:'train.dem',map:'de_train',count:3,method:'bspBrush',time:1301},{file:'nuke.dem',map:'de_nuke',count:20,method:'stockSpawnRadiusProjection',time:194}]){
++  const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1}),errors=[];page.on('pageerror',e=>errors.push(e.message));
++  await page.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?manifest:await read(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++  await page.goto(REPLAY_URL);await page.locator('#demo').setInputFiles(REPLAY_FIXTURES+'/'+row.file);
++  await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:240000});
++  await page.locator('#view2').click();await page.locator('#seek').fill(String(row.time));
++  const waitCanvas=async id=>page.waitForFunction(({id,count,method})=>{const d=document.querySelector(id)?.dataset;return d&&+d.buyZones===count&&d.buyZoneMethod===method&&['relief','vectorOutline'].includes(d.buyZoneClip);},{id,...row},{timeout:90000});
++  await waitCanvas('#canvas');await page.locator('#canvas').screenshot({path:`${REPLAY_SCREENSHOTS}/buy-${row.map}-overview.png`});
++  assert.match(await page.locator('#canvas').getAttribute('data-buy-zone-legend'),row.method==='bspBrush'?/map BSP/:/projected 200u spawn radius/);
++  const layerCheck=await page.evaluate(async()=>{
++    const {BuyZoneLayer}=await import('./replay-buy-zones.js'),layer=new BuyZoneLayer(),cv=new OffscreenCanvas(120,100),c=cv.getContext('2d'),mask=new Path2D();mask.rect(0,0,35,100);mask.rect(65,0,55,100);
++    const data={method:'bspBrush',areas:[{team:'CT',source:'func_buyzone',model:1,footprint:[[[10,15],[100,15],[100,85],[10,85]]]},{team:'T',source:'func_buyzone',model:2,footprint:[[[70,20],[105,20],[105,75],[70,75]]]}]};
++    const n=layer.draw(c,p=>[p[0],p[1]],data,120,100,true,mask),rgba=(x,y)=>[...c.getImageData(x,y,1,1).data];return {n,gap:rgba(50,45),inside:rgba(25,45),outside:rgba(1,2),overlap:rgba(80,45)};
++  });assert.equal(layerCheck.n,2);assert.equal(layerCheck.gap[3],0,'technical gap must stay transparent');assert.equal(layerCheck.outside[3],0);assert(layerCheck.inside[3]>15&&layerCheck.inside[3]<45&&layerCheck.inside[2]>layerCheck.inside[0]);
++  await page.locator('#view3').click();await page.waitForFunction(()=>+document.querySelector('#view3d').dataset.replayFrameTime>=0,null,{timeout:120000});await page.locator('#radarSize').evaluate(e=>{e.value='large';e.dispatchEvent(new Event('change',{bubbles:true}))});await waitCanvas('#radarCanvas');await page.locator('#radarCanvas').screenshot({path:`${REPLAY_SCREENSHOTS}/buy-${row.map}-radar.png`});
++  await page.setViewportSize({width:390,height:844});await page.locator('#radarSize').evaluate(e=>{e.value='small';e.dispatchEvent(new Event('change',{bubbles:true}))});await waitCanvas('#radarCanvas');await page.locator('#radarCanvas').screenshot({path:`${REPLAY_SCREENSHOTS}/buy-${row.map}-mobile.png`});
++  assert.deepEqual(errors,[]);console.log('PASS actual viewer',row.map,row.method,row.count,'overview/full radar/compact mobile, alpha + clipping',layerCheck);await page.close();
++ }
++}finally{await browser.close()}
+diff --git a/web/test-buy-zones.mjs b/web/test-buy-zones.mjs
+new file mode 100644
+index 0000000..e9a0b10
+--- /dev/null
++++ b/web/test-buy-zones.mjs
+@@ -0,0 +1,18 @@
++import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {initSync,map_geometry_with_samples} from './pkg/cstrike_web.js';import {buyZoneLegend} from './replay-buy-zones.js';
++const dir=process.env.REPLAY_MAPS;if(!dir)throw Error('REPLAY_MAPS required');initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++// Actual stock BSP maps included in the approved catalog. Explicit expected
++// brush indices and teams were read independently from the entity lump.
++const explicit={de_dust2:{29:'CT',30:'T'},de_train:{7:'CT',8:'T',9:'T'},de_aztec:{93:'T',94:'CT'},cs_office:{58:'T',86:'T',126:'T',128:'CT',205:'CT'}};
++const fallback={de_nuke:{T:10,CT:10},de_inferno:{T:16,CT:16}};
++for(const [name,expected] of Object.entries(explicit)){
++ const raw=fs.readFileSync(path.join(dir,name+'.bsp')),map=JSON.parse(map_geometry_with_samples(raw,'[]',0)),d=map.buyZones;assert.equal(d.method,'bspBrush');assert.equal(d.areas.length,Object.keys(expected).length);
++ for(const a of d.areas){assert.equal(a.source,'func_buyzone');assert.equal(expected[a.model],a.team);assert.ok(a.footprint.length>0&&a.footprint.every(p=>p.length>=3&&p.every(q=>q.length===2&&q.every(Number.isFinite))));assert.equal(a.radius,undefined);}
++ assert.equal(buyZoneLegend(d),'Buy zones · map BSP');console.log(name,map.mapCrc,d.method,d.areas.map(a=>[a.model,a.team,a.footprint.length]));
++}
++for(const [name,expected] of Object.entries(fallback)){
++ const raw=fs.readFileSync(path.join(dir,name+'.bsp')),map=JSON.parse(map_geometry_with_samples(raw,'[]',0)),d=map.buyZones;assert.equal(d.method,'stockSpawnRadiusProjection');assert.equal(d.radius,200);assert.equal(d.areas.length,expected.T+expected.CT);
++ for(const [team,n] of Object.entries(expected))assert.equal(d.areas.filter(a=>a.team===team).length,n);
++ for(const a of d.areas){assert.equal(a.source,'stockSpawnRadiusProjection');assert.equal(a.radius,200);assert.ok(a.origin.length===3&&a.origin.every(Number.isFinite));assert.equal(a.footprint,undefined);}
++ assert.match(buyZoneLegend(d),/projected 200u spawn radius/);console.log(name,map.mapCrc,d.method,d.areas.length);
++}
++console.log('PASS exact map brush/team geometry and documented stock fallback projection');
 diff --git a/web/test-compact-header.mjs b/web/test-compact-header.mjs
 new file mode 100644
 index 0000000..53d3755
@@ -22860,7 +23269,7 @@ index 0000000..349341d
 +}finally{await browser.close()}
 diff --git a/web/test-follow-card-browser.mjs b/web/test-follow-card-browser.mjs
 new file mode 100644
-index 0000000..4789158
+index 0000000..ebad332
 --- /dev/null
 +++ b/web/test-follow-card-browser.mjs
 @@ -0,0 +1,83 @@
@@ -22912,7 +23321,7 @@ index 0000000..4789158
 +  renderFollowDetails(stats,null,null);if(document.querySelector("#observedName")!==originalName||!card.contains(action))throw Error("lost persistent name or player actions");
 +  renderFollowDetails(stats,p,{kills:6,deaths:7});if(document.querySelector("#observedName")!==originalName||!card.contains(action))throw Error("lost persistent node");
 + });
-+ let x=await inspect(fixture);assert.equal(x.name,"f a n 1 c h");assert.equal(x.hp,"63");assert.equal(x.hpBar.width,"63%");assert.equal(x.ammo,"7 / 10");assert.equal(x.ammoBar.width,"70%");assert.match(x.armor,/^Armor 100/);assert(x.helmet);assert.equal(x.adr,"ADR —");assert.equal(x.team,"CT");assert.equal(x.money,"$1,895");assert(x.gear.some(s=>/Knife/i.test(s)));
++ let x=await inspect(fixture);assert.equal(x.name,"f a n 1 c h");assert.equal(x.hp,"63");assert.equal(x.hpBar.width,"63%");assert.equal(x.ammo,"7 / 10");assert.equal(x.ammoBar.width,"70%");assert.match(x.armor,/^Armor 100/);assert(x.helmet);assert.equal(x.adr,undefined);assert.equal(x.team,"CT");assert.equal(x.money,"$1,895");assert(x.gear.some(s=>/Knife/i.test(s)));
 + await layout(fixture,"known-fixture");await fixture.close();
 +
 + for(const [label,file,map,slot,time,expectedHP] of [["train",process.env.REPLAY_TRAIn||process.env.REPLAY_TRAIN,"de_train",9,1640.1,63],["dust2",process.env.REPLAY_DUST2,"de_dust2",7,100,100]]){
@@ -22925,7 +23334,7 @@ index 0000000..4789158
 +  await page.locator(`.player[data-slot="${slot}"]`).click();await page.locator("#view3").click();
 +  await page.waitForFunction(expected=>document.querySelector("#observedStats .follow-hp")?.textContent===String(expected)&&document.querySelector("#view3d").dataset.cameraPose,expectedHP,{timeout:90000});
 +  x=await inspect(page);console.log("actual",label,x.name,x.hp,x.weapon,x.kd,x.money,x.gear);
-+  assert.equal(x.hpBar.width,expectedHP+"%");assert.equal(x.ammo,"— / —");assert.equal(x.armor,"Armor —");assert.equal(x.adr,"ADR —");assert.equal(x.ammoBar.known,"false");assert.equal(x.inventory,"partial");assert(!x.helmet);
++  assert.equal(x.hpBar.width,expectedHP+"%");assert.equal(x.ammo,"— / —");assert.equal(x.armor,"Armor —");assert.equal(x.adr,undefined);assert.equal(x.ammoBar.known,"false");assert.equal(x.inventory,"partial");assert(!x.helmet);
 +  if(label==="train"){assert.equal(x.name,"f a n 1 c h");assert.equal(x.money,"$1,895");assert(x.gear.some(s=>/defus/i.test(s)));}
 +  await layout(page,label);
 +  await page.setViewportSize({width:1440,height:900});await page.keyboard.press("k");await page.waitForFunction(()=>document.querySelector("#observedPlayer #playerActions:not([hidden])"));
@@ -22940,7 +23349,7 @@ index 0000000..4789158
 + for(const [remote,local] of paths)await page.route(remote,async route=>route.fulfill({body:await fs.readFile(local),headers:{"Access-Control-Allow-Origin":"*"},contentType:"application/octet-stream"}));
 + await page.goto(new URL("?example=kz-highblock&paused=1",url).href);
 + await page.waitForFunction(()=>document.querySelector("#mapname").textContent==="kz_ea_highblock"&&document.querySelector("#view3d").dataset.cameraPose,null,{timeout:120000});
-+ async function seek(t,txt,percent,source){await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForFunction(([txt,source])=>document.querySelector("#observedStats .metric.ammo")?.textContent===txt&&document.querySelector("#observedStats .metric.ammo")?.dataset.clipSource===source,[txt,source],{timeout:30000});const x=await inspect(page);assert.equal(x.ammoBar.width,percent);assert.equal(x.armor,"Armor 0");assert.equal(x.inventory,"recorded");assert(x.gear.some(s=>/Knife/i.test(s)));assert.equal(x.adr,"ADR —");return x;}
++ async function seek(t,txt,percent,source){await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);await page.waitForFunction(([txt,source])=>document.querySelector("#observedStats .metric.ammo")?.textContent===txt&&document.querySelector("#observedStats .metric.ammo")?.dataset.clipSource===source,[txt,source],{timeout:30000});const x=await inspect(page);assert.equal(x.ammoBar.width,percent);assert.equal(x.armor,"Armor 0");assert.equal(x.inventory,"recorded");assert(x.gear.some(s=>/Knife/i.test(s)));assert.equal(x.adr,undefined);return x;}
 + await seek(688,"12 / 24","100%","CurWeapon");
 + await seek(756.31,"11 / 24","91.6667%","weapon_data_t");
 + await seek(781.78,"6 / 24","50%","CurWeapon");assert(await page.locator("#observedStats").getByText("Reloading",{exact:true}).isVisible());
@@ -23358,7 +23767,7 @@ index 0000000..ebd3f6c
 +}finally{await browser.close();}
 diff --git a/web/test-hud-metadata-browser.mjs b/web/test-hud-metadata-browser.mjs
 new file mode 100644
-index 0000000..606bb82
+index 0000000..9888c20
 --- /dev/null
 +++ b/web/test-hud-metadata-browser.mjs
 @@ -0,0 +1,33 @@
@@ -23387,7 +23796,7 @@ index 0000000..606bb82
 + await page.waitForFunction(()=>document.querySelector('#roundClock').textContent==='C4'&&document.querySelector('#view3d').dataset.cameraPose,null,{timeout:60000});
 + const n=await page.locator('#roundNumber').textContent();console.log('Planted timer',n);
 + await page.keyboard.down('Tab');await page.locator('[data-score-tab="combat"]').click();
-+ const cols=await page.locator('#scoreboardColumns th').allTextContents();console.log('Details columns',cols);assert(cols.includes('Recorded damage taken')&&cols.includes('Location')&&cols.includes('Observer')&&cols.includes('ADR'));
++ const cols=await page.locator('#scoreboardColumns th').allTextContents();console.log('Details columns',cols);assert(cols.includes('Recorded damage taken')&&cols.includes('Location')&&cols.includes('Observer')&&!cols.includes('ADR'));
 + assert((await page.locator('#scoreboardRows').innerText()).includes('Player')||(await page.locator('#scoreboardRows').innerText()).includes('Spectating'));
 + await page.keyboard.up('Tab');await page.locator('#scoreboardClose').click();
 + await page.locator('#seek').fill('937.4');await page.waitForFunction(()=>document.querySelector('#roundClock').textContent!=='C4');
@@ -25591,66 +26000,20 @@ index 0000000..892470a
 +const {REPLAY_DEM,REPLAY_BSP,REPLAY_ASSETS}=process.env;assert.ok(REPLAY_DEM&&REPLAY_BSP&&REPLAY_ASSETS);initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(REPLAY_DEM));while(!r.step(256)){};const points=r.overview_seeds(),meta=JSON.parse(r.metadata()),bsp=fs.readFileSync(REPLAY_BSP),g=JSON.parse(map_geometry_with_samples(bsp,points,meta.mapCrc));assert.ok(g.playable?.cells.length>1000&&g.playable.cells.length<60000);const grid=new Set(g.playable.cells.map(([x,y])=>`${Math.round(x/16)}:${Math.round(y/16)}`));const near=(x,y,n=4)=>{x=Math.round(x/16);y=Math.round(y/16);for(let dx=-n;dx<=n;dx++)for(let dy=-n;dy<=n;dy++)if(grid.has(`${x+dx}:${y+dy}`))return true;return false;};const samples=JSON.parse(points),fraction=samples.filter(([x,y])=>near(x,y)).length/samples.length;assert.ok(fraction>.95,`Recorded positions covered: ${fraction}`);for(const [x,y] of [[-457,3513],[-2478,2100],[-696,2873],[-2108,-1086]])assert.equal(near(x,y,3),false,'Annotated Dust II technical geometry must not be reachable');const train=JSON.parse(map_geometry(fs.readFileSync(REPLAY_ASSETS+'/maps/de_train.bsp')));assert.ok(train.playable?.cells.length>1000);console.log('PASS real replay access mask',g.playable.cells.length,'recorded position coverage',fraction,'Train static mask',train.playable.cells.length);r.free();
 diff --git a/web/test-player-actions-browser.mjs b/web/test-player-actions-browser.mjs
 new file mode 100644
-index 0000000..d626838
+index 0000000..123b3d9
 --- /dev/null
 +++ b/web/test-player-actions-browser.mjs
-@@ -0,0 +1,56 @@
-+import fs from 'node:fs/promises';import assert from 'node:assert/strict';
-+import {chromium} from 'playwright';
-+const URL=process.env.REPLAY_URL||'http://127.0.0.1:8800/',assets=process.env.REPLAY_ASSETS||'/tmp/round-outcome-assets',extra='/tmp/player-actions-assets';
+@@ -0,0 +1,10 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';
++const {REPLAY_URL='http://127.0.0.1:8800/',REPLAY_ASSETS,REPLAY_POV,REPLAY_DEM,REPLAY_POV_TIME='4979.98349609403',REPLAY_HLTV_TIME='90.06322479248047',CHROMIUM,REPLAY_SCREENSHOTS='/tmp'}=process.env;assert.ok(REPLAY_ASSETS&&REPLAY_POV&&REPLAY_DEM);
 +const base='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
-+const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/tmp/auto-radar-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});
-+const errors=[];
-+async function open(file,t,slot){
-+ const p=await browser.newPage({viewport:{width:1440,height:900}});p.on('pageerror',e=>errors.push(e.message));
-+ await p.route(base+'**',async r=>{
-+  const name=r.request().url().slice(base.length),body=await fs.readFile(extra+'/'+name).catch(()=>fs.readFile(assets+'/'+name).catch(()=>null));
-+  return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});
-+ });
-+ await p.goto(URL);await p.locator('#demo').setInputFiles(file);
-+ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:120000});
-+ await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
-+ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
-+ await p.locator('#view3').click();
-+ await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,t,{timeout:60000});
-+ return p;
-+}
-+async function keyState(p,k){return p.locator('#playerActions [data-action="'+k+'"]').getAttribute('data-state');}
-+async function assertLayout(p,label){
-+ const rects=await p.evaluate(()=>{const a=document.querySelector('#playerActions').getBoundingClientRect(),c=document.querySelector('#hudAim').getBoundingClientRect();return {a:{x:a.x,y:a.y,w:a.width,h:a.height},center:[c.x+c.width/2,c.y+c.height/2],width:innerWidth,inside:document.querySelector('#observedPlayer').contains(document.querySelector('#playerActions'))};});
-+ const {a,center,width}=rects;assert(a.x>=-1&&a.x+a.w<=width+1,label+' horizontal overflow '+JSON.stringify(rects));
-+ assert(!(center[0]>=a.x&&center[0]<=a.x+a.w&&center[1]>=a.y&&center[1]<=a.y+a.h),label+' covers reticle '+JSON.stringify(rects));
-+ await p.locator('#playerActions').screenshot({path:'/tmp/player-actions-'+label+'.png'});
-+ return rects;
-+}
-+try{
-+ let p=await open('/tmp/cvar-audit-ak.dem',1391.4485107421842,null);
-+ assert.equal(await p.locator('#playerActions').isVisible(),false);
-+ // Focus browser body rather than a transport/select control, preserving app shortcut guards.
-+ await p.evaluate(()=>document.activeElement?.blur());await p.keyboard.press('k');
-+ await p.waitForFunction(()=>document.querySelector('#playerActions')?.dataset.source==='recorded');
-+ assert.equal(await keyState(p,'M1'),'active');assert.equal(await keyState(p,'W'),'active');assert.equal(await keyState(p,'M2'),'inactive');
-+ assert.equal(await p.locator('#playerActionsToggle').isChecked(),true);
-+ assert.equal(await p.locator('#playerActions .player-actions-source').textContent(),'Recorded actions');
-+ const desktop=await assertLayout(p,'pov-desktop');assert(desktop.inside);
-+ await p.setViewportSize({width:390,height:844});await assertLayout(p,'pov-portrait');
-+ await p.setViewportSize({width:844,height:390});await assertLayout(p,'pov-landscape');
-+ await p.evaluate(()=>document.activeElement?.blur());await p.keyboard.press('p');
-+ assert(await p.locator('#viewer').evaluate(e=>e.classList.contains('hide-player-keys')));
-+ assert(await p.locator('#playerActions').isVisible()); // original P label toggle remains independent
-+ await p.keyboard.press('k');assert.equal(await p.locator('#playerActions').isVisible(),false);
-+ await p.close();
-+ p=await open('/tmp/auto-radar-test.dem',90.06322479248047,5);
-+ await p.locator('#observerSettings > summary').click();await p.locator('#playerActionsToggle').check();
-+ await p.waitForFunction(()=>document.querySelector('#playerActions')?.dataset.source==='estimated');
-+ assert.equal(await p.locator('#playerActions .player-actions-source').textContent(),'Estimated movement');
-+ assert.equal(await keyState(p,'W'),'active');
-+ for(const k of ['M1','M2','Space','E','R'])assert.equal(await keyState(p,k),'unknown');
-+ await assertLayout(p,'hltv-desktop');
-+ await p.locator('#playerActionsToggle').uncheck();assert.equal(await p.locator('#playerActions').isVisible(),false);
-+ assert.deepEqual(errors,[]);
-+ console.log('PASS actual AK POV W/M1 active, independent K/P and mobile reticle-safe layout; actual Dust II HLTV W direction estimated, mouse/jump/use/reload unknown; option toggles, no JS errors.');
-+}finally{await browser.close();}
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});const errors=[];
++async function open(file,t,slot){const p=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:2});p.on('pageerror',e=>errors.push(e.message));await p.route(base+'**',async r=>{const name=r.request().url().slice(base.length),body=await fs.readFile(REPLAY_ASSETS+'/'+name).catch(()=>null);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});await p.goto(REPLAY_URL);await p.locator('#demo').setInputFiles(file);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:120000});await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.1,t,{timeout:60000});return p;}
++const toggle=async p=>{await p.evaluate(()=>document.activeElement?.blur());await p.keyboard.press('k');};
++async function assertLayout(p,label){await p.waitForTimeout(350);assert(!/\bADR\b/.test(await p.locator("#observedStats").textContent()));const info=await p.evaluate(()=>{const a=document.querySelector('#playerActions'),card=document.querySelector('#observedPlayer'),field=document.querySelector('#viewer .field'),target=document.querySelector('#hudAim'),rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};};let c=getComputedStyle(a);return {a:rect(a),card:rect(card),field:rect(field),aim:rect(target),inside:card.contains(a),bg:c.backgroundColor,border:c.borderTopWidth,keys:[...a.querySelectorAll('kbd')].map(e=>({name:e.dataset.action,state:e.dataset.state,text:e.textContent,aria:e.getAttribute('aria-label')})),label:a.querySelector('.player-actions-source').textContent};});const {a,card,field,aim}=info;const overlap=(x,y)=>x.x<y.x+y.w&&x.x+x.w>y.x&&x.y<y.y+y.h&&x.y+x.h>y.y;assert.equal(info.inside,false);assert.equal(info.bg,'rgba(0, 0, 0, 0)');assert.equal(info.border,'0px');assert.ok(a.x>=field.x-1&&a.y>=field.y-1&&a.x+a.w<=field.x+field.w+1&&a.y+a.h<=field.y+field.h+1,JSON.stringify(info));assert(!overlap(a,card),'card overlap '+label+' '+JSON.stringify(info));assert(!overlap(a,{x:aim.x+aim.w/2-5,y:aim.y+aim.h/2-5,w:10,h:10}),'reticle overlap '+label);for(const key of info.keys){assert.equal(key.text,key.state==='active'?key.name:'');assert.ok(key.aria.endsWith(key.state));}await p.screenshot({path:`${REPLAY_SCREENSHOTS}/player-actions-${label}.png`});console.log(label,info.a,info.card,info.label);return info;}
++try{let p=await open(REPLAY_POV,+REPLAY_POV_TIME,null);const before=await p.locator('#observedPlayer').boundingBox();await toggle(p);await p.waitForFunction(()=>document.querySelector('#playerActions')?.dataset.source==='recorded');assert.equal(await p.locator('#playerActionsToggle').isChecked(),true);assert.equal(await p.locator('#playerActions [data-action="M1"]').getAttribute('data-state'),'active');assert.equal(await p.locator('#playerActions [data-action="M2"]').textContent(),'');const info=await assertLayout(p,'pov-desktop');assert.equal(info.label,'');assert.deepEqual(await p.locator('#observedPlayer').boundingBox(),before);await p.locator('#fullscreen').click();await p.waitForFunction(()=>document.fullscreenElement||document.querySelector('#viewer').classList.contains('immersive'));await assertLayout(p,'pov-fullscreen');await p.waitForTimeout(3500);await assertLayout(p,'pov-fullscreen-idle');await p.evaluate(()=>document.exitFullscreen?.().catch(()=>{}));await p.setViewportSize({width:390,height:844});await assertLayout(p,'pov-portrait');await p.setViewportSize({width:844,height:390});await assertLayout(p,'pov-landscape');await p.locator('#fullscreen').click();await assertLayout(p,'pov-landscape-fullscreen');await p.evaluate(()=>document.exitFullscreen?.().catch(()=>{}));await toggle(p);assert.equal(await p.locator('#playerActions').isVisible(),false);await p.close();
++ p=await open(REPLAY_DEM,+REPLAY_HLTV_TIME,5);await toggle(p);await p.waitForFunction(()=>document.querySelector('#playerActions')?.dataset.source==='estimated');const hl=await assertLayout(p,'hltv-desktop');assert.equal(hl.label,'Estimated');for(const k of ['M1','M2','Space','E','R'])assert.equal(await p.locator(`#playerActions [data-action="${k}"]`).getAttribute('data-state'),'unknown');await p.locator('#freeCameraToggle').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.freeCamera==='true');assert.equal(await p.locator('#playerActions').isVisible(),false);await p.close();assert.deepEqual(errors,[]);console.log('PASS compact transparent independent recorded/estimated panel; no card/reticle overlap; desktop, portrait, landscape, fullscreen idle; free camera hidden');
++}finally{await browser.close()}
 diff --git a/web/test-player-actions.mjs b/web/test-player-actions.mjs
 new file mode 100644
 index 0000000..75b7d1a
@@ -25752,6 +26115,33 @@ index 0000000..9c9ef4a
 + const hits=[];for(let t=meta.start;t<meta.end;t+=.4){const f=JSON.parse(decoder.frame(t)),p=f.pov;if(!p?.origin||!p?.angles)continue;const [pitch,yaw]=p.angles.map(x=>x*Math.PI/180),dir=[Math.cos(pitch)*Math.cos(yaw),Math.cos(pitch)*Math.sin(yaw),-Math.sin(pitch)];for(const c of f.corpses||[]){const d=c.origin.map((x,i)=>x-p.origin[i]),len=Math.hypot(...d),dot=d.reduce((s,x,i)=>s+x*dir[i],0)/len;if(len>30&&len<280&&dot>.85)hits.push({t,slot:c.slot,model:c.model,seq:c.sequence,len,dot,score:dot-len/1500,time:c.time,cam:p.origin,origin:c.origin,fallback:c.modelFallback});}}
 + hits.sort((a,b)=>b.score-a.score);const best=hits.find(x=>x.fallback);if(process.env.CORPSE_HITS)fs.writeFileSync(file.replace(/\.dem$/,'-fixed-hits.json'),JSON.stringify(hits.slice(0,200)));console.log('PASS actual POV',file,raw.length,'corpse records',substitutions.length,'stock replacements; reset/rewind, first visible fallback candidate',best);decoder.free();
 +}
+diff --git a/web/test-pov-no-radar-zoom-browser.mjs b/web/test-pov-no-radar-zoom-browser.mjs
+new file mode 100644
+index 0000000..011bca4
+--- /dev/null
++++ b/web/test-pov-no-radar-zoom-browser.mjs
+@@ -0,0 +1,21 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-webgpu","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route("**/stock-assets/v1/**",async r=>{const p=new URL(r.request().url()).pathname.split("/stock-assets/v1/")[1];const bytes=await fs.readFile(process.env.REPLAY_ASSETS+"/"+p).catch(()=>null);return r.fulfill(bytes?{body:bytes,headers:{"Access-Control-Allow-Origin":"*"},contentType:p==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_POV);
++ await page.waitForFunction(()=>!document.querySelector("#view3").disabled&&document.querySelector("#mapname").textContent==="de_dust2",null,{timeout:90000});
++ const slider=page.locator("#seek"),min=Number(await slider.getAttribute("min")),max=Number(await slider.getAttribute("max"));
++ const seek=t=>slider.evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++ await seek(Math.min(max,min+40));await page.locator("#view3").click();await page.waitForFunction(()=>Number(document.querySelector("#view3d").dataset.renderedModels)>0&&!document.querySelector("#radarBox").hidden,null,{timeout:90000});
++ const samples=[];
++ for(const t of [min+20,min+60,min+100,min+150]){
++  if(t>max)continue;await seek(t);
++  await page.waitForFunction(t=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-t)<.04,t,{timeout:60000});
++  const data=await page.locator("#radarCanvas").evaluate(c=>({...c.dataset}));
++  assert.equal(data.solo,"false","this is a multiplayer POV, not KZ");assert.equal(data.focusZoom,undefined);assert.equal(data.focusCenter,undefined);samples.push({t,players:data.players});
++ }
++ assert(samples.length>=3);assert.deepEqual(errors,[]);await page.locator("#view3d").screenshot({path:"/tmp/pov-wide-radar.png"});console.log("PASS multiplayer POV stays wide across different player counts",samples);
++}finally{await browser.close();}
 diff --git a/web/test-pov-radar.mjs b/web/test-pov-radar.mjs
 new file mode 100644
 index 0000000..63166cd
@@ -28001,10 +28391,10 @@ index 0000000..b6eee07
 +for(const f of process.argv.slice(2)){const r=new Replay(fs.readFileSync(f));while(!r.step(1024)){};const m=JSON.parse(r.metadata()),events=JSON.parse(r.events()),raw=JSON.parse(r.sound_events()),h=new HudTimeline(events),idx=buildBombTimeline(h,raw),rounds=replayTimelineSegments(h,m.start,m.end),summaries=rounds.map((x,i)=>roundEventSummary(h,x,idx,i===0));const kills=summaries.flatMap(x=>x.rows.filter(r=>r.kind==="kill"));assert(kills.length>50);assert.equal(kills.length,new Set(kills.map(x=>JSON.stringify([x.time,x.killer,x.victim,x.weapon]))).size);assert(summaries.some(s=>s.rows.some(e=>e.kind==="plant")));const sample=summaries.find(s=>s.round.number>=2&&s.scores.ct!==null&&s.rows.length>=4);assert(sample);console.log("PASS actual",f,"rounds",rounds.length,"kills",kills.length,"score-known",summaries.filter(s=>s.scores.ct!==null).length,"example",JSON.stringify(sample));r.free();}
 diff --git a/web/test-scoreboard-fastcup-browser.mjs b/web/test-scoreboard-fastcup-browser.mjs
 new file mode 100644
-index 0000000..06cb01b
+index 0000000..c1a89bc
 --- /dev/null
 +++ b/web/test-scoreboard-fastcup-browser.mjs
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +import assert from 'node:assert/strict';import fs from 'node:fs/promises';import {chromium} from 'playwright';
 +const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(' ').filter(Boolean)||[]});
@@ -28020,7 +28410,7 @@ index 0000000..06cb01b
 + await page.waitForFunction(()=>document.querySelectorAll('.player').length===10&&Number(document.querySelector('#scoreCT').textContent)>0,null,{timeout:30000});
 + await page.locator('#scoreboardToggle').click();
 + const columns=await page.locator('#scoreboardColumns th').allTextContents();
-+ assert(columns.includes('Armor')&&columns.includes('Clip')&&columns.includes('ADR'));
++ assert(columns.includes('Armor')&&columns.includes('Clip')&&!columns.includes('ADR'));
 + assert.match(await page.locator('#scoreboardHint').innerText(),/does not identify per-player armor, magazine counts, or damage dealt/i);
 + const structure=await page.locator('#scoreboardRows tr').evaluateAll(rows=>rows.map(r=>r.className));
 + assert.deepEqual(structure,['scoreboard-team ct',...Array(5).fill('scoreboard-player-row ct'),'scoreboard-round-row','scoreboard-team t',...Array(5).fill('scoreboard-player-row t')]);
@@ -28028,7 +28418,7 @@ index 0000000..06cb01b
 + const cells=await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll(rows=>rows.map(r=>Array.from(r.cells,c=>({text:c.textContent,title:c.title}))));
 + for(const row of cells){
 +  assert.equal(row[columns.indexOf('Armor')].text,'—');
-+  assert.equal(row[columns.indexOf('ADR')].text,'—');
++  assert.equal(row.length,columns.length);
 +  assert(['—','N/A'].includes(row[columns.indexOf('Clip')].text));
 + }
 + const layout=await page.locator('.scoreboard-scroll').evaluate(e=>({scroll:e.scrollHeight,client:e.clientHeight,width:e.clientWidth,scrollWidth:e.scrollWidth}));
@@ -28037,11 +28427,12 @@ index 0000000..06cb01b
 + await page.screenshot({path:'/tmp/scoreboard-fastcup-score.png'});
 + await page.locator('[data-score-tab="combat"]').click();
 + const detail=await page.locator('#scoreboardColumns th').allTextContents(),idx=detail.indexOf('Observed HP lost');
-+ assert(idx>=0);
++ assert(idx>=0&&!detail.includes('ADR'));
++ assert(await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll((rows,n)=>rows.every(r=>r.cells.length===n),detail.length));
 + const observed=await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll((rows,i)=>rows.map(r=>r.cells[i].textContent),idx);
 + assert(observed.some(n=>Number(n)>0));assert.match(await page.locator('#scoreboardHint').innerText(),/not damage dealt/);
 + console.log('Observed HP lost',observed);
-+ await page.locator('[data-score-tab="match"]').click();
++ for(const tab of ['duels','weapons','economy','match']){await page.locator('[data-score-tab="'+tab+'"]').click();const labels=await page.locator('#scoreboardColumns th').allTextContents();assert(!labels.includes('ADR'));assert(await page.locator('#scoreboardRows .scoreboard-player-row').evaluateAll((rows,n)=>rows.every(r=>r.cells.length===n),labels.length));}
 + await page.setViewportSize({width:390,height:844});await page.screenshot({path:'/tmp/scoreboard-fastcup-mobile.png'});
 + assert(await page.locator('#scoreboardRounds').count());assert(await page.locator('.scoreboard-scroll').evaluate(e=>e.scrollWidth>=e.clientWidth));
 + assert.deepEqual(errors,[]);console.log('PASS actual Fastcup scoreboard, round strip placement, missing stat semantics, observed HP loss, desktop/mobile layout');
@@ -29025,6 +29416,32 @@ index 0000000..6b06abf
 +assert(event?.actors?.length>0);assert.equal(f.flash,null);
 +console.log('PASS',clouds.length,'smoke deployments;',recordedFlashes.length,'flash sounds; smoke trail ends at',s.origin,'event',t,'actor poses',event.actors.length,'no claimed ScreenFade');
 +r.free()
+diff --git a/web/test-vector-overview-browser.mjs b/web/test-vector-overview-browser.mjs
+new file mode 100644
+index 0000000..1b786e3
+--- /dev/null
++++ b/web/test-vector-overview-browser.mjs
+@@ -0,0 +1,20 @@
++import {chromium} from 'playwright';import assert from 'node:assert/strict';import fs from 'node:fs/promises';
++const {REPLAY_BSP,REPLAY_TRAIN_BSP,REPLAY_DEM,REPLAY_URL='http://127.0.0.1:8080/',CHROMIUM,REPLAY_SCREENSHOTS='/tmp'}=process.env;assert.ok(REPLAY_BSP&&REPLAY_TRAIN_BSP&&REPLAY_DEM);
++const fixtures={dust:await fs.readFile(REPLAY_BSP),train:await fs.readFile(REPLAY_TRAIN_BSP),demo:await fs.readFile(REPLAY_DEM)};
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox']});
++try{
++ const page=await browser.newPage({viewport:{width:1020,height:780},deviceScaleFactor:2});
++ await page.route('**/__vector-fixture/*',r=>r.fulfill({body:fixtures[new URL(r.request().url()).pathname.split('/').pop()]}));
++ await page.route('**/__vector-test',r=>r.fulfill({contentType:'text/html',body:`<!DOCTYPE html><canvas style="width:1000px;height:760px"></canvas><script type=module>
++ import init,{map_geometry,map_geometry_with_samples,Replay} from './pkg/cstrike_web.js';import {ReplayRadar} from './replay-radar.js';import {overviewDetails} from './replay-overview-details.js';await init();window.test=async name=>{
++ const bytes=new Uint8Array(await(await fetch('__vector-fixture/'+name)).arrayBuffer());let seeds=[],crc=0;
++ if(name==='dust'){const r=new Replay(new Uint8Array(await(await fetch('__vector-fixture/demo')).arrayBuffer()));while(!r.step(256)){};seeds=JSON.parse(r.overview_seeds());crc=JSON.parse(r.metadata()).mapCrc;r.free();}
++ const g=JSON.parse(map_geometry_with_samples(bytes,JSON.stringify(seeds),crc)),details=overviewDetails(bytes);const radar=new ReplayRadar();radar.setMap(g.polygons,g.sites,g.landmarks,g.playable,[],details);const c=document.querySelector('canvas'),ctx=c.getContext('2d');
++ const near=(p)=>[[-24,0],[24,0],[0,0],[0,24],[0,-24]].some(([x,y])=>ctx.isPointInPath(radar.vector.outline,p[0]+x,p[1]+y));
++ const coverage=seeds.length?seeds.filter(near).length/seeds.length:null,technical=name==='dust'?[[-457,3513],[-2478,2100],[-696,2873],[-2108,-1086]].map(near):[];
++ function profile(compact){const times=[];for(let i=0;i<60;i++){let t=performance.now();radar.draw(c,[],null,compact,null,[],[],i/60);ctx.getImageData(0,0,1,1);times.push(performance.now()-t);}return {median:times.slice(1).sort((a,b)=>a-b)[29],first:times[0],rasters:radar.rasters};}
++ const full=profile(false);c.style.width='280px';c.style.height='280px';const mini=profile(true);const alpha=ctx.getImageData(0,0,1,1).data[3];c.style.width='1000px';c.style.height='760px';radar.draw(c,[],null,false);
++ return {coverage,technical,full,mini,alpha,bands:radar.vector.bands.length,faces:radar.vector.count,details:details.length,ladders:details.filter(d=>d.kind==='ladder').length,obstacles:details.filter(d=>d.kind==='obstacle').length,brushes:radar.vector.brushes.length};};</script>`}));
++ const errors=[];page.on('pageerror',e=>errors.push(String(e)));await page.goto(new URL('__vector-test',REPLAY_URL).href);await page.waitForFunction(()=>window.test);
++ for(const name of ['dust','train']){const result=await page.evaluate(name=>window.test(name),name);console.log(name,result);assert.ok(result.bands>2&&result.faces>100&&result.details>0&&result.obstacles>0);assert.equal(result.alpha,0);assert.ok(result.full.rasters===1&&result.mini.rasters===2);if(name==='dust'){assert.ok(result.coverage>.95);assert.deepEqual(result.technical,[false,false,false,false]);}else assert.ok(result.ladders>10);await page.locator('canvas').screenshot({path:`${REPLAY_SCREENSHOTS}/vector-${name}.png`});}assert.deepEqual(errors,[]);
++}finally{await browser.close()}
 diff --git a/web/test-viewmodel.mjs b/web/test-viewmodel.mjs
 new file mode 100644
 index 0000000..4736f04
@@ -30584,10 +31001,11 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..5c67760
+index 0000000..ccbeab6
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,153 @@
++import {overviewDetails} from "./replay-overview-details.js";
 +import {stepTime} from "./replay-time.js";
 +import init, { Replay, DemoInput, map_geometry_with_samples } from "./pkg/cstrike_web.js";
 +import {collectPlantEvidence} from "./replay-hud.js";
@@ -30714,6 +31132,15 @@ index 0000000..5c67760
 +      const bytes = new Uint8Array(m.bytes);
 +      const sourceMeta=decoder?JSON.parse(decoder.metadata()):null,seedText=decoder?.overview_seeds()||"[]";
 +      const map = JSON.parse(map_geometry_with_samples(bytes,seedText,sourceMeta?.mapCrc||0));
++      map.overviewDetails=overviewDetails(bytes);
++      // Stock Train has target01/target02 rather than A/B entity names. The
++      // reviewed overview identifies the exact outer/inner brush locations.
++      // Only label this verified CRC and exact bounds, never custom variants.
++      if(map.mapCrc===3631264936)for(const site of map.sites||[]){
++        const bounds=JSON.stringify([site.mins,site.maxs]);
++        const name={"[[928,-272,-232],[1664,-48,-96]]":"A","[[-104,-1392,-360],[632,-1168,-224]]":"B"}[bounds];
++        if(name&&site.label==="Site"){site.label=name;site.labelSource="reviewed stock Train overview";}
++      }
 +      const overviewSeeds=sourceMeta?.hltv===false&&sourceMeta.mapCrc&&sourceMeta.mapCrc===map.mapCrc?JSON.parse(seedText):[];
 +      let surfaceMarks={available:false,count:0};
 +      if(decoder&&!decoding)try{surfaceMarks=JSON.parse(decoder.prepare_surface_marks(bytes));}catch(e){console.warn("Estimated marks omitted:",String(e?.message||e));}

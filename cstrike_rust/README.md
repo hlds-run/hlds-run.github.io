@@ -27,7 +27,7 @@ pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT
   recorded bomb markers and supported effects. The icon-based observer HUD has team-number
   hotkeys, tabbed score/details/duels/weapons/economy scoreboard and actual round-outcome strip, K/D ratio and recorded ping,
   real team-color X-Ray hidden-player contours using posed body/weapon triangles, depth-tested mask and resolution-aware edge composition (replay only), and responsive fullscreen
-  layout. Missing money, inventory, damage and ADR remain unavailable; held weapons do
+  layout. Missing money, inventory, damage remains unavailable; ADR is intentionally omitted; held weapons do
   not imply a complete loadout. Action progress and recorded flash blindness appear only for
   an identified recorded recipient.
 - Game sound effects: actual server sound/static/stop messages and recorded fire-event scripts,
@@ -395,10 +395,10 @@ in lifetime and disabled in Recorded only mode.
 ### Broadcast player HUD and recorded map ambience
 
 The observed-player panel is a compact split broadcast card: player name,
-HP and health bar, K/D, ADR, armor and helmet on the left; team badge in
+HP and health bar, K/D, armor and helmet on the left; team badge in
 the middle; active weapon, recorded clip/reserve, stock-capacity magazine bar
 where applicable, recorded equipment and money on the right. Missing values
-remain marked unknown (including HLTV clip, armor, ADR and partial inventory),
+remain marked unknown (including HLTV clip, armor and partial inventory),
 and the local POV uses actual client-hud/weapon-data receipts. No player
 avatar or country is synthesized. The optional K action panel remains intact.
 
@@ -678,3 +678,21 @@ by decoder/render acknowledgement. Only continuous transforms interpolate;
 recorded events, identities and discontinuities remain authoritative. The 3D
 mini-map has no rectangular backdrop or frame; the standalone 2D view
 retains a neutral background.
+
+### Vector overview, buy areas and compact player actions
+
+The overview constructs original vector paths from reachable BSP surfaces,
+retaining exact boundaries rather than tracing a raster grid. Actual brush
+footprints and identifiable stock surface details supply doors, obstacles,
+railcars and ladders; no external overview art is reused. Static paths are
+cached at the effective display resolution and zoom. Map CRC and exact
+bounds gate reviewed stock Train A/B labels. Buy zones use actual
+func_buyzone geometry, with subtle team colors clipped to displayed surfaces;
+where no explicit buyzone exists, the labeled stock 200-unit spawn radius
+projection is an approximation, not a guarantee of buy permission.
+Adaptive focus is exclusive to HLTV; team POV and single-player recordings
+retain the whole map without inventing unseen players. Smoke clouds no longer
+carry an SG caption. The K actions panel floats independently, has no wrapper
+background or border, and labels active actions only; the estimated HLTV
+status remains explicit. ADR is omitted entirely from HUD and score tables
+because attacker-attributed damage is missing.
