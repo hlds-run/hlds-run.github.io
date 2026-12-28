@@ -10141,10 +10141,10 @@ index 0000000..7de8e76
 +until requested; don't start permanent render loops for hidden tooling.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..787514b
+index 0000000..1271ae3
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2264 @@
+@@ -0,0 +1,2265 @@
 +import {ReviewLoop,attachReviewLoopUi} from "./replay-review-loop.js";
 +import {installReplayLayout} from "./replay-layout.js";
 +import {drawHltvRecoilEstimate} from "./replay-hltv-recoil-overlay.js";
@@ -12307,7 +12307,8 @@ index 0000000..787514b
 +    return;
 +  }
 +  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
-+  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl)return;
++  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&e.target?.id==="seek";
++  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
 +  const key=e.key.toLowerCase();
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
 +  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);shortcutNotice("Help closed");}return;}
@@ -30305,10 +30306,10 @@ index 0000000..68542c5
 +}
 diff --git a/web/test-review-loop-browser.mjs b/web/test-review-loop-browser.mjs
 new file mode 100644
-index 0000000..8647288
+index 0000000..b939a19
 --- /dev/null
 +++ b/web/test-review-loop-browser.mjs
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,51 @@
 +import {chromium} from "playwright";
 +import assert from "node:assert/strict";
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
@@ -30346,10 +30347,16 @@ index 0000000..8647288
 +  // An intentional seek outside A–B cancels repeat, not the selection.
 +  await seek(b+5);assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"false");
 +  await open();await page.locator("#reviewLoopClear").click();assert.equal(await page.locator("#reviewLoopRange").isVisible(),false);await page.locator("#controlPanelClose").click();
++  if(viewport.width>=600){
++   // Pointer seeking deliberately focuses the hidden accessible range input.
++   await seek(a);await page.locator("#seek").focus();await page.keyboard.press("Shift+I");
++   await seek(b);await page.locator("#seek").focus();await page.keyboard.press("Shift+O");await page.keyboard.press("Shift+L");
++   assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"true");
++  }
 +  await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
 +  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
 +  await open();assert.equal(await page.locator("#reviewLoopToggle").isDisabled(),true);assert.equal(await page.locator("#reviewLoopRange").isVisible(),false);
-+  console.log("PASS actual HLTV decode + A/B marks, repeat, seek, reset:",viewport);
++  console.log("PASS actual DEM decode + A/B marks, repeat, seek, reset:",viewport);
 +  await page.close();
 + }
 + assert.deepEqual(errors,[]);
