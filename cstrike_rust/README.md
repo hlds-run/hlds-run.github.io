@@ -710,3 +710,10 @@ and WebGL2 support the feature; checksum mismatches suppress the rays.
 Flashlight charge and buy-zone status chips are no longer in the player card;
 original status packets remain in Inspector and the visible map buy zones
 are unchanged.
+
+### Screen-space ray thickness
+
+View-direction rays now use a 1.25 CSS-pixel-wide, depth-tested
+ribbon. Frustum clipping before perspective division prevents a near-camera
+ray from widening into a strip. Reconstructed start/end and BSP occlusion
+remain unchanged. Tested on real Dust II / Train at desktop and mobile DPR.
