@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/9d6b504b8176a4c4ea8493e9/style.css" />
+    <link rel="stylesheet" href="./releases/00b912923cab7ea41146e8c2/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -232,7 +232,7 @@
                 <label title="Estimated marks and metal impact sparks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks / impacts <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
                 <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
                 <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
-                <label title="Optional HLTV camera recoil from recorded virtual fire events. Recorded POV camera remains unchanged.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
+                <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
                 <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
                 <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
                 <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
@@ -402,6 +402,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/9d6b504b8176a4c4ea8493e9/app.js"></script>
+    <script type="module" src="./releases/00b912923cab7ea41146e8c2/app.js"></script>
   </body>
 </html>
