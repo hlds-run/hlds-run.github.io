@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..40656e6
+index 0000000..ebc606f
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1449 @@
+@@ -0,0 +1,1473 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -736,18 +736,32 @@ index 0000000..40656e6
 +        .then_some(r)
 +}
 +
-+/// Native V_CalcNormalRefdef adds this exact angular term to the already
-+/// constructed living local camera. Never use clientdata punch (different
-+/// sample source), command angles, or inferred target association instead.
++/// Only an explicitly identified living local POV has the recorder's input.
++fn is_living_local_pov(local:&Value,camera_player:Option<u64>)->bool {
++    let Some(slot)=local["slot"].as_u64().filter(|n|(1..=32).contains(n))else{return false;};
++    camera_player==Some(slot)&&local["spectator"]==false&&local["intermission"]==false
++        &&local["health"].as_i64().is_some_and(|h|h>0)
++        &&local["observerMode"].as_i64().is_none_or(|m|m==0)
++        &&matches!(local["cameraPlayerSource"].as_str(),Some("recordedLocalPlayer"|"recordedViewEntity"))
++}
 +fn local_refdef_punch(local:&Value,camera_player:Option<u64>)->Option<Vec3>{
-+    let slot=local["slot"].as_u64().filter(|n|(1..=32).contains(n))?;
-+    if camera_player!=Some(slot)||local["spectator"]!=false||local["intermission"]!=false
-+        ||!local["health"].as_i64().is_some_and(|h|h>0)
-+        ||!local["observerMode"].as_i64().is_none_or(|m|m==0)
-+        ||!matches!(local["cameraPlayerSource"].as_str(),Some("recordedLocalPlayer"|"recordedViewEntity")){
-+        return None;
-+    }
++    if !is_living_local_pov(local,camera_player){return None;}
 +    vec3(&local["refdefPunch"]).filter(|p|p.iter().all(|v|v.abs()<=45.)).map(Vec3::from)
++}
++/// cl_viewangles is the recorded pre-shake client view, not physical mouse input.
++/// Reject missing/implausible values rather than invent an input sample.
++fn local_client_angles(local:&Value,refdef:Vec3)->Option<Vec3>{
++    let a=Vec3::from(vec3(&local["clientAngles"])?);
++    let d=(a-refdef).to_array().map(|x|(x+180.).rem_euclid(360.)-180.);
++    (a.x.abs()<=90.1&&a.z.abs()<=45.&&d.iter().all(|x|x.abs()<=90.)).then_some(a)
++}
++/// Raw simulated eye removes positional bob and applied screen shake while
++/// preserving player movement/duck height. Bound proximity to the real refdef.
++fn local_simulation_eye(local:&Value,refdef:Vec3)->Option<Vec3>{
++    let height=Vec3::from(vec3(&local["viewHeight"])?);
++    let sim=Vec3::from(vec3(&local["simulationOrigin"])?);
++    let eye=sim+height+Vec3::splat(0.03125);
++    (height.abs().max_element()<=64.&&eye.distance(refdef)<=64.).then_some(eye)
 +}
 +
 +/// Smooth only the recorded animation fraction between matching samples. Do not
@@ -1255,12 +1269,21 @@ index 0000000..40656e6
 +        // Native V_CalcNormalRefdef positions/orients the weapon from
 +        // the input angles before adding punch to the eye's view angles.
 +        let input_view_angles=view_angles;
-+        // On preserves the exact recorded refdef. Off removes only the
-+        // recorded additive engine punch of the native living recorder, not
-+        // other camera motion (roll, idle, shake, input angles).
++        let original_eye=origin;
++        let stable_aim=frame["replayPunch"]==false&&!third_person&&alive;
 +        let recorded_punch=if recorded_pov{local_refdef_punch(local,camera_player)}else{None};
-+        let removed_punch=recorded_punch.filter(|_|frame["replayPunch"]==false);
-+        if let Some(punch)=removed_punch{view_angles-=punch;}
++        let removed_punch=recorded_punch.filter(|_|stable_aim);
++        let own=recorded_pov&&is_living_local_pov(local,camera_player);
++        let clean_client=if stable_aim&&own{local_client_angles(local,input_view_angles)}else{None};
++        let clean_eye=if stable_aim&&own{local_simulation_eye(local,original_eye)}else{None};
++        // A remote observer's refdef cannot supply the recorder's input for
++        // that other player. Use an actual recorded target model only if it exists.
++        let clean_remote=stable_aim&&spectator_eye&&players.iter().any(|p|camera_player.is_some()&&p["slot"].as_u64()==camera_player&&vec3(&p["origin"]).is_some()&&vec3(&p["angles"]).is_some()&&p["solid"].as_i64().is_some_and(|n|n!=0));
++        if let Some(a)=clean_client{view_angles=a;}
++        else if let Some(punch)=removed_punch{view_angles-=punch;}
++        else if clean_remote||stable_aim&&!recorded_pov{view_angles=Vec3::new(pitch,angles[1],0.);}
++        if let Some(eye)=clean_eye{origin=eye;}
++        else if clean_remote{origin=Vec3::from(vec3(&target["origin"]).unwrap())+Vec3::Z*height;}
 +        // HLTV only records event offsets, not continuous spectator punch.
 +        let mut replay_punch=Vec3::ZERO;
 +        if !recorded_pov&&!third_person&&alive&&frame["replayPunch"]!=false {
@@ -1313,7 +1336,8 @@ index 0000000..40656e6
 +        // The exact recorded refdef already contains the original client
 +        // offsets, including bob. Only reconstructed HLTV/other-player
 +        // in-eye cameras receive the native nudge/estimated vertical term.
-+        if estimated_eye{view.origin+=gs_render::camera::replay_bob_camera_offset(bob);}
++        let camera_bob=if stable_aim{0.}else{bob};
++        if estimated_eye{view.origin+=gs_render::camera::replay_bob_camera_offset(camera_bob);}
 +        let lighting = &frame["lighting"];
 +        if let Some(patterns) = lighting["patterns"].as_array() {
 +            let styles = patterns
@@ -1341,8 +1365,8 @@ index 0000000..40656e6
 +        }
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
-+            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array())});
++            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
++            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array()),"stableAim":stable_aim,"eyeSource":if clean_eye.is_some(){"recordedSimulationEye"}else if clean_remote{"recordedModelEye"}else if recorded_pov{"recordedRefdef"}else if stable_aim{"stableModelEye"}else{"renderedEye"}});
 +        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]==false{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
 +        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
 +        if director_pose.is_some(){
@@ -1835,8 +1859,8 @@ index 0000000..40656e6
 +                        let client=vec3(&local["clientAngles"]).map(Vec3::from);
 +                        let basis=if spectator_eye{pre}else{client.unwrap_or(pre)};
 +                        let cross=vec3(&local["crosshairAngles"]).filter(|p|p.iter().all(|v|v.abs()<=90.)).map(Vec3::from).unwrap_or(Vec3::ZERO);
-+                        let recovered=vec3(&local["gunOrigin"]).and_then(|_|gs_render::camera::replay_recorded_bob(view.origin,gun_view.origin,basis)
-+                            .or_else(||gs_render::camera::replay_recorded_bob(view.origin,gun_view.origin,pre)));
++                        let recovered=vec3(&local["gunOrigin"]).and_then(|_|gs_render::camera::replay_recorded_bob(original_eye,gun_view.origin,basis)
++                            .or_else(||gs_render::camera::replay_recorded_bob(original_eye,gun_view.origin,pre)));
 +                        let recovered_bob=recovered.map_or(0.,|(b,_)|b);
 +                        gun_view.angles=Vec3::new(pre.x-cross.x*0.25,pre.y+cross.y,basis.z)
 +                            +gs_render::camera::replay_bob_gun_angle_offset(recovered_bob);
@@ -1847,7 +1871,7 @@ index 0000000..40656e6
 +                } else {
 +                    // Start from the unbobbed eye and unpunched angles. A
 +                    // cl_bob=0/Stable view retains the native -1 gun offset.
-+                    gun_view.origin=view.origin-gs_render::camera::replay_bob_camera_offset(bob)
++                    gun_view.origin=view.origin-gs_render::camera::replay_bob_camera_offset(camera_bob)
 +                        +gs_render::camera::replay_bob_gun_offset(input_view_angles,bob);
 +                    gun_view.angles=input_view_angles+gs_render::camera::replay_bob_gun_angle_offset(bob);
 +                    self.camera_pose["gunAngleSource"]=serde_json::json!("estimatedNativeInEye");
@@ -5125,7 +5149,7 @@ index 0000000..1e1124f
 +}
 diff --git a/crates/cstrike-web/src/replay_aim_history.rs b/crates/cstrike-web/src/replay_aim_history.rs
 new file mode 100644
-index 0000000..9af8941
+index 0000000..36fd80a
 --- /dev/null
 +++ b/crates/cstrike-web/src/replay_aim_history.rs
 @@ -0,0 +1,62 @@
@@ -5159,7 +5183,7 @@ index 0000000..9af8941
 +                let target=has.then(||i32_at(&client,cd::IUSER+4)).filter(|n|valid(*n));
 +                let own=!spectator&&!intermission&&health>0&&mode.is_none_or(|m|m==0)&&(view_entity==local||view_entity<=0);
 +                let camera=if intermission{None}else if own{Some(local)}else if mode==Some(4){target.filter(|id|*id!=local)}else if mode.is_some_and(|m|(1..=6).contains(&m)){None}else if valid(view_entity)&&view_entity!=local{Some(view_entity)}else{None};
-+                Some(json!({"origin":origin,"angles":angles,"punch":punch,"slot":camera,"own":own,"local":local,"health":health,"intermission":intermission,"spectator":spectator,"signature":[view_entity,mode,target,spectator,intermission]}))
++                Some(json!({"origin":origin,"angles":angles,"clientAngles":xyz(&info[..],di::REF_PARAMS+0x80),"punch":punch,"slot":camera,"own":own,"local":local,"health":health,"intermission":intermission,"spectator":spectator,"signature":[view_entity,mode,target,spectator,intermission]}))
 +            }).flatten();
 +            let identity_index=world.player_history.partition_point(|(s,_)|*s<=seq);
 +            let ids=identity_index.checked_sub(1).and_then(|i|world.player_history.get(i)).map(|(_,p)|p.iter().map(|(_,_,uid)|*uid).collect::<Vec<_>>()).unwrap_or_default();
@@ -9385,10 +9409,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1532534
+index 0000000..5268735
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,540 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9571,7 +9595,7 @@ index 0000000..1532534
 +
 +Smoke deployment is indexed from a recorded CreateSmoke event or the recorded stock deployment sound, with matching entity/time/origin used to stop the grenade trail. The smoke sprite cloud is a deterministic visual reconstruction, not transmitted particle state. For HLTV, optional white flash transitions use recorded deployment sounds and player poses at that timestamp; these are explicitly labeled visual estimates, not actual per-player blindness. Recorded POV ScreenFade always takes precedence. Observer > Flash effect can disable estimates. Keyboard actions show a compact temporary notification within the player, including fullscreen.
 +
-+HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef contains the recorded camera movement; the opt-in Camera recoil Off view subtracts valid recorded local punch only.
++HLTV camera recoil is an optional, bounded visual transition from recorded fire events and their known script offsets. It is not the original continuous client punch state. The original POV refdef contains the recorded camera movement; the opt-in No Recoil view uses valid pre-shake recorded local client angles and simulated eye position where available.
 +
 +### Public examples
 +
@@ -9906,7 +9930,7 @@ index 0000000..1532534
 +explicit muzzle attachment when available or an estimated eye origin. They
 +are not recorded shots or hits and require a checksum-matching BSP.
 +
-+**Camera recoil:** default On preserves the original POV refdef exactly. Off subtracts only a valid recorded refdef punchangle from the identified living recording player’s first-person camera. Input movement, eye position, bob, roll/idle/shake, weapon animation and camera identity are unchanged; it does not recover raw mouse movement. Third-person/director/nonlocal recorded cameras remain unchanged; HLTV retains its separate event-based estimate.
++**Camera recoil:** default On preserves recorded camera presentation. Off uses the living recorder’s valid pre-shake cl_viewangles and simulated eye position, removing positional bob and applied shake as well as angular punch. If unavailable, valid recorded punch subtraction is a fallback. HLTV uses stored model angles with no synthetic camera recoil, bob or roll. Remote observer angles can use a present recorded target model; no recorder input is attributed to another player. Chase/director/free views and recorded weapon animation remain unchanged. No raw mouse deltas can be recovered.
 +
 +**Recorded chat history:** click a transient recorded chat line or the Chat
 +history control (Y). This read-only viewer uses the same sanitized decoded
@@ -9920,19 +9944,21 @@ index 0000000..1532534
 +
 +### Aim review controls
 +
-+No Recoil toggles removal of the local POV's valid recorded refdef punch
-+and the optional HLTV camera recoil estimate. It preserves recorded camera
-+position, other camera motion, the weapon animation, and all replay events.
++No Recoil uses the recorded local pre-shake client angles and simulated eye
++where validated. For HLTV, it disables synthetic camera recoil and bob and
++uses the recorded model direction without roll. Weapon animation and replay
++events are preserved. Where only rendered angles are available, the fallback
++removes valid punch or leaves recorded data unchanged.
 +No Spread only freezes the visual crosshair gap, length and opacity at its
 +resting weapon-specific value; it does not alter recorded shots, bullet
 +impacts or scope zoom. Both controls are independent and off by default.
 +They are presentation aids, not reconstruction of unrecorded mouse input.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..f5efe40
+index 0000000..6f32ff8
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2199 @@
+@@ -0,0 +1,2198 @@
 +import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
 +import {preciseClock,speedLabel} from "./replay-time.js";
 +import {SoundRadarIndex} from "./replay-sound-radar.js";
@@ -10678,7 +10704,7 @@ index 0000000..f5efe40
 +    },underlay,replayNoSpread);
 +    for(const key of overlayKeys)if(key in underlay.dataset)hud.dataset[key]=underlay.dataset[key];
 +    const aimSource=underlay.dataset.aimHistorySource;
-+    const aimHint=!aimHistoryEnabled?"Off":aimSource==="recordedModelPose"?(replayPunch?"Recorded model angles; current camera may include visual recoil.":"Recorded model angles."):aimSource==="recordedObserverRefdef"?"Recorded observer camera angles.":aimSource==="recordedRefdef"?"Recorded local camera angles.":"No continuous first-person angle history.";
++    const aimHint=!aimHistoryEnabled?"Off":aimSource==="recordedModelPose"?(replayPunch?"Recorded model angles; current camera may include visual recoil.":"Recorded model angles."):aimSource==="recordedClientAngles"?"Recorded pre-shake client angles.":aimSource==="recordedObserverRefdef"?"Recorded observer camera angles.":aimSource==="recordedRefdef"?"Recorded local camera angles.":"No continuous first-person angle history.";
 +    const aimText=aimHint+(underlay.dataset.aimHistorySampled==="true"?" · Sampled to 320 stored frames.":"");
 +    if($("aimHistoryStatus").textContent!==aimText)$("aimHistoryStatus").textContent=aimText;
 +    const cameraLabel=freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
@@ -11886,18 +11912,17 @@ index 0000000..f5efe40
 +$("aimHistoryToggle").onchange=e=>{aimHistoryEnabled=e.target.checked;aimHistoryRetry="";$("aimHistoryMs").disabled=!aimHistoryEnabled;if(aimHistoryEnabled){urgentFrame=true;request();}draw();};
 +$("aimHistoryMs").onchange=e=>{aimHistoryMs=aimHistoryLength(e.target.value);aimHistoryRetry="";e.target.value=aimHistoryMs;if(aimHistoryEnabled){urgentFrame=true;request();}draw();};
 +function syncAimReviewControls(){
-+  const recoil=String(!replayPunch),spread=String(replayNoSpread);
-+  $("noRecoil").setAttribute("aria-pressed",recoil);
-+  $("noSpread").setAttribute("aria-pressed",spread);
++  $("noRecoil").checked=!replayPunch;
++  $("noSpread").checked=replayNoSpread;
 +  $("cameraPunch").value=replayPunch?"on":"off";
 +  $("noSpreadSetting").checked=replayNoSpread;
 +}
 +function setNoRecoil(value){replayPunch=!value;syncAimReviewControls();draw();shortcutToggle("No Recoil",value);}
 +function setNoSpread(value){replayNoSpread=value;syncAimReviewControls();draw();shortcutToggle("No Spread",value);}
 +$("cameraPunch").onchange=e=>setNoRecoil(e.target.value==="off");
-+$("noRecoil").onclick=()=>setNoRecoil(replayPunch);
++$("noRecoil").onchange=e=>setNoRecoil(e.target.checked);
 +$("noSpreadSetting").onchange=e=>setNoSpread(e.target.checked);
-+$("noSpread").onclick=()=>setNoSpread(!replayNoSpread);
++$("noSpread").onchange=e=>setNoSpread(e.target.checked);
 +syncAimReviewControls();
 +$("gazeBeams").onchange=(e)=>{replayGazeBeams=e.target.checked;draw();};
 +$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
@@ -12261,7 +12286,7 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..82b9ba1
+index 0000000..5d0ccea
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,427 @@
@@ -12469,8 +12494,8 @@ index 0000000..82b9ba1
 +            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
 +            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
 +            <div id="aimReviewControls" role="group" aria-label="Aim review" hidden>
-+              <button id="noRecoil" type="button" aria-pressed="false" title="Remove recorded local POV camera punch; disable estimated HLTV recoil. Other recorded camera motion is preserved.">No Recoil</button>
-+              <button id="noSpread" type="button" aria-pressed="false" title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged.">No Spread</button>
++              <label title="Use recorded pre-shake local POV angles and simulated eye; disable estimated HLTV recoil and camera bob. Model angles are not raw mouse input."><input id="noRecoil" type="checkbox" /> No Recoil</label>
++              <label title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged."><input id="noSpread" type="checkbox" /> No Spread</label>
 +            </div>
 +            <details id="observerSettings">
 +              <summary>Observer</summary>
@@ -12517,7 +12542,7 @@ index 0000000..82b9ba1
 +                <label title="Show a fading trajectory with tiny dots at recorded viewing samples, not physical mouse input. First-person only; local POV uses refdef, HLTV uses recorded model angles.">Aim history <input id="aimHistoryToggle" type="checkbox" /></label>
 +                <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
 +                <small id="aimHistoryStatus" class="muted">Off</small>
-+                <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
++                <label title="Off uses recorded pre-shake local POV angles and a stable simulated eye when available. It disables optional HLTV camera recoil and bob. Raw mouse input is not recorded.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
 +                <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
 +                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
@@ -12826,10 +12851,10 @@ index 0000000..89b767b
 +};
 diff --git a/web/replay-aim-history.js b/web/replay-aim-history.js
 new file mode 100644
-index 0000000..81860c2
+index 0000000..dd049f7
 --- /dev/null
 +++ b/web/replay-aim-history.js
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,90 @@
 +// A trajectory of recorded viewing directions, not reconstructed mouse input.
 +export const AIM_HISTORY_DEFAULT=500;
 +export const aimHistoryLength=value=>Math.max(100,Math.min(1500,Math.round(Number(value)||AIM_HISTORY_DEFAULT)));
@@ -12840,6 +12865,7 @@ index 0000000..81860c2
 +export function angleBasis(angles){const [p,y,r]=angles.map(rad),sp=Math.sin(p),cp=Math.cos(p),sy=Math.sin(y),cy=Math.cos(y),sr=Math.sin(r),cr=Math.cos(r);return {forward:[cp*cy,cp*sy,-sp],right:[-sr*sp*cy+cr*sy,-sr*sp*sy-cr*cy,-sr*cp],up:[cr*sp*cy+sr*sy,cr*sp*sy-sr*cy,cr*cp]};}
 +// GoldSrc player model stores -1/3 of the model eye pitch; match renderer.
 +export function recordedModelAngles(a){if(!vector(a))return null;const p=((a[0]+180)%360+360)%360-180;return [clamp(-3*p,-89,89),a[1],a[2]];}
++const cleanClient=(p)=>vector(p?.clientAngles)&&Math.abs(p.clientAngles[0])<=90.1&&Math.abs(p.clientAngles[2])<=45&&vector(p.angles)&&p.clientAngles.every((v,i)=>Math.abs(((v-p.angles[i]+180)%360+360)%360-180)<=90)?p.clientAngles:null;
 +const refdefAngles=(p,removePunch)=>vector(p?.angles)?(removePunch&&p.own&&vector(p.punch)&&p.punch.every(n=>Math.abs(n)<=45)?p.angles.map((n,i)=>n-p.punch[i]):p.angles):null;
 +export function projectAimDirection(angles,camera,w,h){
 + if(!vector(angles)||!vector(camera?.angles)||!Number.isFinite(camera.fov)||camera.fov<1||camera.fov>179||!(w>0&&h>0))return null;
@@ -12854,7 +12880,11 @@ index 0000000..81860c2
 + const p=frame.pov,m=frame.players?.find(x=>x.slot===slot),uid=frame.roster?.find(x=>x.slot===slot)?.userId??null;
 + if(camera.recorded&&p?.cameraPlayer===slot){
 +  const own=slot===p.slot&&['recordedViewEntity','recordedLocalPlayer'].includes(p.cameraPlayerSource)&&!p.spectator&&!p.intermission&&p.health>0&&(p.observerMode==null||p.observerMode===0);
-+  if(own||['recordedObserverTarget','recordedViewEntity'].includes(p.cameraPlayerSource))return {source:own?'recordedRefdef':'recordedObserverRefdef',origin:p.origin,angles:p.angles,punch:p.refdefPunch,own,signature:normalizedSignature(signature(p),own),uid};
++  if(own||['recordedObserverTarget','recordedViewEntity'].includes(p.cameraPlayerSource)){
++   if(own&&camera.punchSource==='recordedClientAngles')return {source:'recordedClientAngles',origin:p.origin,angles:p.angles,clientAngles:p.clientAngles,own,signature:normalizedSignature(signature(p),own),uid};
++   if(!own&&camera.punchSource==='recordedObserverModelAngles'&&vector(m?.origin)&&vector(m?.angles)&&m.solid!==0)return {source:'recordedModelPose',origin:m.origin,angles:recordedModelAngles(m.angles),uid,signature:normalizedSignature(signature(p),false),modelEye:true,cameraOrigin:p.origin};
++   return {source:own?'recordedRefdef':'recordedObserverRefdef',origin:p.origin,angles:p.angles,punch:p.refdefPunch,own,signature:normalizedSignature(signature(p),own),uid};
++  }
 +  if(p.cameraPlayerSource==='estimatedObserverEye'&&vector(m?.origin)&&vector(m?.angles)&&m.solid!==0)return {source:'recordedModelPose',origin:m.origin,angles:recordedModelAngles(m.angles),uid,signature:normalizedSignature(signature(p),false),cameraOrigin:p.origin,modelEye:true};
 +  return null;
 + }
@@ -12865,7 +12895,7 @@ index 0000000..81860c2
 + if(current.source!=='recordedModelPose'){
 +  if(!p||p.slot!==slot||p.intermission||p.own!==current.own||JSON.stringify(normalizedSignature(p.signature,p.own))!==JSON.stringify(current.signature))return null;
 +  if(!p.own&&m?.slot===slot&&m.uid!=null&&current.uid!=null&&m.uid!==current.uid)return null;
-+  return {origin:p.origin,angles:refdefAngles(p,removePunch)};
++  return {origin:p.origin,angles:current.source==='recordedClientAngles'?cleanClient(p):refdefAngles(p,removePunch)};
 + }
 + if(!m||m.slot!==slot||m.uid!=null&&current.uid!=null&&m.uid!==current.uid)return null;
 + if(current.modelEye){if(!p||p.intermission||!vector(p.origin)||JSON.stringify(normalizedSignature(p.signature,false))!==JSON.stringify(current.signature))return null;const eye=[m.origin[0],m.origin[1],m.origin[2]+(m.hull===1?12:17)];if(distance(eye,p.origin)>24)return null;}
@@ -19357,10 +19387,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..d16a1a0
+index 0000000..eaa64f6
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2478 @@
+@@ -0,0 +1,2479 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -21833,11 +21863,12 @@ index 0000000..d16a1a0
 +/* Compact replay-only aim analysis controls; expand More on a small screen. */
 +#aimReviewControls{display:inline-flex;gap:3px;align-items:center;flex:0 0 auto;}
 +#aimReviewControls[hidden]{display:none!important;}
-+#aimReviewControls button{min-height:38px;padding:4px 7px;font-size:11px;font-weight:650;white-space:nowrap;}
-+#aimReviewControls button[aria-pressed="true"]{background:#355a49;border-color:#658f75;color:#effff5;}
++#aimReviewControls label{display:inline-flex;align-items:center;gap:4px;min-height:38px;padding:4px 6px;font-size:11px;font-weight:650;white-space:nowrap;cursor:pointer;}
++#aimReviewControls input{width:14px;height:14px;min-height:0;margin:0;accent-color:#658f75;cursor:pointer;}
++#aimReviewControls label:has(input:checked){color:#a7e7be;}
 +@media (max-width:700px),(max-width:1000px) and (max-height:480px){
 + #replayMain[data-replay-ready="true"] .toolbar[data-expanded="false"] #aimReviewControls{display:none!important;}
-+ #aimReviewControls button{min-height:32px;padding:3px 6px;font-size:10px;}
++ #aimReviewControls label{min-height:32px;padding:3px 4px;font-size:10px;}
 +}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
@@ -21902,7 +21933,7 @@ index 0000000..3496542
 +console.log("PASS smooth zoom, immediate safe zoom-out, rewind reset, fixed C4 without rings",spread,next.zoom);
 diff --git a/web/test-aim-history-browser.mjs b/web/test-aim-history-browser.mjs
 new file mode 100644
-index 0000000..2d1fb5e
+index 0000000..af83569
 --- /dev/null
 +++ b/web/test-aim-history-browser.mjs
 @@ -0,0 +1,12 @@
@@ -21915,7 +21946,7 @@ index 0000000..2d1fb5e
 +async function toggle(p,value){await p.locator('#observerSettings > summary').click();const check=p.locator('#aimHistoryToggle');if(value)await check.check();else await check.uncheck();await p.locator('#observerSettings > summary').click();}
 +function verify(h){assert.ok(h.count>1&&h.stored>=h.count-1);assert.equal(h.sampled,'false');assert.ok(h.marks>0&&h.marks<=h.stored);assert.ok(Math.abs(h.head[0]-h.size[0]/2)<.6&&Math.abs(h.head[1]-h.size[1]/2)<.6,JSON.stringify(h));}
 +try{for(const [file,t,slot,source] of [[REPLAY_POV,+REPLAY_POV_TIME,null,'recordedRefdef'],[REPLAY_DEM,+REPLAY_HLTV_TIME,5,'recordedModelPose']]){const p=await open(file,t,slot);assert.equal(await p.locator('#aimHistoryToggle').isChecked(),false);assert.equal(await p.locator('#aimHistoryMs').isDisabled(),true);assert.equal(await p.locator('#hudAim').getAttribute('data-aim-history-source'),null);await toggle(p,true);const a=await trail(p,source);verify(a);console.log(source,a);await p.screenshot({path:`${REPLAY_SCREENSHOTS}/aim-history-${source}.png`});await seek(p,t+.7);await seek(p,t);const b=await trail(p,source);assert.deepEqual(a,b,'seek and rewind must reproduce same trail');await p.locator('#observerSettings > summary').click();await p.locator('#aimHistoryMs').fill('1500');await p.locator('#aimHistoryMs').dispatchEvent('change');await p.locator('#observerSettings > summary').click();await p.waitForFunction(a=>+document.querySelector('#hudAim').dataset.aimHistoryStoredCount>a,a.stored);verify(await trail(p,source));if(source==='recordedRefdef'){
-+ await seek(p,4997.19189453125);const recoilOn=await trail(p,source);await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('off');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdefPunchRemoved');const recoilOff=await trail(p,source);verify(recoilOff);assert.notEqual(recoilOn.points,recoilOff.points,'recoil removal should change recorded trajectory');await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('on');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdef');assert.deepEqual(await trail(p,source),recoilOn);console.log('PASS aim trajectory with recorded camera punch removed and restored');await seek(p,4921.584863281261);const noReticle=await trail(p,source);assert.equal(await p.locator('#hudAim').getAttribute('data-aim'),'none');verify(noReticle);console.log('no stock reticle',noReticle.count);await seek(p,t);await trail(p,source);
++ await seek(p,4997.19189453125);const recoilOn=await trail(p,source);await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('off');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedClientAngles');const recoilOff=await trail(p,'recordedClientAngles');verify(recoilOff);assert.notEqual(recoilOn.points,recoilOff.points,'recoil removal should change recorded trajectory');await p.locator('#observerSettings > summary').click();await p.locator('#cameraPunch').selectOption('on');await p.locator('#observerSettings > summary').click();await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdef');assert.deepEqual(await trail(p,source),recoilOn);console.log('PASS aim trajectory with recorded camera punch removed and restored');await seek(p,4921.584863281261);const noReticle=await trail(p,source);assert.equal(await p.locator('#hudAim').getAttribute('data-aim'),'none');verify(noReticle);console.log('no stock reticle',noReticle.count);await seek(p,t);await trail(p,source);
 + }else{await p.locator('#chase').click();await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.locator('#chase').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.cameraMode==='free');await p.locator('#chase').click();await trail(p,source);}
 + await p.locator('#freeCameraToggle').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.freeCamera==='true');await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.locator('#freeCameraToggle').click();await trail(p,source);await toggle(p,false);await p.waitForFunction(()=>!document.querySelector('#hudAim').dataset.aimHistorySource);await p.close();}assert.deepEqual(errors,[]);console.log('PASS actual POV and HLTV trajectory, exact current reticle endpoint, seek/rewind, milliseconds, no free camera, opt-in Off.');}finally{await browser.close()}
 diff --git a/web/test-aim-history-recording.mjs b/web/test-aim-history-recording.mjs
@@ -21937,10 +21968,10 @@ index 0000000..cf38cf6
 +}
 diff --git a/web/test-aim-history.mjs b/web/test-aim-history.mjs
 new file mode 100644
-index 0000000..3aa17e2
+index 0000000..2569650
 --- /dev/null
 +++ b/web/test-aim-history.mjs
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +import assert from 'node:assert/strict';import {aimHistoryLength,aimHistoryPoints,projectAimDirection,recordedModelAngles} from './replay-aim-history.js';
 +assert.equal(aimHistoryLength(0),500);assert.equal(aimHistoryLength(3),100);assert.equal(aimHistoryLength(5000),1500);assert.deepEqual(recordedModelAngles([350,20,0]),[30,20,0]);
 +const camera={firstPersonPlayer:1,recorded:true,angles:[0,0,0],fov:90};assert.deepEqual(projectAimDirection([0,0,0],camera,1920,1080),[960,540]);assert.ok(projectAimDirection([0,10,0],camera,1920,1080)[0]<960);assert.ok(projectAimDirection([10,0,0],camera,1920,1080)[1]>540);assert.equal(projectAimDirection([0,180,0],camera,1920,1080),null);assert.ok(Math.abs(projectAimDirection([0,-179,0],{...camera,angles:[0,179,0]},1920,1080)[0]-960)<30);
@@ -21955,6 +21986,8 @@ index 0000000..3aa17e2
 +const modelFrame={time:2,players:[{slot:1,solid:2,origin:[0,0,0],angles:[350,20,0]}],roster:frame.roster,aimHistory:{slot:1,rows:[{time:1.95,model:{slot:1,uid:10,origin:[0,0,0],angles:[350,10,0]}},{time:1.98,model:{slot:1,uid:10,origin:[0,0,0],angles:[350,12,0]}}]}};
 +h=aimHistoryPoints(modelFrame,{...camera,recorded:false},1,500);assert.equal(h.source,'recordedModelPose');assert.deepEqual(h.points[0].angles,camera.angles);assert.deepEqual(h.points[1].angles,[30,12,0]);assert.equal(aimHistoryPoints({...modelFrame,roster:[{slot:1,userId:11}]},{...camera,recorded:false},1,500).points.length,1);
 +console.log('PASS renderer projection, raw model pitch, exact endpoint, recorded own recoil subtraction, UID/camera cut/teleport/gap/round resets');
++
++const inputFrame={...frame,pov:{...frame.pov,clientAngles:[0,0,0]},aimHistory:{slot:1,rows:[row(1.7,[5,10,0],[0,0,0],{clientAngles:[0,8,0]}),row(1.8,[6,10,0],[0,0,0],{clientAngles:[0,9,0]}),row(1.9,[7,10,0],[0,0,0],{clientAngles:[0,10,0]})]}};const inputHistory=aimHistoryPoints(inputFrame,{...camera,punchSource:'recordedClientAngles'},1,500,true);assert.equal(inputHistory.source,'recordedClientAngles');assert.deepEqual(inputHistory.points[1].angles,[0,10,0]);assert.deepEqual(inputHistory.frameMarks[2].angles,[0,8,0]);assert.equal(aimHistoryPoints({...inputFrame,aimHistory:{slot:1,rows:[row(1.9)]}},{...camera,punchSource:'recordedClientAngles'},1,500,true).points.length,1);console.log('PASS recorded pre-shake history source and missing-data boundary');
 diff --git a/web/test-aim-layer-browser.mjs b/web/test-aim-layer-browser.mjs
 new file mode 100644
 index 0000000..b75ca74
@@ -22047,7 +22080,7 @@ index 0000000..b75ca74
 +}finally{await browser.close();}
 diff --git a/web/test-aim-review-browser.mjs b/web/test-aim-review-browser.mjs
 new file mode 100644
-index 0000000..4b513e9
+index 0000000..8ccdf6d
 --- /dev/null
 +++ b/web/test-aim-review-browser.mjs
 @@ -0,0 +1,20 @@
@@ -22063,12 +22096,12 @@ index 0000000..4b513e9
 +async function open(file,time,slot,options={}){const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=await asset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(REPLAY_URL);assert(await p.locator('#aimReviewControls').isHidden());await p.locator('#demo').setInputFiles(file);await wait(p,()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled);if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await seek(p,time);return p;}
 +try{
 + const p=await open(REPLAY_POV,4997.19189453125,null);await wait(p,()=>{const q=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return q.recorded&&Array.isArray(q.gunAngles)&&q.recordedPunch?.some(v=>Math.abs(v)>1)&&document.querySelector('#hudAim').dataset.aim==='crosshair'});
-+ assert.equal(await p.locator('#noRecoil').getAttribute('aria-pressed'),'false');assert.equal(await p.locator('#noSpread').getAttribute('aria-pressed'),'false');const on=await camera(p),normal=await reticle(p);assert.equal(normal.spread,'dynamic');
++ assert.equal(await p.locator('#noRecoil').isChecked(),false);assert.equal(await p.locator('#noSpread').isChecked(),false);const on=await camera(p),normal=await reticle(p);const {Replay,initSync}=await import('./pkg/cstrike_web.js');initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(await fs.readFile(REPLAY_POV));while(!r.step(4096)){};const raw=JSON.parse(r.frame(4997.19189453125)).pov;r.free();assert.equal(normal.spread,'dynamic');
 + await p.locator('#noSpread').click();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='fixed');const fixed=await reticle(p);near((await camera(p)).angles,on.angles);assert(await p.locator('#noSpreadSetting').isChecked());
-+ await p.locator('#noRecoil').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='recordedRefdefPunchRemoved');const off=await camera(p);near(off.angles,on.angles.map((v,i)=>v-on.recordedPunch[i]));near(off.gunAngles,on.gunAngles);assert.equal(await p.locator('#cameraPunch').inputValue(),'off');assert.equal((await reticle(p)).image,fixed.image);
++ await p.locator('#noRecoil').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='recordedClientAngles');const off=await camera(p);near(off.angles,raw.clientAngles);near(off.origin,raw.simulationOrigin.map((v,i)=>v+raw.viewHeight[i]+.03125));near(off.gunAngles,on.gunAngles);assert.equal(await p.locator('#cameraPunch').inputValue(),'off');assert.equal((await reticle(p)).image,fixed.image);
 + await p.locator('#noRecoil').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='recordedRefdef');near((await camera(p)).angles,on.angles);
-+ await p.locator('#observerSettings > summary').click();await p.locator('#noSpreadSetting').uncheck();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='dynamic');assert.equal(await p.locator('#noSpread').getAttribute('aria-pressed'),'false');assert.equal((await reticle(p)).image,normal.image);await p.locator('#cameraPunch').selectOption('off');await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='recordedRefdefPunchRemoved');assert.equal(await p.locator('#noRecoil').getAttribute('aria-pressed'),'true');await p.locator('#observerSettings > summary').click();
-+ await p.locator('#noSpread').click();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='fixed');await seek(p,4997.3);await seek(p,4997.19189453125);assert.equal((await reticle(p)).image,fixed.image);await p.locator('#view2').click();assert(await p.locator('#aimReviewControls').isHidden());await p.locator('#view3').click();assert(await p.locator('#aimReviewControls').isVisible());assert.equal(await p.locator('#noRecoil').getAttribute('aria-pressed'),'true');await p.screenshot({path:'/tmp/aim-review-pov.png'});console.log('PASS real POV independent camera punch / fixed reticle, exact dynamic restoration, seek/return and settings sync');await p.close();
++ await p.locator('#observerSettings > summary').click();await p.locator('#noSpreadSetting').uncheck();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='dynamic');assert.equal(await p.locator('#noSpread').isChecked(),false);assert.equal((await reticle(p)).image,normal.image);await p.locator('#cameraPunch').selectOption('off');await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='recordedClientAngles');assert.equal(await p.locator('#noRecoil').isChecked(),true);await p.locator('#observerSettings > summary').click();
++ await p.locator('#noSpread').click();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='fixed');await seek(p,4997.3);await seek(p,4997.19189453125);assert.equal((await reticle(p)).image,fixed.image);await p.locator('#view2').click();assert(await p.locator('#aimReviewControls').isHidden());await p.locator('#view3').click();assert(await p.locator('#aimReviewControls').isVisible());assert.equal(await p.locator('#noRecoil').isChecked(),true);await p.screenshot({path:'/tmp/aim-review-pov.png'});console.log('PASS real POV independent camera punch / fixed reticle, exact dynamic restoration, seek/return and settings sync');await p.close();
 + const h=await open(REPLAY_HLTV,114.82,6,{viewport:{width:390,height:844},deviceScaleFactor:3,hasTouch:true,isMobile:true});await wait(h,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate');if(await h.locator('#aimReviewControls').isHidden())await h.locator('#mobileMore').click();assert(await h.locator('#noRecoil').isVisible());assert(await h.locator('#noSpread').isVisible());const hc=await camera(h);await h.locator('#noRecoil').click();await wait(h,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).punchSource==='none');near((await camera(h)).angles,hc.angles.map((v,i)=>v-hc.punch[i]));await h.locator('#noSpread').click();assert.equal(await h.locator('#noSpreadSetting').isChecked(),true);assert(await h.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await h.setViewportSize({width:844,height:390});assert(await h.locator('#noRecoil').isVisible());assert(await h.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await h.screenshot({path:'/tmp/aim-review-mobile.png'});console.log('PASS actual HLTV visual recoil toggle, 390x844 and 844x390 DPR3 controls');await h.close();assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
 diff --git a/web/test-aim-review.mjs b/web/test-aim-review.mjs
@@ -27075,7 +27108,7 @@ index 0000000..63166cd
 +console.log('PASS local simulation position in radar, no substitution for HLTV or remote/intermission camera');
 diff --git a/web/test-pov-recoil-browser.mjs b/web/test-pov-recoil-browser.mjs
 new file mode 100644
-index 0000000..5a88b88
+index 0000000..cfd829e
 --- /dev/null
 +++ b/web/test-pov-recoil-browser.mjs
 @@ -0,0 +1,54 @@
@@ -27109,14 +27142,14 @@ index 0000000..5a88b88
 + assert.equal(raw.usercmd.buttons&1,1,'real recorded Attack action');assert(raw.slot===raw.cameraPlayer&&raw.health>0);assert.equal(on.camera.firstPersonPlayer,raw.slot);
 + near(on.camera.angles,raw.angles);near(on.camera.origin,raw.origin);near(on.camera.gunOrigin,raw.gunOrigin);near(on.camera.recordedPunch,raw.refdefPunch);assert.equal(on.camera.removedPunch,null);
 + const onPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-on.png`});
-+ await toggle(p,'off','recordedRefdefPunchRemoved');const off=await get(p);
-+ assert.equal(off.time,on.time);near(off.camera.angles,raw.angles.map((v,i)=>v-raw.refdefPunch[i]));near(off.camera.removedPunch,raw.refdefPunch);
-+ near(off.camera.origin,on.camera.origin);near(off.camera.gunOrigin,on.camera.gunOrigin);near(off.camera.gunAngles,on.camera.gunAngles);assert.equal(off.animation,on.animation);assert.equal(off.camera.firstPersonPlayer,on.camera.firstPersonPlayer);
++ await toggle(p,'off','recordedClientAngles');const off=await get(p);
++ assert.equal(off.time,on.time);near(off.camera.angles,raw.clientAngles);near(off.camera.removedPunch,raw.refdefPunch);
++ near(off.camera.origin,raw.simulationOrigin.map((v,i)=>v+raw.viewHeight[i]+.03125));near(off.camera.gunOrigin,on.camera.gunOrigin);near(off.camera.gunAngles,on.camera.gunAngles);assert.equal(off.animation,on.animation);assert.equal(off.camera.firstPersonPlayer,on.camera.firstPersonPlayer);
 + const offPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-off.png`});assert.notDeepEqual(onPixels,offPixels);
 + await toggle(p,'on','recordedRefdef');const restored=await get(p);near(restored.camera.angles,on.camera.angles);near(restored.camera.gunAngles,on.camera.gunAngles);assert.equal(restored.camera.removedPunch,null);
 + const restoredPixels=await p.locator('#canvas3d').screenshot({path:`${REPLAY_SCREENSHOTS}/${BACKEND}-pov-restored.png`});assert.deepEqual(restoredPixels,onPixels,'restore exact original pixels');
 + // Another real firing sample with both pitch and yaw components, plus rewind.
-+ await seek(p,5079.93896484375);const yawOn=await get(p),yaw=JSON.parse(r.frame(yawOn.time)).pov;assert(Math.abs(yaw.refdefPunch[0])>1&&Math.abs(yaw.refdefPunch[1])>.5);await toggle(p,'off','recordedRefdefPunchRemoved');const yawOff=await get(p);near(yawOff.camera.angles,yaw.angles.map((v,i)=>v-yaw.refdefPunch[i]));
++ await seek(p,5079.93896484375);const yawOn=await get(p),yaw=JSON.parse(r.frame(yawOn.time)).pov;assert(Math.abs(yaw.refdefPunch[0])>1&&Math.abs(yaw.refdefPunch[1])>.5);await toggle(p,'off','recordedClientAngles');const yawOff=await get(p);near(yawOff.camera.angles,yaw.clientAngles);
 + await seek(p,4997.19189453125);const rewind=await get(p);near(rewind.camera.angles,off.camera.angles);near(rewind.camera.gunAngles,off.camera.gunAngles);
 + await p.locator('#chase').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').firstPersonPlayer===null);const chaseOff=await get(p);assert.equal(chaseOff.camera.removedPunch,null);await toggle(p,'on','none');const chaseOn=await get(p);near(chaseOn.camera.origin,chaseOff.camera.origin);near(chaseOn.camera.angles,chaseOff.camera.angles);
 + console.log('PASS',BACKEND,'real POV attack/recoil pitch+yaw, camera/weapon identity, exact pixel restore, rewind, chase unchanged',{time:on.time,recorded:raw.angles,punch:raw.refdefPunch,off:off.camera.angles,yawPunch:yaw.refdefPunch});await p.close();r.free();
@@ -27127,8 +27160,8 @@ index 0000000..5a88b88
 +  const remoteOn=await get(p),rawRemote=JSON.parse(rr.frame(remoteOn.time)).pov;
 +  assert.equal(rawRemote.slot,3);assert.equal(rawRemote.cameraPlayer,14);assert.equal(rawRemote.observerMode,4);assert(!rawRemote.health);
 +  near(remoteOn.camera.angles,rawRemote.angles);assert.equal(remoteOn.camera.recordedPunch,null);
-+  await toggle(p,'off','recordedRefdef');const remoteOff=await get(p);
-+  assert.equal(remoteOff.camera.firstPersonPlayer,14);assert.equal(remoteOff.camera.removedPunch,null);near(remoteOff.camera.angles,remoteOn.camera.angles);near(remoteOff.camera.origin,remoteOn.camera.origin);
++  await toggle(p,'off',null);await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').stableAim||JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdef');const remoteOff=await get(p);
++  assert.equal(remoteOff.camera.firstPersonPlayer,14);assert.equal(remoteOff.camera.removedPunch,null);if(remoteOff.camera.punchSource==='recordedObserverModelAngles'){const m=JSON.parse(rr.frame(remoteOff.time)).players.find(a=>a.slot===14);const wrapped=((m.angles[0]+180)%360+360)%360-180;near(remoteOff.camera.angles,[Math.max(-89,Math.min(89,-3*wrapped)),m.angles[1],0]);}else{near(remoteOff.camera.angles,remoteOn.camera.angles);near(remoteOff.camera.origin,remoteOn.camera.origin);}
 +  await p.close();rr.free();console.log('PASS',BACKEND,'real remote spectator refdef and identity unchanged');
 + }
 + assert.deepEqual(errors,[]);
@@ -29841,6 +29874,61 @@ index 0000000..795d8f3
 +  console.log("PASS actual viewer worker: estimated marks switch, local WAD assignment, mobile controls, removal",backend);
 +  console.log("PASS real spray position + synthetic unverified WAD; digest-checked synthetic HPAK ignores unrelated/corrupt resource",backend,inventory);
 +}finally{await browser.close();decoder.free();}
+diff --git a/web/test-stable-aim-browser.mjs b/web/test-stable-aim-browser.mjs
+new file mode 100644
+index 0000000..8edf067
+--- /dev/null
++++ b/web/test-stable-aim-browser.mjs
+@@ -0,0 +1,30 @@
++import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import {chromium} from 'playwright';
++const run=promisify(execFile),{REPLAY_URL,REPLAY_ASSETS,REPLAY_AK,REPLAY_HLTV,CHROMIUM}=process.env;assert(REPLAY_URL&&REPLAY_ASSETS&&REPLAY_AK&&REPLAY_HLTV&&CHROMIUM);
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const manifest=JSON.parse(await fs.readFile(REPLAY_ASSETS+'/manifest.json'));const pending=new Map();
++async function asset(key){if(key==='manifest.json')return Buffer.from(JSON.stringify(manifest));if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const p=path.join(REPLAY_ASSETS,key);try{return await fs.readFile(p)}catch{}if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(p),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',p]);const b=await fs.readFile(p);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);}
++const browser=await chromium.launch({executablePath:CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage']});
++const errors=[];const near=(a,b,tol=.003)=>a.forEach((v,i)=>assert(Math.abs(v-b[i])<tol,JSON.stringify({a,b,i,tol})));
++const camera=p=>p.locator('#view3d').evaluate(v=>JSON.parse(v.dataset.cameraPose));const wait=(p,f,a)=>p.waitForFunction(f,a,{timeout:120000});
++const reticle=p=>p.locator('#hudAim').evaluate(c=>({image:c.toDataURL(),spread:c.dataset.crosshairSpread,aim:c.dataset.aim}));
++async function seek(p,t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);await wait(p,t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.03,t);}
++async function open(file,time,slot,options={}){const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=await asset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(REPLAY_URL);if(process.env.BACKEND)await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},process.env.BACKEND);assert(await p.locator('#aimReviewControls').isHidden());await p.locator('#demo').setInputFiles(file);await wait(p,()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled);if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();await p.locator('#view3').click();await seek(p,time);return p;}
++try{
++ const {Replay,initSync}=await import('./pkg/cstrike_web.js');initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(await fs.readFile(REPLAY_AK));while(!r.step(4096)){};
++ const p=await open(REPLAY_AK,1391.879,null);
++ await wait(p,()=>{const q=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return q.recorded&&Array.isArray(q.gunAngles)&&q.recordedPunch?.some(v=>Math.abs(v)>1);});
++ const frameTime=()=>p.locator('#view3d').evaluate(v=>+v.dataset.replayFrameTime),raw=async()=>JSON.parse(r.frame(await frameTime())).pov;
++ const t=await frameTime(),original=await camera(p),record=await raw();assert(record.viewModel.includes('ak47')&&record.usercmd.buttons&1);near(original.angles,record.angles);near(original.origin,record.origin);
++ const eye=record.simulationOrigin.map((v,i)=>v+record.viewHeight[i]+.03125);assert(Math.abs(original.origin[2]-eye[2])>.5,'actual moving AK camera bob');
++ assert.equal(await p.locator('#noRecoil').getAttribute('type'),'checkbox');assert.equal(await p.locator('#noSpread').getAttribute('type'),'checkbox');assert.equal(await p.locator('#noRecoil').isChecked(),false);assert.equal(await p.locator('#noSpread').isChecked(),false);
++ await p.locator('#noRecoil').check();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedClientAngles');const clean=await camera(p);near(clean.angles,record.clientAngles);near(clean.origin,eye);near(clean.gunOrigin,original.gunOrigin);near(clean.gunAngles,original.gunAngles);assert.equal(clean.eyeSource,'recordedSimulationEye');assert.equal(await p.locator('#cameraPunch').inputValue(),'off');
++ await p.locator('#noSpread').check();await wait(p,()=>document.querySelector('#hudAim').dataset.crosshairSpread==='fixed');near((await camera(p)).angles,clean.angles);assert(await p.locator('#noSpreadSetting').isChecked());
++ await p.locator('#observerSettings > summary').click();await p.locator('#aimHistoryToggle').check();await p.locator('#observerSettings > summary').click();await wait(p,()=>document.querySelector('#hudAim').dataset.aimHistorySource==='recordedClientAngles');assert(+await p.locator('#hudAim').getAttribute('data-aim-history-frame-marks')>0);
++ const samples=[1396.73,1396.92,1397.12,1397.32,1397.52,1397.75],poses=[],originalAngles=[];
++ for(const at of samples){await seek(p,at);const c=await camera(p),a=await raw();assert(a.usercmd.buttons&1);near(c.angles,a.clientAngles);near(c.origin,a.simulationOrigin.map((v,i)=>v+a.viewHeight[i]+.03125));poses.push(c);originalAngles.push(a.angles);}
++ for(const c of poses){near(c.angles,poses[0].angles,.02);near(c.origin,poses[0].origin,.01);}
++ assert(originalAngles.some(a=>Math.abs(a[0]-originalAngles[0][0])>1),'uncompensated continuous firing actually shakes');
++ await p.locator('#noRecoil').uncheck();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedRefdef');near((await camera(p)).angles,originalAngles.at(-1));
++ await seek(p,t);near((await camera(p)).angles,original.angles);near((await camera(p)).origin,original.origin);await p.locator('#noRecoil').check();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='recordedClientAngles');near((await camera(p)).angles,clean.angles);near((await camera(p)).origin,clean.origin);await p.screenshot({path:`/tmp/ak-stable-${process.env.BACKEND||'auto'}.png`});
++ console.log('PASS actual AK-47 moving spray: pre-shake angles and raw simulated eye, preserved weapon pose', {original:original.origin,clean:clean.origin});console.log('PASS stationary AK spray with constant client input: six samples, input and world camera stationary while original pitch moved',originalAngles.map(a=>a[0]));await p.close();r.free();
++ const h=await open(REPLAY_HLTV,114.82,6,{viewport:{width:390,height:844},deviceScaleFactor:3,hasTouch:true,isMobile:true});await wait(h,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='eventVisualEstimate');if(await h.locator('#aimReviewControls').isHidden())await h.locator('#mobileMore').click();const hc=await camera(h);await h.locator('#noRecoil').check();await wait(h,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').punchSource==='none');const off=await camera(h);near(off.angles.slice(0,2),hc.angles.slice(0,2).map((v,i)=>v-hc.punch[i]));assert.equal(off.angles[2],0);assert.equal(off.eyeSource,'stableModelEye');await h.locator('#noSpread').check();assert(await h.locator('#noSpreadSetting').isChecked());assert(await h.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await h.setViewportSize({width:844,height:390});assert(await h.locator('#noRecoil').isVisible());assert(await h.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));console.log('PASS HLTV model direction with no synthetic camera recoil or camera bob, mobile portrait/landscape');await h.close();assert.deepEqual(errors,[]);
++}finally{await browser.close()}
+diff --git a/web/test-stable-aim-recording.mjs b/web/test-stable-aim-recording.mjs
+new file mode 100644
+index 0000000..ddb9c77
+--- /dev/null
++++ b/web/test-stable-aim-recording.mjs
+@@ -0,0 +1,13 @@
++import {Replay,initSync} from './pkg/cstrike_web.js';
++import {aimHistoryPoints,projectAimDirection} from './replay-aim-history.js';
++import fs from 'node:fs';import assert from 'node:assert/strict';
++const file=process.env.REPLAY_AK;assert(file);
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(file));while(!r.step(4096)){}
++const result=(t,stable)=>{const f=JSON.parse(r.frame(t));f.aimHistory={slot:1,...JSON.parse(r.aim_history(t,500,1))};const p=f.pov;assert.equal(p.slot,1);const camera={firstPersonPlayer:1,recorded:true,angles:stable?p.clientAngles:p.angles,fov:p.fov??90,punchSource:stable?'recordedClientAngles':'recordedRefdef'};const h=aimHistoryPoints(f,camera,1,500,stable);assert(h&&h.frameMarks.length>5);return {h,camera,raw:p};};
++// The real recording holds the mouse stationary while firing for >1 s.
++let maxStable=0,maxOriginal=0;
++for(let t=1397.25;t<=1397.78;t+=.025){const a=result(t,true),b=result(t,false);assert(a.raw.usercmd.buttons&1);for(const q of a.h.frameMarks){const pt=projectAimDirection(q.angles,a.camera,1280,720);assert(pt);maxStable=Math.max(maxStable,Math.hypot(pt[0]-640,pt[1]-360));}for(const q of b.h.frameMarks){const pt=projectAimDirection(q.angles,b.camera,1280,720);if(pt)maxOriginal=Math.max(maxOriginal,Math.hypot(pt[0]-640,pt[1]-360));}}
++assert(maxStable<.1,{maxStable});assert(maxOriginal>5,{maxOriginal});
++// A deliberate pan remains in the trajectory, including genuine sample dots.
++const pan=result(1392.879,true);const projected=pan.h.frameMarks.map(q=>projectAimDirection(q.angles,pan.camera,1280,720)).filter(Boolean);assert(projected.some(pt=>Math.hypot(pt[0]-640,pt[1]-360)>10));const original=result(1392.879,false);result(1397.75,true);assert.deepEqual(result(1392.879,true),pan);assert.deepEqual(result(1392.879,false),original);
++console.log('PASS actual fixed-aim AK burst: stable dots max deviation',maxStable,'px; original',maxOriginal,'px; deliberate pan and rewind preserved');r.free();
 diff --git a/web/test-streaks-browser.mjs b/web/test-streaks-browser.mjs
 new file mode 100644
 index 0000000..4e852a3

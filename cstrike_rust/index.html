@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/86954d097a51c2ac25ec6190/style.css" />
+    <link rel="stylesheet" href="./releases/92af195ab609b32413c1a2ed/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -202,8 +202,8 @@
             <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
             <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
             <div id="aimReviewControls" role="group" aria-label="Aim review" hidden>
-              <button id="noRecoil" type="button" aria-pressed="false" title="Remove recorded local POV camera punch; disable estimated HLTV recoil. Other recorded camera motion is preserved.">No Recoil</button>
-              <button id="noSpread" type="button" aria-pressed="false" title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged.">No Spread</button>
+              <label title="Use recorded pre-shake local POV angles and simulated eye; disable estimated HLTV recoil and camera bob. Model angles are not raw mouse input."><input id="noRecoil" type="checkbox" /> No Recoil</label>
+              <label title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged."><input id="noSpread" type="checkbox" /> No Spread</label>
             </div>
             <details id="observerSettings">
               <summary>Observer</summary>
@@ -250,7 +250,7 @@
                 <label title="Show a fading trajectory with tiny dots at recorded viewing samples, not physical mouse input. First-person only; local POV uses refdef, HLTV uses recorded model angles.">Aim history <input id="aimHistoryToggle" type="checkbox" /></label>
                 <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
                 <small id="aimHistoryStatus" class="muted">Off</small>
-                <label title="Turn off recorded camera punch for the living POV author when available; HLTV uses optional event-based camera recoil. Other camera motion is preserved.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
+                <label title="Off uses recorded pre-shake local POV angles and a stable simulated eye when available. It disables optional HLTV camera recoil and bob. Raw mouse input is not recorded.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
                 <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
                 <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
                 <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
@@ -422,6 +422,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/86954d097a51c2ac25ec6190/app.js"></script>
+    <script type="module" src="./releases/92af195ab609b32413c1a2ed/app.js"></script>
   </body>
 </html>

@@ -720,13 +720,14 @@ remain unchanged. Tested on real Dust II / Train at desktop and mobile DPR.
 
 ### Recorded POV camera recoil toggle
 
-Camera recoil defaults to On, which preserves the native recorded
-refdef. Off subtracts the valid additive refdef punchangle only for
-a living, explicitly identified native first-person recorder; other
-angle/position motion and native weapon pose stay unchanged. Remote
-observer/chase/director cameras are not reinterpreted, and HLTV retains
-the separate optional event-based estimate. This is not a reconstruction
-of physical mouse input.
+Camera recoil defaults to On, preserving the native recorded refdef.
+Off uses recorded local pre-shake client angles and the simulated eye
+where valid, with recorded punch subtraction as a fallback. HLTV uses
+stored model angles and disables synthetic camera recoil, bob and roll.
+For remote recorded observers, a present recorded target model may supply
+its direction; recorder input is never assigned to another player. Free,
+chase and director camera cuts remain unchanged. Physical raw mouse input
+is not recorded.
 
 ### Aim history, camera cycling and recorded chat
 
@@ -743,8 +744,8 @@ pages, all-recorded scope and timestamp navigation.
 ### No Recoil and No Spread
 
 The 3D toolbar provides independent, default-off review controls. No Recoil
-uses the local recorded refdef punch removal and disables the optional HLTV
-recoil estimate. No Spread fixes the displayed crosshair at its resting
+uses the local recorded pre-shake view and disables synthetic HLTV eye
+recoil and bob. The toggles are checkbox controls. No Spread fixes the displayed crosshair at its resting
 weapon-specific gap, length and opacity regardless of observed movement
 or shots. Actual recorded impacts, trajectories, zoom and events are
 unchanged. Neither option reconstructs physical mouse input. The toolbar
