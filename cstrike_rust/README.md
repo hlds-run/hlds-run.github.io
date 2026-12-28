@@ -600,8 +600,8 @@ revisions are not removed. Absence from a POV packet alone is not proof
 of destruction. Rewind and the next recorded reset restore the brush.
 
 ### Recorded POV analysis and radar receipts
-The header identifies the recording as POV or HLTV even when a POV has
-match scores. Click the POV badge, enable `Observer > POV analysis`, or
+A compact upper-left badge identifies the whole recording as POV or HLTV,
+independently of the round clock and match scores. Click the POV badge, enable `Observer > POV analysis`, or
 press `I` to inspect the recording client's actual `usercmd` action bits,
 command duration, movement requests, command angles, impulse and weapon
 selection; horizontal/vertical simulation velocity, grounded/water state,
