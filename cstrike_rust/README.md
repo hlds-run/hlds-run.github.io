@@ -760,3 +760,13 @@ whether the observed player could actually hear the sound. Centered radio,
 local-only audio and inferred effects are excluded. At most 14 markers are
 visible, with a 1.15 replay-second lifetime and deterministic round/seek
 boundaries. Original audio and radar settings are independent.
+
+### Observer viewport magnification
+
+Wheel or trackpad gesture over the 3D world smoothly magnifies around the
+reticle up to 6×; double-click the world or click the zoom indicator to reset.
+Touch layouts provide plus/minus controls. This narrows the perspective
+projection without modifying the recorded FOV, scope state, radar, aiming
+angles or playback time. World overlays (including recorded aim history and
+Sound ESP) follow the magnified projection; the reticle remains screen-sized.
+A new recording resets the presentation zoom.

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/5c14ac209ee5907285a4c88d/style.css" />
+    <link rel="stylesheet" href="./releases/4415571b9de65fa22a707e9f/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -57,6 +57,11 @@
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
+            <div class="viewport-zoom" id="viewportZoom" role="group" aria-label="Observer magnification">
+              <button type="button" data-zoom-increase title="Increase observer magnification" aria-label="Increase observer magnification">+</button>
+              <button type="button" data-zoom-reset title="Observer zoom · click to reset, or double-click the 3D world">1×</button>
+              <button type="button" data-zoom-decrease title="Decrease observer magnification" aria-label="Decrease observer magnification">−</button>
+            </div>
             <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · C / O: exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
             <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
               <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
@@ -423,6 +428,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/5c14ac209ee5907285a4c88d/app.js"></script>
+    <script type="module" src="./releases/4415571b9de65fa22a707e9f/app.js"></script>
   </body>
 </html>
