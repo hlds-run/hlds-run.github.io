@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..ebc606f
+index 0000000..19aef35
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1473 @@
+@@ -0,0 +1,1479 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +use glam::Vec3;
@@ -1364,8 +1364,14 @@ index 0000000..ebc606f
 +            }
 +        }
 +        if recorded_pov { view.fog.underwater = local["waterlevel"].as_i64().is_some_and(|v|v>2); }
++        // Keep the recording's weapon/optic state independent of observer
++        // magnification. All world-space draws and projected overlay geometry
++        // use the new projection, not a rescaled low-resolution framebuffer.
++        let recorded_fov=view.fov;
++        let viewport_zoom=frame["replayViewportZoom"].as_f64().filter(|z|z.is_finite()).unwrap_or(1.).clamp(1.,6.) as f32;
++        view.fov=gs_render::camera::replay_zoom_fov(recorded_fov,viewport_zoom);
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":view.fov,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
++            "fov":recorded_fov,"projectionFov":view.fov,"viewportZoom":viewport_zoom,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
 +            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array()),"stableAim":stable_aim,"eyeSource":if clean_eye.is_some(){"recordedSimulationEye"}else if clean_remote{"recordedModelEye"}else if recorded_pov{"recordedRefdef"}else if stable_aim{"stableModelEye"}else{"renderedEye"}});
 +        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]==false{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
 +        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
@@ -1737,7 +1743,7 @@ index 0000000..ebc606f
 +                .map(|n|format!("models/v_{n}"))
 +        };
 +        let scoped_weapon = vm_name.as_deref().is_some_and(|n| {
-+            ["v_awp","v_scout","v_g3sg1","v_sg550"].iter().any(|w|n.contains(w)) && view.fov<=89.
++            ["v_awp","v_scout","v_g3sg1","v_sg550"].iter().any(|w|n.contains(w)) && recorded_fov<=89.
 +        });
 +        let eligible = if recorded_pov {
 +            alive && camera_player.is_some() && local["intermission"].as_bool()!=Some(true) && local["viewModelIndex"].as_i64().is_some_and(|v|v>0)
@@ -8691,7 +8697,7 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..77a724a 100644
+index 4f38bcf..ce4cb4d 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
 @@ -28,0 +29,2 @@ pub struct View {
@@ -8699,7 +8705,43 @@ index 4f38bcf..77a724a 100644
 +    pub shadow_lift: f32,
 @@ -51,0 +54 @@ impl View {
 +            shadow_lift: 0.0,
-@@ -120,0 +124,114 @@ mod tests {
+@@ -80,0 +84,11 @@ pub fn field_of_view(fov: f32, width: u32, height: u32) -> (f32, f32) {
++/// Observer-only magnification around the original optical center. Scale
++/// the projection tangent rather than dividing angular FOV by the factor.
++pub fn replay_zoom_fov(fov: f32, magnification: f32) -> f32 {
++    if !fov.is_finite() || !(1.0..=179.0).contains(&fov) || !magnification.is_finite() || magnification <= 1.0 {
++        return fov;
++    }
++    let zoom = magnification.clamp(1.0, 6.0);
++    // Keep inside field_of_view's accepted domain even for tiny recorded FOV.
++    (2.0 * ((fov.to_radians() * 0.5).tan() / zoom).atan().to_degrees()).clamp(1.0, fov)
++}
++
+@@ -92,0 +107,23 @@ mod tests {
++    #[test]
++    fn replay_zoom_scales_projection_about_the_aim_without_moving_center() {
++        for base in [10.0_f32, 40.0, 90.0] {
++            assert_eq!(replay_zoom_fov(base, 1.0), base);
++            assert_eq!(replay_zoom_fov(base, f32::NAN), base);
++            for zoom in [2.0, 4.0, 6.0] {
++                let fov = replay_zoom_fov(base, zoom);
++                assert!(((base.to_radians() * 0.5).tan() / (fov.to_radians() * 0.5).tan() - zoom).abs() < 1e-4);
++                for (w, h) in [(1024, 768), (1920, 1080), (390, 844)] {
++                    let view = View::new(Vec3::ZERO, Vec3::ZERO);
++                    let mut a = view.clone(); a.fov = base;
++                    let mut b = view.clone(); b.fov = fov;
++                    let point = Vec3::new(100., 1., 1.).extend(1.);
++                    let ca = view_projection(&a, w, h) * point;
++                    let cb = view_projection(&b, w, h) * point;
++                    assert!((cb.x / cb.w - zoom * ca.x / ca.w).abs() < 1e-5);
++                    assert!((cb.y / cb.w - zoom * ca.y / ca.w).abs() < 1e-5);
++                }
++            }
++        }
++        assert_eq!(replay_zoom_fov(1., 6.), 1.);
++    }
++
+@@ -120,0 +158,114 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -9409,10 +9451,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..f6d2cf8
+index 0000000..c8ac321
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,565 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -9965,12 +10007,26 @@ index 0000000..f6d2cf8
 +produce spatial markers. The lifetime is 1.15 replay seconds, bounded to
 +14 visible markers; seeks and round transitions are deterministic. No
 +markers are shown in 2D, clean HUD, chase or free-camera mode.
++
++### Observer viewport magnification
++
++Scroll the mouse wheel or use a trackpad gesture over the 3D world to
++magnify around the aim, up to 6×; double-click the world or click the
++magnification indicator to return to 1×. Touch layouts expose +/− controls.
++This is a narrower perspective projection of the same recorded camera,
++not a digital enlargement of a previously rendered image. It preserves
++recorded weapon zoom/scope state, radar FOV, original view angles and replay
++time. The world, models and projected overlays use the presentation FOV;
++the HUD and reticle remain screen-sized. This magnifies view-model geometry
++along with the world, so the model can leave the viewport at high magnification.
++A new recording resets magnification.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..10b00e0
+index 0000000..1a68c5d
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2205 @@
+@@ -0,0 +1,2208 @@
++import {createViewportZoom} from "./replay-viewport-zoom.js";
 +import {SoundEspIndex,drawSoundEsp} from "./replay-sound-esp.js";
 +import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
 +import {preciseClock,speedLabel} from "./replay-time.js";
@@ -10016,6 +10072,7 @@ index 0000000..10b00e0
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
++const viewportZoom=createViewportZoom($("view3d"),$("viewportZoom"),()=>schedule3d(),()=>mode3d&&!!frame&&!inspector.open&&$("shortcutHelp").hidden&&$("scoreboard").hidden&&$("chatHistory").hidden);
 +const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||!$("chatHistory").hidden);
 +const cameraModeLabels={"in-eye":"First-person",chase:"Chase camera",free:"Free camera"};
 +function cameraMode(){return freeCamera.active?"free":chase?"chase":"in-eye";}
@@ -10351,6 +10408,7 @@ index 0000000..10b00e0
 +  old.replaceWith(old.cloneNode(false));
 +}
 +function reset3d() {
++  viewportZoom.reset(false);
 +  leaveFreeCamera();$("freeCameraToggle").hidden=true;
 +  viewRequest++;
 +  mode3d = false;
@@ -10385,7 +10443,7 @@ index 0000000..10b00e0
 +  $("hdTextures").value="original";updateHDControls();
 +}
 +function setMode3d(value) {
-+  if(!value)leaveFreeCamera();$("freeCameraToggle").hidden=!value;
++  if(!value){leaveFreeCamera();viewportZoom.finish();}$("freeCameraToggle").hidden=!value;
 +  mode3d = value;
 +  renderSize = null;
 +  $("view3d").hidden = !value;
@@ -10674,7 +10732,7 @@ index 0000000..10b00e0
 +  renderDirty = false;
 +  try {
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:freePose||recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -12077,7 +12135,7 @@ index 0000000..10b00e0
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -12305,10 +12363,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..750987c
+index 0000000..f62d4e6
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,433 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -12368,6 +12426,11 @@ index 0000000..750987c
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
 +          <div id="view3d" hidden>
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
++            <div class="viewport-zoom" id="viewportZoom" role="group" aria-label="Observer magnification">
++              <button type="button" data-zoom-increase title="Increase observer magnification" aria-label="Increase observer magnification">+</button>
++              <button type="button" data-zoom-reset title="Observer zoom · click to reset, or double-click the 3D world">1×</button>
++              <button type="button" data-zoom-decrease title="Decrease observer magnification" aria-label="Decrease observer magnification">−</button>
++            </div>
 +            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · C / O: exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
 +            <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
 +              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
@@ -12739,7 +12802,7 @@ index 0000000..750987c
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..5fec2f8
+index 0000000..57f5c0b
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12753,7 +12816,7 @@ index 0000000..5fec2f8
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -12871,10 +12934,10 @@ index 0000000..89b767b
 +};
 diff --git a/web/replay-aim-history.js b/web/replay-aim-history.js
 new file mode 100644
-index 0000000..dd049f7
+index 0000000..96d25e5
 --- /dev/null
 +++ b/web/replay-aim-history.js
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +// A trajectory of recorded viewing directions, not reconstructed mouse input.
 +export const AIM_HISTORY_DEFAULT=500;
 +export const aimHistoryLength=value=>Math.max(100,Math.min(1500,Math.round(Number(value)||AIM_HISTORY_DEFAULT)));
@@ -12888,9 +12951,10 @@ index 0000000..dd049f7
 +const cleanClient=(p)=>vector(p?.clientAngles)&&Math.abs(p.clientAngles[0])<=90.1&&Math.abs(p.clientAngles[2])<=45&&vector(p.angles)&&p.clientAngles.every((v,i)=>Math.abs(((v-p.angles[i]+180)%360+360)%360-180)<=90)?p.clientAngles:null;
 +const refdefAngles=(p,removePunch)=>vector(p?.angles)?(removePunch&&p.own&&vector(p.punch)&&p.punch.every(n=>Math.abs(n)<=45)?p.angles.map((n,i)=>n-p.punch[i]):p.angles):null;
 +export function projectAimDirection(angles,camera,w,h){
-+ if(!vector(angles)||!vector(camera?.angles)||!Number.isFinite(camera.fov)||camera.fov<1||camera.fov>179||!(w>0&&h>0))return null;
++ const projectionFov=camera?.projectionFov??camera?.fov;
++ if(!vector(angles)||!vector(camera?.angles)||!Number.isFinite(projectionFov)||projectionFov<1||projectionFov>179||!(w>0&&h>0))return null;
 + const direction=angleBasis(angles).forward,basis=angleBasis(camera.angles),z=dot(direction,basis.forward);if(z<=.025)return null;
-+ const aspect=w/h,tan=Math.tan(rad(camera.fov)*.5)*(aspect>1.5?aspect*.75:1),x=dot(direction,basis.right)/z/tan,y=dot(direction,basis.up)/z/(tan/aspect);
++ const aspect=w/h,tan=Math.tan(rad(projectionFov)*.5)*(aspect>1.5?aspect*.75:1),x=dot(direction,basis.right)/z/tan,y=dot(direction,basis.up)/z/(tan/aspect);
 + if(!Number.isFinite(x)||!Number.isFinite(y))return null;
 + return [w*(.5+.5*x),h*(.5-.5*y)];
 +}
@@ -19400,6 +19464,83 @@ index 0000000..96b7ddc
 +  }
 +  c.restore();
 +}
+diff --git a/web/replay-viewport-zoom.js b/web/replay-viewport-zoom.js
+new file mode 100644
+index 0000000..9c27448
+--- /dev/null
++++ b/web/replay-viewport-zoom.js
+@@ -0,0 +1,71 @@
++// Presentation-only perspective magnification. Neither the recorded FOV,
++// replay clock, nor player input is changed. The renderer projects the same
++// world camera through a smaller FOV; HUD/optic state remains recorded.
++export const VIEWPORT_ZOOM_MAX=6;
++const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
++export function viewportZoomFactor(value){return Number.isFinite(value)?clamp(value,1,VIEWPORT_ZOOM_MAX):1;}
++export function viewportWheelTarget(target,deltaY,deltaMode=0,height=480,pinch=false){
++ if(!Number.isFinite(deltaY)||deltaY===0)return viewportZoomFactor(target);
++ const px=clamp(deltaY*(deltaMode===1?16:deltaMode===2?Math.max(1,Math.min(600,height)):1),-480,480);
++ return viewportZoomFactor(target*Math.exp(-px*(pinch ? .006 : .0025)));
++}
++export function createViewportZoom(surface,controls,onChange=()=>{},enabled=()=>true){
++ const decrease=controls.querySelector('[data-zoom-decrease]'),resetButton=controls.querySelector('[data-zoom-reset]'),increase=controls.querySelector('[data-zoom-increase]');
++ let current=1,target=1,raf=null,last=null;
++ function sync(){
++  const active=current>1.001||target>1.001;
++  surface.dataset.viewportZoom=current.toFixed(5);
++  surface.dataset.viewportZoomTarget=target.toFixed(5);
++  controls.dataset.active=String(active);
++  const text=(Math.round(current*10)/10).toFixed(current<1.05?0:1).replace(/\.0$/,'')+'×';
++  if(resetButton.textContent!==text)resetButton.textContent=text;
++  const label='Observer zoom '+text+' · reset to 1×';
++  if(resetButton.getAttribute('aria-label')!==label)resetButton.setAttribute('aria-label',label);
++  const min=target<=1.00001,max=target>=VIEWPORT_ZOOM_MAX-.00001;
++  if(decrease.disabled!==min)decrease.disabled=min;
++  if(increase.disabled!==max)increase.disabled=max;
++  if(resetButton.disabled!==!active)resetButton.disabled=!active;
++ }
++ function stopAnimation(){
++  if(raf!==null)cancelAnimationFrame(raf);
++  raf=null;last=null;
++ }
++ function setNow(value){
++  const next=viewportZoomFactor(value),changed=next!==current;
++  current=next;sync();
++  if(changed)onChange();
++ }
++ function step(now){
++  raf=null;
++  const dt=last===null?1/60:clamp((now-last)/1000,1/120,.06);
++  last=now;
++  const remaining=Math.log(target/current);
++  if(Math.abs(remaining)<.003){setNow(target);last=null;return;}
++  setNow(current*Math.exp(remaining*(1-Math.exp(-dt/.055))));
++  raf=requestAnimationFrame(step);
++ }
++ function setTarget(value,animate=true){
++  if(!Number.isFinite(value))return;
++  target=viewportZoomFactor(value);sync();
++  if(!animate){stopAnimation();setNow(target);return;}
++  if(raf===null&&Math.abs(target-current)>.00001)raf=requestAnimationFrame(step);
++ }
++ function reset(animate=true){setTarget(1,animate);}
++ function overWorld(event){return enabled()&&event.target?.id==='canvas3d';}
++ surface.addEventListener('wheel',e=>{
++  // The actual 3D canvas is the only gesture target. Do not steal radar,
++  // settings, text controls, timeline scrolling or touch movement controls.
++  if(!overWorld(e)||!Number.isFinite(e.deltaY)||e.deltaY===0)return;
++  e.preventDefault();
++  setTarget(viewportWheelTarget(target,e.deltaY,e.deltaMode,surface.clientHeight,e.ctrlKey));
++ },{passive:false});
++ surface.addEventListener('dblclick',e=>{
++  if(!overWorld(e)||target===1&&current===1)return;
++  e.preventDefault();reset();
++ });
++ decrease.addEventListener('click',()=>{if(enabled())setTarget(target/1.35);});
++ increase.addEventListener('click',()=>{if(enabled())setTarget(target*1.35);});
++ resetButton.addEventListener('click',()=>{if(enabled())reset();});
++ sync();
++ return {factor:()=>current,reset,finish:()=>setTarget(target,false)};
++}
 diff --git a/web/replay-weapon-icons.md b/web/replay-weapon-icons.md
 new file mode 100644
 index 0000000..d021b66
@@ -19510,10 +19651,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..eaa64f6
+index 0000000..816ba54
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2479 @@
+@@ -0,0 +1,2493 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -21992,6 +22133,20 @@ index 0000000..eaa64f6
 +@media (max-width:700px),(max-width:1000px) and (max-height:480px){
 + #replayMain[data-replay-ready="true"] .toolbar[data-expanded="false"] #aimReviewControls{display:none!important;}
 + #aimReviewControls label{min-height:32px;padding:3px 4px;font-size:10px;}
++}
++
++
++/* Observer projection zoom: a small edge control, never a world-canvas
++   transform. The HUD, scope mask, aiming marks and radar remain stationary. */
++#viewer #viewportZoom{position:absolute;z-index:5;right:max(7px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:stretch;gap:2px;pointer-events:auto;}
++#viewer #viewportZoom[data-active="false"]{display:none;}
++#viewer #viewportZoom button{min-width:36px;width:auto;min-height:23px;height:23px;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:650;font-variant-numeric:tabular-nums;background:#142332ed;color:#dcecff;touch-action:manipulation;}
++#viewer #viewportZoom button:disabled{opacity:.5;}
++#viewer #viewportZoom [data-zoom-increase],#viewer #viewportZoom [data-zoom-decrease]{display:none;}
++@media (pointer:coarse){
++ #viewer #viewportZoom[data-active="false"]{display:flex;}
++ #viewer #viewportZoom [data-zoom-increase],#viewer #viewportZoom [data-zoom-decrease]{display:block;}
++ #viewer #viewportZoom button{min-width:32px;min-height:28px;height:28px;}
 +}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
@@ -29773,10 +29928,10 @@ index 0000000..6d175d7
 +}
 diff --git a/web/test-sound-esp-browser.mjs b/web/test-sound-esp-browser.mjs
 new file mode 100644
-index 0000000..16eb5e7
+index 0000000..68c2a72
 --- /dev/null
 +++ b/web/test-sound-esp-browser.mjs
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,24 @@
 +import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import {chromium} from 'playwright';
 +const run=promisify(execFile),{REPLAY_URL,REPLAY_ASSETS,REPLAY_POV,REPLAY_HLTV,CHROMIUM}=process.env;assert(REPLAY_URL&&REPLAY_ASSETS&&REPLAY_POV&&REPLAY_HLTV&&CHROMIUM);
 +const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';const manifest=JSON.parse(await fs.readFile(REPLAY_ASSETS+'/manifest.json'));const pending=new Map();
@@ -29793,7 +29948,10 @@ index 0000000..16eb5e7
 +try{
 + const p=await open(REPLAY_HLTV,109.375,9);assert.equal(await p.locator('#hudAim').getAttribute('data-sound-esp-count'),null);await toggle(p,true);const a=await waitMarkers(p,['step','shot']);const shot=a.find(e=>e.category==='shot');assert.equal(shot.source,'recordedScript');assert.equal(shot.time,109.26126861572266);assert.deepEqual(shot.origin,[-396.78125,-809.09375,135.125]);
 + const size=await p.locator('#hudAim').evaluate(c=>[c.clientWidth,c.clientHeight]);assert(a.every(e=>e.x>=0&&e.x<=size[0]&&e.y>=0&&e.y<=size[1]&&e.time<=109.375));
-+ await p.screenshot({path:'/tmp/sound-esp-hltv.png'});await seek(p,110.8);await seek(p,109.375);assert.deepEqual(await waitMarkers(p,['step','shot']),a,'exact seek/rewind');
++ await p.screenshot({path:'/tmp/sound-esp-hltv.png'});if(await p.locator('#viewportZoom').count()){
++  await p.locator('#canvas3d').evaluate(el=>el.dispatchEvent(new WheelEvent('wheel',{deltaY:-240,cancelable:true,bubbles:true})));await wait(p,()=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'{}');return c.viewportZoom>1.5&&Math.abs(c.viewportZoom-Number(v.dataset.viewportZoomTarget))<.001;});
++  const z=await camera(p),zoomed=(await markers(p)).find(e=>e.time===shot.time&&e.entity===shot.entity&&e.category===shot.category);assert(zoomed,'same event remains visible when magnified');assert(Math.abs(zoomed.x-size[0]/2-(shot.x-size[0]/2)*z.viewportZoom)<.3);assert(Math.abs(zoomed.y-size[1]/2-(shot.y-size[1]/2)*z.viewportZoom)<.3);await p.locator('[data-zoom-reset]').click();await wait(p,()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').viewportZoom===1);assert.deepEqual(await waitMarkers(p,['step','shot']),a);console.log('PASS Sound ESP registered to observer magnification');
++ }await seek(p,110.8);await seek(p,109.375);assert.deepEqual(await waitMarkers(p,['step','shot']),a,'exact seek/rewind');
 + await p.keyboard.press('z');await wait(p,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);assert.equal(await p.locator('#soundEspToggle').isChecked(),false);await p.keyboard.press('z');await waitMarkers(p,['step','shot']);
 + await p.locator('#freeCameraToggle').click();await wait(p,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);await p.locator('#freeCameraToggle').click();await waitMarkers(p,['step','shot']);await p.locator('#view2').click();assert(await p.locator('#view3d').isHidden());await p.locator('#view3').click();await waitMarkers(p,['step','shot']);await p.close();console.log('PASS real HLTV source positions, actual footstep and shot, rewind, keyboard, mode switches');
 + const q=await open(REPLAY_POV,4948.98486328125,null,{viewport:{width:390,height:844},deviceScaleFactor:3,hasTouch:true,isMobile:true});await toggle(q,true);const b=await waitMarkers(q,['flash']);const flash=b.find(e=>e.category==='flash');assert.equal(flash.time,4948.767578125);assert.deepEqual(flash.origin,[366,2166,-121]);assert.equal(flash.source,'packet');await q.screenshot({path:'/tmp/sound-esp-pov-mobile.png'});await q.setViewportSize({width:844,height:390});await waitMarkers(q,['flash']);assert(await q.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await toggle(q,false);await wait(q,()=>!document.querySelector('#hudAim').dataset.soundEspMarkers);await q.close();assert.deepEqual(errors,[]);console.log('PASS actual POV flash packet, mobile portrait/landscape, independent Off');
@@ -30826,6 +30984,120 @@ index 0000000..4736f04
 +} finally {
 +  await browser.close();
 +}
+diff --git a/web/test-viewport-zoom-browser.mjs b/web/test-viewport-zoom-browser.mjs
+new file mode 100644
+index 0000000..0b18004
+--- /dev/null
++++ b/web/test-viewport-zoom-browser.mjs
+@@ -0,0 +1,83 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS,cache=process.env.REPLAY_CACHE||assets;
++const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json')),pending=new Map();
++async function getAsset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ for(const dir of [assets,cache])try{return await fs.readFile(path.join(dir,key));}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{const dest=path.join(cache,key);await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());
++ return pending.get(key);
++}
++const gl=process.env.BACKEND==='gl',backend=gl?'webgl2':'webgpu';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage',...(gl?['--disable-webgpu']:['--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader'])]});
++const errors=[];
++async function open(file,time,slot,options={}){
++ const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:150000});
++ await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
++ await p.locator('#gpuBackend').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:90000});assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ return p;
++}
++async function seek(p,time){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:60000});}
++const pose=p=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++const radar=p=>p.locator('#radarCanvas').evaluate(e=>[e.dataset.sectorFov,e.dataset.recordedFov,e.dataset.displayFov,e.dataset.sectorSource]);
++const reticle=p=>p.locator('#hudAim').evaluate(e=>[e.dataset.aim,e.dataset.scopeSprite,e.toDataURL()]);
++const current=p=>p.locator('#view3d').evaluate(e=>+e.dataset.viewportZoom);
++const target=p=>p.locator('#view3d').evaluate(e=>+e.dataset.viewportZoomTarget);
++async function waitZoom(p,check=()=>true){
++ await p.waitForFunction(()=>{const e=document.querySelector('#view3d'),c=JSON.parse(e.dataset.cameraPose||'{}'),t=+e.dataset.viewportZoomTarget;return Number.isFinite(t)&&Math.abs(+e.dataset.viewportZoom-t)<.0001&&Math.abs(c.viewportZoom-t)<.001;},null,{timeout:30000});const camera=await pose(p);assert(check(camera.viewportZoom));return camera;
++}
++function near(a,b,epsilon=1e-4){assert(Math.abs(a-b)<epsilon,`${a} != ${b}`);}
++function projectionZoom(c){return Math.tan(c.fov*Math.PI/360)/Math.tan(c.projectionFov*Math.PI/360);}
++function verifyCamera(a,b,factor){assert.equal(b.fov,a.fov);assert.deepEqual(b.origin,a.origin);assert.deepEqual(b.angles,a.angles);assert.equal(b.firstPersonPlayer,a.firstPersonPlayer);near(projectionZoom(b),factor,.001);}
++async function wheel(p,delta,ctrlKey=false,selector='#canvas3d'){return p.locator(selector).evaluate((el,e)=>{const event=new WheelEvent('wheel',{...e,bubbles:true,cancelable:true});el.dispatchEvent(event);return event.defaultPrevented;},{deltaY:delta,ctrlKey});}
++async function capture(p,name){if(process.env.REPLAY_SCREENSHOTS)await p.screenshot({path:process.env.REPLAY_SCREENSHOTS+'/'+backend+'-'+name+'.png'});}
++try{
++ let p=await open(process.env.REPLAY_DEM,178.7,5);
++ await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.fov===90&&c.gunOrigin&&c.firstPersonPlayer===5;},null,{timeout:60000});
++ const base=await pose(p),time=await p.locator('#view3d').getAttribute('data-replay-frame-time'),rv=await radar(p),aim=await reticle(p);
++ const before=await p.locator('#canvas3d').screenshot();
++ // Unscoped stock AWP must not become scoped or hide its viewmodel just
++ // because the observer magnifies. A real wheel over 3D must not scroll page.
++ const box=await p.locator('#canvas3d').boundingBox();await p.mouse.move(box.x+box.width*.52,box.y+box.height*.38);
++ const scroll=await p.evaluate(()=>window.scrollY);await p.mouse.wheel(0,-400);
++ const zoom=await waitZoom(p,z=>z>2.5&&z<3);verifyCamera(base,zoom,zoom.viewportZoom);
++ assert(zoom.gunOrigin,'unscoped sniper viewmodel pose is still rendered');assert.deepEqual(await reticle(p),aim);assert.deepEqual(await radar(p),rv);assert.equal(await p.locator('#view3d').getAttribute('data-replay-frame-time'),time);
++ assert.equal(await p.evaluate(()=>window.scrollY),scroll);assert.equal(await p.locator('#canvas3d').evaluate(e=>getComputedStyle(e).transform),'none');assert.notDeepEqual(await p.locator('#canvas3d').screenshot(),before);await capture(p,'zoomed-unscoped-awp');
++ // Radar/timeline wheel must remain independent of viewport magnification.
++ const wanted=await target(p);await wheel(p,-220,false,'#radarCanvas');await wheel(p,-220,false,'#timelineViewport');near(await target(p),wanted,1e-4);
++ // Trackpad pinch arrives as ctrl-wheel; max factor is bounded.
++ assert(await wheel(p,-480,true));const max=await waitZoom(p,z=>z===6);verifyCamera(base,max,6);assert.deepEqual(await reticle(p),aim);
++ await p.locator('[data-zoom-reset]').click();const reset=await waitZoom(p,z=>z===1);verifyCamera(base,reset,1);assert.deepEqual(await reticle(p),aim);
++ await wheel(p,-180);await waitZoom(p,z=>z>1.3);
++ await p.locator('#canvas3d').evaluate(el=>el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true})));await waitZoom(p,z=>z===1);
++ // Exact recorded scope state stays on and its marks preserve their size
++ // while the actual optical projection narrows, including a 10° AWP zoom.
++ await seek(p,179.6);await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').fov===10&&document.querySelector('#hudAim').dataset.aim==='scope');
++ const scope=await pose(p),scopeHud=await reticle(p),scopeRadar=await radar(p);
++ assert.equal(scope.gunOrigin,null);await wheel(p,-480,true);const scoped=await waitZoom(p,z=>z===6);verifyCamera(scope,scoped,6);assert.equal(scoped.gunOrigin,null);assert.deepEqual(await reticle(p),scopeHud);assert.deepEqual(await radar(p),scopeRadar);await capture(p,'zoomed-recorded-scope');
++ // New recording clears the virtual zoom. Same-page load exercises reset3d.
++ await p.locator('#demo').setInputFiles(process.env.REPLAY_POV);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled&&+document.querySelector('#view3d').dataset.viewportZoom===1,null,{timeout:150000});await p.close();
++ console.log('PASS',backend,'actual HLTV unscoped/10° AWP, true FOV magnification, fixed optics/radar/clock, wheel/pinch/reset, separate timeline/radar, new DEM reset');
++ // Actual POV aim-history projection must remain centered under zoom. The
++ // source FOV remains 90° even when its presentation projection falls <44°.
++ p=await open(process.env.REPLAY_POV,4974.084863281316,null);
++ await p.locator('#observerSettings > summary').click();await p.locator('#aimHistoryToggle').check();await p.locator('#observerSettings > summary').click();
++ await p.waitForFunction(()=>+document.querySelector('#hudAim').dataset.aimHistorySegments>1,null,{timeout:30000});
++ const beforeAim=await p.locator('#hudAim').evaluate(e=>({head:JSON.parse(e.dataset.aimHistoryHead),size:[e.clientWidth,e.clientHeight],source:e.dataset.aimHistorySource}));
++ const pov=await pose(p);assert.equal(pov.fov,90);const aimOriginal=await reticle(p);await p.locator('#xrayToggle').click();
++ assert(await wheel(p,-480,true));const magnified=await waitZoom(p,z=>z===6);verifyCamera(pov,magnified,6);assert(magnified.projectionFov<44);assert.deepEqual(await reticle(p),aimOriginal);
++ const history=await p.locator('#hudAim').evaluate(e=>({head:JSON.parse(e.dataset.aimHistoryHead),size:[e.clientWidth,e.clientHeight],source:e.dataset.aimHistorySource}));
++ assert.equal(history.source,beforeAim.source);near(history.head[0],history.size[0]/2,.6);near(history.head[1],history.size[1]/2,.6);await capture(p,'zoomed-pov-history');
++ await p.close();
++ console.log('PASS',backend,'actual POV, projection-correct aim history and unchanged reticle');
++ if(!gl){
++  p=await open(process.env.REPLAY_POV,4974.084863281316,null,{viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:2});
++  assert(await p.locator('[data-zoom-increase]').isVisible());await p.locator('[data-zoom-increase]').tap();await waitZoom(p,z=>z>1.3);
++  assert(await p.locator('[data-zoom-reset]').isVisible());await p.locator('[data-zoom-reset]').tap();await waitZoom(p,z=>z===1);await capture(p,'mobile');await p.close();console.log('PASS mobile 390×844 touch zoom buttons and reset');
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close();}
+diff --git a/web/test-viewport-zoom.mjs b/web/test-viewport-zoom.mjs
+new file mode 100644
+index 0000000..afcd904
+--- /dev/null
++++ b/web/test-viewport-zoom.mjs
+@@ -0,0 +1,19 @@
++import assert from 'node:assert/strict';
++import {VIEWPORT_ZOOM_MAX,viewportZoomFactor,viewportWheelTarget} from './replay-viewport-zoom.js';
++import {projectAimDirection} from './replay-aim-history.js';
++assert.equal(viewportZoomFactor(NaN),1);assert.equal(viewportZoomFactor(-4),1);assert.equal(viewportZoomFactor(999),VIEWPORT_ZOOM_MAX);
++assert.equal(viewportWheelTarget(1,100),1);assert(viewportWheelTarget(1,-100)>1);assert(viewportWheelTarget(2,100)<2);
++assert.equal(viewportWheelTarget(6,-2000),6);assert.equal(viewportWheelTarget(1,0),1);
++assert.equal(viewportWheelTarget(1,-3,1),viewportWheelTarget(1,-48,0));
++assert(viewportWheelTarget(1,-5,0,500,true)>viewportWheelTarget(1,-5,0,500,false));
++const camera={angles:[-13,30,0],fov:90};
++for(const factor of [2,4,6]){
++ const projectionFov=2*Math.atan(Math.tan(camera.fov*Math.PI/360)/factor)*180/Math.PI;
++ for(const [w,h] of [[1920,1080],[1024,768],[390,844]]){
++  const before=projectAimDirection([-12,31,0],camera,w,h),after=projectAimDirection([-12,31,0],{...camera,projectionFov},w,h),center=projectAimDirection(camera.angles,{...camera,projectionFov},w,h);
++  assert(Math.abs(center[0]-w/2)<1e-8&&Math.abs(center[1]-h/2)<1e-8);
++  assert(Math.abs((after[0]-w/2)-factor*(before[0]-w/2))<1e-8);
++  assert(Math.abs((after[1]-h/2)-factor*(before[1]-h/2))<1e-8);
++ }
++}
++console.log('PASS observer wheel ranges, trackpad, pixel/line deltas, bounded magnification and aim-history projection centered at unchanged reticle');
 diff --git a/web/test-wire-browser.mjs b/web/test-wire-browser.mjs
 new file mode 100644
 index 0000000..4c44972
