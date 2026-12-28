@@ -10464,7 +10464,7 @@ index 0000000..fd00c9d
 +mouse input or a cheat-detection verdict.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
-index 0000000..936de10
+index 0000000..7474cff
 --- /dev/null
 +++ b/web/UX-PRINCIPLES.md
 @@ -0,0 +1,91 @@
@@ -10534,8 +10534,8 @@ index 0000000..936de10
 +menu by keyboard, short screens fall back to a compact list, Escape closes
 +the menu before leaving fullscreen, and free-camera left-drag remains intact.
 +
-+Movement FOG counts consecutive **stored ground samples**, not engine ticks.
-+The panel shows observed span, horizontal/vertical velocity, speed delta,
++Movement FOG scores consecutive **stored ground samples before the last takeoff**, not engine ticks, and holds the result for up to ten replay seconds or until another takeoff. Green 0–1, yellow 2–3, red 4+; contact lasting over ten seconds displays 10+. A plausible hop between two airborne samples is marked ~0 (estimated), not a proven zero engine-frame landing. An incomplete count is marked ≥; uncertain low counts are neutral.
++The panel shows observed contact duration, horizontal/vertical velocity, speed delta,
 +takeoff context and observed Jump/Duck action intervals when available.
 +HLTV speed derives from contiguous entity positions; ground counts/actions are
 +unavailable. The last ground-to-air transition is not always a jump (e.g.
@@ -13450,7 +13450,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..69bf6b9
+index 0000000..323ecf2
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -13464,7 +13464,7 @@ index 0000000..69bf6b9
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -18610,12 +18610,99 @@ index 0000000..9a996c9
 + }
 + return {setMessages,draw};
 +}
+diff --git a/web/replay-movement-fog.js b/web/replay-movement-fog.js
+new file mode 100644
+index 0000000..152d70e
+--- /dev/null
++++ b/web/replay-movement-fog.js
+@@ -0,0 +1,81 @@
++// The FOG score belongs to the last observed takeoff, not to the render
++// frame or the player's current stance. All times use the DEM clock.
++const maxGap=.25,maxDistance=128;
++export function movementAdjacent(a,b){
++ if(!a?.sample||!b?.sample||a.sample.source!==b.sample.source)return false;
++ const dt=b.time-a.time;
++ if(!(dt>0&&dt<=maxGap))return false;
++ const x=a.sample.origin,y=b.sample.origin;
++ if(!Array.isArray(x)||!Array.isArray(y)||x.length!==3||y.length!==3||!x.every(Number.isFinite)||!y.every(Number.isFinite)||Math.hypot(...x.map((v,i)=>y[i]-v))>maxDistance)return false;
++ if(a.sample.source==="storedEntityPose")return Number.isInteger(a.sample.identity)&&a.sample.identity===b.sample.identity;
++ return a.sample.identity==null||b.sample.identity==null||a.sample.identity===b.sample.identity;
++}
++const jump=s=>Number.isInteger(s?.buttons)&&Boolean(s.buttons&2);
++// A hop contained entirely between two air snapshots may leave no stored
++// grounded frame. Only label a plausible zero as estimated; the recording
++// cannot establish the exact engine-frame count or prove ground contact.
++function transition(a,b){
++ if(b.sample.ground!==false)return null;
++ if(a.sample.ground===true)return "ground";
++ const x=a.sample.velocity?.[2],y=b.sample.velocity?.[2];
++ if(a.sample.ground===false&&a.sample.water===0&&b.sample.water===0&&
++    Number.isFinite(x)&&Number.isFinite(y)&&x<0&&y>=150&&y-x>=200&&
++    (jump(a.sample)||jump(b.sample)))return "estimated";
++ return null;
++}
++export function fogPresentation(f){
++ if(!f)return {label:"—",quality:"unknown"};
++ const capped=f.spanMs>10000,quality=f.count>=4||capped?"poor":!f.complete?"unknown":f.count>=2?"fair":"good";
++ return {label:capped?"10+":(f.estimated?"~":f.complete?"":"≥")+f.count,quality};
++}
++// Scan at most ten seconds for a recent takeoff; read earlier chunks only
++// to establish the contact duration preceding that takeoff. Cache the
++// previous query so normal playback only examines new stored samples.
++export class MovementFogIndex{
++ constructor(){this.previous=null;}
++ clear(){this.previous=null;}
++ at(history,slot,cutoff,loadEarlier=()=>[]){
++  let rows=history?.rows??[],end=rows.at(-1);
++  if(end?.sample?.source!=="recordedRefdef"||typeof end.sample.ground!=="boolean"){this.clear();return null;}
++  const now=end.time;
++  if(now<cutoff){this.clear();return null;}
++  let cursor=rows.length-1,old=this.previous;
++  const earlier=()=>{
++   const first=rows[0];if(!first||first.time<=cutoff)return false;
++   // Query strictly before first, allowing duplicate timestamp rounding
++   // without counting the same stored frame twice.
++   const before=loadEarlier(first.time-0.000001).filter(r=>r.time<first.time);
++   if(!before.length)return false;
++   rows=before.concat(rows);cursor+=before.length;return true;
++  };
++  const predecessor=()=>{
++   if(cursor===0&&!earlier())return null;
++   const a=rows[cursor-1],b=rows[cursor];
++   return a?.time>=cutoff&&movementAdjacent(a,b)&&typeof a.sample.ground==="boolean"?a:null;
++  };
++  const finish=f=>{
++   if(f&&now-f.time>10)f=null;
++   this.previous={slot,cutoff,time:now,result:f};return f;
++  };
++  while(cursor>=0&&now-rows[cursor].time<=10){
++   const b=rows[cursor];
++   if(old?.slot===slot&&old.cutoff===cutoff&&old.time===b.time)return finish(old.result);
++   const a=predecessor();if(!a)return finish(null);
++   const kind=transition(a,b);
++   if(kind==="estimated")return finish({count:0,spanMs:0,complete:true,estimated:true,time:b.time,withJumpInput:true});
++   if(kind==="ground"){
++    const last=a.time,takeoff=b.time,withJumpInput=jump(a.sample)||jump(b.sample);
++    cursor--;let count=1,start=a.time,complete=false;
++    for(;;){
++     if(last-start>10)break;
++     const prior=predecessor();if(!prior)break;
++     if(!prior.sample.ground){complete=true;break;}
++     cursor--;count++;start=prior.time;
++    }
++    return finish({count,spanMs:Math.round((last-start)*1000),complete,time:takeoff,withJumpInput});
++   }
++   cursor--;
++  }
++  return finish(null);
++ }
++}
 diff --git a/web/replay-movement.css b/web/replay-movement.css
 new file mode 100644
-index 0000000..ff9ec37
+index 0000000..17457ff
 --- /dev/null
 +++ b/web/replay-movement.css
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,45 @@
 +/* Optional Review-only telemetry; no transport button and no canvas resize. */
 +#viewer .movement-telemetry{position:absolute;right:calc(9px + var(--movement-roster-width,0px));--movement-bottom:10px;bottom:min(calc(var(--movement-bottom) + var(--movement-roster,0px)),max(4px,calc(100% - var(--movement-panel-height,232px) - 4px)));z-index:6;box-sizing:border-box;width:min(28%,214px,max(124px,calc(50% - var(--movement-roster-width,0px) - 18px)));max-height:calc(100% - 8px);overflow:hidden;padding:7px 8px;color:#e3edf6;background:#101b28ed;border:1px solid #40596e;border-radius:6px;box-shadow:0 5px 16px #0005;font:11px/1.2 system-ui;font-variant-numeric:tabular-nums;pointer-events:none;text-align:left;}
 +#viewer .movement-telemetry[hidden],#viewer:not([data-profile="review"]) .movement-telemetry,#viewer[data-hud-mode="clean"] .movement-telemetry{display:none!important;}
@@ -18630,6 +18717,10 @@ index 0000000..ff9ec37
 +#viewer .movement-metrics small{font-size:9px;color:#a6b9ca}
 +#viewer .movement-metrics b{font-size:11px;color:#eaf3fb;overflow-wrap:anywhere;line-height:1.15}
 +#viewer .movement-primary b{font-size:20px;letter-spacing:-.03em;color:#a9defb}
++#viewer [data-movement-value="fog"][data-quality="good"]{color:#82e6a8}
++#viewer [data-movement-value="fog"][data-quality="fair"]{color:#f4ce69}
++#viewer [data-movement-value="fog"][data-quality="poor"]{color:#ff7777}
++#viewer [data-movement-value="fog"][data-quality="unknown"]{color:#a6bacb}
 +#viewer .movement-graph{display:block;width:100%;height:28px;margin:4px 0}
 +#viewer .movement-guide{stroke:#3a4d5e;stroke-width:.7;fill:none;stroke-dasharray:3 3}
 +#viewer .movement-plot{stroke:#83d9ec;stroke-width:1.4;vector-effect:non-scaling-stroke;fill:none}
@@ -18659,31 +18750,20 @@ index 0000000..ff9ec37
 +}
 diff --git a/web/replay-movement.js b/web/replay-movement.js
 new file mode 100644
-index 0000000..8e3545b
+index 0000000..bc85b18
 --- /dev/null
 +++ b/web/replay-movement.js
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,175 @@
 +import {recordedCameraPlayer} from "./replay-hud.js";
++import {MovementFogIndex,movementAdjacent as adjacent,fogPresentation} from "./replay-movement-fog.js";
 +
 +const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite)?v:null;
 +const validNumber=Number.isFinite;
 +const positiveSlot=x=>Number.isInteger(x)&&x>0;
 +const unknown={source:"unavailable",reason:"No stored movement sample for this player."};
-+const maxGap=.25,maxDistance=128;
 +function ownRefdef(meta,frame,slot){
 + const p=frame?.pov;
 + return meta?.hltv===false&&slot===meta.localSlot&&p?.slot===slot&&recordedCameraPlayer(p)===slot&&!p.spectator&&!p.intermission&&p.health>0&&(p.observerMode==null||p.observerMode===0);
-+}
-+function adjacent(a,b){
-+ if(!a?.sample||!b?.sample||a.sample.source!==b.sample.source)return false;
-+ const dt=b.time-a.time;
-+ if(!(dt>0&&dt<=maxGap))return false;
-+ const x=vector(a.sample.origin),y=vector(b.sample.origin);
-+ if(!x||!y||Math.hypot(...x.map((v,i)=>y[i]-v))>maxDistance)return false;
-+ // The recorder is one known local slot; remote slot IDs alone are not
-+ // identities. Never differentiate remote samples across a slot reuse.
-+ if(a.sample.source==="storedEntityPose")return Number.isInteger(a.sample.identity)&&a.sample.identity===b.sample.identity;
-+ return a.sample.identity==null||b.sample.identity==null||a.sample.identity===b.sample.identity;
 +}
 +function speedAt(rows,i){
 + const s=rows[i].sample;
@@ -18730,15 +18810,7 @@ index 0000000..8e3545b
 + const ground=recorded?(typeof s.ground==="boolean"?s.ground:null):null;
 + if(ground===true)currentFog=groundRun(continuous,continuous.length-1);
 + if(ground===false)currentFog={count:0,spanMs:0,complete:true};
-+ if(recorded){
-+  for(let n=continuous.length-1;n>0;n--){
-+   if(continuous[n].sample.ground===false&&continuous[n-1].sample.ground===true){
-+    const fog=groundRun(continuous,n-1),jumpInput=bit(continuous[n].sample,1)===true||bit(continuous[n-1].sample,1)===true;
-+    lastFog={...fog,time:continuous[n].time,withJumpInput:jumpInput};
-+    break;
-+   }
-+  }
-+ }
++ if(recorded)lastFog=Object.hasOwn(h,"lastFog")?h.lastFog:new MovementFogIndex().at({rows:continuous},slot,cutoff);
 + const jump=recorded?bit(s,1):null,duck=recorded?bit(s,2):null;
 + const peak=speeds.reduce((best,p)=>p.value===null?best:Math.max(best??0,p.value),null);
 + return {source:recorded?"recorded":"derived",name:chosen.name||"Player "+slot,slot,sampleTime:last.time,
@@ -18752,7 +18824,6 @@ index 0000000..8e3545b
 +}
 +function fmt(v,d=0){return validNumber(v)?v.toFixed(d):"—";}
 +const signed=v=>validNumber(v)?(v>0?"+":"")+v.toFixed(0):"—";
-+const fogLabel=f=>f?(f.complete?"":"≥")+f.count:"—";
 +function speedPath(points){
 + const values=points.filter(p=>validNumber(p.value));
 + if(values.length<2)return "";
@@ -18767,7 +18838,7 @@ index 0000000..8e3545b
 + const make=(tag,cls="",value="")=>{const e=document.createElement(tag);if(cls)e.className=cls;if(value)e.textContent=value;return e;};
 + const label=make("label","","Show movement panel"),check=make("input");check.type="checkbox";check.id="movementTelemetryToggle";
 + label.append(check);root.append(label);
-+ const description=make("small","layout-note","Visible only in Review mode. FOG counts stored POV samples on ground, not engine ticks. Remote ground/input are unavailable.");
++ const description=make("small","layout-note","Visible only in Review mode. FOG scores the last takeoff from stored POV samples, not engine ticks. Remote ground/input unavailable.");
 + root.append(description);
 + const panel=make("section","movement-telemetry");panel.id="movementTelemetry";panel.hidden=true;panel.setAttribute("aria-label","Movement telemetry");
 + const head=make("div","movement-head"),title=make("strong","","Movement"),source=make("span","movement-source","—");head.append(title,source);
@@ -18778,8 +18849,8 @@ index 0000000..8e3545b
 +  l.title=block.title=hint;val.dataset.movementValue=key;fields[key]=val;fieldLabels[key]=l;block.append(l,val);metrics.append(block);
 + }
 + field("speed","Speed","Horizontal velocity in GoldSrc units per second; recorded POV simvel or derived from two stored origins.",true);
-+ field("fog","FOG","Consecutive stored on-ground samples, not engine ticks. ≥ indicates start outside known continuity.",true);
-+ field("takeoff","Last lift-off","Stored grounded samples before the most recent observed air transition. Walking off a ledge can also cause this.");
++ field("fog","FOG","Frames on ground before the last takeoff. 0–1 green, 2–3 yellow, 4+ red. 10+ = over ten seconds on ground; ~ = estimated, ≥ = incomplete.",true);
++ field("takeoff","Contact time","Observed contact duration before last takeoff; walking off a ledge can also cause a transition.");
 + field("state","State","Recorded local onGround; remote entity hull only.");
 + field("vertical","Vertical","Recorded local velocity Z or derived between matching hull samples.");
 + field("delta","Δ speed","Change in horizontal speed from the preceding stored sample.");
@@ -18821,18 +18892,18 @@ index 0000000..8e3545b
 +  panel.dataset.source=state.source;
 +  if(state.source==="unavailable"){
 +   set(source,"Unavailable");set(name,chosen?.name||"No player");set(note,state.reason);
-+   for(const e of Object.values(fields))set(e,"—");set(fieldLabels.fog,"FOG");plot.removeAttribute("d");set(footer,"");
++   for(const e of Object.values(fields))set(e,"—");set(fieldLabels.fog,"FOG");delete fields.fog.dataset.quality;plot.removeAttribute("d");set(footer,"");
 +   for(const key of ["speed","fog","lastFog","sampleTime","ground"])delete panel.dataset[key];
 +   return;
 +  }
 +  set(source,state.source==="recorded"?"Recorded POV":"Derived pose");
 +  set(name,state.name);
 +  set(fields.speed,validNumber(state.speed)?fmt(state.speed)+" u/s":"—");
-+  set(fields.fog,fogLabel(state.currentFog));
-+  set(fieldLabels.fog,state.currentFog?.count>0?"FOG · "+state.currentFog.spanMs+" ms":"FOG");
-+  const takeoff=state.lastFog;
-+  set(fields.takeoff,takeoff?fogLabel(takeoff)+(takeoff.withJumpInput?" · Jump":""):"—");
-+  fields.takeoff.title=takeoff?"Observed on-ground span "+takeoff.spanMs+" ms; transition "+(takeoff.withJumpInput?"with recorded jump action":"without recorded jump evidence"):"No observed takeoff in contiguous history";
++  const takeoff=state.lastFog,score=fogPresentation(takeoff);
++  set(fields.fog,score.label);fields.fog.dataset.quality=score.quality;
++  set(fieldLabels.fog,"FOG");
++  set(fields.takeoff,takeoff?(takeoff.spanMs>10000?"10+ s":(takeoff.complete?"":"≥")+takeoff.spanMs+" ms"):"—");
++  fields.fog.title=takeoff?(takeoff.estimated?"Estimated hop: no grounded sample between recorded descent and jump ascent.":("Observed contact: "+takeoff.spanMs+" ms before takeoff"+(takeoff.withJumpInput?" · Jump input":" · No jump input observed"))):"No recent takeoff recorded";
 +  const posture=state.source==="recorded"?(state.ground==null?"Unknown":state.ground?"Ground":"Air")+(state.water>0?" · Water "+state.water:""):(state.hull==null?"Unknown":state.hull===1?"Crouched hull":"Hull 0");
 +  set(fields.state,posture);
 +  set(fields.vertical,validNumber(state.vertical)?signed(state.vertical)+" u/s":"—");
@@ -18845,8 +18916,8 @@ index 0000000..8e3545b
 +  else fields.jump.title="Jump game action, observed rising edges within the history window.";
 +  const d=speedPath(state.speeds);if(plot.getAttribute("d")!==d)plot.setAttribute("d",d);
 +  set(footer,fmt(state.peak)+" peak · "+state.continuousCount+" samples / "+state.coverageMs+" ms");
-+  set(note,state.source==="recorded"?"FOG = stored ground samples. ≥ = partial run.":"Ground / input unavailable. Speed from stored origins.");
-+  panel.dataset.speed=state.speed??"";panel.dataset.fog=state.currentFog?.count??"";panel.dataset.lastFog=state.lastFog?.count??"";panel.dataset.sampleTime=state.sampleTime;panel.dataset.ground=state.ground??"";
++  set(note,state.source==="recorded"?"Last takeoff · stored samples. ~ estimated; ≥ partial.":"Ground / input unavailable. Speed from stored origins.");
++  panel.dataset.speed=state.speed??"";panel.dataset.fog=state.lastFog?score.label:"";panel.dataset.lastFog=state.lastFog?.count??"";panel.dataset.sampleTime=state.sampleTime;panel.dataset.ground=state.ground??"";
 + }
 + const observer=new MutationObserver(()=>{draw(true);});observer.observe(viewer,{attributes:true,attributeFilter:["data-profile","data-hud-mode"]});
 + check.addEventListener("change",()=>{enabled=check.checked;draw(true);onChange(enabled);});
@@ -22059,10 +22130,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..437af49
+index 0000000..257c798
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3010 @@
+@@ -0,0 +1,3014 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -24965,6 +25036,10 @@ index 0000000..437af49
 +#viewer .movement-metrics small{font-size:9px;color:#a6b9ca}
 +#viewer .movement-metrics b{font-size:11px;color:#eaf3fb;overflow-wrap:anywhere;line-height:1.15}
 +#viewer .movement-primary b{font-size:20px;letter-spacing:-.03em;color:#a9defb}
++#viewer [data-movement-value="fog"][data-quality="good"]{color:#82e6a8}
++#viewer [data-movement-value="fog"][data-quality="fair"]{color:#f4ce69}
++#viewer [data-movement-value="fog"][data-quality="poor"]{color:#ff7777}
++#viewer [data-movement-value="fog"][data-quality="unknown"]{color:#a6bacb}
 +#viewer .movement-graph{display:block;width:100%;height:28px;margin:4px 0}
 +#viewer .movement-guide{stroke:#3a4d5e;stroke-width:.7;fill:none;stroke-dasharray:3 3}
 +#viewer .movement-plot{stroke:#83d9ec;stroke-width:1.4;vector-effect:non-scaling-stroke;fill:none}
@@ -29834,7 +29909,7 @@ index 0000000..bdb63b6
 +}
 diff --git a/web/test-movement-telemetry-browser.mjs b/web/test-movement-telemetry-browser.mjs
 new file mode 100644
-index 0000000..0aff187
+index 0000000..3d31e72
 --- /dev/null
 +++ b/web/test-movement-telemetry-browser.mjs
 @@ -0,0 +1,44 @@
@@ -29862,13 +29937,13 @@ index 0000000..0aff187
 + await page.waitForFunction(()=>document.querySelector("#movementTelemetry").dataset.source==="recorded");
 + const panel=page.locator("#movementTelemetry");
 + assert(Math.abs(Number(await panel.getAttribute("data-speed"))-251.0586)<.1);
-+ assert.equal(await panel.getAttribute("data-fog"),"6");
++ assert.equal(await panel.getAttribute("data-fog"),"4");
++ assert.equal(await panel.locator('[data-movement-value="fog"]').getAttribute("data-quality"),"poor");
 + assert.equal(await panel.getAttribute("data-last-fog"),"4");
 + for(const [w,h] of [[1440,900],[390,844],[568,320]]){
 +  await page.setViewportSize({width:w,height:h});
 +  const rect=await panel.boundingBox(),field=await page.locator(".field").boundingBox();
-+  assert(rect&&field&&rect.x>=field.x-1&&rect.y>=field.y-1&&rect.x+rect.width<=field.x+field.width+1&&rect.y+rect.height<=field.y+field.height+1,JSON.stringify({rect,field,w,h}));
-+  assert(rect.x>field.x+field.width/2,"panel obstructs center");
++  if(w<h){assert(rect&&field&&rect.y>=field.y+field.height-1,"portrait tray below video");}else{assert(rect&&field&&rect.x>=field.x-1&&rect.y>=field.y-1&&rect.x+rect.width<=field.x+field.width+1&&rect.y+rect.height<=field.y+field.height+1,JSON.stringify({rect,field,w,h}));assert(rect.x>field.x+field.width/2,"panel obstructs center");}
 +  console.log("Movement bounds PASS",w,h,rect);
 + }
 + await page.setViewportSize({width:1440,height:900});
@@ -29884,10 +29959,10 @@ index 0000000..0aff187
 +}finally{await browser.close();}
 diff --git a/web/test-movement-telemetry.mjs b/web/test-movement-telemetry.mjs
 new file mode 100644
-index 0000000..0225362
+index 0000000..07fdce7
 --- /dev/null
 +++ b/web/test-movement-telemetry.mjs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,61 @@
 +import assert from "node:assert/strict";
 +import {movementTelemetryState as analyze} from "./replay-movement.js";
 +const meta={hltv:false,localSlot:3},player={slot:3,name:"Example",solid:2,pov:true};
@@ -29922,6 +29997,33 @@ index 0000000..0225362
 +remote[2].sample.identity=20;remote[2].time=1.5;s=analyze({hltv:true},frame(remote),player);assert.equal(s.speed,null,"long gap must reset");
 +const remoteSpectated=analyze(meta,frame(remote),player);assert.equal(remoteSpectated.source,"derived");
 +console.log("PASS deterministic movement state, FOG/duck/jump evidence, remote derivation, seek, gaps, resets, identity and spectator isolation");
++const {MovementFogIndex,fogPresentation}=await import("./replay-movement-fog.js");
++for(let n=1;n<=6;n++){
++ const data=[sample(0,false),...Array.from({length:n},(_,i)=>sample((i+1)*.01,true)),sample((n+1)*.01,false,2),sample((n+2)*.01,false)];
++ const index=new MovementFogIndex(),f=index.at({rows:data},3,-Infinity);
++ assert.equal(f.count,n);assert.equal(f.complete,true);
++ assert.deepEqual(fogPresentation(f),{label:String(n),quality:n<=1?"good":n<=3?"fair":"poor"});
++ const after=[...data,sample((n+3)*.01,true)];
++ assert.deepEqual(index.at({rows:after},3,-Infinity),f,"landing does not replace last takeoff score");
++}
++const zero=[sample(1,false,0),sample(1.01,false,2)];zero[0].sample.velocity[2]=-220;zero[1].sample.velocity[2]=250;
++let index=new MovementFogIndex();
++assert.deepEqual(fogPresentation(index.at({rows:zero},3,-Infinity)),{label:"~0",quality:"good"});
++zero[1].sample.buttons=0;assert.equal(new MovementFogIndex().at({rows:zero},3,-Infinity),null);
++const long=[sample(0,false),...Array.from({length:1101},(_,i)=>sample((i+1)*.01,true)),sample(11.02,false,2)];
++const load=t=>long.filter(r=>r.time>=t-2&&r.time<=t);
++index=new MovementFogIndex();
++let f=index.at({rows:load(11.02)},3,-Infinity,load);
++assert(f.spanMs>10000);assert.deepEqual(fogPresentation(f),{label:"10+",quality:"poor"});
++assert.equal(index.at({rows:load(5)},3,-Infinity,load),null,"seek before takeoff must clear score");
++assert.deepEqual(index.at({rows:load(11.02)},3,-Infinity,load),f,"seek restores long score");
++assert.equal(index.at({rows:load(11.02)},3,11.02,load),null,"round cut prevents stale takeoff");
++const aged=[sample(1,false),sample(1.01,true),sample(1.02,false,2),...Array.from({length:1050},(_,i)=>sample(1.03+i*.01,false))];
++const agedLoad=t=>aged.filter(r=>r.time>=t-2&&r.time<=t);
++index=new MovementFogIndex();
++assert.equal(index.at({rows:agedLoad(5)},3,-Infinity,agedLoad).count,1,"last takeoff recovered beyond sparkline window");
++assert.equal(index.at({rows:agedLoad(11.52)},3,-Infinity,agedLoad),null,"score expires after ten replay seconds");
++console.log("PASS FOG last takeoff, color thresholds, estimated no stored ground sample, long contact cap and deterministic seek");
 diff --git a/web/test-native-bob-browser.mjs b/web/test-native-bob-browser.mjs
 new file mode 100644
 index 0000000..5ee983d
@@ -36456,10 +36558,11 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..4adbbf9
+index 0000000..130d06a
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,184 @@
++import {MovementFogIndex} from "./replay-movement-fog.js";
 +import {collectVisibilitySamples} from "./replay-visibility-history.js";
 +import {HltvRecoilEstimate} from "./replay-hltv-recoil.js";
 +import {overviewDetails} from "./replay-overview-details.js";
@@ -36468,6 +36571,7 @@ index 0000000..4adbbf9
 +import {collectPlantEvidence} from "./replay-hud.js";
 +import {uploadDemo} from "./replay-upload.js";
 +import {ProtocolFieldIndex} from "./replay-protocol-fields.js";
++const movementFog=new MovementFogIndex();
 +let recoilIndex,recoilClientEvents=[],recoilHudEvents=[],recoilHltv=false;
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,decoding=false,previewEnd=null,wantsMorePreview=false,
 +  ready = init();
@@ -36495,7 +36599,12 @@ index 0000000..4adbbf9
 +  const slot=m.aimHistoryPov&&Number.isInteger(frame.pov?.cameraPlayer)?frame.pov.cameraPlayer:m.aimHistorySlot;
 +  if(Number.isInteger(slot)&&slot>0)frame.aimHistory={slot,...JSON.parse(decoder.aim_history(frame.time,m.aimHistoryMs,slot))};
 + }
-+ if(m.movementSlot>0&&typeof decoder.movement_history==="function")frame.movementHistory={slot:m.movementSlot,...JSON.parse(decoder.movement_history(frame.time,2000,m.movementSlot))};
++ if(m.movementSlot>0&&typeof decoder.movement_history==="function"){
++  const slot=m.movementSlot,history=JSON.parse(decoder.movement_history(frame.time,2000,slot));
++  history.lastFog=movementFog.at(history,slot,Number.isFinite(frame.roundResetTime)?frame.roundResetTime:-Infinity,
++   t=>JSON.parse(decoder.movement_history(t,2000,slot)).rows);
++  frame.movementHistory={slot,...history};
++ }
 + if(m.poseHistoryMs&&m.poseHistorySlot>0&&typeof decoder.pose_history==="function")frame.poseHistory=JSON.parse(decoder.pose_history(frame.time,m.poseHistoryMs,m.poseHistorySlot));
 + return frame;
 +}
@@ -36503,6 +36612,7 @@ index 0000000..4adbbf9
 +  try {
 +    await ready;
 +    if (m.kind === "load") {
++      movementFog.clear();
 +      decoder?.free();
 +      // File is structured-cloned, not materialized on the UI thread.
 +      decoder = m.file ? await uploadDemo(m.file,DemoInput,(read,total)=>self.postMessage({kind:"progress",phase:"reading",read,total}))
