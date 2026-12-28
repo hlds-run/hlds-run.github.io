@@ -9353,13 +9353,13 @@ index 0000000..3e06263
 +duration and recorded paths are preserved.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..19e9d19
+index 0000000..d487072
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2029 @@
+@@ -0,0 +1,2033 @@
 +import {createPlayerActions} from "./replay-player-actions.js";
 +import {updateRecordedSettings} from "./replay-recorded-settings.js";
-+import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
++import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom,createRoundPreview} from "./replay-ui.js";
 +import {DirectorTimeline} from "./replay-director.js";
 +import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
 +import { ProtocolInspector } from "./replay-inspector.js";
@@ -9373,6 +9373,7 @@ index 0000000..19e9d19
 +  buildBombTimeline,
 +  bombDisplayAt,
 +  replayTimelineSegments,
++  roundEventSummary,
 +  eventIndex,
 +  latestEvent,
 +  drawClassicAim,
@@ -9392,6 +9393,7 @@ index 0000000..19e9d19
 +  canvas = $("canvas");
 +installReplayControls();
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
++const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +// Match the compact layout and touch-first devices, independent of pixel density.
 +const compactRadarLayout = matchMedia("(max-width: 700px), (max-width: 1000px) and (max-height: 480px), (pointer: coarse)");
@@ -10145,7 +10147,7 @@ index 0000000..19e9d19
 +  requestedTime = NaN;
 +  manualMap = false;
 +  $("markers").replaceChildren();
-+  timelineZoom.setBounds(0,0);
++  timelineZoom.setBounds(0,0);roundPreview.set([],null);
 +  $("rosterT").replaceChildren();
 +  $("rosterCT").replaceChildren();
 +  $("feed").replaceChildren();
@@ -10295,8 +10297,8 @@ index 0000000..19e9d19
 +      segment.className="timeline-round";
 +      segment.dataset.result=round.result||"unknown";
 +      segment.style.left=percent(round.start);segment.style.width=span(round.start,round.end);
-+      segment.dataset.reason=round.reason??"pending";segment.title=roundOutcomeTitle(round);
-+      segment.setAttribute("role","img");segment.setAttribute("aria-label",segment.title);
++      segment.dataset.reason=round.reason??"pending";segment.dataset.title=roundOutcomeTitle(round);
++      segment.setAttribute("role","img");segment.setAttribute("aria-label",segment.dataset.title);
 +      const label=document.createElement("span");label.className="timeline-round-label";label.textContent=round.number===null?"–":String(round.number);
 +      if(round.result)label.append(roundOutcomeGlyph(round.reason));
 +      segment.append(label);
@@ -10313,7 +10315,7 @@ index 0000000..19e9d19
 +      if(!e.postRound&&end>e.time){
 +        const shade=document.createElement("button");shade.type="button";shade.className="timeline-bomb-phase";
 +        shade.style.left=percent(e.time);shade.style.width=span(e.time,end);shade.title="Bomb planted · "+clock(e.time-meta.start);
-+        shade.setAttribute("aria-label",shade.title);shade.dataset.time=String(e.time);
++        shade.setAttribute("aria-label",shade.title);if(roundSpans.length)shade.removeAttribute("title");shade.dataset.time=String(e.time);
 +        shade.addEventListener("click",()=>{stop();seek(e.time);});
 +        f.append(shade);
 +      }
@@ -10322,13 +10324,13 @@ index 0000000..19e9d19
 +      if(a.start<meta.start||a.start>meta.end||a.end<=a.start)continue;
 +      const mark=document.createElement("button");mark.type="button";mark.className="timeline-objective-action";mark.dataset.action=a.kind;mark.dataset.confirmed=String(a.confirmed);mark.dataset.time=String(a.start);
 +      mark.style.left=percent(a.start);mark.style.width=span(a.start,Math.min(meta.end,a.end));mark.title=(a.kind==="plant"?"Planting":"Defusing")+" · "+clock(a.start-meta.start)+" · "+a.source;
-+      mark.setAttribute("aria-label",mark.title);mark.addEventListener("click",()=>{stop();seek(a.start);});f.append(mark);
++      mark.setAttribute("aria-label",mark.title);if(roundSpans.length)mark.removeAttribute("title");mark.addEventListener("click",()=>{stop();seek(a.start);});f.append(mark);
 +    }
 +    for (const e of timeline.deaths.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
 +      const mark = document.createElement("span");
 +      mark.className = "marker kill-marker";
 +      mark.dataset.team=timeline.at(e.time).teams[e.killer]||"UNKNOWN";
-+      mark.style.left=percent(e.time);mark.title="Kill · "+clock(e.time-meta.start);
++      mark.style.left=percent(e.time);mark.title="Kill · "+clock(e.time-meta.start);if(roundSpans.length){mark.setAttribute("aria-label",mark.title);mark.removeAttribute("title");}
 +      f.append(mark);
 +    }
 +    if(!roundSpans.length)for (const e of timeline.rounds.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
@@ -10341,9 +10343,11 @@ index 0000000..19e9d19
 +      const mark=document.createElement("span");mark.className="marker director-marker";
 +      mark.style.left=percent(e.time);
 +      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
++      if(roundSpans.length){mark.setAttribute("aria-label",mark.title);mark.removeAttribute("title");}
 +      f.append(mark);
 +    }
 +    rail.replaceChildren(f);
++    roundPreview.set(roundSpans,(round,first)=>roundEventSummary(timeline,round,bombIndex,first));
 +    if(upgrading){
 +      // Do not reload the player or jump back to time zero. Ignore any
 +      // queued prefix frame and rebuild the exact final map-dependent index.
@@ -11212,7 +11216,7 @@ index 0000000..19e9d19
 +  fullscreenIdleTimer=setTimeout(function idle(){
 +    if(!fullscreenActive()||!meta)return;
 +    if(controlsBusy()){fullscreenIdleTimer=setTimeout(idle,500);return;}
-+    viewer.dataset.controlsIdle="true";fullscreenControls.inert=true;
++    roundPreview.hide();viewer.dataset.controlsIdle="true";fullscreenControls.inert=true;
 +  },2500);
 +}
 +function fullscreenModeChanged(){
@@ -11515,10 +11519,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..d6b0f32
+index 0000000..ab8e7c3
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,368 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -11635,7 +11639,7 @@ index 0000000..d6b0f32
 +        </div>
 +        <div class="controls">
 +          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
-+          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset." title="Click or drag to seek · Wheel or pinch to zoom · Two fingers or horizontal scroll to pan · Double-click to reset">
++          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset.">
 +            <div id="timelineContent">
 +              <div id="timelineRail" data-active="false">
 +                <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
@@ -11644,6 +11648,7 @@ index 0000000..d6b0f32
 +              </div>
 +            </div>
 +          </div>
++          <div id="roundPreview" class="round-preview" role="region" aria-label="Round events" hidden></div>
 +          <div class="toolbar" id="replayToolbar" data-expanded="true">
 +            <button id="play" disabled>▶ Play</button
 +            ><button id="prev" disabled aria-label="Previous kill">
@@ -14237,10 +14242,10 @@ index 0000000..78bbaf1
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..dd594a2
+index 0000000..e3e3a59
 --- /dev/null
 +++ b/web/replay-hud.js
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,860 @@
 +// Timeline state is a function of recorded messages, independent of seek direction.
 +const blank = () => ({
 +  teams: {},
@@ -15055,6 +15060,51 @@ index 0000000..dd594a2
 +  const roundRemaining=Number.isFinite(state.roundEnd)?Math.max(0,state.roundEnd-now):null;
 +  return {phase,finished:phase?null:finished,action,remaining,fraction:remaining===null?null:clamp01(remaining/fuse),estimated:!!phase&&!phase.fuse&&fuse!==null,
 +    margin:action?.remaining!=null?(action.kind==="defuse"&&remaining!==null?remaining-action.remaining:action.kind==="plant"&&roundRemaining!==null?roundRemaining-action.remaining:null):null};
++}
++
++// A round preview uses recorded round boundaries, not the current HUD.
++export function roundEventSummary(timeline,round,bombIndex={phases:[],actions:[]},includeStart=false){
++  const inside=t=>Number.isFinite(t)&&(includeStart?t>=round.start:t>round.start)&&t<=round.end;
++  const early=timeline.peek(round.start),later=timeline.peek(Math.min(round.end-.000001,round.start+2));
++  const score=s=>({ct:Number.isInteger(s.scores.CT)&&s.scores.CT>=0?s.scores.CT:null,t:Number.isInteger(s.scores.TERRORIST)&&s.scores.TERRORIST>=0?s.scores.TERRORIST:null});
++  const candidates=[score(early),score(later)];
++  const exact=candidates.find(s=>s.ct!==null&&s.t!==null&&(round.number==null||s.ct+s.t===round.number-1));
++  const scores=exact||{ct:null,t:null};
++  // Every DeathMsg belongs to exactly one span, including the final frag at
++  // the outcome timestamp. Historical team/identity state is read without
++  // moving the currently viewed replay.
++  const from=upper(timeline.deaths,includeStart?round.start-.000001:round.start);
++  const to=upper(timeline.deaths,round.end);
++  const deaths=timeline.deaths.slice(from,to);
++  const rows=deaths.map(d=>{
++    const state=timeline.peek(d.time);
++    return {kind:"kill",time:d.time,killer:d.killer,killerName:d.killer?d.killerName||"Player "+d.killer:"World",killerTeam:state.teams[d.killer]||"UNKNOWN",victim:d.victim,victimName:d.victimName||"Player "+d.victim,victimTeam:state.teams[d.victim]||"UNKNOWN",weapon:d.weapon,headshot:!!d.headshot};
++  });
++  const actor=(slot,time)=>{
++    if(!slot)return null;
++    const state=timeline.peek(time),id=state.identities[slot];
++    // Use a recorded name from this round only and reject slot reuse.
++    const found=deaths.find(d=>{
++      if(d.killer!==slot&&d.victim!==slot)return false;
++      const other=timeline.peek(d.time).identities[slot];
++      return id!=null&&other===id;
++    });
++    return {name:found?(found.killer===slot?found.killerName:found.victimName)||"Player "+slot:"Player "+slot,team:state.teams[slot]||"UNKNOWN"};
++  };
++  for(const p of bombIndex.phases||[]){
++    if(!inside(p.time))continue;
++    const plant=(bombIndex.actions||[]).find(a=>a.kind==="plant"&&a.end===p.time);
++    rows.push({kind:"plant",time:p.time,actor:actor(plant?.slot,p.time),label:"Bomb planted"});
++    for(const a of bombIndex.actions||[]){
++      if(a.kind!=="defuse"||a.start<p.time||a.start>=p.end)continue;
++      rows.push({kind:"defuse-attempt",time:a.start,actor:actor(a.slot,a.start),label:a.confirmed?"Defuse started":"Defuse attempt"});
++    }
++    // A recorded explosion may follow the earlier TeamScore boundary by
++    // a packet or two. Associate it with the planting round, not the next.
++    if(p.kind&&Number.isFinite(p.end))rows.push({kind:p.kind,time:p.end,actor:actor(p.slot,p.end),label:p.kind==="defused"?"Bomb defused":"Bomb exploded"});
++  }
++  rows.sort((a,b)=>a.time-b.time);
++  return {round,scores,rows,kills:deaths.length};
 +}
 diff --git a/web/replay-inspector.js b/web/replay-inspector.js
 new file mode 100644
@@ -16311,10 +16361,10 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..ad83b2f
+index 0000000..373c679
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,686 @@
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
 +const SVG = "http://www.w3.org/2000/svg";
@@ -16837,7 +16887,7 @@ index 0000000..ad83b2f
 +    const drag=this.drag;
 +    if(!drag||drag.id!==e.pointerId)return;
 +    this.drag=null;this.rail.dataset.dragging="false";
-+    if(cancelled)return;
++    if(cancelled||drag.previewOnly&&!drag.moved)return;
 +    if(!drag.moved&&drag.bomb){drag.bomb.click();return;}
 +    this.seekAt(e.clientX);
 +  }
@@ -16895,6 +16945,111 @@ index 0000000..ad83b2f
 +    if((!continuous||previous!=null&&previous>=left-1&&previous<=right+1)&&(pos<left||pos>right))
 +      v.scrollLeft=pos-w*(continuous?.2:.5);
 +  }
++}
++
++export function createRoundPreview({rail,viewport,popup,zoom,formatTime,onSeek}){
++  let rounds=[],summary=null,selected=-1,hideTimer,touchTimer,pinned=false,anchorX=0;
++  const cancelTouch=()=>{clearTimeout(touchTimer);touchTimer=null;};
++  const hide=()=>{clearTimeout(hideTimer);popup.hidden=true;selected=-1;pinned=false;};
++  const laterHide=()=>{clearTimeout(hideTimer);if(!pinned)hideTimer=setTimeout(hide,180);};
++  const teamClass=team=>team==="CT"?"ct":team==="TERRORIST"?"t":"";
++  function place(x){
++    if(popup.hidden)return;
++    const rr=rail.getBoundingClientRect(),width=innerWidth,height=innerHeight,viewer=rail.closest("#viewer").getBoundingClientRect();
++    const minTop=Math.max(8,viewer.top+8),maxBottom=Math.min(height-8,viewer.bottom-8);
++    const above=rr.top-minTop-8,below=maxBottom-rr.bottom-8,preferAbove=above>=140||above>=below;
++    popup.style.maxHeight=Math.max(90,Math.min(380,preferAbove?above:below))+"px";
++    const p=popup.getBoundingClientRect();
++    const left=Math.max(8,Math.min(width-p.width-8,x-p.width/2));
++    const top=preferAbove?Math.max(minTop,rr.top-p.height-8):Math.max(minTop,Math.min(maxBottom-p.height,rr.bottom+8));
++    popup.style.left=left+"px";popup.style.top=top+"px";
++  }
++  function show(index,x){
++    if(index<0||!summary){hide();return;}
++    clearTimeout(hideTimer);anchorX=x;
++    if(selected!==index){
++      const data=summary(rounds[index],index===0),r=data.round;
++      const header=document.createElement("div");header.className="round-preview-heading";
++      const title=textNode(r.number==null?"Unscored round":"Round "+r.number,"round-preview-title");
++      const start=textNode(formatTime(r.start),"round-preview-time");start.title="Round start";
++      const score=document.createElement("span");score.className="round-preview-score";score.title="Recorded score at round start";
++      score.append(textNode(data.scores.ct??"—","ct"),textNode(":",""),textNode(data.scores.t??"—","t"));
++      header.append(start,title,score);
++      const body=document.createElement("div");body.className="round-preview-events";
++      const part=(name,team)=>textNode(name,"round-preview-name "+teamClass(team));
++      for(const row of data.rows){
++        const el=document.createElement("button");el.type="button";el.className="round-preview-event";el.dataset.kind=row.kind;el.dataset.time=String(row.time);
++        el.title="Jump to "+formatTime(row.time);el.addEventListener("click",()=>{hide();onSeek(row.time);});
++        const t=textNode(formatTime(row.time),"round-preview-event-time");
++        if(row.kind==="kill"){
++          const weapon=document.createElement("span");weapon.className="round-preview-weapon death-weapon";
++          appendKillWeapon(weapon,row.weapon,row.headshot);
++          el.append(part(row.killerName,row.killerTeam),weapon,part(row.victimName,row.victimTeam),t);
++          el.setAttribute("aria-label",row.killerName+" "+(row.weapon||"")+" "+row.victimName+(row.headshot?" headshot":"")+" at "+formatTime(row.time));
++        }else{
++          const icon=row.kind==="defused"||row.kind==="defuse-attempt"?weaponGlyph("defuser",true):row.kind==="exploded"?roundOutcomeGlyph("bomb-exploded"):weaponGlyph("c4",true);
++          const desc=document.createElement("span");desc.className="round-preview-objective";
++          desc.append(textNode(row.label,"round-preview-label"));
++          if(row.actor)desc.append(part(row.actor.name,row.actor.team));
++          el.append(icon,desc,t);
++          el.setAttribute("aria-label",row.label+(row.actor?" · "+row.actor.name:"")+" at "+formatTime(row.time));
++        }
++        body.append(el);
++      }
++      if(!data.rows.length)body.append(textNode("No recorded kills or bomb events in this round.","round-preview-empty"));
++      const footer=document.createElement("div");footer.className="round-preview-footer";
++      if(r.result){
++        footer.append(roundOutcomeGlyph(r.reason),textNode(r.result==="CT"?"CT win":r.result==="TERRORIST"?"T win":"Draw",teamClass(r.result)),textNode((roundResultIcons[r.reason]||roundResultIcons.unknown)[1],"round-preview-reason"));
++      }else footer.append(textNode("In progress or incomplete","round-preview-reason"));
++      popup.replaceChildren(header,body,footer);selected=index;popup.dataset.round=r.number??"unscored";
++    }
++    popup.hidden=false;place(x);
++  }
++  function indexAt(x){
++    const rect=rail.getBoundingClientRect();
++    if(!zoom.active||!rect.width||x<rect.left||x>rect.right)return -1;
++    const time=zoom.start+(zoom.end-zoom.start)*(x-rect.left)/rect.width;
++    return rounds.findIndex((r,i)=>time>=r.start&&(time<r.end||i===rounds.length-1&&time<=r.end));
++  }
++  rail.addEventListener("pointermove",e=>{
++    if(e.pointerType==="touch"){
++      if(zoom.drag?.moved||zoom.touchGesture){cancelTouch();hide();}
++      return;
++    }
++    if(e.buttons||zoom.drag){hide();return;}
++    pinned=false;show(indexAt(e.clientX),e.clientX);
++  });
++  rail.addEventListener("pointerleave",laterHide);
++  rail.addEventListener("contextmenu",e=>{if(pinned)e.preventDefault();});
++  rail.addEventListener("pointerdown",e=>{
++    cancelTouch();hide();
++    if(e.pointerType!=="touch"||zoom.touchGesture||!zoom.drag)return;
++    const x=e.clientX,id=e.pointerId,index=indexAt(x);
++    touchTimer=setTimeout(()=>{
++      if(index<0||zoom.touchGesture||zoom.drag?.id!==id||zoom.drag.moved)return;
++      zoom.drag.previewOnly=true;pinned=true;show(index,x);
++    },500);
++  });
++  for(const name of ["pointerup","pointercancel","lostpointercapture"])rail.addEventListener(name,cancelTouch);
++  popup.addEventListener("pointerenter",()=>clearTimeout(hideTimer));
++  popup.addEventListener("pointerleave",laterHide);
++  document.addEventListener("pointerdown",e=>{if(!rail.contains(e.target)&&!popup.contains(e.target))hide();},true);
++  document.addEventListener("keydown",e=>{if(e.key==="Escape"||e.key==="Tab")hide();},true);
++  viewport.addEventListener("wheel",hide,{passive:true});
++  viewport.addEventListener("scroll",hide,{passive:true});
++  window.addEventListener("resize",()=>{if(!popup.hidden)place(anchorX);});
++  window.addEventListener("blur",hide);
++  // Keyboard users can focus a timeline marker with the normal Tab flow,
++  // or focus the rail's native range at its actual current playback time.
++  viewport.addEventListener("focusin",e=>{
++    if(e.target!==viewport&&e.target!==zoom.input&&!e.target.closest("button"))return;
++    if(zoom.drag)return;
++    const rect=rail.getBoundingClientRect(),t=Number(zoom.input.value);
++    const x=rect.left+rect.width*(t-zoom.start)/Math.max(.001,zoom.end-zoom.start);
++    if(e.target.matches(":focus-visible"))show(indexAt(x),Math.max(8,Math.min(innerWidth-8,x)));
++  });
++  viewport.addEventListener("focusout",laterHide);
++  return {set(next,get){hide();rounds=next;summary=get;},hide};
 +}
 diff --git a/web/replay-upload.js b/web/replay-upload.js
 new file mode 100644
@@ -17037,10 +17192,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..b421c58
+index 0000000..9b2d72a
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2252 @@
+@@ -0,0 +1,2285 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -19293,6 +19448,39 @@ index 0000000..b421c58
 +.scoreline[data-bomb-mode="planting"] .stage {box-shadow:inset 0 0 0 1px #e6a14e;}
 +/* The director badge otherwise overlaps the objective chip on compact layouts. */
 +#viewer:has(#bombAction:not([hidden])) #directorIndicator {visibility:hidden;}
++
++/* Round hover card: a compact, live-data killfeed above the whole timeline.
++   It is a sibling of the clipped scrolling rail, so zoom/pan cannot clip it. */
++.round-preview{position:fixed;z-index:42;width:min(510px,calc(100vw - 16px));display:flex;flex-direction:column;box-sizing:border-box;padding:10px 12px;gap:7px;background:#111720f5;border:1px solid #465264;border-radius:8px;box-shadow:0 6px 24px #0008;color:#f1f5fb;font-size:12px;}
++.round-preview[hidden]{display:none!important;}
++.round-preview-heading{display:grid;grid-template-columns:1fr 1.4fr 1fr;align-items:center;font-size:14px;line-height:20px;gap:5px;font-variant-numeric:tabular-nums;}
++.round-preview-time{font-weight:800;}
++.round-preview-title{text-align:center;color:#b9c3cf;}
++.round-preview-score{text-align:right;font-weight:800;font-size:15px;}
++.round-preview .ct{color:#8ac2eb;}
++.round-preview .t{color:#e5b752;}
++.round-preview-events{min-height:0;min-width:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;display:grid;gap:3px;scrollbar-width:thin;}
++.round-preview-event{width:100%;min-width:0;box-sizing:border-box;display:grid;grid-template-columns:24px minmax(0,1fr) 49px;align-items:center;gap:7px;text-align:left;min-height:30px;padding:4px 6px;border:0;border-radius:4px;background:#1a222d;color:#d4deea;font-weight:600;white-space:nowrap;cursor:pointer;font-size:12px;}
++.round-preview-event:hover,.round-preview-event:focus-visible{background:#293849;outline:1px solid #8fabc3;}
++.round-preview-name{overflow:hidden;text-overflow:ellipsis;min-width:0;}
++.round-preview-event[data-kind="kill"]{grid-template-columns:minmax(0,1fr) 64px minmax(0,1fr) 49px;}
++.round-preview-event[data-kind="kill"] .round-preview-name:first-child{text-align:left;}
++.round-preview-weapon{flex:0 0 64px;display:flex;align-items:center;justify-content:center;gap:3px;color:#f5f8fc;}
++.round-preview-weapon .weapon-glyph{width:44px;height:17px;}
++.round-preview-weapon .headshot{width:13px;height:13px;}
++.round-preview-event-time{min-width:0;overflow:hidden;text-overflow:clip;color:#a6b3c2;font-size:10px;font-weight:500;text-align:right;font-variant-numeric:tabular-nums;}
++.round-preview-event:not([data-kind="kill"])> .weapon-glyph,.round-preview-event:not([data-kind="kill"])> .round-outcome-icon{width:24px;height:18px;flex:0 0 24px;color:#f1b754;}
++.round-preview-objective{display:flex;gap:7px;min-width:0;flex:1;align-items:center;}
++.round-preview-label{font-weight:700;color:#e5e9f1;}
++.round-preview-event[data-kind^="defus"]> .weapon-glyph{color:#83c6fa;}
++.round-preview-footer{display:flex;align-items:center;gap:6px;color:#d2dde9;border-top:1px solid #35404e;padding-top:5px;font-size:11px;font-weight:650;}
++.round-preview-footer .round-outcome-icon{width:16px;height:16px;flex:0 0 16px;}
++.round-preview-reason{font-weight:500;color:#9daaba;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
++.round-preview-empty{color:#acb9c9;padding:5px;}
++@media(max-width:700px),(max-width:1000px) and (max-height:480px){.round-preview{padding:7px 8px;gap:5px;max-width:calc(100vw - 16px);}.round-preview-event{font-size:10px;gap:4px;min-height:24px;padding:3px 4px;}.round-preview-heading{font-size:12px;line-height:17px;}.round-preview-event[data-kind="kill"]{grid-template-columns:minmax(0,1fr) 42px minmax(0,1fr) 37px}.round-preview-event:not([data-kind="kill"]){grid-template-columns:20px minmax(0,1fr) 37px}.round-preview-weapon{flex-basis:42px}.round-preview-weapon .weapon-glyph{width:32px;height:13px}.round-preview-event-time{font-size:9px;}}
++/* The card must sit above the field's director/killfeed overlays, including
++   the phone's separate spectator deck. Keep the original stacking otherwise. */
++#viewer .controls:has(#roundPreview:not([hidden])){z-index:18;}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -25380,7 +25568,7 @@ index 0000000..b797878
 +}finally{await browser.close();}
 diff --git a/web/test-round-outcome-browser.mjs b/web/test-round-outcome-browser.mjs
 new file mode 100644
-index 0000000..bafee18
+index 0000000..bc954e9
 --- /dev/null
 +++ b/web/test-round-outcome-browser.mjs
 @@ -0,0 +1,50 @@
@@ -25406,7 +25594,7 @@ index 0000000..bafee18
 +  await page.goto(process.env.REPLAY_URL);
 +  await page.locator("#demo").setInputFiles(file);
 +  await page.waitForFunction(n=>window.replayMessages.includes("loaded")&&document.querySelectorAll(".timeline-round").length===n,expected.length,{timeout:180000});
-+  const rail=await page.locator(".timeline-round").evaluateAll(rows=>rows.map(r=>({reason:r.dataset.reason,title:r.title,aria:r.getAttribute("aria-label"),text:r.textContent,icon:!!r.querySelector("svg"),result:r.dataset.result})));
++  const rail=await page.locator(".timeline-round").evaluateAll(rows=>rows.map(r=>({reason:r.dataset.reason,title:r.dataset.title,aria:r.getAttribute("aria-label"),text:r.textContent,icon:!!r.querySelector("svg"),result:r.dataset.result})));
 +  assert.deepEqual(rail,expected.map(r=>({reason:r.reason??"pending",title:roundOutcomeTitle(r),aria:roundOutcomeTitle(r),text:r.number===null?"–":String(r.number),icon:!!r.result,result:r.result||"unknown"})));
 +  const last=expected.filter(r=>r.result&&r.number!=null).at(-1);assert(last);
 +  await page.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},last.end+.1);
@@ -25486,6 +25674,84 @@ index 0000000..de97cec
 +assert.match(roundOutcomeTitle({number:8,result:"TERRORIST",reason:"unknown"}),/reason not recorded/i);
 +assert.match(roundOutcomeTitle({number:9,result:null}),/Incomplete/i);
 +console.log("PASS explicit outcome tokens, duplicated score/message reasons, fully corroborated elimination, incomplete/stale/contradictory evidence unknown, and pure historical state read");
+diff --git a/web/test-round-preview-browser.mjs b/web/test-round-preview-browser.mjs
+new file mode 100644
+index 0000000..9440304
+--- /dev/null
++++ b/web/test-round-preview-browser.mjs
+@@ -0,0 +1,50 @@
++import fs from "node:fs/promises";import assert from "node:assert/strict";import {chromium} from "playwright";
++import {initSync,Replay} from "./pkg/cstrike_web.js";import {HudTimeline,replayTimelineSegments,buildBombTimeline,roundEventSummary} from "./replay-hud.js";
++const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
++initSync({module:await fs.readFile(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const file=process.env.REPLAY_DEMO,decoder=new Replay(await fs.readFile(file));while(!decoder.step(1024)){}
++const meta=JSON.parse(decoder.metadata()),events=JSON.parse(decoder.events()),sounds=JSON.parse(decoder.sound_events()),tl=new HudTimeline(events),rounds=replayTimelineSegments(tl,meta.start,meta.end),idx=buildBombTimeline(tl,sounds),infos=rounds.map((r,i)=>roundEventSummary(tl,r,idx,i===0));decoder.free();
++const index=infos.findIndex(s=>s.round.number>=2&&s.scores.ct!==null&&s.kills>=4&&s.rows.some(x=>x.kind==="plant"));
++assert(index>=0);const expected=infos[index];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route(root+"**",async route=>{const key=route.request().url().slice(root.length),body=await fs.readFile(process.env.REPLAY_ASSETS+"/"+key).catch(()=>null);return route.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(file);
++ await page.waitForFunction(n=>!document.querySelector("#protocolToggle").disabled&&document.querySelectorAll(".timeline-round").length===n,rounds.length,{timeout:180000});
++ await page.locator("#view2").click();
++ const round=page.locator(".timeline-round").nth(index),tooltip=page.locator("#roundPreview");
++ const initial=await page.locator("#seek").inputValue(),rect=await round.boundingBox();assert(rect&&rect.width>2);
++ await page.mouse.move(rect.x+rect.width/2,rect.y+Math.min(7,rect.height/2));
++ await tooltip.waitFor({state:"visible"});assert.equal(await tooltip.getAttribute("data-round"),String(expected.round.number));assert.equal(await tooltip.locator(".round-preview-score").textContent(),expected.scores.ct+":"+expected.scores.t);
++ assert.equal(await tooltip.locator('[data-kind="kill"]').count(),expected.kills);
++ assert.deepEqual(await tooltip.locator('[data-kind="kill"]').evaluateAll(els=>els.map(e=>({time:+e.dataset.time,names:[...e.querySelectorAll(".round-preview-name")].map(x=>x.textContent),hs:!!e.querySelector(".headshot")}))),expected.rows.filter(x=>x.kind==="kill").map(x=>({time:x.time,names:[x.killerName,x.victimName],hs:x.headshot})));
++ assert.equal(await tooltip.locator('[data-kind="plant"]').count(),1);
++ assert.equal(await page.locator("#seek").inputValue(),initial,"hover must not seek");
++ assert(await tooltip.locator(".round-preview-weapon svg use").count()>0);
++ const box=await tooltip.boundingBox();assert(box&&box.x>=0&&box.x+box.width<=1440&&box.y>=0&&box.y+box.height<rect.y+3);
++ await page.locator("#viewer").screenshot({path:"/tmp/round-preview-desktop.png"});
++ const click=tooltip.locator('[data-kind="kill"]').first(),target=+await click.getAttribute("data-time");
++ await click.click();await page.waitForFunction(t=>Math.abs(+document.querySelector("#seek").value-t)<.1,target);assert(await tooltip.isHidden());
++ // Wheel zoom/pan stays independent of the popup.
++ await page.mouse.move(rect.x+rect.width/2,rect.y+7);await tooltip.waitFor({state:"visible"});await page.mouse.wheel(0,-90);
++ await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>1);assert(await tooltip.isHidden());
++ await page.locator("#timelineZoomReset").click();
++ // Long press on touch opens a pinned card without changing playback time.
++ await page.setViewportSize({width:390,height:844});await page.waitForTimeout(300);
++ const mobile=await round.boundingBox(),old=await page.locator("#seek").inputValue();
++ const x=mobile.x+mobile.width/2,y=mobile.y+mobile.height/2;
++ await page.locator("#timelineRail").evaluate((el,{x,y})=>el.dispatchEvent(new PointerEvent("pointerdown",{pointerId:8,pointerType:"touch",button:0,buttons:1,clientX:x,clientY:y,bubbles:true,cancelable:true})),{x,y});
++ await tooltip.waitFor({state:"visible"});await page.locator("#timelineRail").evaluate((el,{x,y})=>el.dispatchEvent(new PointerEvent("pointerup",{pointerId:8,pointerType:"touch",button:0,buttons:0,clientX:x,clientY:y,bubbles:true,cancelable:true})),{x,y});
++ assert.equal(await tooltip.getAttribute("data-round"),String(expected.round.number));assert.equal(await page.locator("#seek").inputValue(),old);
++ const mb=await tooltip.boundingBox();assert(mb&&mb.x>=0&&mb.x+mb.width<=390.5&&mb.y>=0&&mb.y+mb.height<=844);
++ await page.screenshot({path:"/tmp/round-preview-mobile.png"});
++ await page.keyboard.press("Escape");assert(await tooltip.isHidden());
++ await page.setViewportSize({width:1440,height:900});await page.locator("#fullscreen").click();
++ await page.waitForFunction(()=>document.fullscreenElement===document.querySelector("#viewer")||document.querySelector("#viewer").classList.contains("immersive"));
++ await page.mouse.move(700,300);await page.waitForTimeout(300);
++ const fr=await round.boundingBox(),ft=await page.locator("#seek").inputValue();await page.mouse.move(fr.x+fr.width/2,fr.y+5);await tooltip.waitFor({state:"visible"});assert.equal(await page.locator("#seek").inputValue(),ft);
++ const fb=await tooltip.boundingBox();assert(fb&&fb.y>=0&&fb.y+fb.height<=fr.y+3);await page.screenshot({path:"/tmp/round-preview-fullscreen.png"});await page.keyboard.press("Escape");assert(await tooltip.isHidden());
++ assert.deepEqual(errors,[]);
++ console.log("PASS actual round popup",meta.map,expected.round.number,expected.kills,expected.scores,"hover no seek, exact click seek, zoom, touch long press, compact viewport");
++}finally{await browser.close();}
+diff --git a/web/test-round-preview.mjs b/web/test-round-preview.mjs
+new file mode 100644
+index 0000000..b6eee07
+--- /dev/null
++++ b/web/test-round-preview.mjs
+@@ -0,0 +1,16 @@
++import assert from "node:assert/strict";
++import {HudTimeline,roundEventSummary,buildBombTimeline,replayTimelineSegments} from "./replay-hud.js";
++import fs from "node:fs";import {initSync,Replay} from "./pkg/cstrike_web.js";
++const e=(time,kind,fields={})=>({time,kind,...fields});
++const events=[e(0,"score",{team:"CT",score:5}),e(0,"score",{team:"TERRORIST",score:5}),e(0,"team",{slot:1,team:"CT"}),e(0,"team",{slot:2,team:"TERRORIST"}),e(3,"death",{killer:1,victim:2,killerName:"Alpha",victimName:"Bravo",weapon:"ak47",headshot:true}),e(5,"bombDrop",{origin:[0,0,0],planted:true}),e(9,"death",{killer:2,victim:1,killerName:"Bravo",victimName:"Alpha",weapon:"knife"}),e(10,"roundOutcome",{result:"TERRORIST",token:"#Target_Bombed"}),e(10,"score",{team:"TERRORIST",score:6}),e(10,"death",{killer:1,victim:2,killerName:"Alpha",victimName:"Bravo",weapon:"m4a1"}),e(15,"death",{killer:2,victim:1,killerName:"Bravo",victimName:"Alpha",weapon:"awp"})];
++const h=new HudTimeline(events),round={start:0,end:10,number:11,result:"TERRORIST",reason:"bomb-exploded"},idx={phases:[{time:5,end:10.1,kind:"exploded"}],actions:[{kind:"defuse",start:8,end:9,confirmed:false,slot:1}]};
++const before=h.at(3),indexBefore=h.index;
++const s=roundEventSummary(h,round,idx,true);
++assert.deepEqual(s.scores,{ct:5,t:5});assert.equal(s.kills,3);
++assert.deepEqual(s.rows.map(x=>x.kind),["kill","plant","defuse-attempt","kill","kill","exploded"]);
++assert.equal(s.rows[0].killerTeam,"CT");assert.equal(s.rows[0].headshot,true);
++const next=roundEventSummary(h,{start:10,end:20,number:12},idx);assert.equal(next.kills,1);assert.deepEqual(next.scores,{ct:5,t:6});assert.equal(next.rows[0].time,15);
++assert.equal(h.index,indexBefore);assert.deepEqual(h.at(3),before);
++console.log("PASS round score, exact boundary, historical teams, bomb attribution and immutable playback cursor");
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++for(const f of process.argv.slice(2)){const r=new Replay(fs.readFileSync(f));while(!r.step(1024)){};const m=JSON.parse(r.metadata()),events=JSON.parse(r.events()),raw=JSON.parse(r.sound_events()),h=new HudTimeline(events),idx=buildBombTimeline(h,raw),rounds=replayTimelineSegments(h,m.start,m.end),summaries=rounds.map((x,i)=>roundEventSummary(h,x,idx,i===0));const kills=summaries.flatMap(x=>x.rows.filter(r=>r.kind==="kill"));assert(kills.length>50);assert.equal(kills.length,new Set(kills.map(x=>JSON.stringify([x.time,x.killer,x.victim,x.weapon]))).size);assert(summaries.some(s=>s.rows.some(e=>e.kind==="plant")));const sample=summaries.find(s=>s.round.number>=2&&s.scores.ct!==null&&s.rows.length>=4);assert(sample);console.log("PASS actual",f,"rounds",rounds.length,"kills",kills.length,"score-known",summaries.filter(s=>s.scores.ct!==null).length,"example",JSON.stringify(sample));r.free();}
 diff --git a/web/test-scoreboard-fastcup-browser.mjs b/web/test-scoreboard-fastcup-browser.mjs
 new file mode 100644
 index 0000000..06cb01b
