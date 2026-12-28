@@ -25,8 +25,9 @@ documented in `web/UX-PRINCIPLES.md` within the source patch.
 ### Extended Review workspace
 
 - **Movement telemetry:** horizontal/vertical speed, speed delta and graph,
-  frames on ground (stored POV observations and observed milliseconds, never
-  engine ticks), last ground-to-air transition, recorded Duck/Jump actions
+  frames on ground before the last takeoff (green 0–1, yellow 2–3, red 4+;
+  10+ for contact exceeding ten seconds; estimated ~0 when a hop has no
+  stored ground sample). Stored POV observations, never engine ticks. Recorded Duck/Jump actions
   and rising-edge intervals. HLTV speed is derived from stored origins; FOG
   and physical input are unavailable. Optional panel, independent of HUD.
 - **Aim telemetry:** measured angular speed between continuous stored samples,
