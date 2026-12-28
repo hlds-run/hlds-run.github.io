@@ -659,3 +659,10 @@ The planted C4 header icon blinks softly with reduced-motion support. The
 hidden-player X-ray damage tint appears only immediately after a recorded
 health decrease and fades over 0.75 seconds of replay time, without changing
 actual health, visible models, or persistent team outlines.
+
+### Observer overlay stacking
+
+The settings control uses a centered symmetrical eight-tooth gear. World HUD
+overlays and player labels render below recorded chat/HUD text, with the
+reticle on its own transparent top canvas. Both canvases share the same
+resolution and clear on unavailable frames.
