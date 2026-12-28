@@ -300,10 +300,22 @@ shows scored round history between the teams and explicitly distinguishes unavai
 clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
 intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
 
-The 3D radar uses Auto by default: small on desktop, hidden on touch-first or
-compact layouts. Choose Off, Small or Large in settings or toggle with B; the
-full 2D map remains available. The overlay has no caption or generic overlapping site labels.
+The 3D radar uses Auto by default: full information at a modest size on desktop,
+hidden on touch-first or compact layouts. Choose Full, Compact or Off in settings;
+B restores the last visible mode. Full shows numbered live player markers;
+Compact retains essentials. Clicking a displayed player follows that player and
+disables the director. The observed first-person field-of-view sector follows recorded zoom values,
+with a deterministic 120 ms transition where matching FOV receipts exist; unknown
+FOV is not drawn as a guessed angle. Single-player POV and KZ keep the whole map at fixed scale;
+elevation shading and bounded, CRC-matched recorded positions show route coverage,
+not invented connecting paths. Match radar retains adaptive focus. The map projects
+actual bomb-target brush polygons, not arbitrary bounding rectangles. Grenade
+effects use recorded deployment and round/decal-reset boundaries: smoke cloud,
+fading flash and HE blast markers reset at the next round and rewind deterministically.
 Both map modes use a single C4 pictogram; the planted marker pulses with the replay clock.
+An optional sound-reach overlay uses recorded positional packets and recorded
+script events with native distance attenuation. It represents the horizontal
+maximum distance-only reach, not proof of audibility, occlusion or masking.
 
 ### Expanded example catalog and phone layout
 
@@ -600,8 +612,10 @@ revisions are not removed. Absence from a POV packet alone is not proof
 of destruction. Rewind and the next recorded reset restore the brush.
 
 ### Recorded POV analysis and radar receipts
-A compact upper-left badge identifies the whole recording as POV or HLTV,
-independently of the round clock and match scores. Click the POV badge, enable `Observer > POV analysis`, or
+A compact badge in the upper scoreline's left corner identifies the whole recording as POV or HLTV,
+independently of the round clock and match scores. Hover or focus for recording details,
+including the file size, protocols, duration, decoded frame count and average recorded
+entity sample rate (not render FPS or actual client frame rate). Click the POV badge, enable `Observer > POV analysis`, or
 press `I` to inspect the recording client's actual `usercmd` action bits,
 command duration, movement requests, command angles, impulse and weapon
 selection; horizontal/vertical simulation velocity, grounded/water state,
@@ -619,3 +633,29 @@ visible entity state wins, stale receipts expire after 2.5 seconds, and
 identity/death/team changes and recorded HUD/round resets clear old receipts.
 The map and radar are local to the browser. The optional analysis panel stays
 outside the reticle, including a separate compact landscape presentation.
+
+
+### Recorded messages, independent audio and free spectator camera
+
+Chat (SayText, talk/radio TextMsg) and on-screen TextMsg, HudText,
+HudTextPro, HudTextArgs, TE_TEXTMESSAGE and director MESSAGE are decoded
+from recorded playback packets for local display. On-screen text is bounded,
+plain text only, and independently configurable in Observer settings;
+unrecognized localization tokens are retained rather than invented. Message
+data is not exported by the metadata Inspector, stored in preferences or sent
+to a remote service. Radio calls and voice round/objective announcements
+have independent Sound effects switches (on by default); turning one off
+stops that category immediately without silencing other game effects.
+Only boolean preferences are persisted in the browser.
+
+In 3D, **O** or the Free camera control detaches from the recorded player
+and disables the director. Use WASD, Q/E, Shift and mouse drag (or the
+touch movement pad) to fly; seek and playback remain independent. Pick a
+player or toggle Free camera again to return to follow mode. POV recordings
+cannot show entities outside their original recorded visibility; HLTV is
+the more comprehensive source.
+
+The planted C4 header icon blinks softly with reduced-motion support. The
+hidden-player X-ray damage tint appears only immediately after a recorded
+health decrease and fades over 0.75 seconds of replay time, without changing
+actual health, visible models, or persistent team outlines.
