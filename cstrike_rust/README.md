@@ -3,6 +3,25 @@
 An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
 pinned at `1a5d346ad94e904e6411af10c9c466e40eaab69a`. Upstream copyright and MIT license are preserved.
 
+## Interface philosophy
+
+**Cinema first. Evidence on demand.** The recording is the main object, not
+the controls. Match is for watching, Review is for inspecting, Clean is for
+unobstructed presentation. Progressive disclosure keeps rare configuration and
+experimental reconstruction out of the transport. Direct manipulation, one
+timeline, independent layers, reversible actions and responsive layouts are
+the design contract. Recorded, derived, estimated and unavailable evidence
+must be distinguishable; neither a missing POV entity nor an HLTV angle
+proves an input or a cheat. All analysis is offline playback only.
+
+Review → Repeat a segment adds A/B marks, a visible range on the existing
+timeline, Go to A, repeat at the selected playback speed and Clear. Shift+I
+and Shift+O set the endpoints; Shift+L toggles repeat. Explicitly seeking
+outside the interval cancels repeat without deleting the marks. A new demo
+clears the marks. Endpoint time is the decoder clock, not a claim about
+recorded frame precision. Candidate review tools and acceptance criteria are
+documented in `web/UX-PRINCIPLES.md` within the source patch.
+
 ## Status
 
 ### Cinema viewing interface

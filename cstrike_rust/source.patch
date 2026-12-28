@@ -10063,12 +10063,89 @@ index 0000000..fd00c9d
 +recorded aim history and shot events untouched. It vanishes when evidence
 +is insufficient, including after the final shot; do not treat it as raw
 +mouse input or a cheat-detection verdict.
+diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
+new file mode 100644
+index 0000000..7de8e76
+--- /dev/null
++++ b/web/UX-PRINCIPLES.md
+@@ -0,0 +1,70 @@
++# Replay Lab interface principles
++
++**Cinema first. Evidence on demand.** The primary object is the recording, not
++the controls. The viewer should remain approachable as analysis capabilities grow.
++
++## Modes and semantics
++
++- **Match:** watch and navigate. Only routine playback, time, player/camera,
++  scoreboard and frequently used view toggles belong in the permanent toolbar.
++- **Review:** inspect a recorded episode. Pin the few frequent analytic aids,
++  with the rest reachable in a task-oriented group. A/B repeat is a playback
++  operation, not a graphics setting.
++- **Clean:** unobstructed capture/viewing. It changes presentation, not playback
++  time, player identity, recorded world state or audio.
++
++One recording, one playhead, one timeline and one source of truth for each
++control. Profiles must not fork data or create independent versions of the demo.
++
++## Placement
++
++| Intent | Home |
++| --- | --- |
++| Watch, seek, select player or camera | Transport / Watch |
++| Show or hide visual information | Layers |
++| Inspect an episode, aim, movement or viewmodel | Review |
++| Configure rendering, audio or resources | Settings |
++| Inspect raw protocol or experimental reconstruction | Settings / Advanced |
++
++Use progressive disclosure, direct manipulation, recognizable controls,
++keyboard and touch parity, clear feedback, reversible changes, and responsive
++composition. New features should not automatically earn permanent toolbar
++space. A control's availability should follow the recording, camera and
++evidence, not arbitrary UI modes.
++
++## Evidence contract
++
++- **Recorded:** native receipts, fields or sample timestamps with provenance.
++- **Derived:** computed from recorded observations, with units and sampling.
++- **Estimated:** inferred/reconstructed when evidence is incomplete; visibly
++  distinct from recorded state.
++- **Unavailable:** no defensible measurement; never substitute zero or a guess.
++
++POV and HLTV have different evidence. Missing entities outside a POV's PVS are
++not proof that no player existed. Raw input, server hit registration and actual
++audibility must not be inferred as facts. All analysis is offline replay
++presentation; no injection, live-game input, gameplay modification or verdicts.
++
++## Candidate analysis tools (not all implemented)
++
++| Tool | Purpose and evidence | Home |
++| --- | --- | --- |
++| A/B repeat | Repeat selected decoder-clock interval at chosen speed | Review / Repeat |
++| Bookmarks | Save a timestamp, player and note locally | Review / Moments |
++| Aim telemetry | Angular speed and successive recorded angle samples; HLTV is not raw input | Review / Aim |
++| Visibility history | Approximate map line-of-sight and time between visibility, aim and shot receipts; not proof of perception | Review / Visibility |
++| Historical poses | Earlier recorded player poses and path; break on gaps or identity changes | Layers / Players |
++| Hitboxes | MDL hitbox geometry at available reconstructed poses; not server hit registration | Review / Geometry |
++| Sound evidence | Recorded spatial receipts with filters; attenuation estimates separately labeled | Review / Sound |
++| Movement telemetry | Derived speed, direction and movement changes; exact POV input only where recorded | Review / Movement |
++
++Favor qualitative review and repeatable observations over automatic cheat
++verdicts. No false precision. Retain the original recording and make all
++presentation modifications optional.
++
++## Acceptance checks
++
++New controls must work with playback and pause, seek/rewind, new demo load,
++mobile portrait/landscape, fullscreen idle hiding, and keyboard focus.
++Test on real HLTV and POV where relevant. Expensive analysis must remain off
++until requested; don't start permanent render loops for hidden tooling.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..51a7139
+index 0000000..787514b
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2250 @@
+@@ -0,0 +1,2264 @@
++import {ReviewLoop,attachReviewLoopUi} from "./replay-review-loop.js";
 +import {installReplayLayout} from "./replay-layout.js";
 +import {drawHltvRecoilEstimate} from "./replay-hltv-recoil-overlay.js";
 +import {createViewportZoom} from "./replay-viewport-zoom.js";
@@ -10173,6 +10250,10 @@ index 0000000..51a7139
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let replayLayout=null, xrayNamesEnabled=true;
++const reviewLoop=new ReviewLoop();let reviewLoopUi=null;
++function markReviewLoop(edge){if(!meta)return;stop();if(reviewLoop.setEdge(edge,time)){reviewLoopUi.refresh();shortcutNotice((edge==="a"?"A":"B")+" · "+preciseClock(time-meta.start));}}
++function toggleReviewLoop(){if(!reviewLoop.valid)return;const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutToggle("A–B repeat",enabled);}
++function clearReviewLoop(){reviewLoop.clear();reviewLoopUi.refresh();shortcutNotice("A–B cleared");}
 +let soundEspEnabled=false,soundEspReceipts=[],soundEspIndex=null;
 +let radarRoundStarts=[],lastVisibleRadar="auto",soundRadar=new SoundRadarIndex(),radarFovIndex=new RadarFovIndex();
 +const chatHistory=createChatHistory($("chatHistory"),$("chatHistoryToggle"),{
@@ -10953,7 +11034,7 @@ index 0000000..51a7139
 +  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
 +  stop();
-+  meta = null;previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
++  meta = null;reviewLoop.reset();reviewLoopUi?.refresh();previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
 +  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
 +  frame = null;
 +  recordedMessages.setMessages([]);chatHistory.reset();
@@ -11120,7 +11201,7 @@ index 0000000..51a7139
 +    $("seek").min = meta.start;
 +    $("seek").step = "any";
 +    $("seek").max = meta.end;
-+    timelineZoom.setBounds(meta.start,meta.end,upgrading);
++    timelineZoom.setBounds(meta.start,meta.end,upgrading);reviewLoop.setBounds(meta.start,meta.end);reviewLoopUi?.refresh();
 +    $("seek").value = time;
 +    $("mapname").textContent = meta.map;
 +    $("empty").hidden = true;
@@ -11232,6 +11313,7 @@ index 0000000..51a7139
 +    if(m.stepEpoch!==undefined){
 +      if(m.stepTime===time&&stepDirection===m.stepDirection&&!stepTaps.length)releaseFrameStep();
 +      time=requestedTime=m.stepTime;
++      if(reviewLoop.manualSeek(time))reviewLoopUi.refresh();
 +      updateReplayClock();
 +    }
 +    if (m.request >= drawnReq) {
@@ -11327,6 +11409,7 @@ index 0000000..51a7139
 +  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
 +  if(!continuous){
++    if(reviewLoop.manualSeek(time))reviewLoopUi.refresh();
 +    urgentFrame = true;
 +    audio.stop(time);
 +    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
@@ -11711,6 +11794,7 @@ index 0000000..51a7139
 +    return;
 +  }
 +  playing = true;
++  if(reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);
 +  updateAudioListener();
 +  if (playing && time >= meta.end) {
 +    if(previewActive){playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
@@ -11733,7 +11817,11 @@ index 0000000..51a7139
 +    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
 +    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
 +    const boundary=directorRate?director.nextScale(time):Infinity;
-+    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001),rate,time);
++    if(reviewLoop.wraps(time,target)){
++      // A discontinuity must reset effect/audio state just like a manual seek.
++      seek(reviewLoop.a);last=t;ensurePlaybackTick();return;
++    }
++    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001,reviewLoop.enabled?reviewLoop.b:Infinity),rate,time);
 +    seek(target, true);
 +    if(time>=meta.end){
 +      if(previewActive){audio.stop(time);playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";}
@@ -12191,7 +12279,7 @@ index 0000000..51a7139
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],["Shift+I / Shift+O","Set repeat A / B"],["Shift+L","Toggle A–B repeat"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
@@ -12232,6 +12320,7 @@ index 0000000..51a7139
 +    return;
 +  }
 +  if(!meta)return;
++  if(!freeCamera.active&&e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)){e.preventDefault();if(!e.repeat){if(e.code==="KeyL")toggleReviewLoop();else markReviewLoop(e.code==="KeyI"?"a":"b");}return;}
 +  if(e.code==="KeyY"){e.preventDefault();if(!e.repeat)chatHistory.show(true);return;}
 +  if(mode3d&&e.code==="KeyO"){e.preventDefault();if(!e.repeat)toggleFreeCamera();return;}
 +  if(freeCamera.keyDown(e))return;
@@ -12314,7 +12403,8 @@ index 0000000..51a7139
 +  onNameLabels:value=>{xrayNamesEnabled=value;draw();},
 +  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
 +  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
-+  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();}
++  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();},
++  onReviewLoop:root=>{reviewLoopUi=attachReviewLoopUi(reviewLoop,root,$("timelineRail"),{onMark:markReviewLoop,onToggle:toggleReviewLoop,onClear:clearReviewLoop,onGo:()=>{if(reviewLoop.a!==null){stop();seek(reviewLoop.a);}}});}
 +});
 +restart();
 +
@@ -12889,7 +12979,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..ccb32e9
+index 0000000..d117963
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -12903,7 +12993,7 @@ index 0000000..ccb32e9
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-layout.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -16995,10 +17085,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..41cf334
+index 0000000..06d0e3e
 --- /dev/null
 +++ b/web/replay-layout.js
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,182 @@
 +import {setControl} from "./replay-ui.js";
 +
 +const get=id=>document.getElementById(id);
@@ -17028,7 +17118,7 @@ index 0000000..41cf334
 +// A single source of truth for every existing control: move, never clone.
 +// Defaults and playback state stay in app.js, this module owns disclosure,
 +// responsive placement and which profile's quick tools are on screen.
-+export function installReplayLayout({onProfile,onNameLabels,onKeyLabels,onKillfeed,onChoosePlayer}){
++export function installReplayLayout({onProfile,onNameLabels,onKeyLabels,onKillfeed,onChoosePlayer,onReviewLoop}){
 + const viewer=get("viewer"),toolbar=get("replayToolbar"),controls=viewer.querySelector(".controls");
 + const settings=get("observerSettings"),panel=settings.querySelector(".settings-popover"),summary=settings.querySelector("summary");
 + const oldAdvanced=panel.querySelector(".observer-advanced");
@@ -17093,6 +17183,8 @@ index 0000000..41cf334
 + const quickHome=element("div",{id:"reviewQuickHome",class:"review-quick-home"});
 + const quick=[get("aimReviewControls"),labelOf("aimHistoryToggle"),labelOf("soundEspToggle")];move(quickHome,...quick);analysis.append(quickHome);
 + move(analysis,labelOf("aimHistoryMs"),get("aimHistoryStatus"),labelOf("gazeBeams"),labelOf("povAnalysisToggle"));
++ const loopGroup=group(pageMap.review,"Repeat a segment",true); onReviewLoop(loopGroup);
++ const loopShortcut=button("reviewLoopOpen","A–B");loopShortcut.title="Repeat a segment (Shift+I / Shift+O / Shift+L)";loopShortcut.setAttribute("aria-label","Repeat a segment");reviewStrip.append(loopShortcut);
 + const motion=group(pageMap.review,"Viewmodel");move(motion,labelOf("weaponBob"),labelOf("rightHand"),labelOf("scopeStyle"));
 + note(analysis,"Review tools change presentation only. HLTV does not contain raw mouse input.");
 + const options=pageMap.settings;
@@ -17143,11 +17235,12 @@ index 0000000..41cf334
 + function close(focus=false){settings.open=false;syncOpen();if(focus&&opener?.isConnected)opener.focus({preventScroll:true});}
 + function open(next,source){if(settings.open&&tab===next&&opener===source){close();return;}opener=source;showTab(next);settings.open=true;syncOpen();}
 + layers.onclick=()=>open("layers",layers);
++ loopShortcut.onclick=()=>{open("review",loopShortcut);loopGroup.parentElement.open=true;loopGroup.parentElement.scrollIntoView({block:"nearest"});};
 + more.onclick=()=>open("watch",more);
 + summary.onclick=e=>{e.preventDefault();open("settings",summary);};
 + closeButton.onclick=()=>close(true);
 + for(const [id,b] of Object.entries(tabMap))b.onclick=()=>{showTab(id);syncOpen();};
-+ document.addEventListener("pointerdown",e=>{if(settings.open&&!settings.contains(e.target)&&!layers.contains(e.target)&&!more.contains(e.target))close();});
++ document.addEventListener("pointerdown",e=>{if(settings.open&&!settings.contains(e.target)&&!layers.contains(e.target)&&!more.contains(e.target)&&!loopShortcut.contains(e.target))close();});
 + settings.addEventListener("toggle",syncOpen);
 + const synchronizeXray=()=>{xray.checked=get("xrayToggle").getAttribute("aria-pressed")==="true";};
 + new MutationObserver(synchronizeXray).observe(get("xrayToggle"),{attributes:true,attributeFilter:["aria-pressed"]});
@@ -18710,6 +18803,63 @@ index 0000000..7f1d0a7
 +  $('resourcePrevious').disabled=data.offset===0;$('resourceNext').disabled=data.offset+data.resources.length>=data.filteredResources;$('resourceExport').disabled=false;
 + }
 +}
+diff --git a/web/replay-review-loop.js b/web/replay-review-loop.js
+new file mode 100644
+index 0000000..29c4e5d
+--- /dev/null
++++ b/web/replay-review-loop.js
+@@ -0,0 +1,51 @@
++import {preciseClock} from "./replay-time.js";
++
++// All values live on the decoder's original clock. This is a playback
++// selection, not an assertion that either boundary is a stored entity frame.
++export class ReviewLoop {
++  constructor(){this.reset();}
++  reset(){this.start=this.end=this.a=this.b=null;this.enabled=false;}
++  setBounds(start,end){
++    if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start){this.reset();return;}
++    this.start=start;this.end=end;
++    if(this.a!==null&&(this.a<start||this.a>end))this.a=null;
++    if(this.b!==null&&(this.b<start||this.b>end))this.b=null;
++    if(!this.valid)this.enabled=false;
++  }
++  get ready(){return this.start!==null;}
++  get valid(){return this.ready&&this.a!==null&&this.b!==null&&this.b-this.a>=.05;}
++  setEdge(which,t){
++    if(!this.ready||!Number.isFinite(t)||!["a","b"].includes(which))return false;
++    this[which]=Math.min(this.end,Math.max(this.start,t));
++    if(!this.valid)this.enabled=false;
++    return true;
++  }
++  clear(){this.a=this.b=null;this.enabled=false;}
++  toggle(){this.enabled=this.valid&&!this.enabled;return this.enabled;}
++  contains(t){return this.valid&&t>=this.a&&t<this.b;}
++  manualSeek(t){if(this.enabled&&!this.contains(t)){this.enabled=false;return true;}return false;}
++  wraps(time,target){return this.enabled&&this.valid&&this.contains(time)&&target>=this.b;}
++}
++export function attachReviewLoopUi(loop,root,rail,{onMark,onToggle,onClear,onGo}){
++  const button=(id,label,fn)=>{const e=document.createElement("button");e.id=id;e.type="button";e.textContent=label;e.onclick=fn;return e;};
++  const status=document.createElement("small");status.id="reviewLoopStatus";status.setAttribute("role","status");
++  const edges=document.createElement("div");edges.className="review-loop-buttons";
++  const a=button("reviewLoopA","Set A",()=>onMark("a")),b=button("reviewLoopB","Set B",()=>onMark("b"));
++  const go=button("reviewLoopGo","Go to A",onGo),toggle=button("reviewLoopToggle","Repeat A–B",onToggle),clear=button("reviewLoopClear","Clear",onClear);
++  edges.append(a,b,go,toggle,clear);root.append(status,edges);
++  const hint=document.createElement("small");hint.textContent="Pause or seek to a moment, set A and B, then repeat. Shift+I / Shift+O set boundaries; Shift+L repeats.";root.append(hint);
++  const range=document.createElement("div");range.id="reviewLoopRange";range.setAttribute("aria-hidden","true");
++  const marker=edge=>{const el=document.createElement("span");el.className="review-loop-edge";el.dataset.edge=edge;el.textContent=edge.toUpperCase();el.setAttribute("aria-hidden","true");return el;};
++  const edgeA=marker("a"),edgeB=marker("b");rail.append(range,edgeA,edgeB);
++  function refresh(){
++    const fmt=t=>t===null?"—":preciseClock(t-loop.start);
++    status.textContent=!loop.ready?"Open a recording first.":`A ${fmt(loop.a)} · B ${fmt(loop.b)}`+(loop.valid?` · ${((loop.b-loop.a)).toFixed(3)} s`:loop.a!==null&&loop.b!==null?" · B must be after A (≥ 50 ms)":"");
++    a.disabled=b.disabled=!loop.ready;go.disabled=loop.a===null;toggle.disabled=!loop.valid;clear.disabled=loop.a===null&&loop.b===null;
++    toggle.textContent=loop.enabled?"Stop repeat":"Repeat A–B";toggle.setAttribute("aria-pressed",String(loop.enabled));
++    range.hidden=!loop.valid;
++    if(loop.valid){range.style.left=100*(loop.a-loop.start)/(loop.end-loop.start)+"%";range.style.width=100*(loop.b-loop.a)/(loop.end-loop.start)+"%";}
++    range.dataset.enabled=String(loop.enabled);
++    for(const [el,t] of [[edgeA,loop.a],[edgeB,loop.b]]){el.hidden=t===null;if(t!==null)el.style.left=100*(t-loop.start)/(loop.end-loop.start)+"%";}
++  }
++  refresh();return {refresh};
++}
 diff --git a/web/replay-snapshot-inspector.js b/web/replay-snapshot-inspector.js
 new file mode 100644
 index 0000000..f931651
@@ -20030,10 +20180,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..a4c0cad
+index 0000000..9c01951
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,2713 @@
+@@ -0,0 +1,2725 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -22747,6 +22897,18 @@ index 0000000..a4c0cad
 + #viewer .scoreline .team.ct .team-label::after {content:"CT";}
 + #viewer .scoreline .team.t .team-label::after {content:"T";}
 +}
++
++/* A/B is a review operation, not a second timeline or match toolbar row. */
++#viewer #reviewLoopOpen {min-height:28px;padding:2px 8px;font-size:12px;background:#1a222d;color:#d4dfeb;}
++#viewer .review-loop-buttons {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;}
++#viewer .review-loop-buttons button {min-height:36px;font-size:12px;padding:4px;}
++#viewer #reviewLoopToggle[aria-pressed="true"] {border-color:#bd98eb;color:#efe2ff;background:#493263;}
++#viewer #reviewLoopStatus {font-variant-numeric:tabular-nums;}
++#viewer #reviewLoopRange {position:absolute;z-index:4;top:0;bottom:0;pointer-events:none;background:#ad8ce81a;border-inline:1px solid #bba2ed;border-top:2px solid #bba2ed;box-sizing:border-box;}
++#viewer #reviewLoopRange[data-enabled="true"] {background:#ad8ce832;border-color:#d6b8ff;}
++#viewer #reviewLoopRange[hidden],#viewer[data-profile="clean"] #reviewLoopRange:not([data-enabled="true"]) {display:none!important;}
++#viewer .review-loop-edge {position:absolute;z-index:5;top:0;transform:translateX(-50%);font:700 9px/12px system-ui;color:#100b1b;background:#d6b8ff;border-radius:2px;padding:0 3px;pointer-events:none;}
++#viewer .review-loop-edge[hidden],#viewer[data-profile="clean"] .review-loop-edge {display:none!important;}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -30141,6 +30303,80 @@ index 0000000..68542c5
 + assert.equal(total,meta.hltv?781:file.includes('kz')?882:837);assert.equal(checks,file.includes('kz')?62:0);assert.equal(displayed,meta.hltv?745:file.includes('kz')?830:793);assert.equal(displayed+omitted,total);assert.equal(JSON.parse(r.resource_receipt(999999,0,'')).available,false);
 + console.log('PASS independently parsed every resource-list entry and consistency index',file,{total,displayed,omitted,checks});r.free();
 +}
+diff --git a/web/test-review-loop-browser.mjs b/web/test-review-loop-browser.mjs
+new file mode 100644
+index 0000000..8647288
+--- /dev/null
++++ b/web/test-review-loop-browser.mjs
+@@ -0,0 +1,45 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++const errors=[];
++try{
++ for(const viewport of [{width:1440,height:900},{width:390,height:844},{width:568,height:320}]){
++  const page=await browser.newPage({viewport,deviceScaleFactor:viewport.width<600?3:1,isMobile:viewport.width<600,hasTouch:viewport.width<600});
++  page.on("pageerror",e=>errors.push(e.message));
++  // The actual DEM decoder works independently of map/assets.
++  await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++  await page.goto(process.env.REPLAY_URL);
++  await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++  const bounds=await page.locator("#seek").evaluate(e=>[+e.min,+e.max]);
++  const a=bounds[0]+10,b=a+1.25;
++  const seek=async t=>page.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++  const open=async()=>{if(viewport.width<600)await page.locator("#mobileMore").click();else await page.locator("#observerSettings>summary").click();await page.locator("#control-tab-review").click();};
++  await seek(a);await open();await page.locator("#reviewLoopA").click();
++  assert.equal(await page.locator("#reviewLoopToggle").isDisabled(),true);
++  assert.equal(await page.locator(".review-loop-edge[data-edge=a]").isVisible(),true);
++  await page.locator("#controlPanelClose").click();
++  await seek(b);await open();await page.locator("#reviewLoopB").click();
++  assert.equal(await page.locator("#reviewLoopToggle").isDisabled(),false);
++  assert.match(await page.locator("#reviewLoopStatus").textContent(),/1.250 s/);
++  await page.locator("#reviewLoopToggle").click();
++  assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"true");
++  assert(Math.abs(+(await page.locator("#seek").inputValue())-a)<.01);
++  const rect=await page.locator("#controlPanel").boundingBox();assert(rect.x>=0&&rect.y>=0&&rect.x+rect.width<=viewport.width+1&&rect.y+rect.height<=viewport.height+1);
++  await page.locator("#controlPanelClose").click();
++  await page.locator("#speed").selectOption("4");
++  await page.locator("#play").click();
++  // Detect two backward discontinuities from B to A, not just a paused range.
++  await page.waitForFunction(({a,b})=>{const el=document.querySelector("#seek"),t=+el.value;if(globalThis.lastReviewT!==undefined&&t<globalThis.lastReviewT-.1)globalThis.reviewWraps=(globalThis.reviewWraps||0)+1;globalThis.lastReviewT=t;return (globalThis.reviewWraps||0)>=2&&t>=a&&t<b;},{a,b},{timeout:20000,polling:10});
++  await page.locator("#play").click();
++  // An intentional seek outside A–B cancels repeat, not the selection.
++  await seek(b+5);assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"false");
++  await open();await page.locator("#reviewLoopClear").click();assert.equal(await page.locator("#reviewLoopRange").isVisible(),false);await page.locator("#controlPanelClose").click();
++  await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++  await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++  await open();assert.equal(await page.locator("#reviewLoopToggle").isDisabled(),true);assert.equal(await page.locator("#reviewLoopRange").isVisible(),false);
++  console.log("PASS actual HLTV decode + A/B marks, repeat, seek, reset:",viewport);
++  await page.close();
++ }
++ assert.deepEqual(errors,[]);
++}finally{await browser.close();}
+diff --git a/web/test-review-loop.mjs b/web/test-review-loop.mjs
+new file mode 100644
+index 0000000..9284e2d
+--- /dev/null
++++ b/web/test-review-loop.mjs
+@@ -0,0 +1,17 @@
++import assert from "node:assert/strict";
++import {ReviewLoop} from "./replay-review-loop.js";
++const r=new ReviewLoop();
++assert.equal(r.setEdge("a",10),false);
++r.setBounds(100,200);
++r.setEdge("b",105);r.setEdge("a",110);assert.equal(r.valid,false);assert.equal(r.toggle(),false);
++r.setEdge("a",102.125);assert.equal(r.valid,true);assert.equal(r.toggle(),true);
++assert.equal(r.wraps(104.9,105),true);assert.equal(r.wraps(104,104.99),false);
++assert.equal(r.manualSeek(103),false);assert.equal(r.enabled,true);
++assert.equal(r.manualSeek(105),true);assert.equal(r.enabled,false);
++assert.equal(r.toggle(),true);r.setBounds(100,250);assert.equal(r.enabled,true);
++r.setBounds(106,250);assert.equal(r.enabled,false);assert.equal(r.a,null);
++r.setEdge("a",108);r.setEdge("b",108.01);assert.equal(r.valid,false);
++r.setEdge("b",300);assert.equal(r.b,250);assert.equal(r.toggle(),true);
++r.clear();assert.equal(r.ready,true);assert.equal(r.valid,false);assert.equal(r.enabled,false);
++r.reset();assert.equal(r.ready,false);
++console.log("PASS review interval boundaries, wrap, manual seeking, prefix upgrade, reset");
 diff --git a/web/test-roster-damage-browser.mjs b/web/test-roster-damage-browser.mjs
 new file mode 100644
 index 0000000..b797878
