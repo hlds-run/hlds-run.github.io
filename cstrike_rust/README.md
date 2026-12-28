@@ -24,6 +24,24 @@ documented in `web/UX-PRINCIPLES.md` within the source patch.
 
 ### Extended Review workspace
 
+- **Screen wake lock:** enabled by default during visible playback in normal
+  or fullscreen mode, released on pause, background, end or decoder error.
+  Opt out under Settings / Display; availability depends on browser/device.
+- **Find match events:** search recorded kills, headshots, fire receipts,
+  bomb events and round results by player, round or text. Opposing-team
+  multi-kills within a round and same-source fire-receipt bursts (300 ms gap)
+  are derived groupings, not hit counts or automated verdicts. Seek, set A–B
+  around an episode, or download the filtered events locally as JSON.
+- **Aim reference:** pin a stored angle sample, compare another from the same
+  actor and source (time, signed yaw/pitch and direction delta), or seek back.
+- **Review exports:** local JSON and Markdown bookmark reports including
+  exact playback timestamps, notes, current A–B selection and public example
+  links only when applicable. Local recordings are never uploaded.
+- **Touch shortcuts:** stationary fullscreen long press opens the ordinary
+  action menu, with drag/multitouch/free camera excluded. Only one Review
+  disclosure opens at a time to keep the mobile sheet compact.
+
+
 - **Movement telemetry:** horizontal/vertical speed, speed delta and graph,
   frames on ground before the last takeoff (green 0–1, yellow 2–3, red 4+;
   10+ for contact exceeding ten seconds; estimated ~0 when a hop has no
