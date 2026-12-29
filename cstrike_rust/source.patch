@@ -10480,10 +10480,10 @@ index 0000000..fd00c9d
 +mouse input or a cheat-detection verdict.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
-index 0000000..a925769
+index 0000000..965eae0
 --- /dev/null
 +++ b/web/UX-PRINCIPLES.md
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,125 @@
 +# Replay Lab interface principles
 +
 +**Cinema first. Evidence on demand.** The primary object is the recording, not
@@ -10591,16 +10591,36 @@ index 0000000..a925769
 +are the sources, not raw input or simulated physics. Distance is horizontal
 +origin displacement; FOG counts stored samples, and incomplete contacts are
 +marked. HLTV/remote POV ground and input metrics remain unavailable.
++
++### Idle and performance diagnostics
++
++Playback is demand-driven. A stable paused viewport has no ongoing frame
++requests or draws; manual seeks, camera movement, resize, visual controls
++and asset completion wake only the necessary work. Hidden documents suspend
++render/frame scheduling and audio, retain the playback clock, and resume
++the previous play intent on return. An explicit FPS limit applies to both
++2D and 3D without slowing replay time.
++
++Settings → Display → Performance diagnostics is optional and off by default.
++It shows completed draw cadence (not hardware refresh), recent interval
++statistics, elapsed CPU work, actual backend/thread and viewport dimensions.
++The report does not pretend GPU execution time is measured; memory is
++browser-provided approximate main JS heap only, and DEM input size is exact
++file size rather than GPU memory. The WebGPU adapter label is explicitly a
++capability probe. Metrics update on application events, then once when the
++viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..67cdc3a
+index 0000000..415a37a
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2371 @@
+@@ -0,0 +1,2442 @@
++import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
 +import {createReviewMoments} from "./replay-review-moments.js";
 +import {eventReport,reviewFile,downloadReview} from "./replay-review-export.js";
 +import {createReplayWakeLock} from "./replay-wake-lock.js";
++import {shortcutKey} from "./replay-shortcuts.js";
 +import {createJumpInspector} from "./replay-jump-inspector.js";
 +import {createMovementTelemetry} from "./replay-movement.js";
 +import {POSE_HISTORY_MS,attachReviewGeometryControls,drawReviewGeometry} from "./replay-review-geometry.js";
@@ -10714,6 +10734,7 @@ index 0000000..67cdc3a
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
++let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false;
 +const reviewLoop=new ReviewLoop();let reviewLoopUi=null,bookmarks=null,reviewMoments=null,soundEvidence=null,aimTelemetry=null,visibilityHistory=null,geometry=null,movement=null,jumpInspector=null,reviewDataRetry="",movementRetry="",jumpRetry="";
 +function markReviewLoop(edge){if(!meta)return;stop();if(reviewLoop.setEdge(edge,time)){reviewLoopUi.refresh();shortcutNotice((edge==="a"?"A":"B")+" · "+preciseClock(time-meta.start));}}
 +function toggleReviewLoop(){if(!reviewLoop.valid)return;const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutToggle("A–B repeat",enabled);}
@@ -10800,6 +10821,8 @@ index 0000000..67cdc3a
 +  rosterMode = "full",
 +  fpsLimit = 0,
 +  lastRenderedAt = 0,
++  lastRequestedAt = -Infinity,
++  lastClockUpdate = -Infinity,
 +  frame,
 +  polys = [],
 +  manualMap = false,
@@ -10833,9 +10856,9 @@ index 0000000..67cdc3a
 +}
 +function pumpFrameStep(now){
 +  stepRaf=null;
-+  if(!meta||playing||(!stepTaps.length&&!stepDirection))return;
++  if(document.hidden||!meta||playing||(!stepTaps.length&&!stepDirection))return;
 +  // Never enqueue OS autorepeats, parallel decodes or unpresented snapshots.
-+  if(!pending&&!drawing3d&&(!mode3d||!drawScheduled)){
++  if(!pending&&!drawing3d&&!drawScheduled&&draw2dRaf===null){
 +    const tap=stepTaps.shift();
 +    const direction=tap?.direction||(now>=stepAfter?stepDirection:0);
 +    if(direction){
@@ -10843,13 +10866,13 @@ index 0000000..67cdc3a
 +      if(!tap)stepHoldAt=now;
 +      pending=true;
 +      urgentFrame=false;
-+      worker.postMessage({kind:"step",time,direction,rate:tap?.rate??speed,heldDelta,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end,...aimHistoryRequest()});
++      worker.postMessage({kind:"step",time,direction,rate:tap?.rate??speed,heldDelta,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end,measure:performancePanel?.enabled===true,...aimHistoryRequest()});
 +    }
 +  }
 +  scheduleFrameStep();
 +}
 +function scheduleFrameStep(){
-+  if(stepRaf===null&&(stepTaps.length||stepDirection))stepRaf=requestAnimationFrame(pumpFrameStep);
++  if(!document.hidden&&stepRaf===null&&(stepTaps.length||stepDirection))stepRaf=requestAnimationFrame(pumpFrameStep);
 +}
 +function startFrameStep(key,direction){
 +  if(!meta||stepKey===key)return;
@@ -10875,6 +10898,10 @@ index 0000000..67cdc3a
 +  drawing3d = null,
 +  renderDirty = false,
 +  drawScheduled = false,
++  draw3dRaf = null,
++  draw3dTimer = null,
++  draw2dRaf = null,
++  lastModelScanSnapshot = null,
 +  submittedFrame = null,
 +  renderSize = null,
 +  renderScaleDpr = 0,
@@ -10973,7 +11000,7 @@ index 0000000..67cdc3a
 +  else hdText("Open a checksum-matching map in 3D.","original");
 +};
 +function dispose3d() {
-+  cancelHD();
++  cancelHD();cancelScheduledDraws();lastModelScanSnapshot=null;
 +  try {
 +    view3d?.free();
 +  } catch {}
@@ -11158,8 +11185,9 @@ index 0000000..67cdc3a
 +    // Short-lived effects may otherwise expire before the next network download.
 +    modelLoading = true;
 +    const instance = view3d;
++    lastModelScanSnapshot=frame;
 +    void instance.loadModels([...(frame?.pov?[frame.pov]:[]),...(frame?.players||[])], frame?.entities || [],
-+      () => view3d === instance, effectAssets.slice(0, 192),frame?.corpses||[],()=>schedule3d())
++      () => view3d === instance&&!document.hidden, effectAssets.slice(0, 192),frame?.corpses||[],()=>schedule3d())
 +      .then(async changed => { if (view3d === instance) {await reapplyLocalSprays(instance);if(changed||manualSprays.size||sprayArchiveBytes)schedule3d();} })
 +      .catch(e => console.warn("Effect asset loading failed:", e.message))
 +      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
@@ -11272,11 +11300,12 @@ index 0000000..67cdc3a
 +  syncCameraControl();
 +}
 +async function render3d() {
-+  if (!view3d || !mode3d || !frame) return;
++  if (document.hidden || !view3d || !mode3d || !frame) return;
 +  if (drawing3d) {
 +    renderDirty = true;
 +    return;
 +  }
++  const mainStart=performancePanel?.enabled?performance.now():null;
 +  const instance = view3d,
 +    snapshot = frame,
 +    slot = selected,
@@ -11327,13 +11356,15 @@ index 0000000..67cdc3a
 +  drawing3d = instance;
 +  renderDirty = false;
 +  try {
++    const beforeSubmit=mainStart!==null?performance.now():null;
 +    const { count, animation, camera, ms } = await instance.render(
 +      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
 +    );
-+    if (view3d !== instance || !mode3d) return;
++    const afterSubmit=mainStart!==null?performance.now():null;
++    if (view3d !== instance || !mode3d || document.hidden) {if(document.hidden&&view3d===instance)submittedSize=null;return;}
 +    submittedSize=size;
 +    $("view3d").dataset.renderedModels = String(count);
 +    $("view3d").dataset.replayFrameTime = String(snapshot.time);
@@ -11387,6 +11418,7 @@ index 0000000..67cdc3a
 +    aimTelemetry?.update(snapshot,camera,chosen.slot,{hltv:meta?.hltv,available:!third&&hudMode!=="clean"&&chosen.solid!==0&&chosen.health!==0});
 +    const cameraLabel=freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
 +    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
++    if(mainStart!==null){const now=performance.now();performancePanel?.drawn({main:beforeSubmit-mainStart+now-afterSubmit,render:ms,now,backend:instance.backend});}
 +  } catch (e) {
 +    if (view3d === instance) {
 +      setMode3d(false);
@@ -11401,44 +11433,49 @@ index 0000000..67cdc3a
 +      if (renderDirty && view3d === instance && mode3d) schedule3d();
 +    }
 +  }
-+  if (view3d === instance && !modelLoading && mode3d) {
-+    modelLoading = true;
++  if (!document.hidden && view3d === instance && !modelLoading && mode3d && snapshot!==lastModelScanSnapshot) {
++    lastModelScanSnapshot=snapshot;modelLoading = true;
 +    instance
 +      .loadModels(
 +        [...(snapshot.players || []), ...(chosen.pov ? [chosen] : [])],
 +        snapshot.entities || [],
-+        () => view3d === instance, snapshot.effects || [], snapshot.corpses||[],()=>schedule3d(),
++        () => view3d === instance&&!document.hidden, snapshot.effects || [], snapshot.corpses||[],()=>schedule3d(),
 +      )
 +      .then((changed) => {
 +        if (view3d === instance && changed) schedule3d();
 +      })
 +      .catch((e) => console.warn("Model loading failed:", e.message))
 +      .finally(() => {
-+        if (view3d === instance) modelLoading = false;
++        if(view3d===instance){modelLoading=false;if(!document.hidden&&lastModelScanSnapshot!==frame)schedule3d();}
 +      });
 +  }
 +}
++function cancelScheduledDraws(){
++  if(draw3dRaf!==null)cancelAnimationFrame(draw3dRaf);
++  if(draw3dTimer!==null)clearTimeout(draw3dTimer);
++  if(draw2dRaf!==null)cancelAnimationFrame(draw2dRaf);
++  draw3dRaf=draw3dTimer=draw2dRaf=null;drawScheduled=false;
++}
 +function schedule3d() {
-+  if (!mode3d || !view3d || !frame) return;
++  if (document.hidden||!mode3d || !view3d || !frame) return;
 +  if (drawing3d) { renderDirty = true; return; }
 +  if (drawScheduled) return;
 +  drawScheduled = true;
 +  const next = (now) => {
-+    if (!mode3d || !view3d || !frame) { drawScheduled = false; return; }
-+    if (
-+      playing &&
-+      fpsLimit &&
-+      lastRenderedAt &&
-+      now - lastRenderedAt < 1000 / fpsLimit - 0.8
-+    ) {
-+      requestAnimationFrame(next);
++    draw3dRaf=null;
++    if(document.hidden||!mode3d||!view3d||!frame){drawScheduled=false;return;}
++    const wait=playing&&fpsLimit&&lastRenderedAt?1000/fpsLimit-(now-lastRenderedAt):0;
++    if(wait>.8){
++      // A low frame cap should not spin a RAF loop on a high-refresh screen.
++      if(wait>8)draw3dTimer=setTimeout(()=>{draw3dTimer=null;draw3dRaf=requestAnimationFrame(next);},Math.max(1,wait-8));
++      else draw3dRaf=requestAnimationFrame(next);
 +      return;
 +    }
 +    drawScheduled = false;
 +    lastRenderedAt = now;
 +    render3d();
 +  };
-+  requestAnimationFrame(next);
++  draw3dRaf=requestAnimationFrame(next);
 +}
 +
 +function clock(t) {
@@ -11483,11 +11520,15 @@ index 0000000..67cdc3a
 +}
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
 +function stop(present=true) {
++  hiddenPlayIntent=false;
 +  audioWarmGeneration++;audioWarming=false;
 +  previewBuffering=false;
 +  audio.stop(time);
 +  playing = false;wakeLock?.setPlaying(false);
 +  if(playbackTick!==null){cancelAnimationFrame(playbackTick);playbackTick=null;}
++  // Flush a pending cap delay; intentional paused work is not throttled.
++  if(draw3dTimer!==null){cancelScheduledDraws();if(present)draw();}
++  if(meta)updateReplayClock(false);performancePanel?.sync();
 +  // Present the exact paused clock even if the last playback sample was
 +  // coalesced under render backpressure.
 +  if(present&&meta&&frame&&requestedTime!==time)request();
@@ -11503,7 +11544,7 @@ index 0000000..67cdc3a
 +  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
 +  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
-+  stop();
++  stop();demoInputBytes=null;performancePanel?.reset();
 +  meta = null;movement?.update(null,null,null);jumpInspector?.reset();jumpRetry=movementRetry=reviewDataRetry="";geometry?.refresh({mode3d:false,clean:true});aimTelemetry?.clear();aimTelemetry?.resetReference();visibilityHistory?.setMap(null,false);visibilityHistory?.update();bookmarks?.reset();reviewMoments?.reset();soundEvidence?.reset();reviewLoop.reset();reviewLoopUi?.refresh();previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
 +  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
 +  frame = null;
@@ -11583,7 +11624,7 @@ index 0000000..67cdc3a
 +  }
 +  const gen = ++generation;
 +  clear();
-+  demoMetadata.setFile(file);void bookmarks?.setFile(file,example);
++  demoInputBytes=file.size;demoMetadata.setFile(file);void bookmarks?.setFile(file,example);
 +  if(example)examplePlan={example,gen,ready:false,started:false,position,autoplay:position?.autoplay!==false,assetController:new AbortController()};
 +  restart();
 +  $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
@@ -11638,7 +11679,7 @@ index 0000000..67cdc3a
 +    // but present only the actual recorded Playback section to POV viewers.
 +    const rawStart=m.meta.start;
 +    const start=!m.meta.hltv&&Number.isFinite(m.meta.playbackStart)&&m.meta.playbackStart>=rawStart&&m.meta.playbackStart<m.meta.end?m.meta.playbackStart:rawStart;
-+    meta={...m.meta,rawStart,start};
++    meta={...m.meta,rawStart,start};performancePanel?.refresh(true);
 +    if(!upgrading&&!meta.hltv)selected=meta.localSlot??0;
 +    if(!partial)inspector.load(m.inventory||[],meta,m.wireSummary);
 +    effectAssets = m.effectAssets || [];
@@ -11749,7 +11790,7 @@ index 0000000..67cdc3a
 +      // queued prefix frame and rebuild the exact final map-dependent index.
 +      frame=null;pending=false;drawnReq=req+1;
 +      if(!partial&&mapBytes&&polys.length){const bytes=mapBytes.slice(0);worker.postMessage({kind:"map",bytes,source:manualMap?"local":sample?.bsp?"example":"stock"},[bytes]);}
-+      if(resume){playing=true;last=performance.now();setControl($("play"),"pause","Pause","Space");ensurePlaybackTick();}
++      if(resume){if(document.hidden)hiddenPlayIntent=true;else{playing=true;wakeLock?.setPlaying(true);last=performance.now();setControl($("play"),"pause","Pause","Space");ensurePlaybackTick();}}
 +    }
 +    seek(time);
 +    if(!upgrading)loadStock(meta.map, generation);
@@ -11778,6 +11819,7 @@ index 0000000..67cdc3a
 +    return;
 +  }
 +  if (m.kind === "frame") {
++    performancePanel?.decoder(m.decodeMs);
 +    if(m.stepEpoch!==undefined&&m.stepEpoch!==stepEpoch){
 +      // A seek/play/load superseded this operation. Do not move its clock.
 +      if(m.request===req){pending=false;request();}
@@ -11800,18 +11842,26 @@ index 0000000..67cdc3a
 +          examplePlan.slotUnavailable=Number.isInteger(examplePlan.position?.slot);selected=0;
 +        }
 +      }
-+      if (changed) {
++      if (changed&&!document.hidden) {
 +        updateHUD();
 +        updateAudioListener();
 +        draw();
 +      }
-+      if(examplePlan?.ready&&!examplePlan.started&&frame){
-+        const plan=examplePlan;plan.started=true;
-+        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){if(plan.autoplay!==false&&!playing)toggle();if(plan.slotUnavailable)shortcutNotice("Player unavailable at this time · auto follow");if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
-+      }
++      startVisibleExample();
 +    }
 +    if (urgentFrame || requestedTime !== time) request();
 +  }
++}
++// A fetched example may finish while its tab is hidden. Retain the data,
++// but avoid creating a GPU renderer or starting playback until it is visible.
++function startVisibleExample(){
++  if(document.hidden||!examplePlan?.ready||examplePlan.started||!frame)return;
++  const plan=examplePlan;plan.started=true;
++  void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){
++    if(plan.autoplay!==false&&!playing){if(document.hidden)hiddenPlayIntent=true;else toggle();}
++    if(plan.slotUnavailable&&!document.hidden)shortcutNotice("Player unavailable at this time · auto follow");
++    if(innerWidth<800&&!document.hidden)$("viewer").scrollIntoView({block:"start",behavior:"instant"});
++  }});
 +}
 +async function loadStock(name, gen) {
 +  if (!/^[a-z0-9_-]+$/i.test(name)) return;
@@ -11870,15 +11920,17 @@ index 0000000..67cdc3a
 + return {...extra,...((aimHistoryEnabled||mode3d&&aimTelemetry?.enabled)?{aimHistoryMs:aimTelemetry?.enabled?AIM_TELEMETRY_MS:aimHistoryMs,aimHistorySlot:slot,aimHistoryPov:meta?.hltv===false&&(!selected||selected===meta.localSlot)}:{}),...(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv?{hltvRecoilSlot:slot}:{})};
 +}
 +function request() {
-+  if (!meta || pending) return;
++  if (document.hidden||!meta || pending) return;
++  const now=performance.now();
++  if(playing&&!mode3d&&!urgentFrame&&fpsLimit&&now-lastRequestedAt<1000/fpsLimit-2)return;
 +  // Manual seeks, pause and map invalidations remain exact. Backpressure
 +  // applies only to intermediate playback samples on a ready 3D renderer.
 +  if (!urgentFrame && playing && mode3d && view3d && frame && submittedFrame!==frame) return;
 +  if (!urgentFrame && frame && requestedTime===time) return;
 +  urgentFrame = false;
 +  pending = true;
-+  requestedTime = time;
-+  worker.postMessage({ kind: "frame", time, request: ++req,...aimHistoryRequest() });
++  requestedTime = time;lastRequestedAt=now;
++  worker.postMessage({ kind: "frame", time, request: ++req,measure:performancePanel?.enabled===true,...aimHistoryRequest() });
 +}
 +function seek(t, continuous = false) {
 +  if (!meta) return;
@@ -11895,6 +11947,9 @@ index 0000000..67cdc3a
 +  request();
 +}
 +function updateReplayClock(continuous=false){
++  const now=performance.now();
++  if(continuous&&now-lastClockUpdate<1000/60-.8)return;
++  lastClockUpdate=now;
 +  soundEvidence?.update(time);visibilityHistory?.update();
 +  showRecordedMessages();
 +  if(Number($("seek").value)!==time)$("seek").value = time;
@@ -12255,14 +12310,24 @@ index 0000000..67cdc3a
 +  }
 +}
 +function draw() {
++  if(document.hidden)return;
 +  playerActions.refreshLayout();povAnalysis.refreshLayout();
-+  if (mode3d) {
-+    schedule3d();
-+    return;
++  if (mode3d) {schedule3d();return;}
++  if(playing){
++    if(draw2dRaf!==null)cancelAnimationFrame(draw2dRaf);
++    draw2dRaf=null;paint2d();return;
 +  }
-+  const bomb=frame?timeline.at(frame.time).bomb:null;
-+  radar.draw(canvas, radarActors(frame,frame?timeline.at(frame.time):null,meta), observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0,radarOptions(frame));
++  if(draw2dRaf!==null)return;
++  draw2dRaf=requestAnimationFrame(()=>{draw2dRaf=null;paint2d();});
 +}
++function paint2d(){
++  if(document.hidden||mode3d)return;
++  const start=performancePanel?.enabled?performance.now():null;
++  const state=frame?timeline.at(frame.time):null,bomb=state?.bomb;
++  radar.draw(canvas,radarActors(frame,state,meta),observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0,radarOptions(frame));
++  if(start!==null){const now=performance.now();performancePanel?.drawn({main:now-start,now,backend:"2d"});}
++}
++
 +function updateAudioListener() {
 +  const p = observedTarget(frame, selected, chase);
 +  const positions = new Map(
@@ -12275,17 +12340,18 @@ index 0000000..67cdc3a
 +}
 +function toggle() {
 +  if (!meta) return;
++  if(document.hidden){hiddenPlayIntent=!hiddenPlayIntent;return;}
 +  cancelFrameStep();
 +  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
 +  if (playing) {
 +    stop();
 +    return;
 +  }
-+  playing = true;wakeLock?.setPlaying(true);
++  playing = true;wakeLock?.setPlaying(true);lastRequestedAt=-Infinity;performancePanel?.sync();
 +  if(reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);
 +  updateAudioListener();
 +  if (playing && time >= meta.end) {
-+    if(previewActive){playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
++    if(previewActive){playing=false;wakeLock?.setPlaying(false);performancePanel?.sync();previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
 +    seek(meta.start);
 +  }
 +  setControl($("play"), playing ? "pause" : "play", playing ? "Pause" : "Play", "Space");
@@ -12295,11 +12361,11 @@ index 0000000..67cdc3a
 +  ensurePlaybackTick();
 +}
 +function ensurePlaybackTick(){
-+  if(playing&&playbackTick===null)playbackTick=requestAnimationFrame(tick);
++  if(!document.hidden&&playing&&playbackTick===null)playbackTick=requestAnimationFrame(tick);
 +}
 +function tick(t) {
 +  playbackTick=null;
-+  if (playing && meta && !audioWarming) {
++  if (!document.hidden && playing && meta && !audioWarming) {
 +    const dt = Math.min(0.25, (t - last) / 1000);
 +    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
 +    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
@@ -12312,7 +12378,7 @@ index 0000000..67cdc3a
 +    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001,reviewLoop.enabled?reviewLoop.b:Infinity),rate,time);
 +    seek(target, true);
 +    if(time>=meta.end){
-+      if(previewActive){audio.stop(time);playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";}
++      if(previewActive){audio.stop(time);playing=false;wakeLock?.setPlaying(false);previewBuffering=true;performancePanel?.sync();$("previewNotice").textContent="Buffering · waiting for decoded frames";}
 +      else stop();
 +    }
 +  }
@@ -12588,7 +12654,7 @@ index 0000000..67cdc3a
 +}catch{}
 +$("fpsLimit").onchange = (e) => {
 +  fpsLimit = Number(e.target.value);
-+  lastRenderedAt = 0;
++  lastRenderedAt = 0;lastRequestedAt=-Infinity;performancePanel?.sync();
 +  try{localStorage.setItem("replay.fpsLimit",String(fpsLimit));}catch{}
 +};
 +$("gpuBackend").onchange = $("renderThread").onchange = $("antiAlias").onchange = () => {
@@ -12671,9 +12737,9 @@ index 0000000..67cdc3a
 +  clearTimeout(fullscreenIdleTimer);
 +  const viewer=$("viewer");
 +  viewer.dataset.controlsIdle="false";fullscreenControls.inert=false;
-+  if(!fullscreenActive()||!meta)return;
++  if(document.hidden||!fullscreenActive()||!meta)return;
 +  fullscreenIdleTimer=setTimeout(function idle(){
-+    if(!fullscreenActive()||!meta)return;
++    if(document.hidden||!fullscreenActive()||!meta)return;
 +    if(controlsBusy()){fullscreenIdleTimer=setTimeout(idle,500);return;}
 +    roundPreview.hide();viewer.dataset.controlsIdle="true";fullscreenControls.inert=true;
 +  },2500);
@@ -12798,6 +12864,7 @@ index 0000000..67cdc3a
 +const shortcuts=[
 + ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],["Shift+I / Shift+O","Set repeat A / B"],["Shift+L","Toggle A–B repeat"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Right click / Shift+F10","Fullscreen replay actions"],["Touch and hold","Fullscreen replay actions on touch screens"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
++const shortcutLayoutNote=document.createElement("small");shortcutLayoutNote.className="muted";shortcutLayoutNote.textContent="Shortcuts follow physical keys, regardless of keyboard language.";$("shortcutGrid").before(shortcutLayoutNote);
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
 +function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
 +$("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
@@ -12819,15 +12886,15 @@ index 0000000..67cdc3a
 +  // Native keyboard scrolling/focus and select controls work in the history.
 +  // Escape closes it before any fullscreen or camera action.
 +  if(chatHistory.open){
-+    if(e.key==="Escape"||e.code==="KeyY"&&!isTextControl(e)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
++    if(e.key==="Escape"||e.code==="KeyY"&&!e.isComposing&&e.keyCode!==229&&!isTextControl(e)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
 +      e.preventDefault();chatHistory.close();showRecordedMessages();
 +    }
 +    return;
 +  }
 +  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
 +  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&e.target?.id==="seek";
-+  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
-+  const key=e.key.toLowerCase();
++  if(inspector.open||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
++  const key=shortcutKey(e);
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
 +  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);shortcutNotice("Help closed");}return;}
 +  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
@@ -12880,7 +12947,7 @@ index 0000000..67cdc3a
 +document.addEventListener("keyup",e=>{freeCamera.keyUp(e);releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
 +window.addEventListener("blur",()=>{releaseFrameStep();scoreboardHeld=false;showScoreboard();});
 +document.addEventListener("fullscreenchange",()=>{rotationFullscreen?.observeExit();fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
-+new ResizeObserver(draw).observe(canvas);
++new ResizeObserver(()=>{if(!mode3d)draw();}).observe(canvas);
 +new ResizeObserver(() => {
 +  renderSize = null;
 +  if (mode3d) schedule3d();
@@ -12894,7 +12961,26 @@ index 0000000..67cdc3a
 +  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
 +});
 +document.addEventListener("visibilitychange", () => {
-+  if (document.hidden){releaseFrameStep();if(playing||previewBuffering)stop();}
++  if(document.hidden){
++    const wasPlaying=playing||previewBuffering||hiddenPlayIntent;
++    cancelFrameStep();viewportZoom.finish();cancelScheduledDraws();lastModelScanSnapshot=null;clearTimeout(fullscreenIdleTimer);
++    if(playing||previewBuffering)stop(false);
++    hiddenPlayIntent=wasPlaying;
++    performancePanel?.sync();return;
++  }
++  const resume=hiddenPlayIntent;hiddenPlayIntent=false;
++  performancePanel?.sync();if(!meta)return;if(fullscreenActive())fullscreenControlsAwake();
++  // A hidden in-flight reply may have updated the logical snapshot without
++  // presenting it. One visible invalidation restores the exact still image.
++  renderSize=null;if(frame){updateHUD();updateAudioListener();}draw();if(requestedTime!==time||!frame||urgentFrame)request();
++  if(resume)toggle();
++  startVisibleExample();
++});
++const hoverReplay=$("viewer");
++hoverReplay.addEventListener("pointerover",e=>{
++  if(document.hidden||playing||!meta||e.pointerType==="touch")return;
++  const interactive=e.target.closest?.("button,input,select,summary,.field");
++  if(interactive&&!interactive.contains(e.relatedTarget))draw();
 +});
 +// Only review presentation options are profile-specific. Match and Review
 +// remember their own values during the session; Clean is strictly visual.
@@ -12916,11 +13002,14 @@ index 0000000..67cdc3a
 +  aimHistoryRetry="";hltvRecoilRetry="";syncAimReviewControls();applyHudMode();
 +  aimTelemetry?.setActive(next==="review");movement?.refreshLayout();jumpInspector?.refresh();jumpRetry=movementRetry=reviewDataRetry="";
 +  if(meta&&(aimHistoryEnabled||aimTelemetry?.enabled||hltvRecoilEstimateEnabled||next==="review"&&(geometry?.state().history||movement?.wantsHistory||jumpInspector?.wantsHistory))){urgentFrame=true;request();}
-+  draw();if(meta)shortcutNotice(next[0].toUpperCase()+next.slice(1)+" profile");
++  performancePanel?.sync();draw();if(meta)shortcutNotice(next[0].toUpperCase()+next.slice(1)+" profile");
 +}
 +replayLayout=installReplayLayout({
 +  onProfile:applyViewingProfile,
-+  onDisplay:root=>{wakeLock=createReplayWakeLock(root);rotationFullscreen=attachRotationFullscreen(root,{active:()=>fullscreenActive()||!!document.fullscreenElement||fullscreenPending,enter:enterRotationFullscreen,exit:exitRotationFullscreen});},
++  onDisplay:root=>{performancePanel=attachReplayPerformance(root,$("viewer"),()=>{
++    const c=mode3d?$("canvas3d"):canvas,cssWidth=c.clientWidth,width=mode3d?renderSize?.width:c.width,height=mode3d?renderSize?.height:c.height;
++    return {playing, fpsLimit, demoBytes:demoInputBytes, width,height,scale:cssWidth&&width?width/cssWidth:null,backend:mode3d&&view3d?view3d.backend.toUpperCase()+" · "+view3d.thread+" · "+view3d.samples+"× MSAA":"Canvas 2D · main",adapter:mode3d?view3d?.adapter:null,time:meta?preciseClock(time-meta.start)+" / "+(Number.isFinite(frame?.sampleTime)?frame.sampleTime.toFixed(3)+" s stored":"—"):null,frames:meta?.frames};
++  });wakeLock=createReplayWakeLock(root);rotationFullscreen=attachRotationFullscreen(root,{active:()=>fullscreenActive()||!!document.fullscreenElement||fullscreenPending,enter:enterRotationFullscreen,exit:exitRotationFullscreen});},
 +  onNameLabels:value=>{xrayNamesEnabled=value;draw();},
 +  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
 +  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
@@ -13538,7 +13627,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..510662a
+index 0000000..9284471
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -13552,7 +13641,7 @@ index 0000000..510662a
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-shortcuts.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -13605,7 +13694,7 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/render-worker.js b/web/render-worker.js
 new file mode 100644
-index 0000000..89b767b
+index 0000000..53ec79d
 --- /dev/null
 +++ b/web/render-worker.js
 @@ -0,0 +1,59 @@
@@ -13627,7 +13716,7 @@ index 0000000..89b767b
 +        m.samples,
 +      );
 +      renderer = r.renderer;
-+      reply({ backend: r.backend, samples: r.samples });
++      reply({ backend: r.backend, samples: r.samples, adapter:r.adapter });
 +    } else if (!renderer) throw Error("Renderer unavailable");
 +    else if (m.kind === "render") {
 +      const start = performance.now();
@@ -19513,6 +19602,94 @@ index 0000000..978fbb8
 +    }return out;
 +  }catch{return [];}
 +}
+diff --git a/web/replay-performance.js b/web/replay-performance.js
+new file mode 100644
+index 0000000..b69c9a1
+--- /dev/null
++++ b/web/replay-performance.js
+@@ -0,0 +1,82 @@
++// Bounded, opt-in telemetry. No polling, GPU readbacks or continuous graph RAF.
++// Frame rate is measured from completed application draws, not the display's
++// refresh rate. CPU timings are elapsed synchronous work (not utilization).
++const WINDOW=2000,IDLE=1000,MAX=240;
++const fmt=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):"—";
++const millis=n=>Number.isFinite(n)?fmt(n)+" ms":"—";
++const mib=n=>Number.isFinite(n)?fmt(n/1048576)+" MiB":"—";
++const release=/\/releases\/([a-f0-9]{24})\//.exec(import.meta.url)?.[1]||"Development";
++export function summarizeFrameTimes(intervals,budget){
++ const valid=intervals.filter(x=>Number.isFinite(x)&&x>0);
++ if(!valid.length)return {fps:null,mean:null,slowest1:null,late:0,count:0};
++ const mean=valid.reduce((a,b)=>a+b,0)/valid.length;
++ const slowest=[...valid].sort((a,b)=>b-a).slice(0,Math.ceil(valid.length*.01));
++ return {fps:1000/mean,mean,slowest1:slowest.reduce((a,b)=>a+b,0)/slowest.length,
++  late:valid.filter(x=>x>budget*1.5).length,count:valid.length};
++}
++export function attachReplayPerformance(root,viewer,context){
++ const label=document.createElement("label"),toggle=document.createElement("input");
++ toggle.type="checkbox";toggle.id="performanceToggle";
++ label.append("Performance diagnostics",toggle);root.append(label);
++ const note=document.createElement("small");note.className="layout-note";note.textContent="Measured draw cadence, CPU work and rendering details. Paused and hidden playback does not continuously draw.";root.append(note);
++ const panel=document.createElement("aside");panel.id="performancePanel";panel.className="performance-panel";panel.hidden=true;panel.setAttribute("aria-label","Performance diagnostics");
++ const html=`<header><strong>Performance</strong><span data-perf="state" class="perf-state">Idle</span><button type="button" class="perf-close" aria-label="Hide performance diagnostics">×</button></header>
++ <div class="perf-top"><div><strong data-perf="fps">0</strong><span>DRAW FPS</span><small data-perf="budget"></small></div><dl><div><dt>Frame interval</dt><dd data-perf="mean">—</dd></div><div><dt>Slowest 1%</dt><dd data-perf="slowest">—</dd></div><div><dt>Late intervals</dt><dd data-perf="late">—</dd></div></dl></div>
++ <div class="perf-chart"><svg viewBox="0 0 280 55" role="img" aria-label="Recent frame intervals in milliseconds" preserveAspectRatio="none"><path data-perf-guide fill="none" stroke="#71819c" stroke-dasharray="2 3"/><path data-perf-path fill="none" stroke="#9cdbbd" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg><div><small data-perf="chartScale"></small><small>Recent 2 s</small></div></div>
++ <dl class="perf-details"><div><dt>Last main CPU / draw</dt><dd data-perf="main">—</dd></div><div><dt>Last renderer CPU / submit</dt><dd data-perf="render">—</dd></div><div><dt>Last decoder work</dt><dd data-perf="decoder">—</dd></div><div><dt>GPU duration</dt><dd data-perf="gpu">Not measured</dd></div><div><dt>JS heap (main, approx.)</dt><dd data-perf="heap">—</dd></div><div><dt>DEM input size</dt><dd data-perf="demoBytes">—</dd></div><div><dt>Renderer</dt><dd data-perf="backend">—</dd></div><div><dt>Adapter</dt><dd data-perf="adapter">—</dd></div><div><dt>Render pixels</dt><dd data-perf="viewport">—</dd></div><div><dt>Recorded time / sample</dt><dd data-perf="time">—</dd></div><div><dt>Decoded snapshots</dt><dd data-perf="snapshots">—</dd></div><div><dt>Completed draws</dt><dd data-perf="draws">0</dd></div><div><dt>Release</dt><dd data-perf="release"></dd></div></dl>
++ <button type="button" class="perf-copy"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor"/><path d="M3 11H2V2h9v1" fill="none" stroke="currentColor"/></svg>Copy report</button><small class="perf-foot">Local metrics only. Draws ≠ display refresh; late = over 1.5× budget. CPU timings include command submission, not GPU completion.</small><textarea hidden readonly aria-label="Copy diagnostic report"></textarea>`;
++ // This template is static, never uses recording data or user-provided HTML.
++ panel.innerHTML=html;viewer.querySelector(".field").append(panel);
++ const fields=Object.fromEntries([...panel.querySelectorAll("[data-perf]")].map(e=>[e.dataset.perf,e]));
++ const guide=panel.querySelector("[data-perf-guide]"),path=panel.querySelector("[data-perf-path]"),copy=panel.querySelector(".perf-copy"),fallback=panel.querySelector("textarea");
++ let enabled=false,records=[],previous=null,lastDraw=null,lastUpdate=-Infinity,decoder=null,draws=0,timer=null,mode=null,report="";
++ let lastCpu=null;
++ const visible=()=>enabled&&viewer.dataset.profile!=="clean"&&!document.hidden;
++ const set=(key,value)=>{const el=fields[key];if(el.textContent!==String(value))el.textContent=value;};
++ const clearTimer=()=>{if(timer!==null)clearTimeout(timer);timer=null;};
++ const resetCadence=()=>{records=[];previous=null;lastDraw=null;lastUpdate=-Infinity;clearTimer();};
++ function expire(){
++  timer=null;if(!visible())return;
++  const now=performance.now();
++  if(lastDraw!==null&&now-lastDraw<IDLE){timer=setTimeout(expire,Math.max(1,IDLE-(now-lastDraw)));return;}
++  refresh(true);
++ }
++ function refresh(force=false){
++  panel.hidden=!visible();if(!visible()){clearTimer();return;}
++  const now=performance.now();if(!force&&now-lastUpdate<250)return;lastUpdate=now;
++  const c=context(),budget=1000/(c.fpsLimit||60),recent=records.filter(r=>r.time>=now-WINDOW);
++  const idle=lastDraw===null||now-lastDraw>=IDLE;
++  const times=idle?[]:recent.map(r=>r.interval),s=summarizeFrameTimes(times,budget);
++  set("state",c.playing?(idle?"WAITING":"PLAYING"):(idle?"IDLE · PAUSED":"PAUSED · DRAW"));
++  panel.dataset.idle=String(idle);set("fps",idle?"0":s.fps===null?"—":Math.round(s.fps));set("budget",c.fpsLimit?c.fpsLimit+" FPS cap":"60 FPS reference");
++  set("mean",millis(s.mean));set("slowest",millis(s.slowest1));set("late",s.count?String(s.late)+" / "+s.count:"—");
++  const limit=Math.max(budget*2, ...times);
++  set("chartScale",fmt(limit,0)+" ms");
++  const y=v=>55-Math.min(limit,v)*53/limit;
++  guide.setAttribute("d",`M0 ${y(budget)}H280`);
++  path.setAttribute("d",times.length?times.map((v,i)=>`${i?'L':'M'} ${fmt(i*280/Math.max(1,times.length-1),2)} ${fmt(y(v),2)}`).join(" "):"");
++  const cpu=lastCpu||{};set("main",millis(cpu.main));set("render",millis(cpu.render));set("decoder",millis(decoder));
++  const heap=performance.memory?.usedJSHeapSize;set("heap",Number.isFinite(heap)?mib(heap):"Unavailable");
++  set("demoBytes",mib(c.demoBytes));set("backend",c.backend||"—");set("adapter",c.adapter||"Unavailable");
++  set("viewport",c.width&&c.height?c.width+" × "+c.height+(Number.isFinite(c.scale)?" · "+Math.round(c.scale*100)+"% of CSS pixels":""):"—");
++  set("time",c.time??"—");set("snapshots",Number.isFinite(c.frames)?c.frames.toLocaleString("en-US"):"—");set("draws",draws.toLocaleString("en-US"));set("release",release);
++  report="CS replay performance · "+fields.state.textContent+"\n"+[
++   ["Draw FPS",fields.fps.textContent],["Budget",fields.budget.textContent],...Array.from(panel.querySelectorAll("dl>div"),e=>[e.querySelector("dt").textContent,e.querySelector("dd").textContent])
++  ].map(([k,v])=>k+": "+v).join("\n")+"\nFrame metrics: "+panel.querySelector(".perf-foot").textContent;
++ }
++ function sync(){resetCadence();refresh(true);}
++ function setEnabled(v){enabled=v;toggle.checked=v;draws=0;decoder=null;lastCpu=null;panel.scrollTop=0;sync();if(!v){fallback.hidden=true;copy.textContent="Copy report";}}
++ toggle.addEventListener("change",()=>setEnabled(toggle.checked));panel.querySelector(".perf-close").onclick=()=>setEnabled(false);
++ copy.onclick=async()=>{refresh(true);try{await navigator.clipboard.writeText(report);copy.textContent="Copied";}catch{fallback.hidden=false;fallback.value=report;fallback.select();copy.textContent="Select & copy report";}};
++ return {get enabled(){return visible();},refresh,sync,
++  decoder(ms){if(visible()&&Number.isFinite(ms))decoder=ms;},
++  drawn({main=null,render=null,now=performance.now(),backend=null}={}){
++   if(!visible())return;
++   if(backend!==mode){resetCadence();lastCpu=null;mode=backend;}
++   if(previous!==null&&now-previous<IDLE){records.push({time:now,interval:now-previous});if(records.length>MAX)records.shift();}
++   else records=[];
++   previous=lastDraw=now;lastCpu={main,render};draws++;if(timer===null)timer=setTimeout(expire,IDLE);refresh();
++  },
++  reset(){draws=0;decoder=null;lastCpu=null;mode=null;sync();}
++ };
++}
 diff --git a/web/replay-player-actions.js b/web/replay-player-actions.js
 new file mode 100644
 index 0000000..b54d53a
@@ -21133,6 +21310,34 @@ index 0000000..280013c
 + sync();
 + return {setReady(v){ready=!!v;sync(false,true);},manualExit:()=>controller.manualExit(),observeExit:()=>controller.observeExit(),get owned(){return controller.owned;}};
 +}
+diff --git a/web/replay-shortcuts.js b/web/replay-shortcuts.js
+new file mode 100644
+index 0000000..cd98b6b
+--- /dev/null
++++ b/web/replay-shortcuts.js
+@@ -0,0 +1,22 @@
++// The physical key, not the typed character, defines player controls.
++// This keeps QWERTY-labelled bindings usable on Cyrillic, AZERTY etc.
++// Text input, modifiers, IME handling remain the caller's responsibility.
++export function shortcutKey(event){
++ const code=event.code||"",shift=!!event.shiftKey;
++ if(/^Key[A-Z]$/.test(code))return code.slice(3).toLowerCase();
++ if(/^Digit[0-9]$/.test(code))return shift?"":code.slice(5);
++ if(/^Numpad[0-9]$/.test(code))return /^[0-9]$/.test(event.key||"")?code.slice(6):(event.key||"").toLowerCase();
++ switch(code){
++  case "Comma":return shift?"<":",";
++  case "Period":return shift?">":".";
++  case "BracketLeft":return shift?"{":"[";
++  case "BracketRight":return shift?"}":"]";
++  case "Slash":return shift?"?":"/";
++  case "Equal":return shift?"+":"=";
++  case "Minus":return shift?"_":"-";
++  case "NumpadAdd":return "+";
++  case "NumpadSubtract":return "-";
++  case "Space":return " ";
++  default:return (event.key||"").toLowerCase();
++ }
++}
 diff --git a/web/replay-snapshot-inspector.js b/web/replay-snapshot-inspector.js
 new file mode 100644
 index 0000000..f931651
@@ -21600,10 +21805,11 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..4587995
+index 0000000..228d70a
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,698 @@
++import {shortcutKey} from "./replay-shortcuts.js";
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
 +// Weapon/equipment glyphs: pinned Valve art in replay-weapon-icons.svg.
@@ -22019,10 +22225,11 @@ index 0000000..4587995
 +    viewport.addEventListener("gestureend",e=>{if(this.touchGesture){e.preventDefault();return;}if(!this.gesture)return;e.preventDefault();this.gesture=null;},{passive:false});
 +    viewport.addEventListener("dblclick",e=>{if(!e.target.closest("button,input"))this.reset();});
 +    viewport.addEventListener("keydown",e=>{
-+      if(e.target!==viewport||!this.active)return;
-+      if(["+","=","-","_","0"].includes(e.key)){
++      if(e.target!==viewport||!this.active||e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return;
++      const key=shortcutKey(e);
++      if(["+","=","-","_","0"].includes(key)){
 +        e.preventDefault();e.stopPropagation();
-+        if(e.key==="0")this.reset();else this.zoomAt(this.scale*(e.key==="-"||e.key==="_"?1/1.5:1.5),this.viewport.clientWidth/2);
++        if(key==="0")this.reset();else this.zoomAt(this.scale*(key==="-"||key==="_"?1/1.5:1.5),this.viewport.clientWidth/2);
 +      }else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
 +        e.preventDefault();e.stopPropagation();viewport.scrollLeft+=(e.key==="ArrowLeft"?-1:1)*viewport.clientWidth*.3;
 +      }
@@ -22914,10 +23121,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..cbad016
+index 0000000..2c62ada
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3143 @@
+@@ -0,0 +1,3202 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -26060,6 +26267,65 @@ index 0000000..cbad016
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-chart svg{max-height:166px}
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-table-scroll{min-height:120px;max-height:155px}
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-metric{padding:5px 6px}
++}
++
++/* Diagnostics: explicit opt-in, independent from replay rendering. */
++.performance-panel[hidden],.performance-panel textarea[hidden]{display:none!important}
++#viewer .performance-panel{position:absolute;z-index:20;right:10px;top:10px;width:min(330px,calc(100% - 20px));max-height:calc(100% - 20px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;padding:12px;background:rgba(15,21,30,.97);border:1px solid #39495c;border-radius:10px;box-shadow:0 6px 20px #0005;color:#e5edf5;font-size:12px;line-height:1.35;font-variant-numeric:tabular-nums;backdrop-filter:none;}
++#viewer:is(:fullscreen,.immersive) .performance-panel{top:calc(var(--hud-score,52px) + 10px);max-height:calc(100% - var(--hud-score,52px) - 20px);}
++#viewer .performance-panel header{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:0;min-height:0;font-size:12px;text-align:left;}
++#viewer .performance-panel header strong{margin-right:auto;letter-spacing:.03em}
++#viewer .perf-state{font-size:9px;font-weight:700;letter-spacing:.055em;color:#a6e2c6;border-radius:4px;padding:3px 6px;background:#1f3a34;white-space:nowrap}
++#viewer .performance-panel[data-idle="true"] .perf-state{color:#b4c5d6;background:#273545}
++#viewer .perf-close{min-width:28px;min-height:27px;padding:0;background:#263344;border:1px solid #415267;border-radius:5px;font:18px/1 system-ui}
++#viewer .perf-top{display:grid;grid-template-columns:37% 1fr;gap:8px;align-items:center}
++#viewer .perf-top>div{display:grid;grid-template-columns:auto auto;align-items:baseline;gap:2px 6px}
++#viewer .perf-top strong{font:800 clamp(32px,3.8vw,52px)/1 system-ui;letter-spacing:-.05em;color:#f4f8ff}
++#viewer .perf-top span{font-size:10px;font-weight:750;color:#9eb0c7;line-height:1.15}
++#viewer .perf-top small{grid-column:1/-1;color:#94a6bb;font-size:10px}
++#viewer .performance-panel dl{margin:0;min-width:0}
++#viewer .performance-panel dl div{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:2px 0}
++#viewer .performance-panel dt{color:#a7bacd;min-width:0;white-space:normal;}
++#viewer .performance-panel dd{text-align:right;margin:0;color:#e8f0fb;min-width:0;overflow-wrap:anywhere;font-weight:650;}
++#viewer .perf-chart{margin:9px 0;padding:5px 7px;background:#1b2635;border-radius:6px}
++#viewer .perf-chart svg{display:block;width:100%;height:44px;background:linear-gradient(180deg,#263447,#1b2635);border-bottom:1px solid #3a4a60}
++#viewer .perf-chart>div{display:flex;justify-content:space-between;color:#91a5bd;font-size:10px;margin-top:3px;}
++#viewer .perf-details{border-top:1px solid #334456;padding-top:5px}
++#viewer .perf-copy{margin-top:9px;width:100%;display:flex;align-items:center;justify-content:center;gap:6px;min-height:33px;background:#293b4c;border:1px solid #43596f;border-radius:6px;font-weight:700}
++#viewer .perf-foot{display:block;margin-top:6px;color:#93a6bc;font-size:9px;line-height:1.3}
++#viewer .performance-panel textarea{width:100%;box-sizing:border-box;min-height:85px;margin-top:6px;font:11px/1.3 monospace;background:#0d1520;color:#e2ecf6;}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .performance-panel{width:min(265px,calc(100% - 12px));right:6px;top:6px;max-height:calc(100% - 12px);padding:8px;font-size:11px;}
++ #viewer .perf-top strong{font-size:34px}
++ #viewer .perf-chart svg{height:30px}
++}
++@media (max-height:480px) and (orientation:landscape){
++ #viewer .performance-panel{width:min(292px,47%);right:6px;top:6px;max-height:calc(100% - 12px);padding:8px;font-size:11px;}
++ #viewer:is(:fullscreen,.immersive) .performance-panel{top:36px;max-height:calc(100% - 42px)}
++ #viewer .perf-top strong{font-size:32px}
++ #viewer .perf-chart svg{height:30px}
++}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .performance-panel{width:47%;padding:6px;max-height:calc(100% - 12px);}
++ #viewer .perf-top{grid-template-columns:1fr;gap:4px;}
++ #viewer .perf-top>div{grid-template-columns:auto 1fr}
++ #viewer .perf-top strong{font-size:30px}
++ #viewer .perf-state{font-size:8px;letter-spacing:0;padding:2px 3px}
++ #viewer .perf-close{min-width:24px;min-height:24px}
++}
++#viewer:has(#observerSettings[open]) .performance-panel{visibility:hidden;pointer-events:none}
++/* Keep the primary state and FPS visible when scrolling/copying details. */
++#viewer .performance-panel header{position:sticky;z-index:2;top:-1px;background:#111822;}
++#viewer .performance-panel .perf-top{position:sticky;z-index:1;top:30px;background:#111822;padding-block:2px;}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .performance-panel .perf-top{top:26px;}
++}
++@media (max-width:700px) and (orientation:portrait){
++ #viewer .performance-panel header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;}
++ #viewer .performance-panel header strong{font-size:11px;grid-column:1;grid-row:1;}
++ #viewer .performance-panel header .perf-state{grid-column:1/-1;grid-row:2;justify-self:start;}
++ #viewer .performance-panel header .perf-close{grid-column:2;grid-row:1;}
++ #viewer .performance-panel .perf-top{top:43px;}
 +}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
@@ -31612,6 +31878,122 @@ index 0000000..1b8be21
 +console.log(
 +  "PASS timeline checkpoints, no early event, rewind, actual round outcome, camera cue lookup, effect allowlist, native stereo curve",
 +);
+diff --git a/web/test-performance-browser.mjs b/web/test-performance-browser.mjs
+new file mode 100644
+index 0000000..00e9215
+--- /dev/null
++++ b/web/test-performance-browser.mjs
+@@ -0,0 +1,96 @@
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {chromium} from "playwright";
++import {execFile} from "node:child_process";
++import {promisify} from "node:util";
++import path from "node:path";
++const run=promisify(execFile),root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",cache=process.env.REPLAY_ASSETS;
++const manifest=JSON.parse(await fs.readFile(cache+"/manifest.json")),pending=new Map();
++async function asset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(cache,key);try{return await fs.readFile(dest);}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run("curl",["-fsSL","--max-time","30","--retry","1",root+key,"-o",dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null;}})());
++ return pending.get(key);
++}
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--enable-unsafe-swiftshader","--use-angle=swiftshader","--disable-dev-shm-usage"]});
++const errors=[];
++async function open(url,opts={}){
++ const p=await browser.newPage({viewport:{width:1280,height:800},...opts});p.on("pageerror",e=>{errors.push(e.message);console.error("PAGE ERROR",e.stack||e.message);});
++ await p.addInitScript(()=>{
++  window.counts={raf:0,decode:0,render:0,draw2d:0};
++  const raf=window.requestAnimationFrame;window.requestAnimationFrame=function(fn){window.counts.raf++;return raf.call(this,fn);};
++  const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(msg,...args){if(msg.kind==="frame")window.counts.decode++;if(msg.kind==="render")window.counts.render++;return post.call(this,msg,...args);};
++  const clear=CanvasRenderingContext2D.prototype.clearRect;CanvasRenderingContext2D.prototype.clearRect=function(...args){if(this.canvas.id==="canvas")window.counts.draw2d++;return clear.apply(this,args);};
++  const get=Object.getOwnPropertyDescriptor(Document.prototype,"hidden").get;
++  Object.defineProperty(document,"hidden",{get(){return window.simulatedHidden??get.call(document);}});
++  window.simulateHidden=value=>{window.simulatedHidden=value;document.dispatchEvent(new Event("visibilitychange"));};
++  Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.report=text;}}});
++ });
++ await p.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await p.goto(url);await p.locator("#demo").setInputFiles(process.env.REPLAY_DEM);await p.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:60000});
++ await p.locator("#fpsLimit").evaluate(e=>{e.value="30";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ return p;
++}
++const totals=p=>p.evaluate(()=>({...window.counts}));
++const time=p=>p.locator("#seek").evaluate(e=>+e.value);
++const difference=(a,b)=>Object.fromEntries(Object.keys(a).map(k=>[k,b[k]-a[k]]));
++async function measure(p,ms){const a=await totals(p);await p.waitForTimeout(ms);return difference(a,await totals(p));}
++async function pausedIdle(p){
++ // An outstanding model download may legitimately invalidate a still scene.
++ // Wait for a full quiet window, not just for the first camera pose.
++ await p.waitForTimeout(600);
++ for(let i=0;i<8;i++){const c=await measure(p,1600);if(!c.raf&&!c.decode&&!c.render&&!c.draw2d)return c;if(i===7)return c;}
++}
++async function start(p){await p.locator("#play").click();await p.waitForTimeout(500);}
++async function stop(p){await p.locator("#play").click();await p.waitForTimeout(300);}
++async function active2d(p){await start(p);const c=await measure(p,2300);await stop(p);return c;}
++async function selectPerformance(p){
++ const toggle=p.locator("#performanceToggle");assert(await toggle.isHidden());
++ if(await p.locator("#mobileMore").isVisible())await p.locator("#mobileMore").click();else await p.locator("#observerSettings>summary").click();
++ if(await p.locator("#control-tab-settings").isVisible())await p.locator("#control-tab-settings").click();
++ if(!await toggle.isVisible())await p.locator("details.layout-group").filter({hasText:"Display"}).first().locator("summary").click();
++ await toggle.check();await p.locator("#controlPanelClose").click();await p.waitForSelector("#performancePanel");
++}
++try{
++ if(process.env.BASELINE_URL){
++ const old=await open(process.env.BASELINE_URL);await old.waitForTimeout(1000);
++ console.log("BASELINE 2D explicit 30 cap active (2.3 s):",await active2d(old));
++ console.log("BASELINE 2D idle (1.6 s):",await pausedIdle(old));
++ await old.close();
++ }
++ const p=await open(process.env.REPLAY_URL);assert(await p.locator("#performancePanel").isHidden());
++ await selectPerformance(p);
++ const before=await active2d(p);console.log("MODIFIED 2D explicit 30 cap active (2.3 s):",before);assert(before.decode<=74);
++ const idle2d=await pausedIdle(p);console.log("MODIFIED 2D idle (1.6 s):",idle2d);assert.equal(idle2d.draw2d,0);assert.equal(idle2d.decode,0);assert.equal(idle2d.raf,0);
++ assert.equal(await p.locator("[data-perf=fps]").textContent(),"0");
++ await p.locator(".field").hover({position:{x:400,y:150}});await p.waitForTimeout(250);const once=await totals(p);await p.waitForTimeout(900);assert.equal((await totals(p)).draw2d,once.draw2d);
++ const seekTime=await time(p);await p.keyboard.press("ArrowRight");await p.waitForTimeout(300);assert((await time(p))>seekTime+4.9);
++ await start(p);await p.evaluate(()=>simulateHidden(true));const hiddenTime=await time(p);await p.waitForTimeout(300);const hidden=await measure(p,1000);assert.equal(await time(p),hiddenTime);assert.equal(hidden.decode,0);assert.equal(hidden.draw2d,0);assert.equal(hidden.raf,0);assert(await p.locator("#performancePanel").isHidden());await p.evaluate(()=>simulateHidden(false));await p.waitForTimeout(350);assert((await time(p))>hiddenTime);await stop(p);console.log("PASS hidden 2D retains playback intent and clock, no work",hidden);
++ const backend=process.env.BACKEND||"webgl2";
++ await p.locator("#gpuBackend").evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event("change",{bubbles:true}));},backend);
++ await p.locator("#view3").click();await p.waitForFunction(()=>document.querySelector("#view3d").dataset.cameraPose,null,{timeout:90000});await p.waitForTimeout(2500);
++ console.log("backend",await p.locator("[data-perf=backend]").textContent(),"thread",await p.locator("#view3d").getAttribute("data-thread"));
++ let paused=await pausedIdle(p);console.log("MODIFIED 3D settled idle (1.6 s):",paused);assert.equal(paused.render,0);assert.equal(paused.decode,0);assert.equal(paused.raf,0);
++ assert.equal(await p.locator("[data-perf=fps]").textContent(),"0");
++ let last=await p.locator("#view3d").getAttribute("data-replay-frame-time");await p.keyboard.press("ArrowRight");
++ await p.waitForFunction(t=>Number(document.querySelector("#view3d").dataset.replayFrameTime)>Number(t)+4.9,last);
++ await p.locator("#freeCameraToggle").evaluate(e=>e.click());await p.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").directorSource==="freeCamera");
++ const origin=await p.locator("#view3d").evaluate(e=>JSON.parse(e.dataset.cameraPose).origin);
++ await p.keyboard.down("w");await p.waitForTimeout(500);await p.keyboard.up("w");
++ await p.waitForFunction(old=>Math.hypot(...JSON.parse(document.querySelector("#view3d").dataset.cameraPose).origin.map((v,i)=>v-old[i]))>2,origin);
++ await p.keyboard.press("o");
++ const oldSize=+(await p.locator("#view3d").getAttribute("data-render-width"));await p.setViewportSize({width:1100,height:760});
++ await p.waitForFunction(old=>+document.querySelector("#view3d").dataset.renderWidth!==old,oldSize);
++ assert.notEqual(await p.locator("[data-perf=viewport]").textContent(),"—");
++ await p.locator(".perf-copy").click();assert.match(await p.evaluate(()=>window.report),/GPU duration: Not measured/);
++ assert.match(await p.evaluate(()=>window.report),/DEM input size: \d/);
++ await p.screenshot({path:"/tmp/performance-"+backend+".png"});
++ await start(p);const active3d=await measure(p,2000);await p.evaluate(()=>simulateHidden(true));const ht=await time(p);await p.waitForTimeout(500);const hidden3d=await measure(p,1000);assert.equal(await time(p),ht);assert.equal(hidden3d.decode,0);assert.equal(hidden3d.render,0);assert.equal(hidden3d.raf,0);await p.evaluate(()=>simulateHidden(false));await p.waitForTimeout(350);assert((await time(p))>ht);await stop(p);
++ console.log("3D active (2s)",active3d,"hidden",hidden3d);
++ await p.locator("#profile-clean").click();assert(await p.locator("#performancePanel").isHidden());await p.locator("#profile-match").click();assert(await p.locator("#performancePanel").isVisible());
++ // Verify the panel stays outside the reticle lane even at phone sizes.
++ await p.setViewportSize({width:390,height:844});await p.waitForTimeout(300);
++ let r=await p.locator("#performancePanel").boundingBox(),field=await p.locator(".field").boundingBox();assert(r.width<=field.width*.51&&r.x>=field.x+field.width*.49);await p.screenshot({path:"/tmp/performance-mobile.png"});
++ await p.locator(".perf-close").click();assert(await p.locator("#performancePanel").isHidden());
++ assert.deepEqual(errors,[]);console.log("PASS performance panel, truthful report, Clean profile, immediate seek/free camera/resize, zero settled idle and hidden work.");
++}finally{await browser.close();}
+diff --git a/web/test-performance.mjs b/web/test-performance.mjs
+new file mode 100644
+index 0000000..c3bf2f2
+--- /dev/null
++++ b/web/test-performance.mjs
+@@ -0,0 +1,8 @@
++import assert from "node:assert/strict";
++import {summarizeFrameTimes} from "./replay-performance.js";
++assert.deepEqual(summarizeFrameTimes([],1000/60),{fps:null,mean:null,slowest1:null,late:0,count:0});
++assert.deepEqual(summarizeFrameTimes([10,10,10,30,NaN,-1],10),{fps:1000/15,mean:15,slowest1:30,late:1,count:4});
++const times=Array(200).fill(10);times[12]=80;times[110]=40;
++assert.equal(summarizeFrameTimes(times,10).slowest1,60);
++assert.equal(summarizeFrameTimes(times,10).late,2);
++console.log("PASS bounded frame interval math, slowest 1%, late threshold, no fabricated samples");
 diff --git a/web/test-pickup-audio.mjs b/web/test-pickup-audio.mjs
 new file mode 100644
 index 0000000..5d663dd
@@ -34035,6 +34417,30 @@ index 0000000..23b8f95
 +assert.deepEqual(displayedAt(idx,1),{chat:[],hud:[]});assert.equal(displayedAt(idx,5.5).hud.at(-1).text,'second');assert.deepEqual(displayedAt(idx,6.1).hud.map(x=>x.text),['center']);assert.deepEqual(displayedAt(idx,8.1),{chat:[],hud:[]});assert.equal(displayedAt(idx,2.1).chat[0].text,'hi');
 +if(process.argv.length>2){initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});for(const file of process.argv.slice(2)){const r=new Replay(fs.readFileSync(file));while(!r.step(256)){}const messages=JSON.parse(r.display_messages()),m=messageIndex(messages);assert(messages.every(e=>Number.isFinite(e.time)&&['chat','hud'].includes(e.kind)));assert(!JSON.parse(r.protocol_user_metadata()).some(e=>e.message==='SayText'&&'format' in e));const counts=Object.groupBy(messages,e=>e.source);console.log(file,JSON.stringify(Object.fromEntries(Object.entries(counts).map(([k,v])=>[k,v.length]))),'displayable',m.chat.length,m.hud.length);if(m.chat.length){const e=m.chat[0];assert(displayedAt(m,e.time).chat.some(x=>x.text===e.text));}if(m.hud.length){assert(m.hud.some(e=>displayedAt(m,e.time).hud.some(x=>x.text===e.text)));}r.free();}}
 +console.log('PASS recorded text formatting, safe literal rendering data, independent timing, rewind and channel replacement');
+diff --git a/web/test-replay-shortcuts.mjs b/web/test-replay-shortcuts.mjs
+new file mode 100644
+index 0000000..b3f63d4
+--- /dev/null
++++ b/web/test-replay-shortcuts.mjs
+@@ -0,0 +1,18 @@
++import assert from "node:assert/strict";
++import {shortcutKey as key} from "./replay-shortcuts.js";
++const cyr="фисвуапршолдьтщзйкыегмцчня";
++for(const [i,t] of Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ").entries()){
++ for(const shiftKey of [true,false])assert.equal(key({code:"Key"+t,key:shiftKey?cyr[i].toUpperCase():cyr[i],shiftKey}),t.toLowerCase());
++}
++assert.equal(key({code:"Comma",key:"б"}),",");
++assert.equal(key({code:"Period",key:"Ю",shiftKey:true}),">");
++assert.equal(key({code:"BracketLeft",key:"х"}),"[");
++assert.equal(key({code:"BracketRight",key:"ъ"}),"]");
++assert.equal(key({code:"Slash",key:".",shiftKey:false}),"/");
++assert.equal(key({code:"Slash",key:",",shiftKey:true}),"?");
++assert.equal(key({code:"Digit1",key:"1"}),"1");
++assert.equal(key({code:"Digit1",key:"!",shiftKey:true}),"");
++assert.equal(key({code:"Numpad0",key:"0"}),"0");
++assert.equal(key({code:"Escape",key:"Escape"}),"escape");
++assert.equal(key({key:"x"}),"x");
++console.log("PASS physical Latin shortcut mapping independent of typed character");
 diff --git a/web/test-replay-time.mjs b/web/test-replay-time.mjs
 new file mode 100644
 index 0000000..5c701a4
@@ -34988,6 +35394,48 @@ index 0000000..1167878
 +assert.equal(t.at(5).observedHealthLoss[2],155,"rewind stable");
 +assert.equal(t.at(13).observedHealthLoss[2],160,"checkpoint replay stable");
 +console.log('PASS observed health loss (not attributed damage), dedup, respawn, reset, reconnect, checkpoint and stale armor clear');
+diff --git a/web/test-shortcuts-layout-browser.mjs b/web/test-shortcuts-layout-browser.mjs
+new file mode 100644
+index 0000000..8b7cbe9
+--- /dev/null
++++ b/web/test-shortcuts-layout-browser.mjs
+@@ -0,0 +1,36 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
++ page.on("pageerror",e=>errors.push(e.message));await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++ await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++ await page.locator("#seek").evaluate(e=>{e.value=178.7;e.dispatchEvent(new Event("input",{bubbles:true}));});
++ const cdp=await page.context().newCDPSession(page);
++ const press=async(code,key,modifiers=0)=>{await cdp.send("Input.dispatchKeyEvent",{type:"rawKeyDown",code,key,modifiers});await cdp.send("Input.dispatchKeyEvent",{type:"keyUp",code,key,modifiers});};
++ const xray=page.locator("#xrayToggle"),toast=page.locator("#shortcutToast");
++ const initial=await xray.getAttribute("aria-pressed");
++ await press("KeyX","ч");assert.notEqual(await xray.getAttribute("aria-pressed"),initial);
++ await press("KeyX","x");assert.equal(await xray.getAttribute("aria-pressed"),initial);
++ await press("KeyE","у");assert.equal(await page.locator("#speed").inputValue(),"1.5");
++ await press("KeyQ","й");assert.equal(await page.locator("#speed").inputValue(),"1");
++ await press("Period","Ю",8);assert.equal(await page.locator("#speed").inputValue(),"1.5");
++ await press("Comma","Б",8);assert.equal(await page.locator("#speed").inputValue(),"1");
++ let before=Number(await page.locator("#seek").inputValue());await press("KeyJ","о");assert(Math.abs(Number(await page.locator("#seek").inputValue())-(before-15))<.2);
++ await press("KeyL","д");assert(Math.abs(Number(await page.locator("#seek").inputValue())-before)<.2);
++ await press("BracketLeft","х");assert.match(await toast.textContent(),/Previous round/);
++ await press("BracketRight","ъ");assert.match(await toast.textContent(),/Next round/);
++ await press("KeyH","р");assert.equal(await page.locator("#viewer").getAttribute("data-profile"),"clean");
++ await press("KeyH","р");assert.equal(await page.locator("#viewer").getAttribute("data-profile"),"match");
++ await press("KeyP","з");assert.match(await page.locator("#viewer").getAttribute("class"),/hide-player-keys/);await press("KeyP","з");
++ await press("KeyB","и");assert.equal(await toast.textContent(),"Radar off");await press("KeyB","и");assert.equal(await toast.textContent(),"Radar on");
++ await press("Slash",",",8);await page.locator("#shortcutHelp").waitFor();await press("Escape","Escape");assert(await page.locator("#shortcutHelp").isHidden());
++ // Non-English input and OS/browser shortcuts do not activate playback.
++ await page.evaluate(()=>{const input=document.createElement("textarea");input.id="testInput";document.body.append(input);input.focus();});
++ await press("KeyX","ч");assert.equal(await xray.getAttribute("aria-pressed"),initial);
++ await page.locator("#testInput").evaluate(e=>e.remove());await press("KeyX","ч",4);assert.equal(await xray.getAttribute("aria-pressed"),initial);
++ await page.evaluate(()=>document.body.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyX",key:"Process",isComposing:true,bubbles:true})));assert.equal(await xray.getAttribute("aria-pressed"),initial);
++ assert.deepEqual(errors,[]);
++ console.log("PASS real browser Cyrillic key values with physical codes; X-ray, speed, seek, rounds, radar, profile, help, text/IME/modifier isolation");
++}finally{await browser.close();}
 diff --git a/web/test-sky-depth-pvs-browser.mjs b/web/test-sky-depth-pvs-browser.mjs
 new file mode 100644
 index 0000000..2f8ccb4
@@ -37460,10 +37908,10 @@ index 0000000..43ee852
 +    for name in a.maps:test_pack(a.assets,a.root,name)
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..292af69
+index 0000000..a2cb456
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,505 @@
 +import {applyHDTextures} from "./replay-hd-textures.js";
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -37521,7 +37969,9 @@ index 0000000..292af69
 +    const probe = await adapter.requestDevice();
 +    try {
 +      probe.createPipelineLayout({ bindGroupLayouts: [null] });
-+      return true;
++      let description="";
++      try{const info=adapter.info;description=[info?.vendor,info?.architecture,info?.device,info?.description].filter(Boolean).join(" · ");}catch{}
++      return {adapter:description?description+" (WebGPU probe)":"Unavailable"};
 +    } finally {
 +      probe.destroy();
 +    }
@@ -37649,7 +38099,17 @@ index 0000000..292af69
 +      "3D GPU initialization failed: " +
 +        String(lastError?.message || lastError || "no backend"),
 +    );
-+  return { renderer, backend: chosen, samples: renderer.samples() };
++  let adapter=chosen==="webgpu"?gpuOkay?.adapter:null;
++  if(chosen==="webgl2"){
++    // The existing WebGL context is already initialized. Query its reported
++    // renderer only; do not make a second device or use a GPU readback.
++    try{
++      const gl=canvas.getContext("webgl2"),debug=gl?.getExtension("WEBGL_debug_renderer_info");
++      if(debug)adapter=gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)||null;
++      else if(gl)adapter=gl.getParameter(gl.RENDERER)||null;
++    }catch{}
++  }
++  return { renderer, backend: chosen, samples: renderer.samples(),adapter };
 +}
 +async function workerTransport(canvas, mapName, bsp, wad, sky, preference, samples) {
 +  const thread = new Worker(new URL("./render-worker.js", import.meta.url), {
@@ -37720,7 +38180,7 @@ index 0000000..292af69
 +      20000,
 +    );
 +    return {
-+      backend: init.backend,
++      backend: init.backend,adapter:init.adapter,
 +      samples: init.samples,
 +      thread: "worker",
 +      render(frame, slot, chase, size) {
@@ -37803,7 +38263,7 @@ index 0000000..292af69
 +    }
 +  }
 +  if (!transport) {
-+    const { renderer, backend, samples: actualSamples } = await createRawRenderer(
++    const { renderer, backend, samples: actualSamples,adapter } = await createRawRenderer(
 +      canvas,
 +      mapName,
 +      bsp,
@@ -37813,7 +38273,7 @@ index 0000000..292af69
 +      samples,
 +    );
 +    transport = {
-+      backend,
++      backend,adapter,
 +      samples: actualSamples,
 +      thread: "main",
 +      render(frame, slot, chase, size) {
@@ -37849,7 +38309,7 @@ index 0000000..292af69
 +  }
 +  const added = new Set(), failedModels=new Map();
 +  return {
-+    backend: transport.backend,
++    backend: transport.backend,adapter:transport.adapter,
 +    samples: transport.samples,
 +    thread: transport.thread,
 +    render(frame, slot, chase, size) {
@@ -37959,10 +38419,10 @@ index 0000000..292af69
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..9953f0c
+index 0000000..70e5d0a
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,206 @@
 +import {JumpWindowIndex} from "./replay-jump-stats.js";
 +import {MovementFogIndex} from "./replay-movement-fog.js";
 +import {collectVisibilitySamples} from "./replay-visibility-history.js";
@@ -38079,9 +38539,10 @@ index 0000000..9953f0c
 +    }
 +    if (m.kind === "frame" && decoder){
 +      if(decoding&&previewEnd!==null&&m.time>=previewEnd-4)wantsMorePreview=true;
++      const begin=m.measure?performance.now():null,frame=frameWithAimHistory(previewEnd===null?m.time:Math.min(previewEnd,m.time),m);
 +      self.postMessage({
 +        kind: "frame",
-+        frame: frameWithAimHistory(previewEnd===null?m.time:Math.min(previewEnd,m.time),m),
++        frame,...(begin!==null?{decodeMs:performance.now()-begin}:{}),
 +        request: m.request,
 +      });
 +    }
@@ -38129,10 +38590,12 @@ index 0000000..9953f0c
 +      self.postMessage({kind:"snapshot",request:m.request,...JSON.parse(result)});
 +    }
 +    if(m.kind==="step"&&decoder){
++      const begin=m.measure?performance.now():null;
 +      const end=Math.min(m.end,previewEnd??Infinity);
 +      const time=stepTime(m.time,m.direction,m.rate,(t,d)=>decoder.adjacent_frame_time(t,d),m.start,end,m.heldDelta);
 +      if(decoding&&previewEnd!==null&&time>=previewEnd-4)wantsMorePreview=true;
-+      self.postMessage({kind:"frame",frame:frameWithAimHistory(time,m),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
++      const frame=frameWithAimHistory(time,m);
++      self.postMessage({kind:"frame",frame,...(begin!==null?{decodeMs:performance.now()-begin}:{}),request:m.request,stepEpoch:m.epoch,stepTime:time,stepDirection:m.direction});
 +    }
 +    if (m.kind === "map") {
 +      const bytes = new Uint8Array(m.bytes);

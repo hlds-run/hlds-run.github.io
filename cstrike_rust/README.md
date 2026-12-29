@@ -893,3 +893,19 @@ result); HLTV and remote POV input/ground contact remain unavailable.
 X-ray also highlights actual dropped and planted C4 world-model triangles
 only where hidden by BSP geometry or smoke. Visible model pixels and the
 normal non-X-ray view are unchanged.
+
+### Performance diagnostics and physical shortcuts
+Settings → Display → Performance diagnostics (off by default) displays
+completed draw cadence, frame intervals, slowest 1%, late intervals, CPU
+work, decoder, renderer/backend, known adapter information, render
+resolution, recording size/time and release ID. GPU timing is explicitly
+not measured; JS heap is approximate where the browser exposes it.
+A local report can be copied without uploading anything.
+
+Settled pause and hidden-tab playback are event-driven, with no scheduled
+frame requests or draws. Returning to a visible tab restores the frozen
+playhead and prior play intent. Hover, seek, camera, resize and settings
+changes invalidate the still image on demand. Explicit FPS limits now
+apply to 2D as well; the default remains Off. Physical keyboard codes
+drive replay shortcuts across input languages; text controls and
+OS/browser modifiers retain their normal behavior.
