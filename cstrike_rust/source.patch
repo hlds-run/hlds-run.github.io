@@ -2890,10 +2890,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..8224074
+index 0000000..88eab66
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2414 @@
+@@ -0,0 +1,2427 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2926,6 +2926,7 @@ index 0000000..8224074
 +mod replay_surface_marks;
 +mod replay_local_shells;
 +mod replay_display_text;
++mod replay_corpse_resets;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -3122,6 +3123,8 @@ index 0000000..8224074
 +    replay_effect_index: Option<Vec<Value>>,
 +    replay_decal_index: Vec<Value>,
 +    replay_break_index: Vec<Value>,
++    replay_corpse_index: Vec<Value>,
++    replay_corpse_resets: Vec<f64>,
 +    estimated_decal_index: Vec<Value>,
 +    pov_screen_fades: Vec<(f64, [u8;10])>,
 +}
@@ -3152,6 +3155,8 @@ index 0000000..8224074
 +            replay_effect_index: None,
 +            replay_decal_index: Vec::new(),
 +            replay_break_index: Vec::new(),
++            replay_corpse_index: Vec::new(),
++            replay_corpse_resets: Vec::new(),
 +            estimated_decal_index: Vec::new(),
 +            pov_screen_fades: Vec::new(),
 +        })
@@ -3204,7 +3209,7 @@ index 0000000..8224074
 +    /// snapshots, protocol receipts and original event records remain intact.
 +    pub fn finish_preview(&mut self){
 +        self.frame_index.clear();self.aim_history_cache.clear();self.movement_history_cache.clear();self.pose_history_cache.clear();self.pov_animations.clear();self.pov_fovs.clear();self.pov_deploy_transitions.clear();
-+        self.replay_effect_index=None;self.replay_decal_index.clear();self.replay_break_index.clear();self.pov_screen_fades.clear();
++        self.replay_effect_index=None;self.replay_decal_index.clear();self.replay_break_index.clear();self.replay_corpse_index.clear();self.replay_corpse_resets.clear();self.pov_screen_fades.clear();
 +        self.estimated_decal_index.clear();
 +    }
 +    /// Protocol inventory includes valid framed records independent of entity snapshots.
@@ -3777,6 +3782,8 @@ index 0000000..8224074
 +            if self.player.world.is_hltv {attach_flash_poses(&mut self.player.world,&mut decoded);}
 +            self.replay_decal_index=decoded.iter().filter(|e|matches!(e["kind"].as_str(),Some("decal"|"decalReset"|"spray"|"sprayReset"))).cloned().collect();
 +            self.replay_break_index=decoded.iter().filter(|e|e["kind"]=="breakModel").cloned().collect();
++            self.replay_corpse_index=decoded.iter().filter(|e|e["kind"]=="corpse").cloned().collect();
++            self.replay_corpse_resets=decoded.iter().filter(|e|matches!(e["kind"].as_str(),Some("decalReset"|"corpseReset"))).filter_map(|e|e["time"].as_f64()).collect();
 +            self.replay_effect_index = Some(decoded);
 +            self.pov_screen_fades = recorded_screen_fades(&self.player.world);
 +        }
@@ -3859,10 +3866,7 @@ index 0000000..8224074
 +                  (0..3).all(|i|(d["origin"][i].as_f64().unwrap_or_default()-e["origin"][i].as_f64().unwrap_or_default()).abs()<8.)))
 +            .take(256).cloned().collect::<Vec<_>>();
 +        estimated_decals.reverse();
-+        let event_index=self.replay_effect_index.as_deref().unwrap_or(&[]);
-+        let corpse_stop=event_index.partition_point(|e|e["time"].as_f64().unwrap_or_default()<=time);
-+        let corpses=event_index[..corpse_stop].iter().rev().take_while(|e|e["time"].as_f64().unwrap_or_default()>reset.max(time-609.))
-+            .filter(|e|e["kind"]=="corpse").take(64).cloned().collect::<Vec<_>>();
++        let corpses=replay_corpse_resets::visible(&self.replay_corpse_index,&self.replay_corpse_resets,time);
 +        let flash = local_flash(&self.pov_screen_fades, time, self.player.world.player_num+1);
 +        // The native GetFrameByTime selects the next frame when time falls between
 +        // samples. Use the preceding sample for discrete state so a kill or spawn
@@ -4607,7 +4611,7 @@ index 0000000..8224074
 +    assert_eq!(corpse_render_model("../../external",2,240,7),Some(("urban",101,0,true)));
 +    assert_eq!(corpse_render_model("unknown",0,104,0),None);
 +}
-+fn recorded_user_effects(world:&World)->Vec<Value>{
++fn recorded_user_effects(world:&World,round_evidence:&mut Vec<(f64,replay_corpse_resets::Signal)>)->Vec<Value>{
 +    let mut effects=Vec::new();
 +    for id in world.frame_ids(){
 +        let Some(frame)=world.frame(id)else{continue;};
@@ -4622,6 +4626,13 @@ index 0000000..8224074
 +            let Some(bytes)=rest.get(..len)else{break;};
 +            data=&rest[len..];
 +            let name=cstr(&msg.name);
++            if !world.is_hltv{
++                let own=name=="ResetHUD"&&frame.demo_info.as_ref().is_some_and(|info|{
++                    i32_at(&info[..],di::REF_PARAMS+0x44)==0&&i32_at(&info[..],di::REF_PARAMS+0x4c)==0&&
++                        i32_at(&info[..],di::REF_PARAMS+0x8c)>0&&i32_at(&info[..],di::REF_PARAMS+0xb0)==world.player_num+1
++                });
++                if let Some(s)=replay_corpse_resets::signal(&name,bytes,own){round_evidence.push((f64::from(frame.time),s));}
++            }
 +            if !matches!(name.as_str(),"ClCorpse"|"Brass"){continue;}
 +            let before=effects.len();
 +            let mut r=MsgReader::new(bytes);
@@ -4784,7 +4795,9 @@ index 0000000..8224074
 +            if e["entity"].is_null(){e["entity"]=deployment["entity"].clone();}
 +        }else{effects.push(deployment);}
 +    }
-+    let direct=recorded_user_effects(world);
++    let mut round_evidence=Vec::new();
++    let direct=recorded_user_effects(world,&mut round_evidence);
++    effects.extend(replay_corpse_resets::collect(world,round_evidence,&effects));
 +    // Prefer explicitly recorded shell messages over an inferred cosmetic shell
 +    // from a neighboring game-script event for the same slot and model.
 +    let brass:Vec<_>=direct.iter().filter(|e|e["kind"]=="recordedBrass").collect();
@@ -5438,6 +5451,120 @@ index 0000000..aeb3846
 +        let v=buy_zones(&bsp,&explicit);assert_eq!(v["method"],"bspBrush");assert_eq!(v["areas"],json!([]));
 +    }
 +    #[test]fn native_team_number(){for (raw,expected) in [("0","both"),("1","T"),("2","CT"),("3","both"),("-1","both")]{let ent=gs_formats::entities::parse(&format!("{{\"classname\" \"func_buyzone\" \"team\" \"{raw}\"}}")).unwrap();assert_eq!(team(&ent[0]),expected);}}
++}
+diff --git a/crates/cstrike-web/src/replay_corpse_resets.rs b/crates/cstrike-web/src/replay_corpse_resets.rs
+new file mode 100644
+index 0000000..f0e0be5
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_corpse_resets.rs
+@@ -0,0 +1,108 @@
++//! Additional, recording-backed POV corpse boundaries when EV_RemoveAllDecals
++//! was not carried by the DEM. Do not treat round outcomes as round starts:
++//! deaths during the end-of-round interval still produce valid corpses.
++use super::cstr;
++use gs_hltv::world::World;
++use serde_json::{Value,json};
++
++#[derive(Clone,Copy)]
++pub(crate) enum Signal { NativeReset, HudReset(bool), Clock(i16), Score(usize,i16), Outcome }
++
++pub(crate) fn signal(name:&str,p:&[u8],own:bool)->Option<Signal>{
++    match name {
++        "ResetHUD" if p.len()<=1=>Some(Signal::HudReset(own)),
++        "RoundTime" if p.len()==2=>Some(Signal::Clock(i16::from_le_bytes([p[0],p[1]]))),
++        "TeamScore"=>{
++            let end=p.iter().position(|b|*b==0)?;
++            let team=match &p[..end]{b"CT"=>0,b"TERRORIST"=>1,_=>return None};
++            let s=p.get(end+1..end+3)?;
++            Some(Signal::Score(team,i16::from_le_bytes([s[0],s[1]])))
++        }
++        "TextMsg" if p.len()>=2=>matches!(cstr(&p[1..]).as_str(),"#Terrorists_Win"|"#Target_Bombed"|"#VIP_Assassinated"|"#Terrorists_Escaped"|"#Hostages_Not_Rescued"|"#CTs_Win"|"#Bomb_Defused"|"#Target_Saved"|"#All_Hostages_Rescued"|"#VIP_Escaped"|"#CTs_PreventEscape"|"#Terrorists_Not_Escaped"|"#Round_Draw"|"#Game_Commencing"|"#Game_will_restart_in").then_some(Signal::Outcome),
++        _=>None,
++    }
++}
++
++/// Group a packet's receipts by recorded time. The server may transmit
++/// ResetHUD before or after RoundTime in the very same packet. Native resets
++/// take precedence; importantly, a standalone win/restart announcement or a
++/// timer update from freeze time to live time does NOT remove corpses.
++fn fallback_resets(mut evidence:Vec<(f64,Signal)>)->Vec<Value>{
++    evidence.retain(|(t,_)|t.is_finite());
++    evidence.sort_by(|a,b|a.0.total_cmp(&b.0));
++    let has_clock=evidence.iter().any(|(_,s)|matches!(s,Signal::Clock(n) if *n>0));
++    let mut scores=[None;2];let mut pending=None::<f64>;
++    let mut result=Vec::new();let mut i=0;
++    while i<evidence.len(){
++        let time=evidence[i].0;let mut native=false;let mut hud=false;let mut own_hud=false;let mut clock=false;let mut zero=false;let mut outcome=false;let mut score_change=false;
++        while i<evidence.len()&&evidence[i].0==time{
++            match evidence[i].1 {
++                Signal::NativeReset=>native=true,
++                Signal::HudReset(own)=>{hud=true;own_hud|=own;},
++                Signal::Clock(n)=>{clock|=n>0;zero|=n==0;},
++                Signal::Score(team,n)=>{if let Some(old)=scores[team]{score_change|=n>old||n==0&&old>0;}scores[team]=Some(n);},
++                Signal::Outcome=>outcome=true,
++            }
++            i+=1;
++        }
++        // A score/outcome in a previous packet marks the end, not the next
++        // start. A subsequent positive RoundTime or local ResetHUD establishes
++        // the next round even if the script was absent or the local POV dead.
++        let after_end=pending.is_some_and(|t|t<time);
++        let source=if native{None}
++        else if hud&&zero&&(clock||after_end){Some("ResetHUD+RoundTime")}
++        else if after_end&&clock&&!outcome{Some("RoundTimeAfterOutcome")}
++        else if after_end&&own_hud&&!outcome{Some("ResetHUDAfterOutcome")}
++        else if hud&&clock&&score_change{Some("ResetHUD+TeamScore+RoundTime")}
++        else if own_hud&&!has_clock&&!outcome&&!score_change{Some("ResetHUDFallback")}
++        else{None};
++        if let Some(source)=source{result.push(json!({"time":time,"kind":"corpseReset","source":source,"window":0}));}
++        if native||source.is_some(){pending=None;}
++        else if outcome||score_change{pending=Some(time);}
++    }
++    result
++}
++
++/// Collect only a handful of typed receipt fields; no raw commands or user
++/// text are returned. HLTV keeps its original exact decal-reset semantics.
++pub(crate) fn collect(world:&World,mut evidence:Vec<(f64,Signal)>,effects:&[Value])->Vec<Value>{
++    if world.is_hltv{return Vec::new();}
++    for e in effects.iter().filter(|e|e["kind"]=="decalReset"){
++        if let Some(t)=e["time"].as_f64(){evidence.push((t,Signal::NativeReset));}
++    }
++    fallback_resets(evidence)
++}
++
++/// Bounds are derived afresh from timestamps, not the last rendered frame.
++/// Seeking backward therefore restores precisely the earlier round's corpses.
++pub(crate) fn visible(corpses:&[Value],resets:&[f64],time:f64)->Vec<Value>{
++    let reset=resets.partition_point(|t|*t<=time).checked_sub(1).map(|i|resets[i]).unwrap_or(f64::NEG_INFINITY);
++    let stop=corpses.partition_point(|c|c["time"].as_f64().unwrap_or_default()<=time);
++    corpses[..stop].iter().rev().take_while(|c|c["time"].as_f64().unwrap_or_default()>reset.max(time-609.)).take(64).cloned().collect()
++}
++#[cfg(test)]
++mod tests{
++    use super::*;
++    fn times(r:Vec<Value>)->Vec<f64>{r.iter().map(|e|e["time"].as_f64().unwrap()).collect()}
++    #[test]fn omitted_script_uses_later_round_evidence_not_end(){
++        assert_eq!(times(fallback_resets(vec![(0.,Signal::Clock(120)),(5.,Signal::Outcome),(10.,Signal::HudReset(true)),(10.,Signal::Clock(0)),(10.,Signal::Clock(12)),(22.,Signal::Clock(120)),(30.,Signal::Outcome),(35.,Signal::Clock(12)),(47.,Signal::Clock(120))])),vec![10.,35.]);
++    }
++    #[test]fn score_only_and_native_precedence(){
++        assert_eq!(times(fallback_resets(vec![(0.,Signal::Clock(120)),(0.,Signal::Score(0,0)),(20.,Signal::Score(0,1)),(25.,Signal::Clock(12)),(40.,Signal::Outcome),(45.,Signal::NativeReset),(45.,Signal::HudReset(true)),(45.,Signal::Clock(12)),(57.,Signal::Clock(120))])),vec![25.]);
++    }
++    #[test]fn standalone_restart_announcement_is_not_reset(){
++        assert_eq!(times(fallback_resets(vec![(0.,Signal::Clock(120)),(20.,Signal::Outcome),(20.,Signal::HudReset(true)),(20.,Signal::Clock(100)),(25.,Signal::HudReset(true)),(25.,Signal::Clock(0)),(25.,Signal::Clock(120))])),vec![25.]);
++    }
++    #[test]fn staggered_round_clock_and_repeat_restart_announcement(){
++        assert_eq!(times(fallback_resets(vec![(0.,Signal::Clock(120)),(20.,Signal::Outcome),(21.,Signal::Outcome),(21.,Signal::Clock(99)),(25.,Signal::HudReset(false)),(25.,Signal::Clock(0)),(25.087,Signal::Clock(120))])),vec![25.]);
++    }
++    #[test]fn no_clock_requires_local_living_spawn_not_spectator(){
++        assert_eq!(times(fallback_resets(vec![(1.,Signal::HudReset(true)),(2.,Signal::HudReset(true))])),vec![1.,2.]);
++        assert!(fallback_resets(vec![(0.,Signal::Clock(120)),(1.,Signal::HudReset(true)),(1.,Signal::Clock(119))]).is_empty());
++        assert!(fallback_resets(vec![(0.,Signal::Outcome),(1.,Signal::HudReset(false))]).is_empty());
++    }
++    #[test]fn exact_cutoff_seek_and_same_tick_old_corpse(){
++        let c=vec![json!({"time":2.0,"slot":1}),json!({"time":5.0,"slot":2}),json!({"time":6.0,"slot":3})];let r=vec![5.];
++        assert_eq!(visible(&c,&r,4.9).len(),1);assert!(visible(&c,&r,5.).is_empty());assert_eq!(visible(&c,&r,6.)[0]["slot"],3);assert_eq!(visible(&c,&r,4.9)[0]["slot"],1);
++    }
 +}
 diff --git a/crates/cstrike-web/src/replay_demo_file.rs b/crates/cstrike-web/src/replay_demo_file.rs
 new file mode 100644
@@ -32396,6 +32523,77 @@ index 0000000..5ea9d78
 +const tl=new HudTimeline([{time:1,kind:'team',slot:1,team:'CT'},{time:1,kind:'team',slot:2,team:'CT'},{time:2,kind:'radarPosition',slot:2,recipient:1,origin:[7,8,9]},{time:3,kind:'death',victim:2,killer:1}]);assert(tl.at(2.1).radarPositions[2]);assert.equal(tl.at(3.1).radarPositions[2],undefined);assert(tl.at(2.1).radarPositions[2]);
 +if(process.env.REPLAY_DEMO){initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const r=new Replay(fs.readFileSync(process.env.REPLAY_DEMO));while(!r.step(1024)){}const m=JSON.parse(r.metadata()),e=JSON.parse(r.events()),raw=JSON.parse(r.protocol_user_metadata()).filter(x=>x.message==='Radar'),t=new HudTimeline(e),rad=e.filter(x=>x.kind==='radarPosition');assert.equal(rad.length,raw.length);assert(rad.length>0&&rad.every(x=>x.recipient===m.localSlot));const f=JSON.parse(r.frame(4965.334863281199)),people=radarActors(f,t.at(f.time),m),extra=people.find(p=>p.radarPositionOnly);assert(extra&&rad.some(x=>x.slot===extra.slot&&x.time===extra.radarTime&&x.origin.every((v,i)=>v===extra.origin[i])));const d=JSON.parse(r.frame(4984.734863281182)),analysis=povAnalysisState(m,d,{slot:m.localSlot,pov:true},false,t.at(d.time));assert.equal(analysis.lastHit.health,32);assert(analysis.mask!==null);assert.equal(povAnalysisState(m,d,{slot:2,pov:true},false,t.at(d.time)).source,'unavailable');r.free();console.log('PASS actual POV Radar',rad.length,'receipts and recorded 32 HP damage');}
 +console.log('PASS input/pose, no remote attribution, radar receipt isolation and deterministic rewind');
+diff --git a/web/test-pov-corpse-reset-browser.mjs b/web/test-pov-corpse-reset-browser.mjs
+new file mode 100644
+index 0000000..7a71f80
+--- /dev/null
++++ b/web/test-pov-corpse-reset-browser.mjs
+@@ -0,0 +1,21 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/', assets=process.env.REPLAY_ASSETS,backend=process.env.BACKEND||'webgpu';const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);return await fs.readFile(dest)}catch{return null}})());return pending.get(key);};
++const args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++try{
++ const p=await browser.newPage({viewport:{width:1280,height:800}}),errors=[];p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL||'http://127.0.0.1:8832/');
++ const file=process.env.REPLAY_DEMO;const raw=await fs.readFile(file);const a=Buffer.from('events/decal_reset.sc'),b=Buffer.from('events/decal_omitx.sc');const off=raw.indexOf(a);assert(off>=0&&raw.indexOf(a,off+1)<0&&a.length===b.length);b.copy(raw,off); // Deliberately omit the recognized script name while preserving all recorded packets.
++ await p.locator('#demo').setInputFiles({name:'pov-with-unrecognized-reset-script.dem',mimeType:'application/octet-stream',buffer:raw});
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:180000});
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ const t=Number(process.env.REPLAY_BOUNDARY||4957.29345703125),before=t-.2,after=t+.1;
++ const seek=async time=>p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++ await seek(before);await p.locator('#view3').click();
++ const state=async(time,count)=>{await p.waitForFunction(({time,count})=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'null');return Math.abs(+v.dataset.replayFrameTime-time)<.06&&c?.recordedCorpses&&c.recordedCorpses.length===count;},{time,count},{timeout:120000});return JSON.parse(await p.locator('#view3d').getAttribute('data-camera-pose')).recordedCorpses;};
++ const old=await state(before,4);assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ await seek(after);assert.equal((await state(after,0)).length,0);
++ await seek(before);assert.deepEqual(await state(before,4),old);
++ await p.locator('#play').click();await p.waitForFunction(t=>{const v=document.querySelector('#view3d'),c=JSON.parse(v.dataset.cameraPose||'null');return +v.dataset.replayFrameTime>=t&&+v.dataset.replayFrameTime<t+2&&c?.recordedCorpses?.length===0},t,{timeout:15000});await p.locator('#play').click();
++ assert.deepEqual(errors,[]);console.log('PASS rendered POV',backend,'missing-script round boundary, seek and continuous playback; restored',old.length,'recorded corpses on rewind');
++}finally{await browser.close()}
+diff --git a/web/test-pov-corpse-resets.mjs b/web/test-pov-corpse-resets.mjs
+new file mode 100644
+index 0000000..c1ad40e
+--- /dev/null
++++ b/web/test-pov-corpse-resets.mjs
+@@ -0,0 +1,38 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++initSync({module:fs.readFileSync(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const file=process.argv[2];assert(file,'Usage: node test-pov-corpse-resets.mjs <POV demo> [HLTV demo]');
++const raw=fs.readFileSync(file), original=Buffer.from('events/decal_reset.sc'), absent=Buffer.from('events/decal_omitx.sc');
++assert.equal(original.length,absent.length);
++const offset=raw.indexOf(original);assert(offset>=0&&raw.indexOf(original,offset+1)<0,'expected one stable event registration');
++const copy=Buffer.from(raw);absent.copy(copy,offset); // Test-only missing-script fixture; original recording untouched.
++const decode=bytes=>{const d=new Replay(bytes);while(!d.step(1024)){}return d;};
++const a=decode(raw),b=decode(copy);
++try{
++ const m=JSON.parse(a.metadata()),effects=JSON.parse(a.effect_events()),fallback=JSON.parse(b.effect_events());
++ assert.equal(m.hltv,false);
++ const resets=effects.filter(e=>e.kind==='decalReset').map(e=>e.time),replacement=fallback.filter(e=>e.kind==='corpseReset');
++ assert(resets.length>1);assert.equal(fallback.filter(e=>e.kind==='decalReset').length,0);
++ const corpseReceipts=e=>e.filter(e=>e.kind==='corpse');assert.deepEqual(corpseReceipts(effects),corpseReceipts(fallback),'source corpse receipts unchanged');
++ for(const t of resets){
++  assert(replacement.some(x=>x.time===t),'fallback reset must match exact recorded round boundary '+t);
++  const before=JSON.parse(a.frame(t-.001)).corpses;
++  if(!before.length)continue;
++  assert.deepEqual(JSON.parse(b.frame(t-.001)).corpses,before,'before round start');
++  assert.equal(JSON.parse(a.frame(t)).corpses.length,0,'native boundary');
++  assert.equal(JSON.parse(b.frame(t)).corpses.length,0,'fallback at exact boundary');
++  assert.equal(JSON.parse(b.frame(t+.01)).corpses.length,0,'after boundary');
++  assert.deepEqual(JSON.parse(b.frame(t-.001)).corpses,before,'rewind restores exact previous round');
++  console.log('PASS real POV missing-script regression',t,'previous corpses',before.length,'cleared, rewind restored',replacement.find(x=>x.time===t).source);
++ }
++ assert.equal(replacement.filter(e=>resets.includes(e.time)).length,resets.length);
++ if(process.env.OUTPUT_MISSING_SCRIPT)fs.writeFileSync(process.env.OUTPUT_MISSING_SCRIPT,copy);
++}finally{a.free();b.free();}
++if(process.argv[3]){
++ const d=decode(fs.readFileSync(process.argv[3]));try{
++  const effects=JSON.parse(d.effect_events());assert(JSON.parse(d.metadata()).hltv);assert.equal(effects.filter(e=>e.kind==='corpseReset').length,0,'HLTV fallback forbidden');
++  const resets=effects.filter(e=>e.kind==='decalReset');let checked=0;for(const e of resets){if(!JSON.parse(d.frame(e.time-.001)).corpses.length)continue;assert.equal(JSON.parse(d.frame(e.time)).corpses.length,0);checked++;}
++  console.log('PASS HLTV native reset parity',checked,'round boundaries with prior corpses');
++ }finally{d.free();}
++}
 diff --git a/web/test-pov-corpses-browser.mjs b/web/test-pov-corpses-browser.mjs
 new file mode 100644
 index 0000000..9af0172

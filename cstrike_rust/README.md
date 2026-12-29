@@ -909,3 +909,10 @@ changes invalidate the still image on demand. Explicit FPS limits now
 apply to 2D as well; the default remains Off. Physical keyboard codes
 drive replay shortcuts across input languages; text controls and
 OS/browser modifiers retain their normal behavior.
+
+POV corpses are indexed separately from transient effects and cleared at
+the original decal-reset event. When a POV omits that event, corroborated
+recorded round-clock, HUD reset and outcome/score receipts establish the
+corpse cutoff without changing decals or HLTV behavior. Standalone round
+outcomes and spectator target changes are not treated as round starts.
+Seeking backward restores the previous round's original corpse receipts.
