@@ -916,3 +916,14 @@ recorded round-clock, HUD reset and outcome/score receipts establish the
 corpse cutoff without changing decals or HLTV behavior. Standalone round
 outcomes and spectator target changes are not treated as round starts.
 Seeking backward restores the previous round's original corpse receipts.
+
+### FASTCUP private POV ADR
+ADR is shown only when the original local POV contains complete, server-origin
+FASTCUP damage reports paired with recorded competitive score announcements.
+The confirmed 5v5 format reports five distinct opponents including zero damage.
+Reports are applied on their actual receipt time, including halftime and overtime.
+ADR = incoming report's **damage dealt** sum / reported completed rounds; if
+coverage is incomplete the displayed value is explicitly marked with * and
+excludes unreported rounds. Other players (including observed teammates) and
+HLTV never inherit the owner's ADR. No raw DEMs or chat receipts are uploaded
+by this feature.

@@ -10738,10 +10738,11 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..415a37a
+index 0000000..4869fd7
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2442 @@
+@@ -0,0 +1,2447 @@
++import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
 +import {createReviewMoments} from "./replay-review-moments.js";
@@ -10861,7 +10862,7 @@ index 0000000..415a37a
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
-+let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false;
++let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false,fastcupAdr=null;
 +const reviewLoop=new ReviewLoop();let reviewLoopUi=null,bookmarks=null,reviewMoments=null,soundEvidence=null,aimTelemetry=null,visibilityHistory=null,geometry=null,movement=null,jumpInspector=null,reviewDataRetry="",movementRetry="",jumpRetry="";
 +function markReviewLoop(edge){if(!meta)return;stop();if(reviewLoop.setEdge(edge,time)){reviewLoopUi.refresh();shortcutNotice((edge==="a"?"A":"B")+" · "+preciseClock(time-meta.start));}}
 +function toggleReviewLoop(){if(!reviewLoop.valid)return;const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutToggle("A–B repeat",enabled);}
@@ -11684,7 +11685,7 @@ index 0000000..415a37a
 +  updateSprayControls();
 +  inspector.reset();
 +  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
-+  timeline = new HudTimeline();soundEspReceipts=[];soundEspIndex=null;radarRoundStarts=[];soundRadar=new SoundRadarIndex();radarFovIndex=new RadarFovIndex();
++  timeline = new HudTimeline();fastcupAdr=null;soundEspReceipts=[];soundEspIndex=null;radarRoundStarts=[];soundRadar=new SoundRadarIndex();radarFovIndex=new RadarFovIndex();
 +  bombIndex={phases:[],actions:[]};updateBombHeader(null,0,null,[]);
 +  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=chase=false;directorTouched=false;
 +  freeCameraUi();syncCameraControl();
@@ -11814,7 +11815,7 @@ index 0000000..415a37a
 +    $("sprayStatus").textContent=spraySummary();
 +    updateSprayControls();
 +    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
-+    recordedMessages.setMessages(m.displayMessages||[]);jumpInspector?.setRecordedMessages(m.displayMessages||[]);soundEspReceipts=m.sounds||[];soundEvidence?.setRecording(soundEspReceipts,meta.start);soundEspIndex=soundEspEnabled?new SoundEspIndex(soundEspReceipts):null;soundRadar=new SoundRadarIndex(soundEspReceipts);
++    recordedMessages.setMessages(m.displayMessages||[]);fastcupAdr=new FastcupAdrIndex(meta,m.displayMessages||[]);jumpInspector?.setRecordedMessages(m.displayMessages||[]);soundEspReceipts=m.sounds||[];soundEvidence?.setRecording(soundEspReceipts,meta.start);soundEspIndex=soundEspEnabled?new SoundEspIndex(soundEspReceipts):null;soundRadar=new SoundRadarIndex(soundEspReceipts);
 +    timeline = new HudTimeline(events);radarRoundStarts=radarRoundBoundaries(timeline);radarFovIndex=new RadarFovIndex(events);bombIndex=buildBombTimeline(timeline,m.sounds||[],m.plantEvidence||[]);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
 +    director=new DirectorTimeline(m.directorEvents||[]);
 +    const directorAvailable=!!meta.hltv&&director.available;
@@ -12259,6 +12260,7 @@ index 0000000..415a37a
 +  const roster = new Map((frame.roster || []).map((p) => [p.slot, p]));
 +  if(!frame.roster?.length||!meta.hltv)for (const p of players) roster.set(p.slot,p);
 +  if(frame.pov&&!roster.has(frame.pov.slot))roster.set(frame.pov.slot,{slot:frame.pov.slot,name:"Recorded POV"});
++  const adr=fastcupAdr?.at(now)??null;
 +  const allRows = [...roster.values()]
 +    .map((p) => {
 +      const v = visible.get(p.slot),equipment=equipmentAt(state,p.slot);
@@ -12278,6 +12280,7 @@ index 0000000..415a37a
 +        flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
 +        kills: stats[p.slot]?.kills ?? null,
 +        deaths: stats[p.slot]?.deaths ?? null,
++        adr:p.slot===fastcupAdr?.slot?adr:null,
 +        combat:state.combat[p.slot]??null,
 +        network:state.network[p.slot]??null,
 +        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,observedHealthLoss:state.observedHealthLoss[p.slot]??null,
@@ -12396,7 +12399,7 @@ index 0000000..415a37a
 +  const followedStats = followed ? stats[followed.slot] : null;
 +  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
 +  // HUD names and packet equipment must not mutate the recorded render target.
-+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followedEquipment.weaponName??followed.weapon,health:health[followed.slot]??followed.health,team:teams[followed.slot]??followed.team,flags:attrs[followed.slot]??followed.flags,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
++  const followedDetails=followed?{...followed,...followedEquipment,adr:followed.slot===fastcupAdr?.slot?adr:null,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followedEquipment.weaponName??followed.weapon,health:health[followed.slot]??followed.health,team:teams[followed.slot]??followed.team,flags:attrs[followed.slot]??followed.flags,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
 +  setText("observedName", followed?.name || "No player recorded");
 +  renderFollowDetails($("observedStats"),followedDetails,followedStats);
 +  setText(
@@ -12948,11 +12951,12 @@ index 0000000..415a37a
 +  const roundHistory=roundData.segments.filter(r=>r.end<=time&&r.end>lastRestart);
 +  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
 +  const columns={match:["Player","HP","Armor","Equipment","Clip","Money","K / Frags","D","A","+/−","K/D Ratio","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","Recorded damage taken","Observed HP lost","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
++  const showAdr=!!fastcupAdr?.hasReports&&["match","combat"].includes(scoreboardTab);if(showAdr)columns.push("ADR");
 +  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
 +  const missing=meta?.hltv
 +    ?"This HLTV recording does not identify per-player armor, magazine counts, or damage dealt. — means not recorded."
 +    :"Armor and clip are available only for the recorded POV when transmitted. — means not recorded.";
-+  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
++  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab]+(showAdr?" ADR: recorded private FASTCUP POV only; * partial (unreported rounds excluded).":"");
 +  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.append(roundOutcomeGlyph(r.reason));b.dataset.reason=r.reason??"unknown";b.title=roundOutcomeTitle(r);b.setAttribute("aria-label",b.title);b.onclick=()=>seek(r.end);return b;}));
 +  const playerRow=p=>{
 +    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
@@ -12962,7 +12966,8 @@ index 0000000..415a37a
 +    const noMagazine=["knife","hegrenade","flashbang","smokegrenade","c4"].includes(weaponName)||p.clipSource&&p.clip===null;
 +    const clipLabel=p.clip??(noMagazine?"N/A":"—");
 +    const data=scoreboardTab==="match"?[label,p.health??"—",p.armor??"—",weaponName,clipLabel,cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%",p.damageReceived?.health??"—",p.observedHealthLoss??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",weaponName,clipLabel,p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
-+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";row.append(td);}
++    if(showAdr)data.push(adrText(p.adr));
++    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if(columns[i]==="ADR"){td.className="scoreboard-adr";td.title=adrTitle(p.adr);if(p.adr)td.dataset.adrReports=String(p.adr.count);}if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";row.append(td);}
 +    return row;
 +  };
 +  const grouped=[];
@@ -13754,7 +13759,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..9284471
+index 0000000..e3ec2e0
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -13768,7 +13773,7 @@ index 0000000..9284471
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-shortcuts.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -17047,6 +17052,90 @@ index 0000000..02ebdb4
 +  const bytes=new Uint8Array(dataSize+entries.length*32),v=new DataView(bytes.buffer);bytes.set([87,65,68,51]);v.setUint32(4,entries.length,true);v.setUint32(8,dataSize,true);
 +  entries.forEach((e,i)=>{bytes.set(e.data,e.offset);bytes.set(e.dir,dataSize+i*32);v.setUint32(dataSize+i*32,e.offset,true);});
 +  return bytes.buffer;
++}
+diff --git a/web/replay-fastcup-adr.js b/web/replay-fastcup-adr.js
+new file mode 100644
+index 0000000..c27bbd0
+--- /dev/null
++++ b/web/replay-fastcup-adr.js
+@@ -0,0 +1,78 @@
++import {displayText} from "./replay-messages.js";
++
++// FASTCUP's private end-of-round damage report is a server TextMsg to the
++// recording client, not a global event. Never infer another player's ADR
++// from his damage to (or damage taken from) the recorder.
++const DAMAGE=/^\((\d{1,5}) with (\d{1,5})\) damage, \((\d{1,5}) with (\d{1,5})\) taken, (.{1,128}) \((\d{1,4})HP\)$/;
++const SCORE=/^\[FASTCUP\] .{1,128} \[(\d{1,3})\s*-\s*(\d{1,3})\] .{1,128}$/;
++const reportText=e=>e?.kind==="chat"&&e.source==="TextMsg"&&e.destination===3&&e.sender==null;
++const serverScore=e=>e?.kind==="chat"&&(e.source==="SayText"&&e.sender===33||reportText(e));
++const upper=(a,t,get)=>{let l=0,r=a.length;while(l<r){const m=(l+r)>>>1;if(get(a[m])<=t)l=m+1;else r=m;}return l;};
++export function parseFastcupDamage(e){
++ if(!reportText(e)||!Number.isFinite(e.time))return null;
++ const m=DAMAGE.exec(displayText(e));if(!m)return null;
++ const [given,hits,taken,takenHits,hp]=[m[1],m[2],m[3],m[4],m[6]].map(Number);
++ const opponent=m[5].trim();if(!opponent||given>0&&hits===0||taken>0&&takenHits===0)return null;
++ return {time:e.time,given,hits,taken,takenHits,opponent,hp};
++}
++export function parseFastcupScore(e){
++ if(!serverScore(e)||!Number.isFinite(e.time))return null;
++ const m=SCORE.exec(displayText(e));return m?{time:e.time,round:Number(m[1])+Number(m[2])}:null;
++}
++const rowSignature=r=>JSON.stringify([r.given,r.hits,r.taken,r.takenHits,r.opponent,r.hp]);
++// The confirmed FASTCUP 5v5 format reports five distinct opponents, including
++// zero-damage opponents, as one same-packet burst. An incomplete/ambiguous
++// report does not count as a zero-damage round. Score receipts also cover
++// halftime/OT, where the private report is sent in the very same packet.
++export class FastcupAdrIndex {
++ constructor(meta,reported=[]){
++  this.slot=meta?.hltv===false&&Number.isInteger(meta.localSlot)&&meta.localSlot>0?meta.localSlot:null;
++  this.rounds=[];this.hasReports=false;
++  if(!this.slot)return;
++  const scores=[],damage=[];let epoch=0,last=null;
++  for(const e of reported){
++   const s=parseFastcupScore(e);if(s)scores.push(s);
++   else{const r=parseFastcupDamage(e);if(r)damage.push(r);}
++  }
++  scores.sort((a,b)=>a.time-b.time);damage.sort((a,b)=>a.time-b.time);
++  for(const s of scores){
++   if(last&&s.round<last.round)epoch++;
++   if(last&&s.round===last.round)continue; // score retransmission / team swap
++   const round={...s,epoch,receipts:[]};this.rounds.push(round);last=s;
++  }
++  for(const r of damage){
++   const score=this.rounds[upper(this.rounds,r.time+.2,s=>s.time)-1];
++   if(!score||score.round===0||r.time-score.time>15)continue;
++   score.receipts.push(r);
++  }
++  let previousEpoch=-1,given=0,count=0;
++  for(const s of this.rounds){
++   if(s.epoch!==previousEpoch){given=0;count=0;previousEpoch=s.epoch;}
++   const priorGiven=given,priorCount=count,rows=s.receipts,byOpponent=new Map();let conflicting=false;
++   for(const r of rows){const prev=byOpponent.get(r.opponent);if(prev&&rowSignature(prev)!==rowSignature(r))conflicting=true;else if(!prev)byOpponent.set(r.opponent,r);}
++   const span=rows.length?rows.at(-1).time-rows[0].time:Infinity;
++   // Exactly the observed five-opponent format; never invent missing
++   // opponent rows, count duplicate packets twice, or conflate two bursts.
++   const complete=s.round>0&&!conflicting&&byOpponent.size===5&&span<=.35;
++   const reportTime=complete?Math.max(s.time,rows.at(-1).time):null;
++   const roundDamage=complete?[...byOpponent.values()].reduce((sum,r)=>sum+r.given,0):null;
++   if(complete){given+=roundDamage;count++;this.hasReports=true;}
++   Object.assign(s,{reportTime,roundDamage,priorGiven,priorCount,given,count});delete s.receipts;
++  }
++ }
++ at(time){
++  if(!this.hasReports||!Number.isFinite(time))return null;
++  const round=this.rounds[upper(this.rounds,time,s=>s.time)-1];if(!round||round.round<=0)return null;
++  // Do not leak a private report before the DEM reaches its actual receipt
++  // (normally five seconds into the next round).
++  const available=round.reportTime!==null&&round.reportTime<=time;
++  const damage=available?round.given:round.priorGiven,count=available?round.count:round.priorCount;
++  if(!count)return null;
++  return {value:damage/count,damage,count,completed:round.round,partial:count!==round.round,source:"FASTCUP recorded POV damage reports",slot:this.slot};
++ }
++}
++export function adrText(adr){return adr&&Number.isFinite(adr.value)?adr.value.toFixed(1)+(adr.partial?"*":""):"—";}
++export function adrTitle(adr){
++ if(!adr)return "ADR is not recorded for this player.";
++ return `FASTCUP recorded POV: ${adr.damage} damage / ${adr.count} reported completed rounds (${adr.count}/${adr.completed}).`+(adr.partial?" * Unreported rounds excluded; partial ADR, not a full-match average.":"");
 +}
 diff --git a/web/replay-free-camera.js b/web/replay-free-camera.js
 new file mode 100644
@@ -21932,10 +22021,11 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..228d70a
+index 0000000..6ed5bd0
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,699 @@
++import {adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {preciseClock} from "./replay-time.js";
 +// HUD controls: original small geometric symbols, accessible persistent names.
@@ -22259,7 +22349,7 @@ index 0000000..228d70a
 +  // The spectator card is for combat context, not client-only buy-zone or
 +  // flashlight battery indicators. The original packets remain in Inspector.
 +  const visual=p.localVisual,visibleStatusIcons=Object.entries(p.statusIcons||{}).filter(([key])=>!["buyzone","flashlight"].includes(key.toLowerCase().replace(/[^a-z]/g,"")));
-+  const signature=JSON.stringify([p.slot,p.team,p.pov,p.health,p.account,p.weapon,p.weaponId,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.location,visibleStatusIcons,visual?.nightVision,visual?.trainPosition]);
++  const signature=JSON.stringify([p.slot,p.team,p.pov,p.health,p.account,p.weapon,p.weaponId,p.activeSource,p.flags,p.armor,p.helmet,p.clip,p.clipSource,p.ammo,p.ammoSource,p.inventory,p.reloading,stats?.kills,stats?.deaths,p.adr,p.location,visibleStatusIcons,visual?.nightVision,visual?.trainPosition]);
 +  if(container.dataset.followSignature===signature)return;
 +  container.dataset.followSignature=signature;
 +  const team=p.team==="CT"?"CT":p.team==="TERRORIST"?"T":"UNKNOWN";
@@ -22279,7 +22369,7 @@ index 0000000..228d70a
 +  armor.prepend(symbol("armorShield","ui-icon follow-armor-icon"));
 +  armor.title=Number.isFinite(p.armor)?"Recorded armor: "+p.armor+(p.helmet===true?" · helmet recorded":p.helmet===false?" · no helmet":" · helmet state not recorded"):"Armor not recorded";
 +  if(p.helmet===true)armor.append(weaponGlyph("assaultsuit",true));
-+  statsRow.append(kd,armor);left.append(statsRow);
++  statsRow.append(kd,armor);if(p.adr){const a=metric("ADR","ADR "+adrText(p.adr),"follow-adr");a.title=adrTitle(p.adr);a.dataset.adrReports=String(p.adr.count);statsRow.append(a);}left.append(statsRow);
 +
 +  const badge=textNode(team==="UNKNOWN"?(p.pov?"POV":"—"):team,"follow-team-badge");
 +  badge.title=team==="CT"?"Counter-Terrorists":team==="T"?"Terrorists":p.pov?"Recorded POV; team unavailable":"Team not recorded";
@@ -23248,10 +23338,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..2c62ada
+index 0000000..5d98f8c
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3202 @@
+@@ -0,0 +1,3205 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -26454,6 +26544,9 @@ index 0000000..2c62ada
 + #viewer .performance-panel header .perf-close{grid-column:2;grid-row:1;}
 + #viewer .performance-panel .perf-top{top:43px;}
 +}
++/* Private FASTCUP damage evidence only appears on the original POV owner. */
++#viewer .follow-adr,#viewer .scoreboard-adr[data-adr-reports]{color:#a7d8c6;font-variant-numeric:tabular-nums;white-space:nowrap}
++#viewer .scoreboard-adr{font-variant-numeric:tabular-nums}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -29185,6 +29278,71 @@ index 0000000..d3b79ac
 + await p.keyboard.press('Space'); const result=await p.evaluate(()=>({status:document.querySelector('#status').textContent,view:{...document.querySelector('#view3d').dataset},body:document.body.innerText.slice(0,3000)}));
 + console.log(result);assert(result.status.includes('CRC matches'));assert.equal(result.view.backend,'webgpu');assert(result.body.includes('f0rest'));assert.deepEqual(errors,[]);await p.screenshot({path:'/tmp/f0rest-nuke-browser.png'});console.log('PASS browser catalog discovery and actual example click, test-only local stream of exact archive bytes, stock BSP CRC, HLTV observed f0rest, WebGPU');
 +}finally{await browser.close()}
+diff --git a/web/test-fastcup-adr-browser.mjs b/web/test-fastcup-adr-browser.mjs
+new file mode 100644
+index 0000000..f06ad7f
+--- /dev/null
++++ b/web/test-fastcup-adr-browser.mjs
+@@ -0,0 +1,36 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++try{
++ const p=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];p.on("pageerror",e=>errors.push(e.message));
++ await p.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++ await p.goto(process.env.REPLAY_URL);
++ async function load(file,t){
++  await p.locator("#demo").setInputFiles(file);
++  await p.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++  await seek(t);
++ }
++ async function seek(t){await p.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);}
++ async function tab(){if(!(await p.locator("#scoreboard").isVisible()))await p.locator("#scoreboardToggle").click();}
++ await load(process.env.REPLAY_POV,1409.172);await tab();
++ const cell=p.locator(".scoreboard-adr[data-adr-reports]");
++ await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="127.2",null,{timeout:90000});
++ assert.equal(await cell.count(),1,"one owner only");
++ assert.equal(await cell.getAttribute("data-adr-reports"),"5");
++ assert.match(await cell.getAttribute("title"),/636 damage \/ 5 reported/);
++ console.log("owner",await cell.locator("..").locator("td").first().textContent(),"ADR",await cell.textContent());
++ await seek(1375);await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="153.8*",null,{timeout:30000});assert.match(await cell.getAttribute("title"),/4\/5/);
++ await seek(1320.96);await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="153.8");assert.equal(await cell.getAttribute("data-adr-reports"),"4");
++ await seek(1409.172);await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="127.2");
++ await p.screenshot({path:"/tmp/fastcup-adr-real.png"});
++ await seek(3445.0);await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="93.8");assert.equal(await cell.getAttribute("data-adr-reports"),"34");
++ await seek(1409.172);await p.waitForFunction(()=>document.querySelector(".scoreboard-adr[data-adr-reports]")?.textContent==="127.2");
++ await p.locator("#scoreboardToggle").click();
++ // Observe a different live player: the central card must not carry the
++ // recorded client's ADR even though the TAB scoreboard still does.
++ const other=p.locator(".player:not([data-slot='1']):not([disabled])").first();if(await other.count()){await other.click();assert.equal(await p.locator(".follow-adr").count(),0);}
++ await load(process.env.REPLAY_DEM,178.7);await tab();await p.waitForFunction(()=>document.querySelector("#scoreboardRows .scoreboard-player-row"));
++ assert.equal(await p.locator(".scoreboard-adr").count(),0);assert(!(await p.locator("#scoreboardColumns").innerText()).includes("ADR"));
++ assert.deepEqual(errors,[]);
++ console.log("PASS actual FASTCUP POV 34 reports, exact time/reverse coverage, owner-only scoreboard, no ADR on HLTV");
++}finally{await browser.close();}
+diff --git a/web/test-fastcup-adr.mjs b/web/test-fastcup-adr.mjs
+new file mode 100644
+index 0000000..8e12ed5
+--- /dev/null
++++ b/web/test-fastcup-adr.mjs
+@@ -0,0 +1,17 @@
++import assert from "node:assert/strict";
++import {FastcupAdrIndex,parseFastcupDamage,adrText} from "./replay-fastcup-adr.js";
++const meta={hltv:false,localSlot:3};
++const score=(t,x,y,sender=33)=>({time:t,kind:"chat",source:"SayText",sender,format:"%s",args:[`\x01[\x03FASTCUP\x01] Alpha [${x} - ${y}] Bravo`]});
++const damage=(t,i,n,source="TextMsg")=>({time:t,kind:"chat",source,sender:source==="TextMsg"?null:3,destination:3,format:"%s",args:[`(${n} with ${n?2:0}) damage, (0 with 0) taken, enemy ${i} (0HP)\n`]});
++const block=(t,nums)=>nums.map((n,i)=>damage(t,i,n));
++const a=[score(10,1,0),...block(15,[0,100,100,67,81]),score(20,1,1),...block(25,[0,0,0,0,0]),score(30,2,1),...block(35,[100,0,0,0]),score(40,2,2),...block(40,[1,2,3,4,5]),score(42,0,0),score(50,1,0),...block(55,[3,3,3,3,3])];
++const idx=new FastcupAdrIndex(meta,a);assert.equal(idx.slot,3);assert.equal(idx.hasReports,true);assert.equal(idx.at(14),null);assert.equal(idx.at(15).value,348);assert.equal(idx.at(25).value,174);assert.equal(idx.at(30).partial,true);assert.equal(idx.at(35).count,2);assert.equal(idx.at(40).count,3);assert.equal(idx.at(40).completed,4);assert.equal(adrText(idx.at(40)),"121.0*");assert.equal(idx.at(42),null);assert.equal(idx.at(55).value,15);
++assert.deepEqual(idx.at(15),new FastcupAdrIndex(meta,a).at(15),"seek determinism");
++assert.equal(new FastcupAdrIndex({hltv:true,localSlot:3},a).hasReports,false);
++assert.equal(new FastcupAdrIndex(meta,[score(10,1,0,2),...block(15,[1,2,3,4,5])]).hasReports,false,"player cannot supply server score");
++assert.equal(parseFastcupDamage(damage(15,1,20,"SayText")),null,"player chat cannot forge private report");
++assert.equal(new FastcupAdrIndex(meta,block(15,[1,2,3,4,5])).hasReports,false,"no FASTCUP server score");
++assert.equal(new FastcupAdrIndex(meta,[score(10,1,0),...block(15,[1,2,3,4,5]),damage(15,1,25)]).hasReports,false,"conflicting opponent receipt");
++assert.equal(new FastcupAdrIndex(meta,[score(10,1,0),...block(15,[1,2,3,4,5]),damage(15,1,2)]).at(15).value,15,"exact duplicate ignored");
++assert.equal(new FastcupAdrIndex(meta,[score(10,1,0),...block(40,[1,2,3,4,5])]).hasReports,false,"too late for known score");
++console.log("PASS owner-only FASTCUP server receipts, complete/partial/zero rounds, late-report clock, dedup and restart");
 diff --git a/web/test-fastcup-director-browser.mjs b/web/test-fastcup-director-browser.mjs
 new file mode 100644
 index 0000000..349341d
