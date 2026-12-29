@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..b8f7109
+index 0000000..2ba463b
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,1510 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +mod replay_review_geometry;
@@ -1728,8 +1728,18 @@ index 0000000..b8f7109
 +            let active=p["health"].as_f64().is_none_or(|h|h>0.)&&p["flags"].as_i64().is_none_or(|f|f&1==0)&&p["solid"].as_i64()!=Some(0);
 +            if frame["replayXray"]==true && active {
 +                let focus=p["slot"].as_u64().and_then(|slot|focus_by_slot.get(&slot).copied()).unwrap_or_default();
-+                let color=match p["team"].as_str(){Some("CT")=>[1.,0.,0.,focus],Some("TERRORIST")=>[0.,1.,0.,focus],_=>[0.,0.,1.,focus]};
-+                let damage=p["health"].as_f64().filter(|h|h.is_finite()&&*h>0.).map_or(0.,|h|(1.-h.clamp(0.,100.)/100.) as f32);
++                let actual_damage=p["health"].as_f64().filter(|h|h.is_finite()&&*h>0.).map_or(0.,|h|(1.-h.clamp(0.,100.)/100.) as f32);
++                // Review playback uses independent height and opacity. Old
++                // direct frame consumers without a pulse map retain the
++                // static HP preview. Unknown HP never creates a red pulse.
++                let (damage,opacity)=if let Some(pulses)=frame.get("replayXrayDamage"){
++                    let pulse=&pulses[p["slot"].as_u64().unwrap_or_default().to_string()];
++                    let extent=pulse["extent"].as_f64().filter(|x|x.is_finite()).unwrap_or_default().clamp(0.,1.) as f32;
++                    let opacity=pulse["opacity"].as_f64().filter(|x|x.is_finite()).unwrap_or_default().clamp(0.,1.) as f32;
++                    (extent.min(actual_damage),opacity)
++                }else{(actual_damage,1.)};
++                let strength=0.6+0.4*opacity;
++                let color=match p["team"].as_str(){Some("CT")=>[strength,0.,0.,focus],Some("TERRORIST")=>[0.,strength,0.,focus],_=>[strength*0.5,strength*0.5,0.,focus]};
 +                let body=self.scene.studios.len();
 +                for i in xray_first..=body{self.scene.replay_xray.push((i,color,damage,body));}
 +                if let Some(slot)=p["slot"].as_u64(){xray_slots.push(slot);}
@@ -9515,7 +9525,7 @@ index 882d68a..78862ca 100644
 @@ -16,0 +17 @@ mod renderer;
 +mod replay_outline;
 diff --git a/crates/gs-render/src/renderer.rs b/crates/gs-render/src/renderer.rs
-index de4c4b4..2dc95ba 100644
+index de4c4b4..2fe4a81 100644
 --- a/crates/gs-render/src/renderer.rs
 +++ b/crates/gs-render/src/renderer.rs
 @@ -32,0 +33,5 @@ pub struct Scene {
@@ -9646,9 +9656,19 @@ index de4c4b4..2dc95ba 100644
 @@ -1642 +1728 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1703,0 +1790,35 @@ impl Renderer {
-+        // Reuse the already skinned triangles, with a flat team tint rather
-+        // than guessed 2D geometry; alpha carries the optional aim focus. Far-to-near keeps overlapping silhouettes stable.
+@@ -1668,0 +1755,4 @@ impl Renderer {
++        // Only calculate smooth normal lighting for models large enough in
++        // the viewport to benefit. Leave distant players as the old glow.
++        let vp=camera::view_projection(view,proj.0,proj.1);
++        let xray_detail_depth=36.*Vec3::new(vp.x_axis.y,vp.y_axis.y,vp.z_axis.y).length()/0.035;
+@@ -1677 +1767,3 @@ impl Renderer {
+-                crate::studio::build_draw(&m.source, d, &self.gamma, &chrome, &mut geo, &mut meshes, &mut self.draw_scratch);
++                let detail=scene.replay_xray.iter().any(|(slot,_,_,_)|*slot==i)
++                    && forward.dot(Vec3::from(d.origin)-view.origin)<xray_detail_depth;
++                crate::studio::build_draw(&m.source, d, &self.gamma, &chrome, &mut geo, &mut meshes, &mut self.draw_scratch,detail);
+@@ -1703,0 +1796,37 @@ impl Renderer {
++        // Reuse the already skinned triangles with smooth posed normal lighting.
++        // Alpha carries the optional aim focus. Far-to-near keeps overlapping silhouettes stable.
 +        let mut xray=scene.replay_xray.clone();
 +        xray.sort_by(|(a,_,_,_),(b,_,_,_)|{
 +            let distance=|i:usize|studios.get(i).map_or(0.,|s|(Vec3::from(s.origin)-view.origin).length_squared());
@@ -9675,20 +9695,22 @@ index de4c4b4..2dc95ba 100644
 +                        // This mask does not sample model textures. Reuse its
 +                        // UV attribute for posed relative height and HP loss.
 +                        let height=((v.pos[2]-bottom)/(top-bottom).max(0.01)).clamp(0.,1.);
-+                        xray_vertices.push(StudioVertex{pos:v.pos,uv:[height,damage],color});
++                        let mut material=color;
++                        material[2]=geo.replay_light.get(index as usize).copied().unwrap_or(0.);
++                        xray_vertices.push(StudioVertex{pos:v.pos,uv:[height,damage],color:material});
 +                    }
 +                }
 +            }}
 +        }
 +        let xray_range=append_range(&mut geo.vertices,&xray_vertices);
 +        let draw_outline=rect.is_none()&&!xray_range.is_empty();
-@@ -1728 +1849 @@ impl Renderer {
+@@ -1728 +1857 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1762 +1883 @@ impl Renderer {
+@@ -1762 +1891 @@ impl Renderer {
 -            let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
 +            let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder: &mut encoder };
-@@ -1764,0 +1886,7 @@ impl Renderer {
+@@ -1764,0 +1894,7 @@ impl Renderer {
 +        let replay_mask_active=draw_outline&&!backdrop&&!layered;
 +        if replay_mask_active&&self.replay_outline.as_ref().is_none_or(|o|!o.matches(size,self.samples)) {
 +            self.replay_outline=Some(crate::replay_outline::ReplayOutline::new(&self.device,size,self.samples,self.color_format,&self.frame_buffer));
@@ -9696,13 +9718,13 @@ index de4c4b4..2dc95ba 100644
 +        if replay_mask_active {
 +            if let Some(outline)=&self.replay_outline { outline.set_smoke(&self.queue,view.origin.to_array(),&scene.replay_smoke); }
 +        }
-@@ -1790 +1918 @@ impl Renderer {
+@@ -1790 +1926 @@ impl Renderer {
 -            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
 +            self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into), None);
-@@ -1810 +1938 @@ impl Renderer {
+@@ -1810 +1946 @@ impl Renderer {
 -                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
 +                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if draw_outline{wgpu::StoreOp::Store}else{wgpu::StoreOp::Discard} }),
-@@ -1820 +1948,7 @@ impl Renderer {
+@@ -1820 +1956,7 @@ impl Renderer {
 -                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None);
 +                let replay_mask=if replay_mask_active {
 +                    self.replay_outline.as_ref().zip(self.studio.vertices.as_ref()).map(|(outline,vertices)| ReplayMaskPass {
@@ -9711,26 +9733,26 @@ index de4c4b4..2dc95ba 100644
 +                    })
 +                }else{None};
 +                self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &self.pipelines, studio: &self.studio.pipelines }, None, replay_mask.as_ref());
-@@ -1882,0 +2017,6 @@ impl Renderer {
+@@ -1882,0 +2025,6 @@ impl Renderer {
 +        if replay_mask_active {
 +            if let (Some(outline),Some(vertices))=(&self.replay_outline,&self.studio.vertices){
 +                outline.draw_visible(&mut encoder,&depth,vertices,xray_range);
 +                outline.composite(&mut encoder,target);
 +            }
 +        }
-@@ -1897 +2037 @@ impl Renderer {
+@@ -1897 +2045 @@ impl Renderer {
 -        let mut upload = Upload { belt: &mut self.belt, encoder };
 +        let mut upload = Upload { queue: &self.queue, belt: &mut self.belt, encoder };
-@@ -1924 +2064 @@ impl Renderer {
+@@ -1924 +2072 @@ impl Renderer {
 -    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
 +    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>, replay_mask: Option<&ReplayMaskPass>) {
-@@ -1969,2 +2109,3 @@ impl Renderer {
+@@ -1969,2 +2117,3 @@ impl Renderer {
 -            pass.set_index_buffer(world.indices.slice(..), wgpu::IndexFormat::Uint32);
 -            for batch in &world.models[0] {
 +            let (indices,batches) = world.visible_batches.as_ref().map_or((&world.indices,&world.models[0]), |b| (&world.visible_indices,b));
 +            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 +            for batch in batches {
-@@ -1987,0 +2129,22 @@ impl Renderer {
+@@ -1987,0 +2137,22 @@ impl Renderer {
 +        }
 +        // Capture the occluded mesh only against map geometry. If we wait
 +        // until after the studio passes, back-facing/overlapping parts of a
@@ -9753,7 +9775,7 @@ index de4c4b4..2dc95ba 100644
 +        }
 +        {
 +            let pass=pass!();
-@@ -2188,0 +2352,9 @@ struct LightPass<'a> {
+@@ -2188,0 +2360,9 @@ struct LightPass<'a> {
 +struct ReplayMaskPass<'a> {
 +    outline: &'a crate::replay_outline::ReplayOutline,
 +    vertices: &'a wgpu::Buffer,
@@ -9763,13 +9785,13 @@ index de4c4b4..2dc95ba 100644
 +    resolve: Option<&'a wgpu::TextureView>,
 +}
 +
-@@ -2260,0 +2433,3 @@ pub(crate) struct Upload<'a> {
+@@ -2260,0 +2441,3 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 +    pub(crate) queue: &'a wgpu::Queue,
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2261,0 +2437 @@ pub(crate) struct Upload<'a> {
+@@ -2261,0 +2445 @@ pub(crate) struct Upload<'a> {
 +    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-@@ -2267,0 +2444,8 @@ impl Upload<'_> {
+@@ -2267,0 +2452,8 @@ impl Upload<'_> {
 +        // Browser WebGPU can reject overlapping mapped staging-belt ranges on reuse.
 +        // Queue writes are issued before the frame submit, so the single-view replay
 +        // keeps the same ordered updates without a mapped staging buffer.
@@ -9780,10 +9802,10 @@ index de4c4b4..2dc95ba 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
 new file mode 100644
-index 0000000..7326c2d
+index 0000000..1c004de
 --- /dev/null
 +++ b/crates/gs-render/src/replay_outline.rs
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,220 @@
 +//! Offline replay-only outline compositing. Capture *world/brush* occlusion
 +//! before submitting any players, so a model cannot occlude its own triangles.
 +//! Include reconstructed smoke occlusion, then suppress unobscured player pixels.
@@ -9794,7 +9816,7 @@ index 0000000..7326c2d
 +const SHADER:&str=r#"
 +@group(0) @binding(0) var<uniform> transform:mat4x4<f32>;
 +struct Input{@location(0) pos:vec3<f32>,@location(1) uv:vec2<f32>,@location(2) color:vec4<f32>};
-+struct Output{@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>,@location(1) world:vec3<f32>,@location(2) health:vec2<f32>};
++struct Output{@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>,@location(1) world:vec3<f32>,@location(2) health:vec2<f32>,@location(3) detail:f32};
 +struct Smoke { eye_count:vec4<f32>, puffs:array<vec4<f32>,256> };
 +@group(0) @binding(1) var<uniform> smoke:Smoke;
 +fn smoke_hidden(world:vec3<f32>)->bool {
@@ -9812,18 +9834,47 @@ index 0000000..7326c2d
 + }
 + return false;
 +}
-+@vertex fn mask_vs(v:Input)->Output {var o:Output;o.pos=transform*vec4<f32>(v.pos,1.);o.color=v.color;o.world=v.pos;o.health=v.uv;return o;}
-+// RG carries team weights multiplied by emphasis amplitude, B carries the
-+// fraction of the covered sample that is inside lost health. Alpha remains
-+// geometric coverage. No extra mask texture or pass is needed.
-+fn hidden_color(v:Output)->vec4<f32>{
-+ let team=v.color.rg+vec2<f32>(v.color.b*0.5);
++@vertex fn mask_vs(v:Input)->Output {var o:Output;o.pos=transform*vec4<f32>(v.pos,1.);o.color=v.color;o.world=v.pos;o.health=v.uv;
++ // Projected height as a fraction of viewport height. 72 units is an
++ // ordinary standing GoldSrc player. This adapts to FOV, not pixel density.
++ let vertical=length(vec3<f32>(transform[0].y,transform[1].y,transform[2].y));
++ o.detail=smoothstep(0.045,0.12,36.*vertical/max(o.pos.w,1.));return o;}
++// RG sum encodes the volume lighting, RG ratio encodes team and aim focus.
++// B still carries the lost-HP coverage, A geometric coverage. No extra
++// texture, geometry upload or pass is needed.
++fn hidden_color(v:Output,normal:vec3<f32>)->vec4<f32>{
++ let f=clamp(v.color.a,0.,1.);
++ let is_ct=v.color.r>v.color.g;
++ let is_t=v.color.g>v.color.r;
++ let team=select(select(0.5,1.-0.18*f,is_t),0.18*f,is_ct);
++ // Team strength encodes red opacity independently of lost-HP height.
++ let red_opacity=clamp((v.color.r+v.color.g-0.6)/0.4,0.,1.);
++ var light=0.;
++ if v.detail>0.001 {
++   let eye=normalize(smoke.eye_count.xyz-v.world);
++   let n=normalize(normal+vec3<f32>(0.,0.,0.000001));
++   let facing=abs(dot(n,eye));
++   // Facing and elevated directional illumination reveal the actual posed
++   // arms, head, weapon and torso. A light rim reveals grazing surfaces.
++   let top=abs(dot(n,normalize(vec3<f32>(0.35,-0.5,0.8))));
++   let rim=pow(1.-clamp(facing,0.,1.),2.);
++   let geometric=clamp(0.28+0.48*top+0.24*rim,0.,1.);
++   // GoldSrc's real bone-transformed normals are interpolated by the
++   // rasterizer. Face normals only cover unusual flat/glow-shell meshes.
++   let smooth_light=select(geometric,v.color.b,v.color.b>0.001);
++   light=v.detail*smooth_light;
++ }
++ let amplitude=0.4+0.6*light;
 + let damage=clamp(v.health.y,0.,1.);
 + let lost=select(0.,1.-smoothstep(damage-0.007,damage+0.007,v.health.x),damage>0.);
-+ return vec4<f32>(team*(0.4+0.6*clamp(v.color.a,0.,1.)),lost,1.);
++ return vec4<f32>(vec2<f32>(1.-team,team)*amplitude,lost*red_opacity,1.);
 +}
-+@fragment fn mask_fs(v:Output)->@location(0) vec4<f32>{return hidden_color(v);}
-+@fragment fn smoke_fs(v:Output)->@location(0) vec4<f32>{if !smoke_hidden(v.world){discard;}return hidden_color(v);}
++@fragment fn mask_fs(v:Output)->@location(0) vec4<f32>{
++ let n=cross(dpdx(v.world),dpdy(v.world));return hidden_color(v,n);
++}
++@fragment fn smoke_fs(v:Output)->@location(0) vec4<f32>{
++ let n=cross(dpdx(v.world),dpdy(v.world));if !smoke_hidden(v.world){discard;}return hidden_color(v,n);
++}
 +@fragment fn visible_fs(v:Output)->@location(0) vec4<f32>{if smoke_hidden(v.world){discard;}return vec4<f32>(0.,0.,0.,1.);}
 +"#;
 +const OUTLINE:&str=r#"
@@ -9837,23 +9888,30 @@ index 0000000..7326c2d
 + return textureLoad(mask,px,0)*(1.-v);
 +}
 +// Resolve including MSAA coverage. The amplitude floor is 102/255 exactly
-+// in RGBA8. Tiny deviations at partial-coverage samples are quantization, not
-+// genuine focus; remove that noise before compositing.
++// in RGBA8. Tiny deviations at partial-coverage samples are quantization.
 +fn amplitude(v:vec4<f32>)->f32{
 + if v.a<=0.001{return 0.;}
 + return (v.r+v.g)/v.a;
 +}
++fn volume(v:vec4<f32>)->f32{
++ return clamp((amplitude(v)-0.405)/0.595,0.,1.);
++}
++fn team_ratio(v:vec4<f32>)->f32 {
++ return v.g/max(v.r+v.g,0.001);
++}
 +fn focus(v:vec4<f32>)->f32 {
-+ let f=clamp((amplitude(v)-0.4)/0.6,0.,1.);
-+ return clamp((f-0.02)/0.98,0.,1.);
++ if v.a<=0.001{return 0.;}
++ let t=team_ratio(v);
++ if t>0.3&&t<0.7{return 0.;}
++ return clamp((min(t,1.-t)/0.18-0.02)/0.98,0.,1.);
 +}
 +fn team_tint(v:vec4<f32>,f:f32)->vec3<f32>{
-+ let total=v.r+v.g;
-+ if total<=0.0001{return vec3<f32>(0.);}
-+ // CT and T remain the original endpoints; neutral is the midpoint.
-+ let t=v.g/total;
++ if v.a<=0.001{return vec3<f32>(0.);}
++ let t=team_ratio(v);
++ let blue=vec3<f32>(0.39,0.67,0.91);
++ let gold=vec3<f32>(0.88,0.66,0.27);
 + let neutral=vec3<f32>(0.72,0.78,0.84);
-+ let base=select(mix(vec3<f32>(0.39,0.67,0.91),neutral,t*2.),mix(neutral,vec3<f32>(0.88,0.66,0.27),(t-0.5)*2.),t>=0.5);
++ let base=select(select(neutral,gold,t>=0.7),blue,t<=0.3);
 + return mix(base,vec3<f32>(1.),f*0.16);
 +}
 +@fragment fn fs(@builtin(position) frag:vec4<f32>)->@location(0) vec4<f32>{
@@ -9867,20 +9925,23 @@ index 0000000..7326c2d
 + // same bounded 5x5 sample footprint; at larger device resolutions the
 + // second ring remains faint rather than growing into a neon border.
 + let radius=select(2.4,2.7,dims.y>=900);
-+ for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
++ if center.a<0.999 {for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
 +   let distance=sqrt(f32(x*x+y*y));
 +   if distance>=radius{continue;}
 +   let v=hidden_at(clamp(px+vec2<i32>(x,y),vec2<i32>(0),dims-1));
 +   let weight=v.a*(1.-smoothstep(0.,radius,distance));
-+   if weight>halo || (abs(weight-halo)<0.0001&&amplitude(v)>amplitude(best)+0.01) {halo=weight;best=v;}
-+ }}
++   if weight>halo || (abs(weight-halo)<0.0001&&focus(v)>focus(best)+0.01) {halo=weight;best=v;}
++ }}}
 + let fill_focus=focus(center);let edge_focus=focus(best);
 + let damage=select(0.,clamp(center.b/max(center.a,0.001),0.,1.),center.a>0.001);
-+ let focus_alpha=center.a*fill_focus*0.44;
++ let lit=volume(center);
++ let volume_alpha=center.a*lit*0.82;
++ let focus_alpha=volume_alpha+(1.-volume_alpha)*center.a*fill_focus*0.44;
 + let damage_alpha=center.a*damage*(0.68+0.12*fill_focus);
 + let fill_alpha=damage_alpha+focus_alpha*(1.-damage_alpha);
 + let damage_tint=mix(vec3<f32>(0.65,0.045,0.055),vec3<f32>(0.96,0.19,0.18),fill_focus);
-+ let fill_rgb=(damage_tint*damage_alpha+team_tint(center,fill_focus)*focus_alpha*(1.-damage_alpha))/max(fill_alpha,0.001);
++ let body_tint=mix(team_tint(center,fill_focus),vec3<f32>(1.),lit*0.17);
++ let fill_rgb=(damage_tint*damage_alpha+body_tint*focus_alpha*(1.-damage_alpha))/max(fill_alpha,0.001);
 + let edge_alpha=clamp(halo-center.a,0.,1.)*(0.82+0.08*edge_focus);
 + let alpha=fill_alpha+edge_alpha*(1.-fill_alpha);
 + if alpha<=0.001 {return vec4<f32>(0.);}
@@ -9919,7 +9980,7 @@ index 0000000..7326c2d
 +            if with_smoke{entries.push(wgpu::BindGroupEntry{binding:1,resource:smoke_buffer.as_entire_binding()});}
 +            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("replay mask camera"),layout:&p.get_bind_group_layout(0),entries:&entries})
 +        };
-+        let mask_group=group(&mask_pipeline,false);
++        let mask_group=group(&mask_pipeline,true);
 +        let visible_group=group(&visible_pipeline,true);
 +        let smoke_group=group(&smoke_pipeline,true);
 +        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("replay outline edge"),source:wgpu::ShaderSource::Wgsl(OUTLINE.into())});
@@ -10005,6 +10066,44 @@ index 82d900f..d16ade2 100644
 @@ -180 +202 @@ fn fs_decal(in: VertexOut) -> @location(0) vec4<f32> {
 -    return vec4<f32>(fog(tex.rgb * lm.rgb, in.world), tex.a);
 +    return vec4<f32>(fog(tex.rgb * replay_lightmap(lm.rgb), in.world), tex.a);
+diff --git a/crates/gs-render/src/studio.rs b/crates/gs-render/src/studio.rs
+index a77d029..6e0ea46 100644
+--- a/crates/gs-render/src/studio.rs
++++ b/crates/gs-render/src/studio.rs
+@@ -342,0 +343,2 @@ pub(crate) struct Geometry {
++    // Sparse by vertex index; only nearby replay models request normal lighting.
++    pub(crate) replay_light: Vec<f32>,
+@@ -348,0 +351 @@ impl Geometry {
++        self.replay_light.clear();
+@@ -474,0 +478,3 @@ pub(crate) struct DrawScratch {
++    replay_eye: Vec<[f32;3]>,
++    replay_top: Vec<[f32;3]>,
++    replay_values: Vec<f32>,
+@@ -485,0 +492 @@ pub(crate) fn build_draw(
++    replay_light: bool,
+@@ -496 +503,7 @@ pub(crate) fn build_draw(
+-    let DrawScratch { blightvec, chrome_up, chrome_right, light_bone_pos, xform, light_values, chrome, strip, .. } = scratch;
++    let DrawScratch { blightvec, chrome_up, chrome_right, light_bone_pos, xform, light_values, chrome, strip, replay_eye, replay_top, replay_values, .. } = scratch;
++    if replay_light {
++        let eye=normalize(std::array::from_fn(|i|chrome_view.origin[i]-draw.origin[i]));
++        let top=normalize([0.35,-0.5,0.8]);
++        replay_eye.clear();replay_eye.extend(bones.iter().map(|m|irotate(m,eye)));
++        replay_top.clear();replay_top.extend(bones.iter().map(|m|irotate(m,top)));
++    }
+@@ -515,0 +529 @@ pub(crate) fn build_draw(
++        if replay_light {replay_values.clear();replay_values.resize(count,0.);}
+@@ -529,0 +544,6 @@ pub(crate) fn build_draw(
++                if replay_light {
++                    let facing=dot(normal,replay_eye[bone]).abs().clamp(0.,1.);
++                    let top=dot(normal,replay_top[bone]).abs().clamp(0.,1.);
++                    let rim=(1.-facing)*(1.-facing);
++                    replay_values[n]=(0.25+0.50*top+0.25*rim).clamp(0.,1.);
++                }
+@@ -592,0 +613,4 @@ pub(crate) fn build_draw(
++                if replay_light {
++                    geo.replay_light.resize(base as usize,0.);
++                    geo.replay_light.extend(mesh_topo.corners.iter().map(|c|replay_values.get(c.norm as usize).copied().unwrap_or(0.)));
++                }
 diff --git a/crates/gs-render/src/world.rs b/crates/gs-render/src/world.rs
 index cc2f8e0..71febac 100644
 --- a/crates/gs-render/src/world.rs
@@ -10103,10 +10202,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..fd00c9d
+index 0000000..d3282ce
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,612 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10594,19 +10693,23 @@ index 0000000..fd00c9d
 +remains available in the examples list.
 +
 +
-+### X-ray health and soft glow
++### Volumetric X-ray chams, health and soft glow
 +
-+Occluded replay-only player silhouettes use a small soft team-colored halo
-+instead of a hard outer stroke. The fill encodes the lost portion of the
-+recorded health: from the bottom of the posed silhouette, red rises with
-+missing HP (50 HP fills the lower half, 1 HP almost the entire model).
-+Full or unknown HP adds no damage fill; dead players are not highlighted.
-+Held weapons reuse the player's body height extent. The existing focus and
-+world/smoke depth suppression remain active: visible model pixels are not
-+recolored, while obscured portions can be read through walls and smoke.
-+The existing mask/composite pass carries the health fraction; no extra
-+full-screen pass or mask texture is added, and full/unknown HP avoids
-+the additional posed-height calculation.
++Occluded replay-only silhouettes use the posed MDL geometry and its
++bone-transformed normals for close actors: smooth directional illumination
++reveals the head, body, limbs and held weapon, with a small soft team-colored
++halo rather than a hard border. Detail fades smoothly when the projected
++standing model covers 4.5–12% of the viewport height; distant players retain
++the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
++than physical pixel density. No extra full-screen pass or mask texture is
++added. Visible geometry is suppressed by the original world/smoke depth mask.
++
++A confirmed recorded HP decrease starts a 750 ms replay-time damage pulse.
++The red zone extends from the model's bottom to the lost-HP fraction (50 HP
++fills the lower half). Its height remains fixed as its opacity fades; a new
++hit restores opacity and updates the height. Unknown HP never generates a
++pulse. Held weapons reuse the player's body height extent. The original
++recorded HP remains unchanged in the renderer input.
 +
 +The killfeed uses Valve’s original CS2 headshot death-notice silhouette (see icon attribution), not a generic target/crosshair. It is shown only when the recorded DeathMsg headshot flag is present.
 +
@@ -17634,7 +17737,7 @@ index 0000000..e1dd509
 +}
 diff --git a/web/replay-hud.js b/web/replay-hud.js
 new file mode 100644
-index 0000000..c75cc4b
+index 0000000..67c114e
 --- /dev/null
 +++ b/web/replay-hud.js
 @@ -0,0 +1,937 @@
@@ -17840,7 +17943,7 @@ index 0000000..c75cc4b
 +// Only a recorded individual HP decrease between comparable observations
 +// starts an X-ray damage pulse.  The envelope is on replay time (not wall
 +// time), so pause/seek/rewind always produce the same presentation.
-+// Preserve the missing-HP extent at the peak, then smoothly return to zero.
++// Preserve the missing-HP extent throughout; fade only the red opacity.
 +export function xrayDamagePulses(state,players,now,roundCutoff=-Infinity){
 +  const pulses={};
 +  if(!Number.isFinite(now))return pulses;
@@ -17852,7 +17955,7 @@ index 0000000..c75cc4b
 +    if(age<0||age>=.75)continue;
 +    const t=Math.max(0,Math.min(1,(age-.10)/.65)),fade=1-t*t*(3-2*t);
 +    const missing=Math.max(0,Math.min(.99,1-hit.health/100));
-+    if(missing>0)pulses[p.slot]=missing*fade;
++    if(missing>0)pulses[p.slot]={extent:missing,opacity:fade};
 +  }
 +  return pulses;
 +}
@@ -37815,10 +37918,10 @@ index 0000000..624f2e4
 +console.log("PASS living unscoped first-person focus independent of reticle; chase/clean/free/dead off");
 diff --git a/web/test-xray-damage-pulse-browser.mjs b/web/test-xray-damage-pulse-browser.mjs
 new file mode 100644
-index 0000000..8d3540e
+index 0000000..9c60460
 --- /dev/null
 +++ b/web/test-xray-damage-pulse-browser.mjs
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,66 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';
 +import {initSync,Replay} from "./pkg/cstrike_web.js";
 +const backend=process.env.BACKEND||'webgpu',url=process.env.REPLAY_URL??'http://127.0.0.1:8799/',root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",assets=process.env.REPLAY_ASSETS;
@@ -37835,13 +37938,13 @@ index 0000000..8d3540e
 +  const api=await import('./view3d.js'),hud=await import('./replay-hud.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());
 +  const view=await api.createView(document.querySelector('#canvas'),'de_dust2',bsp,wad,'des',manifest,backend,thread);
 +  const p={...data.player,angles:[0,90,0],weapon:null,health:100,team:"CT",fov:90};
-+  const actor={...p,slot:11,team:"TERRORIST",model:"leet",name:"Test actor",gaitsequence:0,sequence:0,frame:0,angles:[0,270,0],origin:[p.origin[0],1520,p.origin[2]],flags:0,solid:2,health:1};
++  const actor={...p,slot:11,team:"TERRORIST",model:"leet",name:"Test actor",gaitsequence:0,sequence:0,frame:0,angles:[0,270,0],origin:[p.origin[0],1520,p.origin[2]],flags:0,solid:2,health:60};
 +  await view.loadModels([p,actor],[],()=>true,[data.smoke]);
 +  const aim={enabled:false,center:[.5,.5],css:[960,540]};
-+  const tl=new hud.HudTimeline([{time:0,kind:'health',slot:11,health:100},{time:1,kind:'health',slot:11,health:1}]);
++  const tl=new hud.HudTimeline([{time:0,kind:'health',slot:11,health:100},{time:1,kind:'health',slot:11,health:60},{time:2,kind:'health',slot:11,health:20}]);
 +  window.drawSmoke=(kind,on,t)=>{
 +    const smoke={...data.smoke,origin:[p.origin[0],kind==='front'?1730:1470,data.smoke.origin[2]]};
-+    const actors=[p,actor],damage=hud.xrayDamagePulses(tl.at(t),actors,t);
++    const state=tl.at(t),actors=[p,{...actor,health:state.health[11]}],damage=hud.xrayDamagePulses(state,actors,t);
 +    return view.render({time:smoke.time+1,players:actors,effects:kind==='clear'?[]:[smoke],entities:[],replayBob:false,replayXray:on,replayXrayAim:aim,replayXrayDamage:damage},p.slot,false);
 +  };
 +  return {backend:view.backend,thread:view.thread};
@@ -37858,22 +37961,39 @@ index 0000000..8d3540e
 + }
 + const clearOff=await draw(['clear',false,1]),clearOn=await draw(['clear',true,1]);
 + assert((await stats(clearOff,clearOn)).changed<=8,'visible actor unchanged');
-+ const none=await draw(['both',true,2]),off=await draw(['both',false,2]);
++ const none=await draw(['both',true,3]),off=await draw(['both',false,3]);
 + assert((await stats(off,none)).changed>100,'normal hidden glow preserved');
 + const peak=await draw(['both',true,1]),mid=await draw(['both',true,1.42]),settled=await draw(['both',true,1.75]),rewind=await draw(['both',true,1]);
++ const renewed=await draw(['both',true,2]);
 + const full=await stats(none,peak),decay=await stats(none,mid);
-+ assert(full.red>100&&decay.red>0&&decay.red<full.red*.8,'red decreases smoothly '+JSON.stringify({full,decay}));
++ // Compare the exact same posed pixels to the neutral post-pulse frame.
++ // The red region keeps its upper boundary while its contrast fades.
++ const shape=await page.evaluate(async({base,peak,mid,renewed})=>{
++  const load=async s=>{const im=new Image();im.src='data:image/png;base64,'+s;await im.decode();const c=new OffscreenCanvas(im.width,im.height),ctx=c.getContext('2d');ctx.drawImage(im,0,0);return {w:c.width,h:c.height,data:ctx.getImageData(0,0,c.width,c.height).data};};
++  const [a,b,c,d]=await Promise.all([load(base),load(peak),load(mid),load(renewed)]);
++  const diff=(p,q,i)=>Math.abs(p.data[i]-q.data[i])+Math.abs(p.data[i+1]-q.data[i+1])+Math.abs(p.data[i+2]-q.data[i+2]);
++  let peakTop=a.h,midTop=a.h,renewTop=a.h,peakN=0,midN=0,renewN=0,peakSum=0,midSum=0;
++  for(let i=0;i<a.data.length;i+=4){const y=Math.floor(i/4/a.w),dp=diff(a,b,i),dm=diff(a,c,i),dr=diff(a,d,i);
++   if(dp>12){peakN++;peakTop=Math.min(peakTop,y);peakSum+=dp;midSum+=dm;}
++   if(dm>6){midN++;midTop=Math.min(midTop,y);}
++   if(dr>12){renewN++;renewTop=Math.min(renewTop,y);}
++  }return {peakTop,midTop,renewTop,peakN,midN,renewN,peakSum,midSum};
++ },Object.fromEntries(Object.entries({base:none,peak,mid,renewed}).map(([k,v])=>[k,v.toString('base64')])));
++ assert(shape.peakN>100&&shape.midN>shape.peakN*.88&&Math.abs(shape.peakTop-shape.midTop)<=2,'fade keeps red height '+JSON.stringify(shape));
++ assert(shape.midSum<shape.peakSum*.75&&shape.midSum>shape.peakSum*.2,'red opacity fades '+JSON.stringify(shape));
++ assert(shape.renewTop<shape.peakTop-15&&shape.renewN>shape.peakN*1.35,'next hit increases red height '+JSON.stringify(shape));
 + assert.equal((await stats(none,settled)).changed,0,'after .75s only original team glow remains');
 + assert.equal((await stats(rewind,peak)).changed,0,'rewind restores exact pulse');
++ console.log('PASS fixed height, opacity decay and new hit',shape);
 + assert.deepEqual(errors,[]);
 + console.log(JSON.stringify({backend,thread:prepared.thread,full,decay,settled:await stats(none,settled),glow:await stats(off,none)}));
 +}finally{await browser.close();}
 diff --git a/web/test-xray-damage-pulse.mjs b/web/test-xray-damage-pulse.mjs
 new file mode 100644
-index 0000000..9b9d5f7
+index 0000000..756b581
 --- /dev/null
 +++ b/web/test-xray-damage-pulse.mjs
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,75 @@
 +import assert from "node:assert/strict";
 +import fs from "node:fs/promises";
 +import {HudTimeline,xrayDamagePulses} from "./replay-hud.js";
@@ -37892,7 +38012,12 @@ index 0000000..9b9d5f7
 +  health(4,1,70),health(4.1,1,50),
 +  ...Array.from({length:300},(_,i)=>({time:4.11+i*.003,kind:"ping",slot:1,ping:30,loss:0})),
 +]);
-+const pulse=(t,h,cutoff)=>xrayDamagePulses(timeline.at(t),[actor(h)],t,cutoff)[1]??0;
++const sample=(t,h,cutoff)=>xrayDamagePulses(timeline.at(t),[actor(h)],t,cutoff)[1];
++const pulse=(t,h,cutoff)=>{const v=sample(t,h,cutoff);return v?v.extent*v.opacity:0;};
++assert.deepEqual(sample(1,60),{extent:.4,opacity:1});
++assert.equal(sample(1.25,60).extent,.4);
++assert(sample(1.25,60).opacity<1);
++assert.deepEqual(sample(1.3,40),{extent:.6,opacity:1});
 +assert.equal(pulse(.5,100),0);
 +assert.equal(pulse(1,60),.4);
 +assert.equal(pulse(1.05,60),.4,"duplicate does not restart/erase");
@@ -37913,15 +38038,12 @@ index 0000000..9b9d5f7
 +assert.equal(pulse(4.9,50),0,"old damage never stays red");
 +assert.equal(pulse(4.4,50),mid,"reverse seek through checkpoints deterministic");
 +assert.equal(pulse(.9,60),0,"no speculative flash");
-+const frame={players:[actor(20),actor(0,2),actor(null,3),{...actor(25,4),flags:1}],replayXray:true,replayXrayDamage:{1:.4,2:.99,4:.5}};
++const frame={players:[actor(20),actor(0,2),actor(null,3),{...actor(25,4),flags:1}],replayXray:true,replayXrayDamage:{1:{extent:.8,opacity:.5}}};
 +const adapted=rendererFrame(frame);
-+assert.equal(adapted.players[0].health,60);
-+assert.equal(adapted.players[1].health,0);
-+assert.equal(adapted.players[2].health,null);
-+assert.equal(adapted.players[3].health,25);
-+assert.equal(frame.players[0].health,20,"original recorded HP unchanged");
-+assert.equal(rendererFrame({...frame,replayXrayDamage:{}}).players[0].health,100);
-+const noXray={...frame,replayXray:false};assert.equal(rendererFrame(noXray),noXray);
++assert.equal(adapted,frame);
++assert.equal(adapted.players[0].health,20);
++assert.deepEqual(adapted.replayXrayDamage[1],{extent:.8,opacity:.5});
++assert.equal(rendererFrame({...frame,replayXrayDamage:{}}).players[0].health,20);
 +console.log("PASS deterministic damage envelope, duplicates, heals, team/identity/death/reset boundaries, checkpoint rewind, renderer adapter");
 +if(process.env.REPLAY_DEM){
 +  const {initSync,Replay}=await import("./pkg/cstrike_web.js");
@@ -37936,10 +38058,10 @@ index 0000000..9b9d5f7
 +    if(!p)continue;
 +    const args=[{...p,health:e.health,flags:s.attrs[e.slot]||0}];
 +    const peak=xrayDamagePulses(s,args,e.time)[e.slot];
-+    if(!(peak>0))continue;
++    if(!(peak?.extent>0&&peak.opacity>0))continue;
 +    if(tl.events.some(r=>r.time>e.time&&r.time<e.time+1&&r.kind==="health"&&r.slot===e.slot&&r.health!==e.health))continue;
 +    const later=xrayDamagePulses(tl.at(e.time+.95),args,e.time+.95)[e.slot]??0;
-+    assert.equal(later,0);assert.equal(xrayDamagePulses(tl.at(e.time),args,e.time)[e.slot],peak);
++    assert.equal(later,0);assert.deepEqual(xrayDamagePulses(tl.at(e.time),args,e.time)[e.slot],peak);
 +    hits.push({time:e.time,slot:e.slot,health:e.health,peak});
 +    if(hits.length>=3)break;
 +  }
@@ -38292,6 +38414,142 @@ index 0000000..cc0b953
 + assert.deepEqual(errors,[]);
 + console.log('PASS visible spawn actor unchanged',gl?'gl':'gpu',clear);
 +}finally{await browser.close()}
+diff --git a/web/test-xray-volume-browser.mjs b/web/test-xray-volume-browser.mjs
+new file mode 100644
+index 0000000..1e04e3f
+--- /dev/null
++++ b/web/test-xray-volume-browser.mjs
+@@ -0,0 +1,130 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';
++import {chromium} from 'playwright';
++import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++import {initSync,Replay} from './pkg/cstrike_web.js';
++const backend=process.env.BACKEND||'webgpu',url=process.env.REPLAY_URL||'http://127.0.0.1:8802/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS||'/tmp/xray-aim-assets',dem=process.env.REPLAY_DEM||'/tmp/auto-radar-test.dem';
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});const replay=new Replay(await fs.readFile(dem));while(!replay.step(256)){}
++const f=JSON.parse(replay.frame(161.7)),data={smoke:f.effects.find(e=>e.kind==='smokeGrenade'),player:f.players.find(p=>p.slot===10),geometry:JSON.parse(replay.frame(100)).players};replay.free();
++const args=backend==='webgl2'?['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-webgpu']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/tmp/auto-radar-chrome/chrome-headless-shell-linux64/chrome-headless-shell',args});
++const errors=[],manifest=JSON.parse(await fs.readFile(assets+'/manifest.json')),pending=new Map(),run=promisify(execFile);
++const getAsset=async key=>{
++ if(key==='manifest.json')return fs.readFile(assets+'/'+key);
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);
++};
++async function setup(w=830,h=530){
++ const page=await browser.newPage({viewport:{width:w,height:h}});page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(/Invalid (ShaderModule|RenderPipeline|CommandBuffer)|Error while parsing WGSL/.test(m.text()))errors.push(m.text())});
++ await page.route(root+'**',async r=>{const name=r.request().url().slice(root.length),body=await getAsset(name);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:name==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});});
++ return page;
++}
++try{
++ const page=await setup();
++ await page.route(url.replace(/\/$/,'')+'/focus-test',r=>r.fulfill({body:'<!doctype html><canvas id="canvas" width="800" height="500" style="width:800px;height:500px;position:fixed;top:0;left:0"></canvas>',contentType:'text/html'}));
++ await page.goto(url.replace(/\/$/,'')+'/focus-test');
++ const prepared=await page.evaluate(async({data,root,backend})=>{
++  const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json()),bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());
++  const view=await api.createView(document.querySelector('#canvas'),'de_dust2',bsp,wad,null,manifest,backend,'main');
++  if(view.backend!==backend)throw Error('wrong backend '+view.backend);
++  const p={...data.player,angles:[0,90,0],weapon:null,health:100,team:"CT",fov:90};
++  const actor={...p,slot:11,team:"TERRORIST",model:"leet",name:"Test actor",gaitsequence:0,sequence:0,frame:0,angles:[0,270,0],origin:[p.origin[0],1520,p.origin[2]]};
++  const side={...actor,slot:12,origin:[p.origin[0]+62,1520,p.origin[2]]};
++  const aim=(enabled,center=[.5,.5])=>({enabled,center,css:[800,500]});
++  await view.loadModels([p,actor,side,...data.geometry],[],()=>true,[data.smoke]);
++  // Use real recorded actor poses and smoke effect, deliberately place the
++  // targets at known geometric positions in the stock map.
++  window.drawSmoke=(kind,on,focus,center=[.5,.5],size)=>{
++    const smoke={...data.smoke,origin:[p.origin[0],kind==='front'?1730:1470,data.smoke.origin[2]]};
++    const players=kind==='side'?[p,side]:kind==='both'?[p,actor,side]:[p,actor];
++    return view.render({time:smoke.time+1,players,effects:kind==='clear'?[]:[smoke],entities:[],replayBob:false,replayXray:on,replayXrayAim:aim(focus,center)},p.slot,false,size);
++  };
++  // Actual recorded spawn positions are separated by solid map geometry.
++  // Aim the first-person camera at the target, preserving both recorded origins.
++  const source=data.geometry.find(p=>p.slot===5),hidden=data.geometry.find(p=>p.slot===7);
++  const d=hidden.origin.map((v,i)=>v-source.origin[i]);d[2]-=17;
++  const observer={...source,weapon:null,health:100,team:'TERRORIST',fov:90,angles:[Math.atan2(d[2],Math.hypot(d[0],d[1]))*180/Math.PI/3,Math.atan2(d[1],d[0])*180/Math.PI,0]};
++  const worldActor={...hidden,team:'CT',health:100,weapon:null};
++  window.drawWorld=(on,focus,center=[.5,.5])=>view.render({time:100,players:[observer,worldActor],effects:[],entities:[],replayBob:false,replayXray:on,replayXrayAim:aim(focus,center)},observer.slot,false);
++  return {backend:view.backend};
++ },{data,root,backend});
++ assert.equal(prepared.backend,backend);
++ async function draw(method,args){
++  const result=await page.evaluate(([method,args])=>window[method](...args),[method,args]);const img=await page.locator('#canvas').screenshot();return {result,img};
++ }
++ async function stats(a,b,region=null){
++  return page.evaluate(async({a,b,region})=>{
++   const read=async s=>{const i=new Image();i.src='data:image/png;base64,'+s;await i.decode();const c=new OffscreenCanvas(i.width,i.height),ctx=c.getContext('2d');ctx.drawImage(i,0,0);return {w:i.width,h:i.height,data:ctx.getImageData(0,0,i.width,i.height).data};};
++   const [x,y]=await Promise.all([read(a),read(b)]);let changed=0,delta=0,area=0;
++   const lo=region?.min||[0,0],hi=region?.max||[1,1];
++   for(let j=Math.floor(lo[1]*x.h);j<Math.ceil(hi[1]*x.h);j++)for(let i=Math.floor(lo[0]*x.w);i<Math.ceil(hi[0]*x.w);i++){
++    const at=(j*x.w+i)*4,d=Math.abs(x.data[at]-y.data[at])+Math.abs(x.data[at+1]-y.data[at+1])+Math.abs(x.data[at+2]-y.data[at+2]);changed+=d>20;delta+=d;area++;
++   }return{changed,delta,area};
++  },{a:a.img.toString('base64'),b:b.img.toString('base64'),region});
++ }
++ const actor=(r,id)=>r.result.camera.actors.find(x=>x.slot===id);
++ const clearOff=await draw('drawSmoke',['clear',false,false]),clearOn=await draw('drawSmoke',['clear',true,true]);
++ assert(actor(clearOn,11).aimFocus>.95);assert.equal(actor(clearOn,11).occluded,false);
++ const clear=await stats(clearOff,clearOn);assert(clear.changed<=8,'visible actor unchanged '+JSON.stringify(clear));
++ const frontOff=await draw('drawSmoke',['front',false,false]),frontOn=await draw('drawSmoke',['front',true,true]);
++ const front=await stats(frontOff,frontOn);assert(front.changed<=8,'actor in front of smoke unchanged '+JSON.stringify(front));
++ const baseSmokeOff=await draw('drawSmoke',['both',false,false]),baseSmoke=await draw('drawSmoke',['both',true,false]),focusSmoke=await draw('drawSmoke',['both',true,true]);
++ assert(actor(focusSmoke,11).aimFocus>.95);assert.equal(actor(focusSmoke,12).aimFocus,0);
++ assert(focusSmoke.result.camera.smokeOccluders>0);
++ const closeBounds=actor(baseSmoke,11),volume=await stats(baseSmokeOff,baseSmoke,closeBounds);
++ assert(volume.changed>2000,'near model has volume without aim focus '+JSON.stringify(volume));
++ const shade=await page.evaluate(async({on,off,bounds})=>{
++  const load=async s=>{const im=new Image();im.src='data:image/png;base64,'+s;await im.decode();const c=new OffscreenCanvas(im.width,im.height),ctx=c.getContext('2d');ctx.drawImage(im,0,0);return {w:c.width,h:c.height,data:ctx.getImageData(0,0,c.width,c.height).data};};
++  const [a,b]=await Promise.all([load(on),load(off)]);let bins=new Set(),interior=0;
++  for(let y=Math.max(2,Math.ceil(bounds.min[1]*a.h));y<Math.min(a.h-2,Math.floor(bounds.max[1]*a.h));y++)for(let x=Math.max(2,Math.ceil(bounds.min[0]*a.w));x<Math.min(a.w-2,Math.floor(bounds.max[0]*a.w));x++){
++   const k=(y*a.w+x)*4,delta=(i)=>Math.abs(a.data[i]-b.data[i])+Math.abs(a.data[i+1]-b.data[i+1])+Math.abs(a.data[i+2]-b.data[i+2]);
++   if([k,k-8,k+8,k-a.w*8,k+a.w*8].every(i=>delta(i)>20)){interior++;bins.add(Math.floor((a.data[k]-b.data[k])/8));}
++  }return {interior,shadeBins:bins.size};
++ },{on:baseSmoke.img.toString('base64'),off:baseSmokeOff.img.toString('base64'),bounds:closeBounds});
++ assert(shade.interior>1000&&shade.shadeBins>=5,'lit inner model surfaces, not just outer glow '+JSON.stringify(shade));
++ const smoke=await stats(baseSmoke,focusSmoke,actor(focusSmoke,11));
++ assert(smoke.changed>150,'focused smoke-hidden interior fill '+JSON.stringify(smoke));
++ const side=await stats(baseSmoke,focusSmoke,actor(focusSmoke,12));
++ assert(side.changed<=8,'nonfocused side actor changed '+JSON.stringify(side));
++ const shifted=await draw('drawSmoke',['both',true,true,[.04,.04]]);
++ assert.equal(actor(shifted,11).aimFocus,0);assert.equal((await stats(baseSmoke,shifted)).changed,0);
++ const offSide=await draw('drawSmoke',['side',true,true]);assert.equal(actor(offSide,12).aimFocus,0);
++ const worldOff=await draw('drawWorld',[false,false]),worldBase=await draw('drawWorld',[true,false]),worldFocus=await draw('drawWorld',[true,true]);
++ assert.equal(actor(worldFocus,7).occluded,true);assert(actor(worldFocus,7).aimFocus>.95);
++ const world=await stats(worldBase,worldFocus,actor(worldFocus,7));
++ const distant=actor(worldBase,7),far=await stats(worldOff,worldBase,distant);
++ assert(distant.max[1]-distant.min[1]<0.045,'far model below volume LOD');
++ assert(far.changed<40,'far actor remains lightweight glow '+JSON.stringify(far));
++ assert(world.changed>=3,'focused wall-hidden model interior fill '+JSON.stringify(world));
++ await fs.writeFile('/tmp/xray-focus-smoke-'+backend+'.png',focusSmoke.img);
++ await fs.writeFile('/tmp/xray-focus-smoke-normal-'+backend+'.png',baseSmoke.img);
++ await fs.writeFile('/tmp/xray-focus-world-'+backend+'.png',worldFocus.img);
++ const bounds=actor(focusSmoke,11),near=[bounds.max[0]+16/800,(bounds.min[1]+bounds.max[1])/2];
++ assert(near[0]<1);
++ const half1=await page.evaluate(a=>window.drawSmoke('both',true,true,a,{width:800,height:500}),near);
++ const half2=await page.evaluate(a=>window.drawSmoke('both',true,true,a,{width:1600,height:1000}),near);
++ const focus1=half1.camera.actors.find(x=>x.slot===11).aimFocus,focus2=half2.camera.actors.find(x=>x.slot===11).aimFocus;
++ assert(Math.abs(focus1-.5)<.004&&Math.abs(focus1-focus2)<.004,'DPR-independent CSS focus '+JSON.stringify([focus1,focus2]));
++ await page.close();
++
++ // Real user entry point: load the actual DEM, enable X-ray, and verify
++ // the renderer and nickname pass share the same CSS-center bounds criterion.
++ const app=await setup(1440,900);
++ await app.goto(url);
++ await app.locator('#demo').setInputFiles(dem);
++ await app.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:120000});
++ await app.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await app.locator('#seek').evaluate(e=>{e.step='any';e.value=100;e.dispatchEvent(new Event('input',{bubbles:true}));});
++ await app.locator('.player[data-slot="5"]:not([disabled])').click();
++ await app.locator('#view3').click();
++ await app.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-100)<.04,null,{timeout:60000});
++ await app.locator('#xrayToggle').click();
++ await app.waitForFunction(()=>{const e=document.querySelector('#view3d'),p=JSON.parse(e.dataset.cameraPose||'null');return p?.xrayModels?.length;},null,{timeout:60000});
++ const readState=()=>app.evaluate(()=>{const h=document.querySelector('#hudAim'),p=JSON.parse(document.querySelector('#view3d').dataset.cameraPose);return {actors:p.actors,css:[h.clientWidth,h.clientHeight],center:[Math.floor(h.width/2)/h.width,Math.floor(h.height/2)/h.height]};});
++ let state=await readState();
++ for(const slot of [6,7,9,10,5]){if(state.actors.length)break;const button=app.locator('.player[data-slot="'+slot+'"]:not([disabled])');if(!await button.count())continue;await button.click();await app.waitForFunction(slot=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null')?.firstPersonPlayer===slot,slot,{timeout:30000});state=await readState();}
++ assert(state.actors.length>0,'actual uploaded demo must have at least one projected actor');
++ for(const a of state.actors){const dx=Math.max(a.min[0]-state.center[0],state.center[0]-a.max[0],0)*state.css[0],dy=Math.max(a.min[1]-state.center[1],state.center[1]-a.max[1],0)*state.css[1],t=Math.min(1,Math.hypot(dx,dy)/32);assert(Math.abs(a.aimFocus-(1-t*t*(3-2*t)))<.003);}
++ assert.deepEqual(errors,[]);
++ console.log('PASS',backend,{clear,front,volume,shade,far,smoke,side,world,realAppActors:state.actors.length,dprFocus:[focus1,focus2]});
++}finally{await browser.close();}
 diff --git a/web/tools/hd-packs/README.md b/web/tools/hd-packs/README.md
 new file mode 100644
 index 0000000..8c53270
@@ -38594,10 +38852,10 @@ index 0000000..43ee852
 +    for name in a.maps:test_pack(a.assets,a.root,name)
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..a2cb456
+index 0000000..fc791da
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,491 @@
 +import {applyHDTextures} from "./replay-hd-textures.js";
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -38614,23 +38872,9 @@ index 0000000..a2cb456
 +  "vip",
 +]);
 +const initializing = new Map();
-+// The packaged renderer's missing-health input controls the legacy red
-+// silhouette extent, and all its other reads of a player's health only
-+// distinguish living from dead. The replay's actual health and the worker
-+// message stay untouched; adapt the visual-only extent at this final boundary.
-+// This works with both unchanged renderer binaries and retains true death.
-+export function rendererFrame(frame){
-+  if(frame.replayXray!==true||frame.replayXrayDamage===undefined)return frame;
-+  return {...frame,players:(frame.players||[]).map(p=>{
-+    if(p.solid===0||(p.flags&1)||Number.isFinite(p.health)&&p.health<=0)return p;
-+    const fraction=Number(frame.replayXrayDamage?.[p.slot]);
-+    const extent=Number.isFinite(fraction)?Math.max(0,Math.min(.99,fraction)):0;
-+    // Keep an unknown HP unknown when no pulse exists.
-+    if(extent===0&&p.health==null)return p;
-+    // Health remains strictly positive for every live model.
-+    return {...p,health:100*(1-extent)};
-+  })};
-+}
++// The renderer receives the recorded HP unchanged, and the optional replay
++// damage map separately encodes red silhouette height and opacity.
++export function rendererFrame(frame){return frame;}
 +export async function fetchAsset(manifest, path, max = MAX_MAP) {
 +  const item = manifest?.files?.[path];
 +  if (

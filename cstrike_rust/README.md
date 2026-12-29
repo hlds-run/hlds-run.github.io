@@ -561,19 +561,23 @@ be slow. Stock de_nuke CRC matches the recorded map. The original source link
 remains available in the examples list.
 
 
-### X-ray health and soft glow
+### Volumetric X-ray chams, health and soft glow
 
-Occluded replay-only player silhouettes use a small soft team-colored halo
-instead of a hard outer stroke. The fill encodes the lost portion of the
-recorded health: from the bottom of the posed silhouette, red rises with
-missing HP (50 HP fills the lower half, 1 HP almost the entire model).
-Full or unknown HP adds no damage fill; dead players are not highlighted.
-Held weapons reuse the player's body height extent. The existing focus and
-world/smoke depth suppression remain active: visible model pixels are not
-recolored, while obscured portions can be read through walls and smoke.
-The existing mask/composite pass carries the health fraction; no extra
-full-screen pass or mask texture is added, and full/unknown HP avoids
-the additional posed-height calculation.
+Occluded replay-only silhouettes use the posed MDL geometry and its
+bone-transformed normals for close actors: smooth directional illumination
+reveals the head, body, limbs and held weapon, with a small soft team-colored
+halo rather than a hard border. Detail fades smoothly when the projected
+standing model covers 4.5–12% of the viewport height; distant players retain
+the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
+than physical pixel density. No extra full-screen pass or mask texture is
+added. Visible geometry is suppressed by the original world/smoke depth mask.
+
+A confirmed recorded HP decrease starts a 750 ms replay-time damage pulse.
+The red zone extends from the model's bottom to the lost-HP fraction (50 HP
+fills the lower half). Its height remains fixed as its opacity fades; a new
+hit restores opacity and updates the height. Unknown HP never generates a
+pulse. Held weapons reuse the player's body height extent. The original
+recorded HP remains unchanged in the renderer input.
 
 The killfeed uses Valve’s original CS2 headshot death-notice silhouette (see icon attribution), not a generic target/crosshair. It is shown only when the recorded DeathMsg headshot flag is present.
 
