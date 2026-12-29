@@ -927,3 +927,6 @@ coverage is incomplete the displayed value is explicitly marked with * and
 excludes unreported rounds. Other players (including observed teammates) and
 HLTV never inherit the owner's ADR. No raw DEMs or chat receipts are uploaded
 by this feature.
+
+- Native POV owner bodies use recorded local simulation coordinates only during direct living POV; spectator and corpse positions remain independent.
+- Contextual A–B repeat controls explain the next action, support mouse activation and draggable timeline edges/ranges.
