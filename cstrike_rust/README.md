@@ -942,3 +942,12 @@ by this feature.
 
 - Native POV owner bodies use recorded local simulation coordinates only during direct living POV; spectator and corpse positions remain independent.
 - Contextual A–B repeat controls explain the next action, support mouse activation and draggable timeline edges/ranges.
+
+### KZ timeline and strafe input
+KZ/Bhop local POV demos have a filterable movement timeline with exact seek
+targets from stored samples. JumpBug and EdgeBug candidates use observed
+motion and input changes, not engine-tick proof; exact matching success
+receipts and nearby damage are marked separately. The scan runs cooperatively
+in the worker. Jump Inspector displays A+D in the same interval using both
+original strafe colors, without introducing a third color or changing the
+input statistics. HLTV has no equivalent local-ground/input evidence.

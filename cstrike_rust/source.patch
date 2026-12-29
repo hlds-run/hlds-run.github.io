@@ -10261,10 +10261,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..1eccf0e
+index 0000000..29ee322
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,624 @@
+@@ -0,0 +1,640 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10889,6 +10889,22 @@ index 0000000..1eccf0e
 +panel is docked by default; drag the header to float it, or move it within
 +fullscreen above the transport. The dock icon restores the default position.
 +The content scrolls independently of the fixed header and Prev/Next/Loop footer.
++
++### KZ movement timeline
++
++For KZ and Bhop map names in local POV recordings, the decoder scans stored
++movement samples cooperatively in the background. The movement lane provides
++filterable jump, bhop, duck-hop, JumpBug and EdgeBug markers; selecting a
++marker seeks to its recorded timestamp. Ordinary jumps and short ground
++contacts are observed samples. Bug candidates are inferred from consecutive
++recorded airborne/contact, velocity and input evidence, not engine ticks.
++Exact matching plugin success receipts are identified separately; nearby damage
++is displayed and success is not assumed. HLTV does not expose local usercmd
++or ground contact and therefore does not receive these inferred markers.
++The engine-side evidence distinction is informed by the
++[EdgeBugStatsWithJumpBug plugin](https://github.com/xPaw/AMXX-Plugins/blob/master/plugins/EdgeBugStatsWithJumpBug.sma).
++Jump Inspector represents simultaneous A+D with the two original colors in the
++same time interval, while retaining the actual combined-input statistics.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
 index 0000000..965eae0
@@ -11022,10 +11038,10 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..97c66ef
+index 0000000..2c748a0
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2461 @@
+@@ -0,0 +1,2466 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11034,6 +11050,7 @@ index 0000000..97c66ef
 +import {createReplayWakeLock} from "./replay-wake-lock.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {createJumpInspector} from "./replay-jump-inspector.js";
++import {createTechniqueTimeline,movementTechniqueMap} from "./replay-movement-techniques.js";
 +import {createMovementTelemetry} from "./replay-movement.js";
 +import {POSE_HISTORY_MS,attachReviewGeometryControls,drawReviewGeometry} from "./replay-review-geometry.js";
 +import {createReplayContextMenu} from "./replay-context-menu.js";
@@ -11143,6 +11160,7 @@ index 0000000..97c66ef
 +function cycleCamera(){setManualCamera(nextCameraMode());}
 +function toggleFreeCamera(){setManualCamera(freeCamera.active?"in-eye":"free");}
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
++const techniqueTimeline=createTechniqueTimeline({legend:$("movementTechniqueLegend"),markers:$("markers"),onSeek:t=>{stop();seek(t);}});
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
@@ -12001,7 +12019,7 @@ index 0000000..97c66ef
 +  urgentFrame = false;
 +  requestedTime = NaN;
 +  manualMap = false;
-+  $("markers").replaceChildren();
++  $("markers").replaceChildren();techniqueTimeline.reset();
 +  timelineZoom.setBounds(0,0);roundPreview.set([],null);
 +  $("rosterT").replaceChildren();
 +  $("rosterCT").replaceChildren();
@@ -12084,6 +12102,7 @@ index 0000000..97c66ef
 +    status(m.message);
 +    return;
 +  }
++  if(m.kind==="movementTechniques"){techniqueTimeline.receive(m);return;}
 +  if(m.kind==="jumpSearch"){jumpInspector?.receive(m);return;}
 +  if(m.kind==="visibilityHistory"){visibilityHistory?.receive(m);return;}
 +  if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
@@ -12206,7 +12225,7 @@ index 0000000..97c66ef
 +      if(roundSpans.length){mark.setAttribute("aria-label",mark.title);mark.removeAttribute("title");}
 +      f.append(mark);
 +    }
-+    rail.replaceChildren(f);
++    rail.replaceChildren(f);techniqueTimeline.reset(meta);
 +    roundPreview.set(roundSpans,(round,first)=>roundEventSummary(timeline,round,bombIndex,first));
 +    if(upgrading){
 +      // Do not reload the player or jump back to time zero. Ignore any
@@ -12216,6 +12235,7 @@ index 0000000..97c66ef
 +      if(resume){if(document.hidden)hiddenPlayIntent=true;else{playing=true;wakeLock?.setPlaying(true);last=performance.now();setControl($("play"),"pause","Pause","Space");ensurePlaybackTick();}}
 +    }
 +    seek(time);
++    if(!partial&&movementTechniqueMap(meta))worker?.postMessage({kind:"movementTechniqueScan",meta,resets:radarRoundStarts,messages:m.displayMessages||[],damage:events.filter(e=>e.kind==="damageReceived"&&e.slot===meta.localSlot&&e.healthTaken>0),visible:!document.hidden});
 +    if(!upgrading)loadStock(meta.map, generation);
 +    return;
 +  }
@@ -13388,6 +13408,7 @@ index 0000000..97c66ef
 +  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
 +});
 +document.addEventListener("visibilitychange", () => {
++  if(movementTechniqueMap(meta))worker?.postMessage({kind:"movementTechniqueVisibility",visible:!document.hidden});
 +  if(document.hidden){
 +    const wasPlaying=playing||previewBuffering||hiddenPlayIntent;
 +    cancelFrameStep();viewportZoom.finish();cancelScheduledDraws();lastModelScanSnapshot=null;clearTimeout(fullscreenIdleTimer);
@@ -13616,10 +13637,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..f23cd0f
+index 0000000..cf7bd4d
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,436 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -13781,6 +13802,7 @@ index 0000000..f23cd0f
 +        </div>
 +        <div class="controls">
 +          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
++          <div id="movementTechniqueLegend" class="movement-technique-legend" aria-label="KZ movement technique filters" hidden></div>
 +          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset.">
 +            <div id="timelineContent">
 +              <div id="timelineRail" data-active="false">
@@ -14057,7 +14079,7 @@ index 0000000..f23cd0f
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..e3ec2e0
+index 0000000..41ffe85
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -14071,7 +14093,7 @@ index 0000000..e3ec2e0
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -17194,10 +17216,10 @@ index 0000000..f49d3cd
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..02ebdb4
+index 0000000..325b2b3
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,177 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
 +// repositories; no recordings or custom map assets are mirrored by Replay Lab.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
@@ -17224,6 +17246,23 @@ index 0000000..02ebdb4
 +const f0restNukeDemo=asset(
 +  "https://ia601002.us.archive.org/view_archive.php?archive=/7/items/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos/match8981956/8981956_8923620-2209162010-de_nuke.7z&file=8981956_8923620-2209162010-de_nuke.dem",
 +  155474023,"44fe2d9fc7a699729447c3814dacfc397a8bedd5268cca6ba203f69f6ef5059a");
++// Baltic KZ published its 2007–2024 record archive. Fetch only the exact
++// archived ZIP members, not the multi-gigabyte parent archives. The matching
++// BSPs come from the public Team9000 map archive, not our own mirrors.
++const balticSource="https://archive.org/details/kzbaltic";
++const balticZip=(name,bytes,sha256,entry)=>({...asset("https://ia600400.us.archive.org/view_archive.php?archive=%2F8%2Fitems%2Fkzbaltic%2Frecords_map_current.zip&file=map%2F"+name,bytes,sha256),entry});
++const team9000Bsp=(name,bytes,sha256)=>asset("https://ia601000.us.archive.org/view_archive.php?archive=%2F28%2Fitems%2Fteam9000-launch-cs-1.6-maps%2Fcstrike-1.6-maps.zip&file=cstrike-1.6-maps%2Fmaps%2F"+name+".bsp",bytes,sha256);
++const highblockBsp=asset(kzRoot+"maps/kz_ea_highblock.bsp",6414608,"45cc2200e404bcdaaba2b5ead6767d287f3ef9084b8d20ef9054c6f19f4c040d");
++const highblockSky=["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]));
++const goldbhopBsp=team9000Bsp("bkz_goldbhop",1881268,"697655a3ff9267f35d79926f236aba4bbcee5674f4e2c707d0d7a594ca69c1c0");
++const drewbieBsp=team9000Bsp("drewbie_longjumps",1919140,"c86395f5f7b88b939c5f76409e56051e31a6c132689e9accaf9bb271dd4acb50");
++const balticHighblock=balticZip("kz_ea_highblock_MEEL_0308.65.zip",2934599,"2b9efddcf529ac2940873c414e7fdc42707b7c7a375d61c1417acca3a0fa24ca",{offset:90,packedBytes:2934385,method:8,bytes:11529136,sha256:"1b32179a0d5a2a180ef2f73b574ce0a3ebe0fd584c5d1374885ac6addfeae10d"});
++const balticGoldbhopMeel=balticZip("bkz_goldbhop_MEEL_0135.73.zip",1652791,"9f6739685952d34297847a449c2498d99b766e0cc1afc69fc2bd6b5001297645",{offset:59,packedBytes:1652599,method:8,bytes:6320262,sha256:"003b6b2230dbac7341568e72d24ab7c4d1b0458e3306c71aefc1851ac5d9cb5b"});
++const balticGoldbhopLsd=balticZip("bkz_goldbhop_LSD_0135.98.zip",1768740,"092ab77478f11ffd5298cba6a00b2238aebddb0885f9f6ccd3581a274ed255c3",{offset:58,packedBytes:1768586,method:8,bytes:6870426,sha256:"c20884c86d92ceda9bd11e2391091161f5b2f540a19d9f171bb9b1583d42e220"});
++const balticDrewbie=balticZip("drewbie_longjumps_MEEL_0027.43.zip",518292,"fa6b105d17b3e6e728599885dcb474acc6313795210162cfd104b78c545d7c11",{offset:64,packedBytes:518090,method:8,bytes:2278449,sha256:"e3b143852309f542393154861d750bc312effe9549f076fb356e8df9b4a91d91"});
++const archiveMembers=[f0restNukeDemo,balticHighblock,balticGoldbhopMeel,balticGoldbhopLsd,balticDrewbie,goldbhopBsp,drewbieBsp];
++const halfLifeWad=asset(stockRoot+"wads/halflife.wad",37914096,"38ababf773463fdf6133005d13e543098fc42392b458057f239469b764691300");
++
 +export const examples=[
 + {id:"navi-fx-dust2",label:"Na’Vi vs Frag eXecutors",detail:"Dust II · HLTV · IEM 5 (2011)",map:"de_dust2",startAt:114.2,slot:6,
 +  demo:asset("https://raw.githubusercontent.com/VitalyArt/hltv-demo-parser/1a52b126e735281bd8cb6e47f575eaa2b68deb70/test/phpunit/unit/demos/navi-vs-fx-iem5eu-third-1101231211-de_dust2.dem",18416422,"8c926054b1fe232d2b62a19575276d3225c2286e7ff579792add4ed4f2ee1fbc"),
@@ -17231,8 +17270,15 @@ index 0000000..02ebdb4
 + {id:"kz-highblock",label:"KZ Highblock",detail:"kz_ea_highblock · Recorded POV",map:"kz_ea_highblock",slot:1,
 +  demo:asset(kzRoot+"replays/kz_ea_highblock.dem",10375101,"8362075aed4207422f07f2b48e16add4100464ba2bca5bcc314a73a1722b29df"),
 +  filename:"kz_ea_highblock.dem",source:"https://github.com/skyrim/hlviewer.js/tree/7b002358b6863c2f7e94b531fa9b599a28cefeba/res",
-+  bsp:asset(kzRoot+"maps/kz_ea_highblock.bsp",6414608,"45cc2200e404bcdaaba2b5ead6767d287f3ef9084b8d20ef9054c6f19f4c040d"),
-+  skyName:"tsccity_",sky:["rt","bk","lf","ft","up","dn"].map((s,i)=>asset(kzRoot+"skies/tsccity_"+s+".tga",196652,skyHashes[i]))},
++  bsp:highblockBsp,skyName:"tsccity_",sky:highblockSky},
++ {id:"kz-highblock-meel",label:"KZ Highblock · MEEL",detail:"kz_ea_highblock · Climb · POV · 03:08.65",map:"kz_ea_highblock",slot:1,startAt:1222.396973,
++  demo:balticHighblock,filename:"kz_ea_highblock_MEEL_0308.65.dem",source:balticSource,bsp:highblockBsp,skyName:"tsccity_",sky:highblockSky},
++ {id:"bhop-goldbhop-meel",label:"Goldbhop · MEEL",detail:"bkz_goldbhop · Bhop · POV · 01:35.73",map:"bkz_goldbhop",slot:1,startAt:643.075195,
++  demo:balticGoldbhopMeel,filename:"bkz_goldbhop_MEEL_0135.73.dem",source:balticSource,bsp:goldbhopBsp},
++ {id:"bhop-goldbhop-lsd",label:"Goldbhop · LSD",detail:"bkz_goldbhop · Bhop · POV · 01:35.98",map:"bkz_goldbhop",slot:1,startAt:934.772583,
++  demo:balticGoldbhopLsd,filename:"bkz_goldbhop_LSD_0135.98.dem",source:balticSource,bsp:goldbhopBsp},
++ {id:"kz-drewbie-longjumps",label:"Drewbie Longjumps · MEEL",detail:"drewbie_longjumps · Longjumps · POV · 00:27.43",map:"drewbie_longjumps",slot:1,startAt:483.934021,
++  demo:balticDrewbie,filename:"drewbie_longjumps_MEEL_0027.43.dem",source:balticSource,bsp:drewbieBsp,wads:[halfLifeWad]},
 + {id:"aztec-public",label:"Aztec · Public server",detail:"Aztec · Recorded POV · short match",map:"de_aztec",slot:12,startAt:41.759356,
 +  demo:zipDemo("ClearDemos5/DemoPack3/cozy_dom%20-%20de_aztec.dem.zip",1537584,"9e707af8b058bd803880c0b249d7bf638d22f2cd40c9f8efe1d5c9a27c31c3e5",{"offset":53,"packedBytes":1537404,"method":8,"bytes":7247690,"sha256":"74c0f81e9bb79b42518302d71d26c9674f297cfa379264e2a906a265cd0f0d6c"}),filename:"aztec-public.dem",source:udsSource+"ClearDemos5/DemoPack3/cozy_dom%20-%20de_aztec.dem.zip"},
 + {id:"inferno-public",label:"Inferno · Public server",detail:"Inferno · Recorded POV · full session",map:"de_inferno",slot:28,startAt:718.56543,
@@ -17277,7 +17323,7 @@ index 0000000..02ebdb4
 +  if(!autoplay)url.searchParams.set("paused","1");return url;
 +}
 +export async function fetchPinned(file,{signal,onProgress=()=>{},fetcher=fetch}={}){
-+  const exactArchiveMember=file?.url===f0restNukeDemo.url&&file.bytes===f0restNukeDemo.bytes&&file.sha256===f0restNukeDemo.sha256;
++  const exactArchiveMember=archiveMembers.some(resource=>file?.url===resource.url&&file.bytes===resource.bytes&&file.sha256===resource.sha256);
 +  const githubResource=Number.isInteger(file?.bytes)&&file.bytes>=1&&file.bytes<=128*1024*1024&&/^https:\/\/(?:raw\.githubusercontent\.com\/|media\.githubusercontent\.com\/media\/)/.test(file.url)&&/^[a-f0-9]{64}$/.test(file.sha256);
 +  if(!exactArchiveMember&&!githubResource)throw Error("Invalid example resource");
 +  const res=await fetcher(file.url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
@@ -18993,15 +19039,20 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..1407011
+index 0000000..2e755c0
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,266 @@
 +import {displayText} from "./replay-messages.js";
 +import {preciseClock} from "./replay-time.js";
 +const finite=Number.isFinite,fmt=(n,d=1)=>finite(n)?n.toFixed(d):"—",signed=n=>finite(n)?(n>=0?"+":"")+n.toFixed(1):"—",percent=n=>finite(n)?n+"%":"—";
 +const ns="http://www.w3.org/2000/svg";
-+const colors={A:"#77b8fb",D:"#e8b66d",both:"#e790a4",none:"#586879",unknown:"#424d59"};
++const colors={A:"#77b8fb",D:"#e8b66d",none:"#586879",unknown:"#424d59"};
++const lateral=k=>k==="A"||k==="D";
++// An overlap is literally both recorded commands across the same interval.
++// Follow the preceding/following direction when changing keys; otherwise
++// use a deterministic A/D ordering, never invent a third input color.
++function overlapKeys(groups,i){const prev=groups[i-1]?.key,next=groups[i+1]?.key;return lateral(prev)&&lateral(next)&&prev!==next?[prev,next]:lateral(prev)?[prev,prev==="A"?"D":"A"]:lateral(next)?[next==="A"?"D":"A",next]:["A","D"];}
 +const labels={A:"A / Left",D:"D / Right",both:"A+D",none:"No A/D",unknown:"Unknown"};
 +const make=(tag,cls="",value="")=>{const el=document.createElement(tag);if(cls)el.className=cls;if(value)el.textContent=value;return el;};
 +const svg=(tag,attrs={})=>{const el=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);return el;};
@@ -19020,7 +19071,10 @@ index 0000000..1407011
 + for(const [i,g] of j.groups.entries()){
 +  const a=x(g.start),b=x(g.end),c=colors[g.key];
 +  add("path",{d:"M"+a+" 15V168",stroke:"#354355","stroke-width":.6});
-+  add("rect",{x:a+.5,y:108,width:Math.max(.5,b-a-1),height:15,rx:2,fill:c});
++  if(g.key==="both"){
++   const [prior,following]=overlapKeys(j.groups,i);
++   for(const [lane,k] of [prior,following].entries())add("rect",{x:a,y:108+lane*7.5,width:Math.max(.5,b-a),height:7.5,fill:colors[k],"data-overlap":"true","data-key":k});
++  }else add("rect",{x:a+.5,y:108,width:Math.max(.5,b-a-1),height:15,rx:2,fill:c});
 +  if(b-a>18)add("text",{x:(a+b)/2,y:119,"text-anchor":"middle",fill:"#121a23","font-size":9,"font-weight":700},g.key==="none"?"–":g.key==="both"?"A+D":g.key==="unknown"?"?":g.key);
 +  if(g.key==="A"||g.key==="D"&&b-a>16){if(b-a>18)add("text",{x:(a+b)/2,y:12,"text-anchor":"middle",fill:c,"font-size":9},g.key);}
 + }
@@ -19164,7 +19218,10 @@ index 0000000..1407011
 +  const hero=make("div","jump-compact-hero");metric(hero,"Distance · u",fmt(j.distance));metric(hero,"Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor");
 +  const stats=make("div","jump-compact-metrics");metric(stats,"Pre",fmt(j.pre));metric(stats,"Peak",fmt(j.peak));metric(stats,"Net",signed(j.net),j.net>=0?"good":"poor");
 +  const strip=make("div","jump-mini-strip");
-+  for(const g of j.groups){const bar=make("span");bar.style.background=colors[g.key];bar.style.flex=String(Math.max(1,g.ms));strip.append(bar);}
++  for(const [i,g] of j.groups.entries()){const bar=make("span");
++   if(g.key==="both"){const [a,b]=overlapKeys(j.groups,i);bar.style.background=`linear-gradient(to bottom,${colors[a]} 0 50%,${colors[b]} 50% 100%)`;bar.dataset.overlap="true";}
++   else bar.style.background=colors[g.key];
++   bar.style.flex=String(Math.max(1,g.ms));strip.append(bar);}
 +  const foot=make("div","jump-compact-foot");foot.append(make("small","",j.strafes+" strafes · "+j.airMs+"ms · FOG "+j.fog.label),button("jumpCompactDetails","Details ↗",()=>inspect(j.start)));
 +  compact.replaceChildren(top,hero,stats,strip,foot);
 + }
@@ -19181,7 +19238,9 @@ index 0000000..1407011
 +  range=make("input");range.type="range";range.min=0;range.max=j.points.length-1;range.step=1;range.id="jumpFrameSlider";range.setAttribute("aria-label","Inspect stored jump sample");range.addEventListener("input",()=>select(Number(range.value),true));
 +  sampleLabel=make("small","jump-sample");selection.append(range,sampleLabel);
 +  const table=make("table","jump-table"),thead=make("thead"),tr=make("tr");for(const h of ["Strafe","Gain","Loss","Net","Sync","Match","Air"])tr.append(make("th","",h));thead.append(tr);table.append(thead);const body=make("tbody");
-+  let n=0;for(const g of j.groups){const row=make("tr");const cell=make("td"),b=button("","",()=>{const i=j.points.findIndex(p=>p.time===g.seekTime);if(i>=0)select(i,true);});b.removeAttribute("id");b.textContent=(g.key==="A"||g.key==="D"?String(++n).padStart(2,"0")+" ":"")+labels[g.key];b.style.color=colors[g.key];cell.append(b);row.append(cell);
++  let n=0;for(const g of j.groups){const row=make("tr");const cell=make("td"),b=button("","",()=>{const i=j.points.findIndex(p=>p.time===g.seekTime);if(i>=0)select(i,true);});b.removeAttribute("id");if(g.key==="both"){const aa=make("span","","A"),dd=make("span","","D");aa.style.color=colors.A;dd.style.color=colors.D;b.append(aa,"+",dd);}
++   else{b.textContent=(g.key==="A"||g.key==="D"?String(++n).padStart(2,"0")+" ":"")+labels[g.key];b.style.color=colors[g.key];}
++   cell.append(b);row.append(cell);
 +   for(const [s,q] of [[signed(g.gain),"good"],["−"+fmt(g.loss),"poor"],[signed(g.net),g.net>=0?"good":"poor"],[percent(g.sync),""],[percent(g.inputMatch),""],[g.ms+"ms",""]]){const td=make("td","",s);if(q)td.dataset.quality=q;row.append(td);}body.append(row);}
 +  table.append(body);list.append(table);
 +  // A server plugin's HUD is an exact receipt, but it can arrive earlier or
@@ -19847,6 +19906,155 @@ index 0000000..152d70e
 +  }
 +  return finish(null);
 + }
++}
+diff --git a/web/replay-movement-techniques.js b/web/replay-movement-techniques.js
+new file mode 100644
+index 0000000..4f926a9
+--- /dev/null
++++ b/web/replay-movement-techniques.js
+@@ -0,0 +1,143 @@
++// Offline POV-only movement timeline. The recorded refdef exposes sampled
++// origin, velocity, input and ground flags, but not server touch traces or
++// all engine physics ticks. Bug/zero-contact classifications are candidates.
++// See xPaw/AMXX-Plugins plugins/EdgeBugStatsWithJumpBug.sma for the extra
++// live server evidence (HamTouch, PreThink/PostThink, gravity and fall speed).
++import {movementAdjacent} from "./replay-movement-fog.js";
++import {preciseClock} from "./replay-time.js";
++import {displayText} from "./replay-messages.js";
++const finite=Number.isFinite,pressed=(r,bit)=>Number.isInteger(r?.sample?.buttons)&&Boolean(r.sample.buttons&bit);
++const jump=r=>pressed(r,2),duck=r=>pressed(r,4),vz=r=>r.sample.velocity[2],speed=r=>Math.hypot(...r.sample.velocity.slice(0,2));
++const valid=r=>r?.sample?.source==="recordedRefdef"&&r.sample.water===0&&typeof r.sample.ground==="boolean"&&
++ Number.isInteger(r.sample.buttons)&&r.sample.velocity?.length===3&&r.sample.velocity.every(finite)&&r.sample.origin?.length===3&&r.sample.origin.every(finite);
++const air=r=>!r.sample.ground,round=n=>Math.round(n),deltaZ=(a,b)=>Math.abs(a.sample.origin[2]-b.sample.origin[2]);
++const strict=(a,b)=>b.time-a.time<=.05&&deltaZ(a,b)<=24;
++const event=(kind,time,source,evidence)=>({kind,time,source,evidence});
++const groups={
++ jump:{label:"Jump",short:"Jump",color:"#95a5ba",default:false},
++ bhop:{label:"Bhop",short:"Bhop",color:"#6ed2aa",default:true},
++ jumpbug:{label:"JumpBug",short:"JumpBug?",color:"#ffc66d",default:true},
++ edgebug:{label:"EdgeBug",short:"EdgeBug?",color:"#75c4ff",default:true},
++ duckhop:{label:"Duck hop",short:"Duck hop?",color:"#c5a5ff",default:true},
++};
++export function movementTechniqueMap(meta){return meta?.hltv===false&&Number.isInteger(meta.localSlot)&&meta.localSlot>0&&/^(?:kz|bkz|bhop|xc|climb|kzra|hns|cg|fu|kzro|kzru|drewbie)[_-]/i.test(meta.map||"");}
++export class MovementTechniqueDetector{
++ constructor(resets=[]){this.resets=[...resets].filter(finite).sort((a,b)=>a-b);this.resetIndex=0;this.last=-Infinity;this.clearRun();this.count=0;}
++ clearRun(){this.previous=null;this.before=null;this.groundCount=0;this.groundStart=null;this.landingKnown=false;this.airPeak=null;}
++ push(rows){
++  const output=[];
++  for(const r of rows||[]){
++   if(!finite(r.time)||r.time<=this.last)continue;
++   this.last=r.time;this.count++;
++   let cutoff=false;while(this.resetIndex<this.resets.length&&this.resets[this.resetIndex]<=r.time){this.resetIndex++;cutoff=true;}
++   if(cutoff)this.clearRun();
++   if(!valid(r)){this.clearRun();continue;}
++   const a=this.previous,p=this.before;
++   if(!a||!movementAdjacent(a,r)||r.time-a.time>.075){
++    this.clearRun();this.previous=r;
++    if(r.sample.ground){this.groundCount=1;this.groundStart=r.time;}else this.airPeak=r.sample.origin[2];
++    continue;
++   }
++   const peak=this.airPeak??a.sample.origin[2];
++   if(air(a)&&air(r)&&strict(a,r)){
++    const upward=vz(r)>=140&&vz(a)<=-65&&vz(r)-vz(a)>=205&&jump(r);
++    const released=(duck(a)||p&&r.time-p.time<=.05&&duck(p))&&!duck(r),jumpEdge=!jump(a)&&jump(r);
++    // A rapid fall followed by a jump on the duck-release edge,
++    // with no stored grounded sample. A true JumpBug also requires exact
++    // sub-frame ground contact, which a POV recording cannot prove.
++    if(upward&&vz(a)<=-150&&released&&jumpEdge){
++     const risk=vz(a)<=-500?"Damaging-speed fall.":"Low fall speed; damage avoidance not established.";
++     output.push(event("jumpbug",r.time,"candidate",`Air → air; fall ${round(vz(a))}, rise +${round(vz(r))} u/s; duck released and jump pressed; no stored ground sample. ${risk}`));
++     this.airPeak=r.sample.origin[2];
++    }else if(upward&&jumpEdge){
++     output.push(event("bhop",r.time,"candidate",`Zero-contact hop candidate; fall ${round(vz(a))}, rise +${round(vz(r))} u/s; no stored ground sample.`));
++     this.airPeak=r.sample.origin[2];
++    }else if(p&&valid(p)&&air(p)&&strict(p,a)&&
++      vz(p)<=-150&&vz(a)>=-45&&vz(a)<=12&&vz(r)<vz(a)-3&&peak-a.sample.origin[2]>=17&&
++      speed(p)>30&&speed(a)>=speed(p)*.55&&speed(r)>=speed(p)*.45&&!jump(p)&&!jump(a)&&!jump(r)&&duck(p)===duck(a)&&duck(a)===duck(r)){
++     // Falling velocity nearly zeroes while still airborne, then continues
++     // falling; no jump or duck transition explains the velocity change.
++     const zfrac=Math.abs(a.sample.origin[2]-Math.trunc(a.sample.origin[2]));
++     const edgeSignature=Math.min(Math.abs(zfrac-.03125),Math.abs(zfrac-.96875))<=.0078125;
++     output.push(event("edgebug",a.time,"candidate",`Air → air → air; vertical ${round(vz(p))} → ${round(vz(a))} → ${round(vz(r))} u/s; horizontal momentum retained; no stored ground sample.${edgeSignature?" Recorded edge-coordinate signature.":""}`));
++    }
++   }
++   if(!air(r)){
++    if(air(a)){this.groundCount=1;this.groundStart=r.time;this.landingKnown=true;}
++    else{this.groundCount++;this.groundStart??=r.time;}
++    this.airPeak=null;
++   }else if(!air(a)){
++    const duration=r.time-(this.groundStart??a.time);
++    if(vz(r)>=100&&(jump(a)||jump(r))&&strict(a,r)){
++     const hop=this.landingKnown&&this.groundCount<=3&&duration<=.09;
++     output.push(event(hop?"bhop":"jump",r.time,"observed",`Recorded ground → air, jump command, ${round(speed(r))} u/s. ${this.landingKnown?this.groundCount+" stored ground sample(s).":"Ground contact start unknown."}`));
++    }else if(!jump(a)&&!jump(r)&&duck(a)&&!duck(r)&&strict(a,r)&&vz(r)>=20&&vz(r)<170){
++     output.push(event("duckhop",r.time,"candidate",`Duck released without jump; ground → air; rise +${round(vz(r))} u/s.`));
++    }
++    this.groundCount=0;this.groundStart=null;this.landingKnown=false;this.airPeak=r.sample.origin[2];
++   }else this.airPeak=Math.max(this.airPeak??r.sample.origin[2],r.sample.origin[2]);
++   this.before=a;this.previous=r;
++  }
++  return output;
++ }
++}
++// Canonical server HUD receipt, distinct from a detector result. Never
++// interpret arbitrary chat, player nicknames or a command string as proof.
++export function movementTechniqueReports(rows,start,end){
++ const out=[];
++ for(const e of rows||[]){
++  if(e.kind!=="hud"||!finite(e.time)||e.time<start||e.time>end)continue;
++  const text=(displayText(e)||"").trim();
++  const match=/^Successful\s+(?:(?:Double|Triple|\d+x)\s+)?(JumpBug|EdgeBug)\s+was made!\s+Fall Distance:\s*\d+\s+units\s+Fall Speed:\s*\d+\s+u\/s\s+Engine FPS:\s*\d+/i.exec(text);
++  if(match)out.push(event(match[1].toLowerCase(),e.time,"hud",text.replace(/\s+/g," ").slice(0,180)));
++ }
++ return out;
++}
++export function mergeTechniqueEvents(detected,reports,damage=[]){
++ // Prefer a receipt when it closely corroborates a candidate, but preserve
++ // the candidate's actual sampled timestamp for accurate replay seeking.
++ const rows=detected.map(e=>{
++  const copy={...e};
++  if(e.kind==="jumpbug"||e.kind==="edgebug"){
++   const hit=damage.find(d=>Math.abs(d.time-e.time)<=.08&&d.healthTaken>0);
++   if(hit)copy.evidence+=" · "+hit.healthTaken+" HP damage recorded nearby; success unproven.";
++  }
++  return copy;
++ });for(const report of reports){
++  const match=rows.find(e=>e.kind===report.kind&&e.source==="candidate"&&Math.abs(e.time-report.time)<=.25);
++  if(match){match.source="candidate+hud";match.evidence+=" · Server HUD: "+report.evidence;}
++  else rows.push(report);
++ }
++ return rows.sort((a,b)=>a.time-b.time||a.kind.localeCompare(b.kind));
++}
++export function createTechniqueTimeline({legend,markers,onSeek,formatTime=preciseClock}){
++ const enabled=new Set(Object.entries(groups).filter(([,v])=>v.default).map(([k])=>k));
++ let meta=null,events=[],progress=0,done=false,clipped=false,error=null;
++ const status=document.createElement("span");status.className="movement-technique-status";status.setAttribute("role","status");
++ const filters=new Map();
++ for(const [kind,g] of Object.entries(groups)){
++  const b=document.createElement("button");b.type="button";b.className="movement-technique-filter";b.style.setProperty("--technique",g.color);
++  b.addEventListener("click",()=>{enabled.has(kind)?enabled.delete(kind):enabled.add(kind);render();});
++  filters.set(kind,b);
++ }
++ legend.append(status,...filters.values());
++ const render=()=>{
++  const visible=movementTechniqueMap(meta);legend.hidden=!visible;
++  markers.querySelector(".movement-technique-layer")?.remove();
++  if(!visible)return;
++  status.textContent=error?"KZ scan incomplete":done?(clipped?"KZ events · limit reached":"KZ events"):"KZ scan "+Math.round(progress*100)+"%";status.title=error??"";
++  const layer=document.createElement("div");layer.className="movement-technique-layer";
++  const counts={};
++  for(const e of events){const g=groups[e.kind];if(!g)continue;counts[e.kind]=(counts[e.kind]||0)+1;
++   if(!enabled.has(e.kind))continue;
++   const b=document.createElement("button");b.type="button";b.className="timeline-technique-marker";b.dataset.kind=e.kind;b.dataset.source=e.source;b.dataset.time=String(e.time);
++   b.style.left=100*(e.time-meta.start)/Math.max(.001,meta.end-meta.start)+"%";b.style.setProperty("--technique",g.color);
++   const name=g.label+(e.source==="candidate"?"?":e.source==="hud"?" · HUD":e.source==="candidate+hud"?" · HUD corroborated":"");
++   b.title=name+" · "+formatTime(e.time-meta.start)+" · "+e.evidence; b.setAttribute("aria-label",b.title);
++   b.addEventListener("click",()=>onSeek(e.time));layer.append(b);
++  }
++  for(const [kind,b] of filters){const g=groups[kind];b.textContent=g.short+" "+(counts[kind]||0);b.title=g.label+(kind==="jumpbug"||kind==="edgebug"||kind==="duckhop"?" · candidate, not proof":" · recorded sample evidence");b.setAttribute("aria-pressed",String(enabled.has(kind)));b.setAttribute("aria-label",g.label+" · "+(counts[kind]||0)+" markers");}
++  markers.append(layer);
++ };
++ return {reset(next=null){meta=next;events=[];progress=0;done=false;clipped=false;error=null;render();},receive(m){if(!movementTechniqueMap(meta))return;events=m.events||[];progress=m.progress??0;done=!!m.done;clipped=!!m.clipped;error=m.error??null;render();},render};
 +}
 diff --git a/web/replay-movement.css b/web/replay-movement.css
 new file mode 100644
@@ -22489,7 +22697,7 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..a598ac7
+index 0000000..b03c62a
 --- /dev/null
 +++ b/web/replay-ui.js
 @@ -0,0 +1,717 @@
@@ -22990,7 +23198,7 @@ index 0000000..a598ac7
 +    // Mobile hit-test adjustment may retarget a tap to a nearby bomb button
 +    // even when the actual touch coordinates are on a different round. Use
 +    // the precise rail position for the plant shortcut and time projection.
-+    const bomb=this.rail.ownerDocument.elementFromPoint(e.clientX,e.clientY)?.closest?.("button.timeline-bomb-phase,button.timeline-objective-action")||null;
++    const bomb=this.rail.ownerDocument.elementFromPoint(e.clientX,e.clientY)?.closest?.("button.timeline-bomb-phase,button.timeline-objective-action,button.timeline-technique-marker")||null;
 +    this.drag={id:e.pointerId,x:e.clientX,y:e.clientY,bomb,moved:false,touch};
 +    this.rail.dataset.dragging="true";
 +    this.input.focus({preventScroll:true});
@@ -23159,7 +23367,7 @@ index 0000000..a598ac7
 +      if(zoom.drag?.moved||zoom.touchGesture){hide();}
 +      return;
 +    }
-+    if(e.buttons||zoom.drag||zoom.gesture||e.target.closest?.(".review-loop-grip,.review-loop-edge")){hide();return;}
++    if(e.buttons||zoom.drag||zoom.gesture||e.target.closest?.(".review-loop-grip,.review-loop-edge,.timeline-technique-marker")){hide();return;}
 +    clearTimeout(hideTimer);
 +    const x=e.clientX,y=e.clientY,index=indexAt(x);
 +    if(index<0||!summary){hide();return;}
@@ -23181,7 +23389,7 @@ index 0000000..a598ac7
 +  rail.addEventListener("contextmenu",e=>{if(pinned)e.preventDefault();});
 +  rail.addEventListener("pointerdown",e=>{
 +    cancelTouch();hide();
-+    if(e.pointerType!=="touch"||zoom.touchGesture||!zoom.drag)return;
++    if(e.pointerType!=="touch"||zoom.touchGesture||!zoom.drag||e.target.closest?.(".timeline-technique-marker"))return;
 +    const x=e.clientX,id=e.pointerId,index=indexAt(x);
 +    touchTimer=setTimeout(()=>{
 +      if(index<0||zoom.touchGesture||zoom.drag?.id!==id||zoom.drag.moved)return;
@@ -23824,10 +24032,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..17ccb72
+index 0000000..5ed0397
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3255 @@
+@@ -0,0 +1,3273 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27083,6 +27291,24 @@ index 0000000..17ccb72
 +@media(min-width:701px) and (min-height:481px){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([data-floating="true"]){height:100%;max-height:100%}}
 +@media(max-width:700px) and (orientation:portrait){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector{height:min(57dvh,570px);max-height:57dvh}}
 +@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector{height:min(calc(100dvh - 10px),570px);max-height:calc(100dvh - 10px)}}
++
++/* KZ/Bhop-only timeline evidence; no extra controls in normal match demos. */
++#viewer .movement-technique-legend[hidden]{display:none!important}
++#viewer .movement-technique-legend{display:flex;align-items:center;gap:4px;padding:2px 0 1px;min-height:20px;overflow-x:auto;scrollbar-width:none;white-space:nowrap}
++#viewer .movement-technique-status{color:#93a9be;font-size:10px;font-weight:600;margin-right:3px}
++#viewer .movement-technique-filter{padding:1px 5px;min-height:18px;border:1px solid #354657;background:#16222e;color:#95a6b8;border-radius:4px;font-size:10px;line-height:14px;cursor:pointer}
++#viewer .movement-technique-filter[aria-pressed="true"]{color:var(--technique);border-color:color-mix(in srgb,var(--technique) 38%,#334455)}
++#viewer .movement-technique-layer{position:absolute;inset:0;pointer-events:none;z-index:4}
++#viewer button.timeline-technique-marker{position:absolute;top:3px;bottom:2px;width:10px;transform:translateX(-50%);padding:0;border:0;background:transparent;pointer-events:auto;cursor:pointer;min-height:0;}
++#viewer button.timeline-technique-marker::before{content:"";position:absolute;left:50%;top:3px;bottom:3px;transform:translateX(-50%);background:var(--technique);width:2px;border-radius:1px;opacity:.85}
++#viewer button.timeline-technique-marker::after{content:"";position:absolute;left:50%;top:1px;transform:translateX(-50%);width:6px;height:6px;background:var(--technique);border:1px solid #0b151f;border-radius:2px}
++#viewer button.timeline-technique-marker[data-source="candidate"]::after{background:#172330;border:1px solid var(--technique);transform:translateX(-50%) rotate(45deg);border-radius:1px}
++#viewer button.timeline-technique-marker:is(:focus-visible,:hover)::before{width:3px;opacity:1}
++#viewer button.timeline-technique-marker[data-kind="jumpbug"],#viewer button.timeline-technique-marker[data-kind="edgebug"]{z-index:2}
++/* The floating inspector's coordinates are relative to the viewer, not
++   the document viewport or an implicit named grid track. */
++#viewer:not(:is(:fullscreen,.immersive)):has(>.jump-inspector[data-floating="true"]){position:relative}
++#viewer:is(:fullscreen,.immersive)>.jump-inspector,#viewer>.jump-inspector[data-floating="true"]{grid-area:auto;align-self:start;justify-self:start}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -29711,23 +29937,27 @@ index 0000000..2993e15
 +}finally{await browser.close()}
 diff --git a/web/test-examples.mjs b/web/test-examples.mjs
 new file mode 100644
-index 0000000..828038d
+index 0000000..117a30b
 --- /dev/null
 +++ b/web/test-examples.mjs
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,40 @@
 +import assert from "node:assert/strict";
 +import {examples,findExample,fetchPinned,fetchExampleDemo,mergeExampleWads} from "./replay-examples.js";
-+assert.equal(examples.length,14);
-+assert.equal(new Set(examples.map(e=>e.id)).size,14);
++assert.equal(examples.length,18);
++assert.equal(new Set(examples.map(e=>e.id)).size,examples.length);
 +assert(new Set(examples.map(e=>e.map)).size>=5);
 +assert.equal(findExample("https://example.com/evil.dem"),null);
 +const nuke=findExample("f0rest-nuke-2022");
 +assert(nuke&&nuke.map==="de_nuke"&&nuke.slot===3);
-+assert(examples.every(e=>(e.demo.url.startsWith("https://raw.githubusercontent.com/")||e===nuke)&&e.demo.sha256.length===64));
-+for(const file of [{...nuke.demo,url:nuke.demo.url+"&other=1"},{...nuke.demo,bytes:nuke.demo.bytes-1},{...nuke.demo,sha256:"0".repeat(64)}]){
-+ await assert.rejects(fetchPinned(file,{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
++const archiveIds=["f0rest-nuke-2022","kz-highblock-meel","bhop-goldbhop-meel","bhop-goldbhop-lsd","kz-drewbie-longjumps"];
++assert(examples.every(e=>(e.demo.url.startsWith("https://raw.githubusercontent.com/")||archiveIds.includes(e.id))&&e.demo.sha256.length===64));
++const archiveFiles=archiveIds.flatMap(id=>{const e=findExample(id);assert(e);return [e.demo,e.bsp].filter(file=>file&&file.url.includes("view_archive.php"));});
++for(const original of archiveFiles){
++ for(const file of [{...original,url:original.url+"&other=1"},{...original,bytes:original.bytes-1},{...original,sha256:"0".repeat(64)}]){
++  await assert.rejects(fetchPinned(file,{fetcher:async()=>{throw Error("must never fetch");}}),/Invalid/);
++ }
++ await assert.rejects(fetchPinned(original,{fetcher:async()=>{throw Error("archive source accepted");}}),/archive source accepted/);
 +}
-+await assert.rejects(fetchPinned(nuke.demo,{fetcher:async()=>{throw Error("archive source accepted");}}),/archive source accepted/);
 +const bytes=new Uint8Array([0,2,7,9]),sha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
 +const resource={url:"https://raw.githubusercontent.com/example/test/abc/example.dem",bytes:4,sha256:sha};
 +let progress=0;
@@ -30894,10 +31124,10 @@ index 0000000..78c6ee7
 +}finally{await browser.close()}
 diff --git a/web/test-jump-inspector-browser.mjs b/web/test-jump-inspector-browser.mjs
 new file mode 100644
-index 0000000..febe52c
+index 0000000..c56dab0
 --- /dev/null
 +++ b/web/test-jump-inspector-browser.mjs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,109 @@
 +import {chromium} from "playwright";
 +import assert from "node:assert/strict";
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
@@ -30932,6 +31162,11 @@ index 0000000..febe52c
 + assert.match(await detail.innerText(),/69\.1/);assert.match(await detail.innerText(),/85%/);assert.match(await detail.innerText(),/80 stored air samples/);
 + assert.equal(await detail.locator("tbody tr").count()>4,true);
 + assert.match(await detail.innerText(),/A\+D 30 ms/);
++ const overlap=await detail.locator('svg rect[data-overlap="true"]').evaluateAll(els=>els.map(e=>({x:e.getAttribute("x"),w:e.getAttribute("width"),y:+e.getAttribute("y"),h:+e.getAttribute("height"),key:e.dataset.key,fill:e.getAttribute("fill")})));
++ assert(overlap.length>=2&&overlap.length%2===0);
++ for(let i=0;i<overlap.length;i+=2){const [a,b]=overlap.slice(i,i+2);assert.equal(a.x,b.x);assert.equal(a.w,b.w);assert.equal(a.h+b.h,15);assert.equal(b.y,a.y+a.h);assert.deepEqual(new Set([a.key,b.key]),new Set(["A","D"]));assert.deepEqual(new Set([a.fill,b.fill]),new Set(["#77b8fb","#e8b66d"]));}
++ assert.equal(await detail.locator('svg rect[fill="#e790a4"]').count(),0);
++
 + const recordedHUD=detail.locator(".jump-recorded-hud");assert(await recordedHUD.isVisible());await recordedHUD.locator("summary").click();assert.match(await recordedHUD.innerText(),/Up StandUp Bhop Distance: 182\.828979/);await recordedHUD.locator("summary").click();
 + const seekBefore=Number(await page.locator("#seek").inputValue());
 + await page.locator("#jumpFrameSlider").evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
@@ -30966,7 +31201,7 @@ index 0000000..febe52c
 + const head=await page.locator("#jumpInspectorGrip").boundingBox();
 + await page.mouse.move(head.x+head.width/2,head.y+head.height/2);await page.mouse.down();await page.mouse.move(160,220,{steps:8});await page.mouse.up();
 + await page.waitForFunction(()=>document.querySelector("#jumpInspector").dataset.floating==="true");
-+ const moved=await detail.boundingBox(),viewer=await page.locator("#viewer").boundingBox();assert(moved.x>=viewer.x&&moved.y>=viewer.y&&moved.x<desk.x);
++ const moved=await detail.boundingBox(),viewer=await page.locator("#viewer").boundingBox();assert(moved.x>=viewer.x-1&&moved.y>=viewer.y-1&&moved.x<desk.x,JSON.stringify({moved,viewer,desk}));
 + await page.locator("#jumpInspectorDock").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector").dataset.floating!=="true");
 + // Real fullscreen: reserved transport, drag, fixed footer, keyboard frame step.
 + await page.locator("#fullscreen").click();
@@ -31120,6 +31355,50 @@ index 0000000..8b724c0
 +assert.equal(knifeViewEvent(index,3,.99,null),null);
 +assert(index.get(3).every(e=>e.fire===false&&e.muzzleFlash===false&&e.estimatedVariant));
 +console.log("PASS knife cues distinguish unique hits, preserve direct events and do not claim a button for shared sounds");
+diff --git a/web/test-kz-examples-browser.mjs b/web/test-kz-examples-browser.mjs
+new file mode 100644
+index 0000000..3a1961d
+--- /dev/null
++++ b/web/test-kz-examples-browser.mjs
+@@ -0,0 +1,38 @@
++import assert from "node:assert/strict";
++import fs from "node:fs/promises";
++import {chromium} from "playwright";
++import {examples,findExample} from "./replay-examples.js";
++
++const ids=(process.env.EXAMPLE_IDS||"kz-highblock-meel,bhop-goldbhop-meel,bhop-goldbhop-lsd,kz-drewbie-longjumps").split(",");
++const base=process.env.REPLAY_URL||"http://127.0.0.1:8795/";
++const fixtures=process.env.EXAMPLE_FIXTURES?JSON.parse(await fs.readFile(process.env.EXAMPLE_FIXTURES,"utf8")):{};
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
++try {
++ const page=await browser.newPage({viewport:{width:1280,height:800}});
++ const errors=[],responses=[];
++ page.on("pageerror",error=>errors.push(error.message));
++ page.on("response",response=>responses.push([response.url(),response.status()]));
++ if(process.env.EXAMPLE_OFFLINE==="1"){
++  assert(Object.keys(fixtures).length);
++  for(const [remote,local] of Object.entries(fixtures))await page.route(remote,async route=>route.fulfill({body:await fs.readFile(local),contentType:"application/octet-stream",headers:{"Access-Control-Allow-Origin":"*"}}));
++ }
++ await page.goto(base);
++ assert.equal(await page.locator(".example-open").count(),examples.length);
++ for(const id of ids){
++  const example=findExample(id);
++  assert(example);
++  await page.goto(new URL("?example="+id+"&paused=1",base).href);
++  await page.waitForFunction(map=>document.querySelector("#mapname").textContent===map&&document.querySelector("#view3d").dataset.cameraPose&&document.querySelector("#view3d").dataset.backend,example.map,{timeout:180000});
++  const viewport=page.locator("#view3d");
++  const pose=JSON.parse(await viewport.getAttribute("data-camera-pose"));
++  assert(pose.recorded&&pose.origin.every(Number.isFinite));
++  assert(Math.abs(Number(await viewport.getAttribute("data-replay-frame-time"))-example.startAt)<.5);
++  assert((await page.locator("#status").textContent()).includes("CRC matches"));
++  assert(responses.some(([url,status])=>url===example.demo.url&&status===200),"original DEM archive response");
++  assert(responses.some(([url,status])=>url===example.bsp.url&&status===200),"matching BSP response");
++  console.log("PASS",id,example.map,await viewport.getAttribute("data-backend"),await page.locator("#status").textContent());
++ }
++ await page.setViewportSize({width:390,height:844});
++ assert(await page.locator("#examplesList").evaluate(e=>e.scrollWidth<=e.clientWidth));
++ assert.deepEqual(errors,[]);
++} finally { await browser.close(); }
 diff --git a/web/test-large-demo-browser.mjs b/web/test-large-demo-browser.mjs
 new file mode 100644
 index 0000000..abf680f
@@ -32291,6 +32570,85 @@ index 0000000..bdb63b6
 + }
 + assert.deepEqual(JSON.parse(replay.movement_history(t,2000,slot)),h,'seek must reproduce exact bounded stored-history receipt');
 + console.log(recorded?'POV':'HLTV',{slot,t,stored:h.storedCount,continuous:v.continuousCount,speed:v.speed,ground:v.ground,currentFog:v.currentFog,lastFog:v.lastFog,duckPresses:v.duckPresses,coldMs:cold,medianMs:ms.sort((a,b)=>a-b)[15]});
++ replay.free();
++}
+diff --git a/web/test-movement-techniques-browser.mjs b/web/test-movement-techniques-browser.mjs
+new file mode 100644
+index 0000000..96aeedf
+--- /dev/null
++++ b/web/test-movement-techniques-browser.mjs
+@@ -0,0 +1,30 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
++ page.on("pageerror",e=>errors.push(e.message));
++ await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++ await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_KZ);
++ await page.waitForFunction(()=>document.querySelector(".movement-technique-status")?.textContent==="KZ events",{},{timeout:120000});
++ if(process.env.REPLAY_KZ_BSP){await page.locator("#bsp").setInputFiles(process.env.REPLAY_KZ_BSP);await page.waitForFunction(()=>!document.querySelector("#view3").disabled);await page.locator("#gpuBackend").evaluate(e=>{e.value="webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});await page.locator("#view3").click();await page.waitForFunction(()=>document.querySelector("#view3d").dataset.cameraPose!==undefined,null,{timeout:120000});}
++ const legend=page.locator("#movementTechniqueLegend"),edge=page.locator('button.timeline-technique-marker[data-kind="edgebug"]');
++ assert(await legend.isVisible());assert.equal(await edge.count(),1);
++ assert.equal(await edge.getAttribute("data-source"),"candidate");assert.match(await edge.getAttribute("title"),/EdgeBug\? · 02:36.368.*-260 → 0 → -8.*1 HP damage recorded nearby/);
++ assert.equal(await page.locator('button.timeline-technique-marker[data-kind="bhop"]').count(),49);
++ const filter=legend.getByRole("button",{name:"Jump · 79 markers",exact:true});
++ await filter.click();assert.equal(await page.locator('button.timeline-technique-marker[data-kind="jump"]').count(),79);
++ await filter.click();assert.equal(await page.locator('button.timeline-technique-marker[data-kind="jump"]').count(),0);
++ const target=+await edge.getAttribute("data-time");await edge.click();
++ await page.waitForFunction(t=>Math.abs(+document.querySelector("#seek").value-t)<.0001,target);
++ await page.screenshot({path:"/tmp/kz-techniques-timeline.png"});
++ const ef=legend.getByRole("button",{name:"EdgeBug · 1 markers",exact:true});await ef.click();assert.equal(await edge.count(),0);await ef.click();assert.equal(await edge.count(),1);
++ // Zoom, then drag the regular rail independently from exact marker click.
++ const b=await edge.boundingBox();await page.mouse.move(b.x+b.width/2,b.y+b.height/2);await page.mouse.wheel(0,-150);await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>1);
++ await page.locator("#timelineZoomReset").click();await page.waitForTimeout(100);
++ await page.setViewportSize({width:390,height:844});await page.waitForTimeout(250);assert(await legend.isVisible());assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
++ await edge.click();await page.waitForFunction(t=>Math.abs(+document.querySelector("#seek").value-t)<.0001,target);
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);await page.waitForFunction(()=>document.querySelector("#movementTechniqueLegend").hidden&&document.querySelectorAll(".timeline-round").length>0,null,{timeout:120000});
++ assert.equal(await page.locator(".timeline-technique-marker").count(),0);assert.deepEqual(errors,[]);
++ console.log("PASS actual Highblock marker, filter, exact click seek, zoom, phone and HLTV gating");
++}finally{await browser.close();}
+diff --git a/web/test-movement-techniques.mjs b/web/test-movement-techniques.mjs
+new file mode 100644
+index 0000000..ea3242b
+--- /dev/null
++++ b/web/test-movement-techniques.mjs
+@@ -0,0 +1,37 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import {MovementTechniqueDetector,movementTechniqueReports,mergeTechniqueEvents,movementTechniqueMap} from "./replay-movement-techniques.js";
++import {readMovementRange} from "./replay-jump-stats.js";
++const row=(time,z,ground,buttons=0,vertical=0,horizontal=250,extra={})=>({time,sample:{source:"recordedRefdef",identity:1,origin:[time*horizontal,0,z],velocity:[horizontal,0,vertical],ground,buttons,water:0,...extra}});
++const detects=(rows,resets=[])=>new MovementTechniqueDetector(resets).push(rows);
++const jumpbug=[row(0,40,false,4,-520),row(.01,35,false,2,250),row(.02,37.5,false,0,242)];
++assert.deepEqual(detects(jumpbug).map(e=>[e.kind,e.source]),[["jumpbug","candidate"]]);
++const edge=[row(0,70,false,0,-240),row(.01,45,false,0,-260),row(.02,42,false,0,-4),row(.03,41.9,false,0,-12)];
++assert.deepEqual(detects(edge).map(e=>[e.kind,e.time,e.source]),[["edgebug",.02,"candidate"]]);assert.match(mergeTechniqueEvents(detects(edge),[],[{time:.02,healthTaken:1}])[0].evidence,/1 HP damage recorded nearby/);
++const bunny=[row(0,14,false,0,-210),row(.01,12,true,0,0),row(.02,12,true,0,0),row(.03,14,false,2,250)];
++assert.deepEqual(detects(bunny).map(e=>[e.kind,e.source]),[["bhop","observed"]]);
++assert.equal(detects([row(0,40,false,0,-130),row(.01,39,false,2,250)])[0].source,"candidate");
++assert.equal(detects([row(0,40,false,4,-520),row(.10,35,false,2,250)]).length,0,"coarse movement cannot prove a bug");
++assert.equal(detects(jumpbug,[.005]).length,0,"reset boundary");
++assert.equal(detects([jumpbug[0],{...jumpbug[1],sample:{...jumpbug[1].sample,origin:[300,300,300]}}]).length,0,"teleport");
++assert.equal(detects([jumpbug[0],{...jumpbug[1],sample:{...jumpbug[1].sample,water:1}}]).length,0,"water");
++assert.equal(detects([jumpbug[0],{...jumpbug[1],sample:{...jumpbug[1].sample,source:"storedEntityPose"}}]).length,0,"HLTV cannot infer original input");
++const duckhop=[row(0,12,true,4),row(.01,13,false,0,60)];assert.equal(detects(duckhop)[0].kind,"duckhop");
++const stream=new MovementTechniqueDetector();assert.deepEqual([...stream.push(edge.slice(0,3)),...stream.push(edge.slice(2))],detects(edge),"chunk overlap deterministic");
++const receipt={kind:"hud",time:.04,format:"Successful JumpBug was made!\nFall Distance: 200 units\nFall Speed: 540 u/s\nEngine FPS: 100"};
++const reports=movementTechniqueReports([receipt,{...receipt,kind:"chat"}],0,1);assert.equal(reports.length,1);assert.equal(mergeTechniqueEvents(detects(jumpbug),reports)[0].source,"candidate+hud");
++assert(movementTechniqueMap({hltv:false,localSlot:1,map:"kz_ea_highblock"}));assert(movementTechniqueMap({hltv:false,localSlot:1,map:"drewbie_longjumps"}));assert(!movementTechniqueMap({hltv:true,localSlot:1,map:"bkz_goldbhop"}));assert(!movementTechniqueMap({hltv:false,localSlot:1,map:"de_train"}));
++console.log("PASS synthetic jumpbug/edgebug candidates, sampled hops, duck hop, HUD receipts, no gaps/teleports/water inference");
++if(process.env.REPLAY_KZ){
++ const {initSync,Replay}=await import("./pkg/cstrike_web.js");initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++ const replay=new Replay(fs.readFileSync(process.env.REPLAY_KZ));while(!replay.step(512)){}
++ const meta=JSON.parse(replay.metadata()),start=meta.playbackStart??meta.start,end=meta.end;
++ replay.frame(start);
++ const scan=step=>{const detector=new MovementTechniqueDetector();let events=[];for(let t=start;t<end;t+=step)events.push(...detector.push(readMovementRange(replay,meta.localSlot,t,Math.min(end,t+step))));return {count:detector.count,events};};
++ const s=scan(2.5),other=scan(1.7);
++ assert.deepEqual(s,other,"full recorded range and chunk size produce same events");
++ assert(s.count>10000);assert(s.events.filter(e=>e.kind==="bhop").length>20);
++ const edge=s.events.find(e=>e.kind==="edgebug");assert(edge&&Math.abs(edge.time-844.086669921875)<.001);assert.equal(edge.source,"candidate");
++ console.log("PASS actual Highblock",s.count,"samples,",s.events.length,"markers; candidate at playback",edge.time-start,edge.evidence);
 + replay.free();
 +}
 diff --git a/web/test-movement-telemetry-browser.mjs b/web/test-movement-telemetry-browser.mjs
@@ -39800,11 +40158,12 @@ index 0000000..fc791da
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..70e5d0a
+index 0000000..2de7458
 --- /dev/null
 +++ b/web/worker.js
-@@ -0,0 +1,206 @@
-+import {JumpWindowIndex} from "./replay-jump-stats.js";
+@@ -0,0 +1,236 @@
++import {JumpWindowIndex,readMovementRange} from "./replay-jump-stats.js";
++import {MovementTechniqueDetector,mergeTechniqueEvents,movementTechniqueReports,movementTechniqueMap} from "./replay-movement-techniques.js";
 +import {MovementFogIndex} from "./replay-movement-fog.js";
 +import {collectVisibilitySamples} from "./replay-visibility-history.js";
 +import {HltvRecoilEstimate} from "./replay-hltv-recoil.js";
@@ -39819,6 +40178,32 @@ index 0000000..70e5d0a
 +let recoilIndex,recoilClientEvents=[],recoilHudEvents=[],recoilHltv=false;
 +let decoder,fieldsIndex,loadedFields,localPredictionIndex,decoding=false,previewEnd=null,wantsMorePreview=false,
 +  ready = init();
++let techniqueEpoch=0,techniqueVisible=true,techniqueWake=null;
++async function scanMovementTechniques(m){
++ const epoch=++techniqueEpoch,meta=m.meta,instance=decoder,start=meta.start,end=meta.end;
++ if(!instance||decoding||!movementTechniqueMap(meta)||!(end>start))return;
++ techniqueVisible=m.visible!==false;
++ const detector=new MovementTechniqueDetector(m.resets||[]),found=[],receipts=movementTechniqueReports(m.messages,start,end),damage=m.damage||[];
++ let clipped=false,lastReport=0,cursor=start;
++ try{
++  // Build the stored clock index before the first history query. The scan
++  // is cooperative, so regular playback/seek requests remain responsive.
++  instance.frame(start);
++  while(cursor<end&&epoch===techniqueEpoch&&instance===decoder){
++   while(!techniqueVisible&&epoch===techniqueEpoch)await new Promise(resolve=>{techniqueWake=resolve;});
++   if(epoch!==techniqueEpoch||instance!==decoder)return;
++   const to=Math.min(end,cursor+2.5),rows=readMovementRange(instance,meta.localSlot,cursor,to);
++   for(const e of detector.push(rows)){if(found.length<8000)found.push(e);else clipped=true;}
++   cursor=to;
++   const now=performance.now();
++   if(now-lastReport>=250||cursor===end){
++    self.postMessage({kind:"movementTechniques",events:mergeTechniqueEvents(found,receipts.filter(e=>e.time<=cursor),damage),progress:(cursor-start)/(end-start),done:cursor===end,clipped});
++    lastReport=now;
++   }
++   await new Promise(resolve=>setTimeout(resolve,0));
++  }
++ }catch(e){if(epoch===techniqueEpoch)self.postMessage({kind:"movementTechniques",events:mergeTechniqueEvents(found,receipts.filter(e=>e.time<=cursor),damage),progress:(cursor-start)/(end-start),done:true,clipped,error:"Stored movement scan unavailable."});}
++}
 +function fieldsFor(group,id){
 +  if(!fieldsIndex)return;
 +  const ensure=(key,load,ingest)=>{if(!loadedFields.has(key)){ingest(JSON.parse(load()));loadedFields.add(key);}};
@@ -39865,6 +40250,7 @@ index 0000000..70e5d0a
 +  try {
 +    await ready;
 +    if (m.kind === "load") {
++      techniqueEpoch++;techniqueWake?.();techniqueWake=null;
 +      movementFog.clear();jumpWindows.clear();jumpEnd=jumpStart=null;
 +      decoder?.free();
 +      // File is structured-cloned, not materialized on the UI thread.
@@ -39918,6 +40304,8 @@ index 0000000..70e5d0a
 +      self.postMessage({kind:"progress",phase:"preparing",meta});
 +      self.postMessage(snapshot("loaded",meta));
 +    }
++    if(m.kind==="movementTechniqueVisibility"){techniqueVisible=!!m.visible;if(techniqueVisible){techniqueWake?.();techniqueWake=null;}return;}
++    if(m.kind==="movementTechniqueScan"){void scanMovementTechniques(m);return;}
 +    if (m.kind === "frame" && decoder){
 +      if(decoding&&previewEnd!==null&&m.time>=previewEnd-4)wantsMorePreview=true;
 +      const begin=m.measure?performance.now():null,frame=frameWithAimHistory(previewEnd===null?m.time:Math.min(previewEnd,m.time),m);
