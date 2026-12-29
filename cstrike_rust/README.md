@@ -893,7 +893,12 @@ Review → Jump Inspector adds an optional compact post-landing card and a
 responsive, expandable graph of original POV jump samples. Inspect speed,
 prestrafe, gains/losses, gain sync, A/D and command-yaw alignment, FOG,
 overlap/dead air, and per-strafe intervals. Click stored frames or strafe rows
-to seek, navigate nearby completed jumps, or loop their A–B segment. Distance
+to seek, navigate nearby completed jumps, or loop their A–B segment. The graph
+cursor, sample details and slider follow committed playback frames, physical
+comma/period step keys (Б/Ю), timeline seeks and loop wraps without triggering
+a new seek. The expanded panel docks by default, can be moved by its header
+(in both desktop and fullscreen), stays within the viewer above the transport,
+and keeps Prev/Next/Loop anchored in a non-scrolling footer. Distance
 is horizontal recorded origin displacement (not a competition block-edge
 result); HLTV and remote POV input/ground contact remain unavailable.
 

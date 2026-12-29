@@ -10261,10 +10261,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..417efea
+index 0000000..1eccf0e
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,624 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10880,6 +10880,15 @@ index 0000000..417efea
 +recorded aim history and shot events untouched. It vanishes when evidence
 +is insufficient, including after the final shot; do not treat it as raw
 +mouse input or a cheat-detection verdict.
++
++### Jump Inspector navigation
++
++The expanded POV-only inspector follows the committed replay clock and selects
++the closest stored sample during playback, frame-step keys and timeline seeks,
++including A–B repeats. Slider/graph selection seeks the player. The desktop
++panel is docked by default; drag the header to float it, or move it within
++fullscreen above the transport. The dock icon restores the default position.
++The content scrolls independently of the fixed header and Prev/Next/Loop footer.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
 index 0000000..965eae0
@@ -11013,7 +11022,7 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..90bd2c4
+index 0000000..97c66ef
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,2461 @@
@@ -13309,8 +13318,8 @@ index 0000000..90bd2c4
 +    }
 +    return;
 +  }
-+  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
-+  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
++  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed","jumpFrameSlider"].includes(e.target?.id);
++  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&["seek","speed","jumpFrameSlider"].includes(e.target?.id);
 +  if(inspector.open||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
 +  const key=shortcutKey(e);
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
@@ -18984,10 +18993,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..287833d
+index 0000000..1407011
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,253 @@
 +import {displayText} from "./replay-messages.js";
 +import {preciseClock} from "./replay-time.js";
 +const finite=Number.isFinite,fmt=(n,d=1)=>finite(n)?n.toFixed(d):"—",signed=n=>finite(n)?(n>=0?"+":"")+n.toFixed(1):"—",percent=n=>finite(n)?n+"%":"—";
@@ -19040,20 +19049,107 @@ index 0000000..287833d
 + dock.append(compact);
 + const detail=make("section","jump-inspector");detail.id="jumpInspector";detail.hidden=true;detail.setAttribute("aria-label","Jump inspector");
 + const head=make("header","jump-inspector-head"),title=make("strong","","Jump Inspector"),badge=make("span","jump-badge","POV"),close=button("jumpInspectorClose","×",()=>hide());close.setAttribute("aria-label","Close jump inspector");
-+ head.append(title,badge,close);
++ const grip=button("jumpInspectorGrip","⠿",()=>{}),dockButton=button("jumpInspectorDock","↘",()=>resetPanelPosition());
++ grip.className="jump-inspector-grip";grip.title="Drag to move · arrow keys to nudge";grip.setAttribute("aria-label","Move Jump Inspector");
++ dockButton.className="jump-inspector-dock";dockButton.title="Dock or reset panel position";dockButton.setAttribute("aria-label","Dock or reset Jump Inspector position");
++ const dockIcon=svg("svg",{viewBox:"0 0 24 24",width:16,height:16,fill:"none",stroke:"currentColor","stroke-width":1.8,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"});
++ dockIcon.append(svg("rect",{x:3,y:4,width:18,height:16,rx:2}),svg("path",{d:"M15 4v16 M8 10l3 2-3 2"}));dockButton.replaceChildren(dockIcon);
++ head.append(grip,title,badge,dockButton,close);
 + const message=make("p","jump-status");message.setAttribute("role","status");
 + const summary=make("div","jump-summary"),plot=make("div","jump-chart"),selection=make("div","jump-selection"),list=make("div","jump-table-scroll");
 + const recorded=make("details","jump-recorded-hud");recorded.hidden=true;
 + const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.start,current.end);});
 + nav.append(prev,next,loop);
 + const caveat=make("small","jump-caveat","POV only. Distance is horizontal recorded origin displacement, not a KZ block-edge result. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks.");
-+ detail.append(head,message,summary,plot,selection,list,recorded,nav,caveat);viewer.append(detail);
++ const panelBody=make("div","jump-inspector-body");
++ panelBody.append(message,summary,plot,selection,list,recorded,caveat);
++ detail.append(head,panelBody,nav);viewer.append(detail);
 + let context=null,enabled=false,current=null,latest=null,pending=0,serial=0,focusTime=null,searchAnchor=null,searchDirection=0,lastCompactKey="",receipts=[],graph=null,range=null,sampleLabel=null;
++ let selectedSample=-1,lastPlayhead=null,seekPending=null;
++ const controlsBar=viewer.querySelector(".controls"),scoreBar=viewer.querySelector(".scoreline");
++ const fullscreen=()=>document.fullscreenElement===viewer||viewer.classList.contains("immersive");
++ const desktop=()=>matchMedia("(min-width:701px) and (min-height:481px)").matches;
++ const floating=()=>fullscreen()||detail.dataset.floating==="true";
++ let position=null,drag=null,layoutFrame=0;
++ const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
++ // The panel is in the fullscreen element's coordinate system, and never
++ // overlaps the transport. Reserve the actual control height even when the
++ // overlay slides away, so the inspector doesn't jump as controls wake.
++ function bounds(){
++  const v=viewer.getBoundingClientRect(),width=viewer.clientWidth,height=viewer.clientHeight;
++  const score=scoreBar?.getBoundingClientRect(),controls=controlsBar?.getBoundingClientRect();
++  const top=Math.max(8,score&&score.height?score.bottom-v.top+8:8);
++  const controlHeight=controlsBar?.offsetHeight||0;
++  let bottom=height-8;
++  if(controls&&controlHeight){
++   const relative=controls.top-v.top;
++   // Portrait fullscreen may lay transport out immediately below the video.
++   const before=relative-8,after=controls.bottom-v.top+8;
++   if(before-top>=140) bottom=Math.min(bottom,before);
++   else if(height-after>=140)return {left:8,right:width-8,top:after,bottom:height-8,viewer:v};
++   else bottom=Math.min(bottom,height-controlHeight-8);
++   if(fullscreen()&&relative>height-controlHeight)bottom=Math.min(bottom,height-controlHeight-8);
++  }
++  return {left:8,right:width-8,top,bottom:Math.max(top+48,bottom),viewer:v};
++ }
++ function layoutPanel(){
++  layoutFrame=0;if(detail.hidden)return;
++  dockButton.hidden=!floating();
++  grip.hidden=!fullscreen()&&!desktop();
++  if(!floating()||!fullscreen()&&!desktop()){
++   if(!fullscreen()&&!desktop()){delete detail.dataset.floating;position=null;}
++   for(const property of ["left","top","right","bottom","height","max-height"])detail.style.removeProperty(property);return;
++  }
++  const b=bounds(),available=Math.max(48,b.bottom-b.top);
++  detail.style.right="auto";detail.style.bottom="auto";
++  detail.style.height=Math.min(570,available)+"px";detail.style.maxHeight=available+"px";
++  const w=detail.offsetWidth,h=detail.offsetHeight,maxX=Math.max(b.left,b.right-w),maxY=Math.max(b.top,b.bottom-h);
++  const x=b.left+(maxX-b.left)*(position?.x??1),y=b.top+(maxY-b.top)*(position?.y??1);
++  detail.style.left=x+"px";detail.style.top=y+"px";
++ }
++ function schedulePanelLayout(){if(detail.hidden||layoutFrame)return;layoutFrame=requestAnimationFrame(layoutPanel);}
++ function placeAt(x,y){
++  const b=bounds(),maxX=Math.max(b.left,b.right-detail.offsetWidth),maxY=Math.max(b.top,b.bottom-detail.offsetHeight);
++  x=clamp(x,b.left,maxX);y=clamp(y,b.top,maxY);
++  position={x:maxX>b.left?(x-b.left)/(maxX-b.left):0,y:maxY>b.top?(y-b.top)/(maxY-b.top):0};
++  detail.style.left=x+"px";detail.style.top=y+"px";
++ }
++ function resetPanelPosition(){
++  position=null;delete detail.dataset.floating;layoutPanel();
++ }
++ function liftPanel(){
++  if(!floating()){detail.dataset.floating="true";layoutPanel();}
++ }
++ head.addEventListener("pointerdown",e=>{
++  if(e.button!==0||!fullscreen()&&!desktop()||e.target.closest("button")&&e.target!==grip)return;
++  const p=detail.getBoundingClientRect();
++  drag={id:e.pointerId,x:e.clientX,y:e.clientY,dx:e.clientX-p.left,dy:e.clientY-p.top,moved:false};
++  head.setPointerCapture?.(e.pointerId);e.preventDefault();
++ });
++ head.addEventListener("pointermove",e=>{
++  if(drag?.id!==e.pointerId)return;
++  if(!drag.moved&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<4)return;
++  if(!drag.moved){drag.moved=true;liftPanel();detail.dataset.dragging="true";}
++  const v=viewer.getBoundingClientRect();
++  placeAt(e.clientX-v.left-Math.min(drag.dx,detail.offsetWidth-16),e.clientY-v.top-drag.dy);
++ });
++ const endDrag=e=>{if(drag?.id!==e.pointerId)return;drag=null;delete detail.dataset.dragging;schedulePanelLayout();};
++ for(const event of ["pointerup","pointercancel","lostpointercapture"])head.addEventListener(event,endDrag);
++ grip.addEventListener("keydown",e=>{
++  if(!["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key))return;
++  e.preventDefault();e.stopPropagation();liftPanel();
++  const v=viewer.getBoundingClientRect(),p=detail.getBoundingClientRect(),step=e.shiftKey?40:10;
++  placeAt(p.left-v.left+(e.key==="ArrowLeft"?-step:e.key==="ArrowRight"?step:0),p.top-v.top+(e.key==="ArrowUp"?-step:e.key==="ArrowDown"?step:0));
++ });
++ const resize=new ResizeObserver(schedulePanelLayout);
++ for(const el of [viewer,detail,controlsBar,scoreBar])if(el)resize.observe(el);
++ document.addEventListener("fullscreenchange",schedulePanelLayout);
++ const panelObserver=new MutationObserver(schedulePanelLayout);panelObserver.observe(viewer,{attributes:true,attributeFilter:["class","data-controls-idle"]});
 + const permitted=()=>context?.meta?.hltv===false&&context.slot===context.meta.localSlot;
 + const review=()=>viewer.dataset.profile==="review"&&viewer.dataset.hudMode!=="clean";
 + const setStatus=s=>{if(status.textContent!==s)status.textContent=s;};
-+ function hide(){detail.hidden=true;pending=0;serial++;current=null;focusTime=null;searchAnchor=null;searchDirection=0;lastCompactKey="";drawCompact();}
-+ function reset(){hide();receipts=[];context=null;latest=null;compact.hidden=true;setStatus("Open a POV recording to analyze jumps.");openButton.disabled=true;}
++ function hide(){detail.hidden=true;pending=0;serial++;current=null;focusTime=null;searchAnchor=null;searchDirection=0;lastCompactKey="";selectedSample=-1;lastPlayhead=null;seekPending=null;drag=null;delete detail.dataset.dragging;drawCompact();}
++ function reset(){hide();position=null;delete detail.dataset.floating;receipts=[];context=null;latest=null;compact.hidden=true;setStatus("Open a POV recording to analyze jumps.");openButton.disabled=true;}
 + function controls(){
 +  const unavailable=!permitted();openButton.disabled=unavailable;check.disabled=unavailable;fallback.hidden=!context?.meta||!unavailable;
 +  if(!context?.meta)setStatus("Open a POV recording to analyze jumps.");
@@ -19073,7 +19169,7 @@ index 0000000..287833d
 +  compact.replaceChildren(top,hero,stats,strip,foot);
 + }
 + function showDetails(j){
-+  current=j;summary.replaceChildren();plot.replaceChildren();selection.replaceChildren();list.replaceChildren();recorded.replaceChildren();recorded.hidden=true;recorded.open=false;graph=range=sampleLabel=null;loop.disabled=!j;
++  current=j;panelBody.scrollTop=0;list.scrollTop=0;summary.replaceChildren();plot.replaceChildren();selection.replaceChildren();list.replaceChildren();recorded.replaceChildren();recorded.hidden=true;recorded.open=false;graph=range=sampleLabel=null;selectedSample=-1;lastPlayhead=null;seekPending=null;loop.disabled=!j;
 +  if(!j)return;
 +  title.textContent=j.label+" · "+preciseClock(j.start-context.meta.start);
 +  const items=[["Distance · u",fmt(j.distance)],["Pre · u/s",fmt(j.pre)],["Peak · u/s",fmt(j.peak)],["Net gain",signed(j.net),j.net>=0?"good":"poor"],["Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor"],
@@ -19096,13 +19192,29 @@ index 0000000..287833d
 +   for(const e of nearby){const pre=make("pre","",e.text),seek=button("","At "+preciseClock(e.time-context.meta.start),()=>onSeek(e.time));seek.removeAttribute("id");recorded.append(seek,pre);}
 +   recorded.append(make("small","jump-caveat","Original server text near this landing. Timing and metrics may differ; association is not guaranteed."));}
 +
-+  // Inspect the exact stored frame closest to the playhead.
-+  let i=0;for(let k=1;k<j.points.length;k++)if(Math.abs(j.points[k].time-context.time)<Math.abs(j.points[i].time-context.time))i=k;select(i,false);
++  // The graph uses real recorded samples, never invented interpolation.
++  syncPlayhead(context.time);schedulePanelLayout();
 + }
 + function select(i,seek){
-+  if(!current||!current.points[i])return;const p=current.points[i];range.value=i;graph.pick(i);
-+  sampleLabel.textContent="+"+Math.round((p.time-current.start)*1000)+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · yaw "+signed(p.yawDelta)+"°";
-+  if(seek){onSeek(p.time);focusTime=p.time;}
++  if(!current||!current.points[i]||!range)return;const p=current.points[i];
++  if(selectedSample!==i){selectedSample=i;range.value=i;graph.pick(i);
++   range.dataset.sampleTime=String(p.time);detail.dataset.sampleTime=String(p.time);
++   sampleLabel.textContent="+"+Math.round((p.time-current.start)*1000)+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · yaw "+signed(p.yawDelta)+"°";
++  }
++  if(seek){seekPending={from:context.time,to:p.time};onSeek(p.time);focusTime=p.time;}
++ }
++ function syncPlayhead(t){
++  if(detail.hidden||!current||!finite(t)||!range)return;
++  // Do not jump the slider back to the old snapshot while an explicit
++  // slider/graph seek is still being decoded. All subsequent committed
++  // replay frames (including B/U and A–B repeat) drive the same selection.
++  if(seekPending&&Math.abs(t-seekPending.from)<.000001&&Math.abs(t-seekPending.to)>.000001)return;
++  seekPending=null;if(t===lastPlayhead)return;lastPlayhead=t;
++  const points=current.points;
++  let lo=0,hi=points.length-1;
++  while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].time<t)lo=mid+1;else hi=mid;}
++  const i=lo>0&&Math.abs(points[lo-1].time-t)<=Math.abs(points[lo].time-t)?lo-1:lo;
++  select(i,false);
 + }
 + function search(direction=0,t=null){
 +  if(!permitted()||!review())return;
@@ -19111,7 +19223,7 @@ index 0000000..287833d
 +  request({kind:"jumpSearch",request:id,slot:context.slot,time:ref,direction,start:context.meta.start,end:context.meta.end,resets:context.resets});
 + }
 + function inspect(t=null){
-+  if(!permitted())return;onOpen();detail.hidden=false;compact.hidden=true;showDetails(null);title.textContent="Jump Inspector";search(0,t);
++  if(!permitted())return;onOpen();detail.hidden=false;compact.hidden=true;showDetails(null);title.textContent="Jump Inspector";layoutPanel();search(0,t);
 +
 + }
 + function receive(m){
@@ -19129,7 +19241,8 @@ index 0000000..287833d
 +  if(!meta){reset();return;}
 +  const slot=chosen?.slot||0;
 +  if(context&&(context.slot!==slot||context.meta!==meta&&context.meta.map!==meta.map)){hide();latest=null;lastCompactKey="";}
-+  context={meta,slot,time:frame?.sampleTime??frame?.time??meta.start,resets};controls();
++  context={meta,slot,time:frame?.time??frame?.sampleTime??meta.start,resets};controls();
++  syncPlayhead(context.time);
 +  latest=frame?.jumpStats?.slot===slot?frame.jumpStats.jump:null;
 +  drawCompact();
 + },receive,reset,setRecordedMessages(rows){
@@ -23711,10 +23824,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..cd0295a
+index 0000000..17ccb72
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3233 @@
+@@ -0,0 +1,3255 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -26802,7 +26915,7 @@ index 0000000..cd0295a
 +#viewer .jump-caveat{font-size:10px;line-height:1.3;color:#91a5b8}
 +#viewer:is(:fullscreen,.immersive) .jump-inspector{position:absolute;inset:auto 10px max(5px,env(safe-area-inset-bottom)) auto;width:min(780px,calc(100% - 20px));max-height:58%;overflow:auto;overscroll-behavior:contain;z-index:30}
 +@media (max-width:700px) and (orientation:portrait){
-+ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden])){grid-template-areas:"score" "video" "transport" "deck" "telemetry" "jumpdetails";grid-template-rows:auto auto auto auto auto auto}
++ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]):not([data-floating="true"])){grid-template-areas:"score" "video" "transport" "deck" "telemetry" "jumpdetails";grid-template-rows:auto auto auto auto auto auto}
 + #viewer:not(:is(:fullscreen,.immersive))[data-profile="review"] .review-telemetry-tray:has(.jump-compact:not([hidden])){display:grid;grid-area:telemetry;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:5px;background:#0b131b;align-items:start;min-width:0}
 + #viewer .review-telemetry-tray:has(.jump-compact:not([hidden])):not(:has(.movement-telemetry:not([hidden])))>.review-analysis-dock{grid-column:1/-1}
 + #viewer .jump-inspector{padding:9px;gap:7px}
@@ -26828,24 +26941,24 @@ index 0000000..cd0295a
 +   On portrait phones use a dismissible bottom sheet instead of scrolling
 +   the video out of view. */
 +@media(min-width:701px) and (min-height:481px){
-+ #replayMain[data-replay-ready="true"]>#viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden])){
++ #replayMain[data-replay-ready="true"]>#viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]):not([data-floating="true"])){
 +  display:grid;grid-template-columns:minmax(0,1.1fr) minmax(410px,1fr);grid-template-rows:auto minmax(0,1fr) auto;grid-template-areas:"score score" "video jumpdetails" "transport transport";align-items:stretch;
 + }
-+ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]))>.scoreline{grid-area:score}
-+ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]))>.replay-stage{grid-area:video;min-height:0;min-width:0}
-+ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]))>.controls{grid-area:transport}
-+ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]){width:100%;height:100%;max-height:100%;min-height:0;overflow:auto;align-self:stretch;border-radius:0;box-shadow:none;padding:9px}
++ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]):not([data-floating="true"]))>.scoreline{grid-area:score}
++ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]):not([data-floating="true"]))>.replay-stage{grid-area:video;min-height:0;min-width:0}
++ #viewer:not(:is(:fullscreen,.immersive)):has(.jump-inspector:not([hidden]):not([data-floating="true"]))>.controls{grid-area:transport}
++ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]):not([data-floating="true"]){width:100%;height:100%;max-height:100%;min-height:0;overflow:auto;align-self:stretch;border-radius:0;box-shadow:none;padding:9px}
 + #viewer .jump-inspector-head{position:sticky;top:0;background:#141d29;z-index:2}
 + #viewer .jump-summary .jump-metric b{font-size:clamp(11px,1.2vw,16px)}
 +}
 +@media (max-width:700px) and (orientation:portrait){
-+ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]){
++ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]):not([data-floating="true"]){
 +  position:fixed;z-index:34;inset:auto max(5px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));width:auto;max-height:57dvh;overflow:auto;overscroll-behavior:contain;
 + }
 + #viewer .jump-inspector-head{position:sticky;top:0;background:#141d29;z-index:2}
 +}
 +@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){
-+ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]){position:fixed;inset:5px 5px 5px auto;width:min(64%,620px);max-height:calc(100dvh - 10px);overflow:auto;overscroll-behavior:contain}
++ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]):not([data-floating="true"]){position:fixed;inset:5px 5px 5px auto;width:min(64%,620px);max-height:calc(100dvh - 10px);overflow:auto;overscroll-behavior:contain}
 +}
 +#viewer .jump-recorded-hud{padding:5px 7px;background:#1a2531;border:1px solid #334455;border-radius:5px;min-width:0}
 +#viewer .jump-recorded-hud[hidden]{display:none}
@@ -26853,7 +26966,7 @@ index 0000000..cd0295a
 +#viewer .jump-recorded-hud pre{font:11px/1.35 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e5e9;margin:6px 0}
 +#viewer .jump-recorded-hud button{font-size:10px;min-height:26px;margin-top:3px}
 +@media(min-width:701px) and (min-height:481px){
-+ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]){gap:6px;grid-auto-rows:max-content;align-content:start}
++ #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([hidden]):not([data-floating="true"]){gap:6px;grid-auto-rows:max-content;align-content:start}
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-chart svg{max-height:166px}
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-table-scroll{min-height:120px;max-height:155px}
 + #viewer:not(:is(:fullscreen,.immersive))>.jump-inspector .jump-metric{padding:5px 6px}
@@ -26948,6 +27061,28 @@ index 0000000..cd0295a
 +@media (max-width:1100px){#viewer .review-loop-prompt kbd{display:none}}
 +@media (max-width:700px){#viewer .cinema-transport .review-loop-prompt{order:6;gap:3px}#viewer .cinema-transport .review-loop-prompt span{display:none}}
 +@media (pointer:coarse){#viewer .cinema-transport .review-loop-prompt button{min-height:34px}}
++
++/* Jump Inspector: overlay only after explicit dragging or in fullscreen. */
++#viewer .jump-inspector-head{cursor:grab;touch-action:none;user-select:none;position:sticky;top:0;background:#141d29;z-index:2}
++#viewer .jump-inspector-grip{cursor:grab;min-width:24px!important;padding:0 3px!important;color:#9eb4c9}
++#viewer .jump-inspector-dock{font-size:15px!important;color:#aabed0}
++#viewer .jump-inspector :is(.jump-inspector-grip,.jump-inspector-dock)[hidden]{display:none!important}
++#viewer .jump-inspector[data-dragging="true"] .jump-inspector-head,#viewer .jump-inspector[data-dragging="true"] .jump-inspector-grip{cursor:grabbing}
++#viewer:is(:fullscreen,.immersive)>.jump-inspector,#viewer>.jump-inspector[data-floating="true"]{position:absolute;inset:auto 8px calc(var(--hud-controls,70px) + 8px) auto;width:min(650px,calc(100% - 16px));height:auto;max-height:calc(100% - var(--hud-score,52px) - var(--hud-controls,70px) - 24px);z-index:30;overflow:auto;align-content:start;grid-auto-rows:max-content;overscroll-behavior:contain;border-radius:9px;box-shadow:0 6px 24px #0008}
++#viewer:is(:fullscreen,.immersive)>.jump-inspector .jump-chart svg,#viewer>.jump-inspector[data-floating="true"] .jump-chart svg{max-height:190px}
++@media (orientation:landscape) and (max-width:1000px) and (max-height:480px){#viewer:is(:fullscreen,.immersive)>.jump-inspector{width:min(65%,620px);padding:7px;gap:5px}}
++@media(max-width:700px) and (orientation:portrait){#viewer:is(:fullscreen,.immersive)>.jump-inspector{width:calc(100% - 16px);padding:8px;gap:6px}#viewer:not(:is(:fullscreen,.immersive)) .jump-inspector-head{cursor:default;touch-action:auto}}
++
++/* Keep controls stable across jumps. Only the evidence body scrolls; the
++   header and three navigation buttons are always at fixed pane edges. */
++#viewer>.jump-inspector{display:flex;flex-direction:column;min-height:0;overflow:hidden!important;gap:7px}
++#viewer .jump-inspector-head{flex:0 0 auto;position:relative;top:auto}
++#viewer .jump-inspector-body{display:grid;grid-auto-rows:max-content;align-content:start;flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;gap:7px;padding-right:2px;scrollbar-width:thin;overflow-anchor:none}
++#viewer .jump-inspector .jump-nav{flex:0 0 auto;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;border-top:1px solid #2a3848;padding-top:7px}
++#viewer .jump-inspector .jump-nav button{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++@media(min-width:701px) and (min-height:481px){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector:not([data-floating="true"]){height:100%;max-height:100%}}
++@media(max-width:700px) and (orientation:portrait){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector{height:min(57dvh,570px);max-height:57dvh}}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){#viewer:not(:is(:fullscreen,.immersive))>.jump-inspector{height:min(calc(100dvh - 10px),570px);max-height:calc(100dvh - 10px)}}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -30759,10 +30894,10 @@ index 0000000..78c6ee7
 +}finally{await browser.close()}
 diff --git a/web/test-jump-inspector-browser.mjs b/web/test-jump-inspector-browser.mjs
 new file mode 100644
-index 0000000..5c0d226
+index 0000000..febe52c
 --- /dev/null
 +++ b/web/test-jump-inspector-browser.mjs
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,104 @@
 +import {chromium} from "playwright";
 +import assert from "node:assert/strict";
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
@@ -30802,11 +30937,51 @@ index 0000000..5c0d226
 + await page.locator("#jumpFrameSlider").evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
 + const clock=Number(await page.locator("#seek").inputValue());assert(Math.abs(clock-710.87054)<.03,clock);
 + assert(clock<seekBefore);
++ const slider=page.locator("#jumpFrameSlider"),sample=()=>slider.evaluate(e=>({i:+e.value,time:+e.dataset.sampleTime}));
++ await page.waitForFunction(t=>Math.abs(+document.querySelector("#jumpFrameSlider").dataset.sampleTime-t)<.03,clock);
++ // Physical Б/Ю keys must work even when the inspector's slider owns focus.
++ await page.locator("#speed").evaluate(e=>{e.value="1";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ await slider.focus();await page.keyboard.press("Period");
++ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>0);const stepped=await sample();
++ assert(stepped.time>clock);
++ await page.keyboard.press("Comma");await page.waitForFunction(i=>+document.querySelector("#jumpFrameSlider").value<i,stepped.i);
++ await seek(clock+.30);await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>15);
++ const middle=await sample();assert(Math.abs(middle.time-(clock+.30))<.03);
 + await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/0\.800 s/);
++ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value===0);
++ await page.evaluate(()=>{window.jumpTrace=[];new MutationObserver(()=>{const e=document.querySelector("#jumpFrameSlider");if(e)window.jumpTrace.push(+e.value)}).observe(document.querySelector("#jumpInspector"),{attributes:true,attributeFilter:["data-sample-time"]});});
++ await page.locator("#play").click();
++ await page.waitForFunction(()=>{const a=window.jumpTrace;return a.some((v,i)=>i>0&&a[i-1]>v+10)&&a.some(v=>v>20);},null,{timeout:10000});
++ await page.locator("#play").click();
++ // Keep the footer fixed across the different-length previous/next jumps.
++ const footer=await detail.locator(".jump-nav").boundingBox();
 + await page.locator("#jumpNext").click();await page.waitForFunction(()=>!document.querySelector("#jumpNext").disabled);
 + const nextTime=Number(await page.locator("#seek").inputValue());assert(nextTime>clock);
++ await page.waitForFunction(()=>document.querySelector(".jump-inspector-body").scrollTop===0);
++ const footerNext=await detail.locator(".jump-nav").boundingBox();assert(Math.abs(footer.y-footerNext.y)<=1&&Math.abs(footer.x-footerNext.x)<=1,JSON.stringify({footer,footerNext}));
 + await page.locator("#jumpPrev").click();await page.waitForFunction(()=>!document.querySelector("#jumpPrev").disabled);assert(Math.abs(Number(await page.locator("#seek").inputValue())-clock)<.03);
++ const footerPrev=await detail.locator(".jump-nav").boundingBox();assert(Math.abs(footer.y-footerPrev.y)<=1);
 + await page.screenshot({path:"/tmp/jump-inspector-actual.png"});
++ // Lift a docked panel by its header, drag into the viewport, then dock.
++ const head=await page.locator("#jumpInspectorGrip").boundingBox();
++ await page.mouse.move(head.x+head.width/2,head.y+head.height/2);await page.mouse.down();await page.mouse.move(160,220,{steps:8});await page.mouse.up();
++ await page.waitForFunction(()=>document.querySelector("#jumpInspector").dataset.floating==="true");
++ const moved=await detail.boundingBox(),viewer=await page.locator("#viewer").boundingBox();assert(moved.x>=viewer.x&&moved.y>=viewer.y&&moved.x<desk.x);
++ await page.locator("#jumpInspectorDock").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector").dataset.floating!=="true");
++ // Real fullscreen: reserved transport, drag, fixed footer, keyboard frame step.
++ await page.locator("#fullscreen").click();
++ await page.waitForFunction(()=>document.fullscreenElement===document.querySelector("#viewer")||document.querySelector("#viewer").classList.contains("immersive"));
++ await page.waitForTimeout(300);
++ const ff=await detail.boundingBox(),transport=await page.locator("#viewer .controls").boundingBox();
++ assert(ff.y+ff.height<=transport.y+1,JSON.stringify({ff,transport}));
++ const g=await page.locator("#jumpInspectorGrip").boundingBox();await page.mouse.move(g.x+g.width/2,g.y+g.height/2);await page.mouse.down();await page.mouse.move(90,95,{steps:10});await page.mouse.up();
++ const movedFull=await detail.boundingBox();assert(movedFull.x<ff.x&&movedFull.y<=ff.y,JSON.stringify({ff,movedFull}));
++ const navFull=await detail.locator(".jump-nav").boundingBox();
++ await page.locator("#jumpNext").click();await page.waitForFunction(()=>!document.querySelector("#jumpNext").disabled);
++ await page.waitForFunction(()=>document.querySelector(".jump-inspector-body").scrollTop===0);
++ const navFullNext=await detail.locator(".jump-nav").boundingBox();assert(Math.abs(navFull.y-navFullNext.y)<=1&&Math.abs(navFull.x-navFullNext.x)<=1);
++ await page.screenshot({path:"/tmp/jump-inspector-fullscreen-moved.png"});
++ await page.locator("#fullscreen").click();await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector("#viewer").classList.contains("immersive"));
 + await page.locator("#jumpInspectorClose").click();await seek(711.7);await compact.waitFor();
 + for(const [w,h] of [[390,844],[844,390],[568,320]]){
 +  await page.setViewportSize({width:w,height:h});await page.waitForFunction(p=>!!document.querySelector("#jumpCompact")?.closest("#reviewTelemetryTray")===p,w<h);await compact.waitFor({state:"visible"});
