@@ -9379,7 +9379,7 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..b2fa8cd 100644
+index 4f38bcf..606437e 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
 @@ -28,0 +29,2 @@ pub struct View {
@@ -9387,6 +9387,9 @@ index 4f38bcf..b2fa8cd 100644
 +    pub shadow_lift: f32,
 @@ -51,0 +54 @@ impl View {
 +            shadow_lift: 0.0,
+@@ -74 +77 @@ pub fn field_of_view(fov: f32, width: u32, height: u32) -> (f32, f32) {
+-    if !(1.0..=179.0).contains(&fov_x) {
++    if !(1.0..180.0).contains(&fov_x) {
 @@ -80,0 +84,20 @@ pub fn field_of_view(fov: f32, width: u32, height: u32) -> (f32, f32) {
 +/// Optional observer FOV for an unzoomed first-person replay. Never replace
 +/// a recorded zoom, director camera, chase view, or unknown invalid FOV.
@@ -9394,7 +9397,7 @@ index 4f38bcf..b2fa8cd 100644
 +    if !in_eye || !(90.0..=179.0).contains(&recorded) {
 +        return recorded;
 +    }
-+    requested.filter(|f| (60.0..=120.0).contains(f)).unwrap_or(recorded)
++    requested.filter(|f| (20.0..=179.0).contains(f)).unwrap_or(recorded)
 +}
 +
 +/// Observer-only magnification around the original optical center. Scale
@@ -9408,10 +9411,10 @@ index 4f38bcf..b2fa8cd 100644
 +    (2.0 * ((fov.to_radians() * 0.5).tan() / zoom).atan().to_degrees()).clamp(1.0, fov)
 +}
 +
-@@ -92,0 +116,41 @@ mod tests {
+@@ -92,0 +116,45 @@ mod tests {
 +    #[test]
 +    fn replay_first_person_fov_preserves_recorded_optics() {
-+        for requested in [60., 90., 120.] {
++        for requested in [20., 60., 90., 120., 179.] {
 +            assert_eq!(replay_first_person_fov(90., Some(requested), true), requested);
 +            assert_eq!(replay_first_person_fov(90., Some(requested), false), 90.);
 +            for zoomed in [10., 40., 55., 85.] {
@@ -9419,8 +9422,12 @@ index 4f38bcf..b2fa8cd 100644
 +            }
 +        }
 +        assert_eq!(replay_first_person_fov(105., None, true), 105.);
-+        for invalid in [0., f32::NAN, f32::INFINITY, 121.] {
++        for invalid in [0., f32::NAN, f32::INFINITY, 180.] {
 +            assert_eq!(replay_first_person_fov(90., Some(invalid), true), 90.);
++        }
++        for (w,h) in [(1920,1080),(390,844),(3440,1440)] {
++            let (x,y)=field_of_view(179.,w,h);
++            assert!(x>=179. && x<180. && y>0. && y<180.);
 +        }
 +        let base = replay_first_person_fov(90., Some(120.), true);
 +        let zoomed = replay_zoom_fov(base, 2.);
@@ -9450,7 +9457,7 @@ index 4f38bcf..b2fa8cd 100644
 +        assert_eq!(replay_zoom_fov(1., 6.), 1.);
 +    }
 +
-@@ -120,0 +185,131 @@ mod tests {
+@@ -120,0 +189,131 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -11092,10 +11099,10 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..a2e9a2b
+index 0000000..7de05db
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2479 @@
+@@ -0,0 +1,2495 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11116,6 +11123,7 @@ index 0000000..a2e9a2b
 +import {ReviewLoop,attachReviewLoopUi} from "./replay-review-loop.js";
 +import {installReplayLayout} from "./replay-layout.js";
 +import {drawHltvRecoilEstimate} from "./replay-hltv-recoil-overlay.js";
++import {attachMapViewport} from "./replay-map-viewport.js";
 +import {createViewportZoom} from "./replay-viewport-zoom.js";
 +import {SoundEspIndex,drawSoundEsp} from "./replay-sound-esp.js";
 +import {aimHistoryLength,AIM_HISTORY_DEFAULT,drawAimHistory,clearAimHistoryData} from "./replay-aim-history.js";
@@ -11218,6 +11226,13 @@ index 0000000..a2e9a2b
 +const techniqueTimeline=createTechniqueTimeline({legend:$("movementTechniqueLegend"),markers:$("markers"),onSeek:t=>{stop();seek(t);}});
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
++const mapNavigator=attachMapViewport(canvas,$("mapViewportControls"),{
++ enabled:()=>!mode3d&&!canvas.hidden&&!!frame&&!inspector.open&&$("scoreboard").hidden&&$("shortcutHelp").hidden&&$("chatHistory").hidden&&!replayContextMenu?.open,
++ onChange:()=>{if(!mode3d)draw();},
++ onSelect:slot=>choosePlayer(slot),
++ hitPlayer:(x,y)=>radar.hitPlayer(canvas,x,y),
++});
++let customFirstPersonFov=null;
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
 +let measurement=null;
 +let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false,fastcupAdr=null;
@@ -11560,6 +11575,7 @@ index 0000000..a2e9a2b
 +  $("hdTextures").value="original";updateHDControls();
 +}
 +function setMode3d(value) {
++  mapNavigator.cancel();
 +  if(!value){leaveFreeCamera();viewportZoom.finish();}$("freeCameraToggle").hidden=!value;
 +  mode3d = value;measurement?.sync();
 +  if(!value){aimTelemetry?.clear();geometry?.refresh({mode3d:false});}else if(meta&&replayLayout?.profile==="review"&&(geometry?.state().history||aimTelemetry?.enabled)){urgentFrame=true;request();}
@@ -11855,7 +11871,7 @@ index 0000000..a2e9a2b
 +  try {
 +    const beforeSubmit=mainStart!==null?performance.now():null;
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:Number($("firstPersonFov").value)||null,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -12033,6 +12049,7 @@ index 0000000..a2e9a2b
 +  setControl($("play"), "play", "Play", "Space");
 +}
 +function clear() {
++  mapNavigator.reset();
 +  replayContextMenu?.close({restoreFocus:false});resetRosterDamage();
 +  aimHistoryRetry="";hltvRecoilRetry="";
 +  playerActions.update(null,null,null);povAnalysis.update(null,null,null);
@@ -12826,7 +12843,7 @@ index 0000000..a2e9a2b
 +  if(document.hidden||mode3d)return;
 +  const start=performancePanel?.enabled?performance.now():null;
 +  const state=frame?timeline.at(frame.time):null,bomb=state?.bomb;
-+  radar.draw(canvas,radarActors(frame,state,meta),observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0,radarOptions(frame));
++  radar.draw(canvas,radarActors(frame,state,meta),observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0,{...radarOptions(frame),mapView:mapNavigator.camera});
 +  if(start!==null){const now=performance.now();performancePanel?.drawn({main:now-start,now,backend:"2d"});}
 +}
 +
@@ -13154,14 +13171,20 @@ index 0000000..a2e9a2b
 +  const saved=localStorage.getItem("replay.fpsLimit");
 +  if(["0","30","60","120"].includes(saved)){$("fpsLimit").value=saved;fpsLimit=Number(saved);}
 +}catch{}
-+try {
-+ const saved=localStorage.getItem("replay.firstPersonFov");
-+ if([...$("firstPersonFov").options].some(o=>o.value===saved))$("firstPersonFov").value=saved;
++function syncFirstPersonFov(){
++ const label=customFirstPersonFov===null?"Recorded":customFirstPersonFov+"°";
++ $("firstPersonFovValue").textContent=label;
++ $("firstPersonFov").setAttribute("aria-valuetext",label);
++ $("firstPersonFovReset").disabled=customFirstPersonFov===null;
++}
++try{
++ const saved=Number(localStorage.getItem("replay.firstPersonFov"));
++ if(Number.isInteger(saved)&&saved>=20&&saved<=179){customFirstPersonFov=saved;$("firstPersonFov").value=String(saved);}
 +}catch{}
-+$("firstPersonFov").onchange=()=>{
-+ try{localStorage.setItem("replay.firstPersonFov",$("firstPersonFov").value);}catch{}
-+ schedule3d();
-+};
++syncFirstPersonFov();
++$("firstPersonFov").oninput=()=>{customFirstPersonFov=Number($("firstPersonFov").value);syncFirstPersonFov();schedule3d();};
++$("firstPersonFov").onchange=()=>{try{localStorage.setItem("replay.firstPersonFov",String(customFirstPersonFov??0));}catch{}};
++$("firstPersonFovReset").onclick=()=>{customFirstPersonFov=null;$("firstPersonFov").value="90";syncFirstPersonFov();try{localStorage.removeItem("replay.firstPersonFov");}catch{}schedule3d();};
 +$("fpsLimit").onchange = (e) => {
 +  fpsLimit = Number(e.target.value);
 +  lastRenderedAt = 0;lastRequestedAt=-Infinity;performancePanel?.sync();
@@ -13704,10 +13727,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..aaa896c
+index 0000000..e0e6738
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,450 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -13765,6 +13788,12 @@ index 0000000..aaa896c
 +          <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
 +          <div id="directorIndicator" class="director-indicator" hidden></div>
 +          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
++          <div id="mapViewportControls" role="group" aria-label="2D map camera">
++            <button type="button" data-map-minus aria-label="Zoom out map" title="Zoom out">−</button>
++            <button type="button" data-map-fit aria-label="Fit entire map" title="Fit map (double-click the map)">1×</button>
++            <button type="button" data-map-plus aria-label="Zoom in map" title="Zoom in">+</button>
++            <label title="Center the selected player. Pan or wheel to return to manual navigation."><input type="checkbox" data-map-follow /> Follow player</label>
++          </div>
 +          <div id="view3d" hidden>
 +            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
 +            <div class="viewport-zoom" id="viewportZoom" role="group" aria-label="Observer magnification">
@@ -13949,7 +13978,10 @@ index 0000000..aaa896c
 +                <option value="webgl2">WebGL 2</option>
 +              </select>
 +            </label>
-+                <label title="Observer-only field of view for unzoomed first-person cameras. Recorded zoom, chase and free cameras are unchanged.">First-person FOV <select id="firstPersonFov" aria-label="First-person field of view"><option value="0" selected>Recorded</option><option value="60">60°</option><option value="65">65°</option><option value="70">70°</option><option value="75">75°</option><option value="80">80°</option><option value="85">85°</option><option value="90">90°</option><option value="95">95°</option><option value="100">100°</option><option value="105">105°</option><option value="110">110°</option><option value="115">115°</option><option value="120">120°</option></select></label>
++                <div id="firstPersonFovSetting" class="fov-setting" title="Observer-only horizontal reference FOV for unzoomed first-person cameras. Recorded scopes, chase and free cameras are unchanged.">
++                  <label for="firstPersonFov">First-person FOV <output id="firstPersonFovValue" for="firstPersonFov">Recorded</output></label>
++                  <div class="fov-slider-row"><input id="firstPersonFov" type="range" min="20" max="179" step="1" value="90" aria-valuetext="Recorded" /><button type="button" id="firstPersonFovReset" aria-label="Restore recorded FOV" title="Restore recorded FOV">Recorded</button></div>
++                </div>
 +                <label id="handLabel" hidden
 +              >Hand
 +              <select id="rightHand" aria-label="View model hand">
@@ -14151,7 +14183,7 @@ index 0000000..aaa896c
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..36364cd
+index 0000000..6418082
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -14165,7 +14197,7 @@ index 0000000..36364cd
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-measurement.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-measurement.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-map-viewport.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -19111,7 +19143,7 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..982f19c
+index 0000000..8651940
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
 @@ -0,0 +1,299 @@
@@ -19213,7 +19245,7 @@ index 0000000..982f19c
 + const recorded=make("details","jump-recorded-hud");recorded.hidden=true;
 + const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.prepStart,current.end);});
 + loop.title="Repeat preparation and flight";nav.append(prev,next,loop);
-+ const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks. Preparation shows up to 1 s of contiguous recorded samples before takeoff. Duck / Jump are recorded actions; On Ground is recorded contact. Air stats exclude preparation and landing.");
++ const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks (0–1 perfect, 2 normal, 3+ bad). Preparation shows up to 1 s of contiguous recorded samples before takeoff. Duck / Jump are recorded actions; On Ground is recorded contact. Air stats exclude preparation and landing.");
 + const panelBody=make("div","jump-inspector-body");
 + panelBody.append(message,summary,plot,selection,list,recorded,caveat);
 + detail.append(head,panelBody,nav);viewer.append(detail);
@@ -19321,7 +19353,7 @@ index 0000000..982f19c
 +   if(g.key==="both"){const [a,b]=overlapKeys(j.groups,i);bar.style.background=`linear-gradient(to bottom,${colors[a]} 0 50%,${colors[b]} 50% 100%)`;bar.dataset.overlap="true";}
 +   else bar.style.background=colors[g.key];
 +   bar.style.flex=String(Math.max(1,g.ms));strip.append(bar);}
-+  const foot=make("div","jump-compact-foot");foot.append(make("small","",(d.block!==null?"Block "+d.block+" · ":"")+j.strafes+" strafes · "+j.airMs+"ms · FOG "+j.fog.label),button("jumpCompactDetails","Details ↗",()=>inspect(j.start)));
++  const foot=make("div","jump-compact-foot"),caption=make("small","",(d.block!==null?"Block "+d.block+" · ":"")+j.strafes+" strafes · "+j.airMs+"ms · "),fog=make("span","","FOG "+j.fog.label);fog.dataset.quality=j.fog.quality;caption.append(fog);foot.append(caption,button("jumpCompactDetails","Details ↗",()=>inspect(j.start)));
 +  compact.replaceChildren(top,hero,stats,strip,foot);
 + }
 + function showDetails(j){
@@ -19610,7 +19642,7 @@ index 0000000..a5b9460
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..98b24d1
+index 0000000..3b2976f
 --- /dev/null
 +++ b/web/replay-layout.js
 @@ -0,0 +1,219 @@
@@ -19750,7 +19782,7 @@ index 0000000..98b24d1
 +  });
 + });
 + const options=pageMap.settings;
-+ const display=group(options,"Display",true);move(display,labelOf("firstPersonFov"),labelOf("fpsLimit"),labelOf("barsSize"));onDisplay(display);
++ const display=group(options,"Display",true);move(display,get("firstPersonFovSetting"),labelOf("fpsLimit"),labelOf("barsSize"));onDisplay(display);
 + const lighting=get("lighting");lighting.classList.add("layout-nested");lighting.querySelector("summary").textContent="Lighting & anti-aliasing";lighting.querySelector("summary").classList.remove("icon-control");move(display,lighting);
 + const audioQuick=get("soundToggle");
 + const audio=get("audioSettings");audio.classList.add("layout-nested");audio.querySelector("summary").textContent="Audio & sound packs";audio.querySelector("summary").classList.remove("icon-control");options.append(audio);
@@ -19833,9 +19865,111 @@ index 0000000..98b24d1
 +    ||e.key==="Tab"&&profiles.contains(e.target)&&e.target.matches(":focus-visible");
 + }};
 +}
+diff --git a/web/replay-map-viewport.js b/web/replay-map-viewport.js
+new file mode 100644
+index 0000000..c34ef58
+--- /dev/null
++++ b/web/replay-map-viewport.js
+@@ -0,0 +1,96 @@
++// Standalone 2D observer camera. All coordinates are CSS pixels or map world
++// units; actor symbols and overlays are never scaled with the map geometry.
++const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
++const finitePoint=p=>Array.isArray(p)&&p.length>=2&&p.slice(0,2).every(Number.isFinite);
++export const MAP_ZOOM_MAX=12;
++export class MapViewport {
++ constructor(){this.reset();}
++ reset(){this.zoom=1;this.center=null;this.follow=false;this.base=null;this.width=0;this.height=0;}
++ sync(base,width,height,player){
++  this.base=base;this.width=width;this.height=height;
++  if(!base||!width||!height)return null;
++  if(this.follow&&finitePoint(player))this.center=player.slice(0,2);
++  if(!this.center&&this.zoom===1)return base;
++  return p=>this.project(p);
++ }
++ get scale(){return this.base?this.base.scale*this.zoom:0;}
++ currentCenter(){return this.center||this.base?.center;}
++ project(p){const [x,y]=this.currentCenter();return [this.width/2+(p[0]-x)*this.scale,this.height/2-(p[1]-y)*this.scale];}
++ world(x,y){const [cx,cy]=this.currentCenter();return [cx+(x-this.width/2)/this.scale,cy-(y-this.height/2)/this.scale];}
++ followPlayer(value){
++  this.follow=!!value;
++  if(this.follow&&this.zoom===1)this.zoom=2;
++ }
++ fit(){this.center=null;this.zoom=1;this.follow=false;}
++ zoomAt(factor,x,y){
++  if(!this.base||!Number.isFinite(factor)||factor<=0)return false;
++  const next=clamp(this.zoom*factor,1,MAP_ZOOM_MAX);if(next===this.zoom)return false;
++  const anchor=this.world(x,y);this.follow=false;this.zoom=next;
++  this.center=[anchor[0]-(x-this.width/2)/this.scale,anchor[1]+(y-this.height/2)/this.scale];
++  return true;
++ }
++ pan(dx,dy){
++  if(!this.base||!Number.isFinite(dx)||!Number.isFinite(dy)||!this.scale||(!dx&&!dy))return false;
++  const [cx,cy]=this.currentCenter();this.follow=false;
++  this.center=[cx-dx/this.scale,cy+dy/this.scale];return true;
++ }
++}
++export function attachMapViewport(canvas,controls,{enabled,onChange,onSelect,hitPlayer}){
++ const camera=new MapViewport(),follow=controls.querySelector('[data-map-follow]'),reset=controls.querySelector('[data-map-fit]'),plus=controls.querySelector('[data-map-plus]'),minus=controls.querySelector('[data-map-minus]');
++ let pointers=new Map(),gesture=null,dragged=false,raf=null,safariScale=null;
++ const position=e=>{const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)*canvas.clientWidth/r.width,(e.clientY-r.top)*canvas.clientHeight/r.height];};
++ const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
++ const midpoint=(a,b)=>[(a[0]+b[0])/2,(a[1]+b[1])/2];
++ function sync(){
++  follow.checked=camera.follow;reset.textContent=camera.zoom.toFixed(camera.zoom===1?0:1).replace(/\.0$/,'')+'×';
++  reset.disabled=camera.zoom===1&&!camera.center&&!camera.follow;
++  plus.disabled=camera.zoom>=MAP_ZOOM_MAX;minus.disabled=camera.zoom<=1;
++  controls.dataset.active=String(camera.zoom!==1||!!camera.center||camera.follow);
++ }
++ function change(){sync();if(raf===null)raf=requestAnimationFrame(()=>{raf=null;onChange();});}
++ function resetInputs(){pointers.clear();gesture=null;dragged=false;safariScale=null;delete canvas.dataset.dragging;}
++ function zoom(factor,p){if(camera.zoomAt(factor,...p))change();}
++ canvas.addEventListener('wheel',e=>{
++  if(!enabled()||!camera.base||!Number.isFinite(e.deltaY)||e.deltaY===0)return;
++  e.preventDefault();const dy=clamp(e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?Math.min(canvas.clientHeight,600):1),-480,480);
++  zoom(Math.exp(-dy*(e.ctrlKey?.006:.0025)),position(e));
++ },{passive:false});
++ canvas.addEventListener('pointerdown',e=>{
++  if(!enabled()||!camera.base||e.button!==0||pointers.size>=2)return;
++  const p=position(e);pointers.set(e.pointerId,p);
++  if(pointers.size===1){gesture={first:p,last:p};dragged=false;}else{gesture=null;dragged=true;canvas.dataset.dragging='true';}
++  canvas.setPointerCapture(e.pointerId);e.preventDefault();
++ });
++ canvas.addEventListener('pointermove',e=>{
++  if(!enabled()||!pointers.has(e.pointerId))return;
++  const previous=[...pointers.values()];const p=position(e);pointers.set(e.pointerId,p);
++  if(pointers.size===2){
++   const next=[...pointers.values()],a=midpoint(...previous),b=midpoint(...next),old=distance(...previous),now=distance(...next);
++   if(old>2&&now>2)camera.zoomAt(now/old,...a);
++   camera.pan(b[0]-a[0],b[1]-a[1]);change();
++  }else if(gesture){
++   if(!dragged&&distance(p,gesture.first)<4)return;
++   dragged=true;canvas.dataset.dragging='true';camera.pan(p[0]-gesture.last[0],p[1]-gesture.last[1]);gesture.last=p;change();
++  }
++ });
++ function end(e,cancel=false){
++  if(!pointers.has(e.pointerId))return;
++  const click=!cancel&&!dragged&&pointers.size===1&&gesture&&distance(position(e),gesture.first)<4;
++  pointers.delete(e.pointerId);
++  if(pointers.size===1){const p=[...pointers.values()][0];gesture={first:p,last:p};dragged=true;}
++  else resetInputs();
++  if(click&&enabled()){const slot=hitPlayer(e.clientX,e.clientY);if(slot!=null)onSelect(slot);}
++ }
++ canvas.addEventListener('pointerup',e=>end(e));canvas.addEventListener('pointercancel',e=>end(e,true));canvas.addEventListener('lostpointercapture',e=>end(e,true));
++ // Safari exposes genuine trackpad pinch as GestureEvent instead of ctrl-wheel.
++ canvas.addEventListener('gesturestart',e=>{if(enabled()&&camera.base){e.preventDefault();safariScale=1;}},{passive:false});
++ canvas.addEventListener('gesturechange',e=>{if(safariScale!==null&&enabled()&&Number.isFinite(e.scale)&&e.scale>0){e.preventDefault();zoom(e.scale/safariScale,position(e));safariScale=e.scale;}},{passive:false});
++ canvas.addEventListener('gestureend',e=>{if(safariScale!==null)e.preventDefault();safariScale=null;},{passive:false});
++ canvas.addEventListener('dblclick',e=>{if(enabled()){e.preventDefault();camera.fit();change();}});
++ follow.onchange=()=>{camera.followPlayer(follow.checked);change();};
++ reset.onclick=()=>{camera.fit();change();};
++ plus.onclick=()=>zoom(1.35,[camera.width/2,camera.height/2]);
++ minus.onclick=()=>zoom(1/1.35,[camera.width/2,camera.height/2]);
++ sync();
++ return {camera,sync,reset(){resetInputs();camera.reset();sync();if(raf!==null){cancelAnimationFrame(raf);raf=null;}},cancel:resetInputs};
++}
 diff --git a/web/replay-measurement.js b/web/replay-measurement.js
 new file mode 100644
-index 0000000..1259193
+index 0000000..533bb86
 --- /dev/null
 +++ b/web/replay-measurement.js
 @@ -0,0 +1,115 @@
@@ -19896,13 +20030,13 @@ index 0000000..1259193
 +}
 +export function cameraRay(camera,x,y,w,h){
 + if(!vec(camera?.origin)||!vec(camera?.angles)||!(w>0&&h>0)||!Number.isFinite(x)||!Number.isFinite(y))return null;
-+ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<179))return null;
++ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<=179))return null;
 + const b=angleBasis(camera.angles),aspect=w/h,tan=Math.tan(fov*Math.PI/360)*(aspect>1.5?aspect*.75:1);
 + return unit(add(add(b.forward,b.right,(2*x/w-1)*tan),b.up,(1-2*y/h)*tan/aspect));
 +}
 +export function measurementProject(p,camera,w,h){
 + if(!vec(p)||!vec(camera?.origin)||!vec(camera?.angles)||!(w>0&&h>0))return null;
-+ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<179))return null;
++ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<=179))return null;
 + const b=angleBasis(camera.angles),v=sub(p,camera.origin),z=dot(v,b.forward),aspect=w/h,tan=Math.tan(fov*Math.PI/360)*(aspect>1.5?aspect*.75:1);if(z<1)return null;
 + return [w*(.5+.5*dot(v,b.right)/z/tan),h*(.5-.5*dot(v,b.up)/z/(tan/aspect))];
 +}
@@ -20121,7 +20255,7 @@ index 0000000..9a996c9
 +}
 diff --git a/web/replay-movement-fog.js b/web/replay-movement-fog.js
 new file mode 100644
-index 0000000..152d70e
+index 0000000..d541ddf
 --- /dev/null
 +++ b/web/replay-movement-fog.js
 @@ -0,0 +1,81 @@
@@ -20152,7 +20286,7 @@ index 0000000..152d70e
 +}
 +export function fogPresentation(f){
 + if(!f)return {label:"—",quality:"unknown"};
-+ const capped=f.spanMs>10000,quality=f.count>=4||capped?"poor":!f.complete?"unknown":f.count>=2?"fair":"good";
++ const capped=f.spanMs>10000,quality=f.count>2||capped?"poor":!f.complete?"unknown":f.count>=2?"fair":"good";
 + return {label:capped?"10+":(f.estimated?"~":f.complete?"":"≥")+f.count,quality};
 +}
 +// Scan at most ten seconds for a recent takeoff; read earlier chunks only
@@ -20408,7 +20542,7 @@ index 0000000..17457ff
 +}
 diff --git a/web/replay-movement.js b/web/replay-movement.js
 new file mode 100644
-index 0000000..bc85b18
+index 0000000..9f7f64a
 --- /dev/null
 +++ b/web/replay-movement.js
 @@ -0,0 +1,175 @@
@@ -20507,7 +20641,7 @@ index 0000000..bc85b18
 +  l.title=block.title=hint;val.dataset.movementValue=key;fields[key]=val;fieldLabels[key]=l;block.append(l,val);metrics.append(block);
 + }
 + field("speed","Speed","Horizontal velocity in GoldSrc units per second; recorded POV simvel or derived from two stored origins.",true);
-+ field("fog","FOG","Frames on ground before the last takeoff. 0–1 green, 2–3 yellow, 4+ red. 10+ = over ten seconds on ground; ~ = estimated, ≥ = incomplete.",true);
++ field("fog","FOG","Frames on ground before the last takeoff. 0–1 perfect (green), 2 normal (yellow), 3+ bad (red). 10+ = over ten seconds on ground; ~ = estimated, ≥ = incomplete.",true);
 + field("takeoff","Contact time","Observed contact duration before last takeoff; walking off a ledge can also cause a transition.");
 + field("state","State","Recorded local onGround; remote entity hull only.");
 + field("vertical","Vertical","Recorded local velocity Z or derived between matching hull samples.");
@@ -21072,10 +21206,10 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..7130f25
+index 0000000..5dfe92e
 --- /dev/null
 +++ b/web/replay-radar.js
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,863 @@
 +import {vectorOverview,drawVectorOverview} from "./replay-vector-overview.js";
 +import {BuyZoneLayer,buyZoneLegend} from "./replay-buy-zones.js";
 +import {recordedCameraPlayer} from "./replay-hud.js";
@@ -21388,6 +21522,7 @@ index 0000000..7130f25
 +    this.heightRange = [0,1];
 +    this.cache = new WeakMap();
 +    this.vectorCache = new WeakMap();
++    this.mapTileCache = new WeakMap();
 +    this.playerHits = new WeakMap();
 +    this.rasters = 0;
 +    this.playable = null;
@@ -21414,6 +21549,7 @@ index 0000000..7130f25
 +    const shapes=playable?this.playable.cells.map(([x,y,z])=>[[x-radius,y-radius,z],[x+radius,y-radius,z],[x+radius,y+radius,z],[x-radius,y+radius,z]]):polygons;
 +    this.cache = new WeakMap();
 +    this.vectorCache = new WeakMap();
++    this.mapTileCache = new WeakMap();
 +    this.playerHits = new WeakMap();
 +    this.resetFocus();
 +    this.bounds = null;
@@ -21465,10 +21601,8 @@ index 0000000..7130f25
 +    );
 +    const cx = (b.minX + b.maxX) / 2,
 +      cy = (b.minY + b.maxY) / 2;
-+    return (p) => [
-+      width / 2 + (p[0] - cx) * scale,
-+      height / 2 - (p[1] - cy) * scale,
-+    ];
++    const project=p=>[width/2+(p[0]-cx)*scale,height/2-(p[1]-cy)*scale];
++    return Object.assign(project,{scale,center:[cx,cy]});
 +  }
 +  raster(canvas, w, h, ratio, project, compact, solo=false) {
 +    const width = Math.round(w * ratio),
@@ -21603,7 +21737,7 @@ index 0000000..7130f25
 +    this.rasters++;
 +    return image;
 +  }
-+  vectorDecorations(c,project,compact,solo){
++  vectorDecorations(c,project,compact,solo,legend=true){
 +    const routeZ=solo?this.routeSamples.map(p=>p[2]):[],[low,high]=routeZ.length>=4?[Math.min(...routeZ),Math.max(...routeZ)]:this.heightRange,span=Math.max(128,high-low);
 +    if(solo&&this.routeSamples.length){
 +      // These are unique, bounded samples from actual POV positions, not
@@ -21629,12 +21763,31 @@ index 0000000..7130f25
 +        c.font="600 12px system-ui";c.textAlign="center";c.textBaseline="bottom";
 +        c.lineWidth=3;c.strokeText(point.label,x,y-9);c.fillText(point.label,x,y-9);
 +      }
++      if(legend)this.vectorLegend(c);
++    }
++  }
++  vectorLegend(c){
 +      c.font="bold 12px system-ui";c.fillStyle="#aebed2";c.textAlign="left";c.fillText("N ↑",12,20);
 +      c.font="11px system-ui";c.fillText("ELEVATION",12,40);
 +      const gradient=c.createLinearGradient(12,0,112,0);gradient.addColorStop(0,"#253044");gradient.addColorStop(1,"#5b6680");
 +      c.fillStyle=gradient;c.fillRect(12,45,100,5);
 +      c.fillStyle="#aebed2";c.fillText("LOW",12,63);c.fillText("HIGH",85,63);
++  }
++  // Overscanned viewport-sized tiles keep vector edges sharp while following a moving actor.
++  mapTile(canvas,c,project,w,h,ratio,solo){
++    const origin=project([0,0]),scale=Math.abs(project([1,0])[0]-origin[0]);
++    const padding=Math.max(0,Math.floor(Math.min(180,w*.22,h*.22,(4096/ratio-w)/2,(4096/ratio-h)/2)));
++    const tw=w+2*padding,th=h+2*padding,pr=Math.min(ratio,4096/Math.max(tw,th),Math.sqrt(5_000_000/(tw*th)));
++    const key=[w,h,pr,scale.toPrecision(12),solo].join("/");let tile=this.mapTileCache.get(canvas);
++    if(!tile||tile.key!==key||Math.abs(origin[0]-tile.origin[0])>padding||Math.abs(origin[1]-tile.origin[1])>padding){
++      const image=typeof OffscreenCanvas==="function"?new OffscreenCanvas(Math.ceil(tw*pr),Math.ceil(th*pr)):Object.assign(document.createElement("canvas"),{width:Math.ceil(tw*pr),height:Math.ceil(th*pr)});
++      const ctx=image.getContext("2d");ctx.setTransform(image.width/tw,0,0,image.height/th,0,0);
++      const shifted=p=>{const [x,y]=project(p);return [x+padding,y+padding];};
++      drawVectorOverview(ctx,this.vector,shifted,this.heightRange,{compact:false,solo});this.vectorDecorations(ctx,shifted,false,solo,false);
++      tile={key,origin,image};this.mapTileCache.set(canvas,tile);this.rasters++;
 +    }
++    c.drawImage(tile.image,origin[0]-tile.origin[0]-padding,origin[1]-tile.origin[1]-padding,tw,th);
++    if(!solo)this.vectorLegend(c);
 +  }
 +  drawSites(c,project,compact,w){
 +    for (const site of this.sites) {
@@ -21716,6 +21869,17 @@ index 0000000..7130f25
 +    }else{
 +      this.focus=null;delete canvas.dataset.focusZoom;delete canvas.dataset.focusCenter;
 +    }
++    const selectedPlayer=players.find(p=>p.slot===selected)||(!selected?players[0]:null);
++    const mapView=!compact?options.mapView:null;
++    if(mapView){
++      const actor=selected>0&&selectedPlayer&&!selectedPlayer.radarPositionOnly&&liveActor(selectedPlayer)?selectedPlayer.origin:null;
++      project=mapView.sync(baseProject,w,h,actor);
++      canvas.dataset.mapZoom=String(mapView.zoom);
++      canvas.dataset.mapFollow=String(mapView.follow);
++      canvas.dataset.mapCenter=JSON.stringify(mapView.currentCenter()??null);
++      canvas.dataset.mapScale=String(mapView.scale);
++      canvas.dataset.mapFollowSlot=String(mapView.follow&&actor?selectedPlayer.slot:0);
++    }
 +    c.clearRect(0,0,w,h);
 +    // The standalone 2D view retains its neutral backdrop, the 3D radar doesn't.
 +    if(!compact){c.fillStyle="#0c111a";c.fillRect(0,0,w,h);}
@@ -21730,6 +21894,8 @@ index 0000000..7130f25
 +        // nearby zoom bucket; translate the cached map when focus pans.
 +        // Unlike a low-resolution overview bitmap, the cache is regenerated
 +        // as zoom grows. Avoid oversized textures on high-DPI screens.
++        const manual=mapView&&project!==baseProject;
++        if(manual){this.mapTile(canvas,c,project,w,h,ratio,solo);}else{
 +        const zoom=compact&&this.focus?this.focus.zoom:1;
 +        const bucket=Math.ceil(zoom*8)/8,iw=Math.ceil(w*ratio*bucket),ih=Math.ceil(h*ratio*bucket);
 +        if(iw*ih<=5_000_000&&Math.max(iw,ih)<=4096){
@@ -21743,6 +21909,7 @@ index 0000000..7130f25
 +          }
 +          if(compact&&this.focus){const {x,y}=this.focus;c.drawImage(tile.image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);}else c.drawImage(tile.image,0,0,w,h);
 +        }else {drawVectorOverview(c,this.vector,project,this.heightRange,{compact,solo});this.vectorDecorations(c,project,compact,solo);}
++        }
 +        canvas.dataset.staticVector=String(this.vector.bands.length);
 +        canvas.dataset.staticVectorDetails=String(this.vector.brushes.length);
 +
@@ -21750,16 +21917,13 @@ index 0000000..7130f25
 +        delete canvas.dataset.staticVector;delete canvas.dataset.staticVectorDetails;
 +        const rasterRatio=compact&&!solo&&options.adaptive!==false?Math.max(ratio,Math.min(ratio*3,1400/Math.max(w,h))):ratio;
 +        const image=this.raster(canvas,w,h,rasterRatio,baseProject,compact,solo);
-+        if(compact&&this.focus){const {x,y,zoom}=this.focus;c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);}else c.drawImage(image,0,0,w,h);
++        if(compact&&this.focus){const {x,y,zoom}=this.focus;c.drawImage(image,w/2-x*zoom,h/2-y*zoom,w*zoom,h*zoom);}else if(mapView&&project!==baseProject){const p=project(baseProject.center),z=mapView.zoom;c.drawImage(image,p[0]-w*z/2,p[1]-h*z/2,w*z,h*z);}else c.drawImage(image,0,0,w,h);
 +      }
 +      const buyCount=!solo?this.buyZoneLayer.draw(c,project,this.buyZones,w,h,compact,this.vector?.bands.length?this.vector.outline:null,this.relief):0;
 +      canvas.dataset.buyZones=String(buyCount);
 +      if(buyCount){canvas.dataset.buyZoneMethod=this.buyZones.method;canvas.dataset.buyZoneLegend=buyZoneLegend(this.buyZones);canvas.dataset.buyZoneClip=this.vector?.bands.length?"vectorOutline":"relief";}
 +      this.drawSites(c,project,compact,w);
 +    }
-+    const selectedPlayer =
-+      players.find((p) => p.slot === selected) ||
-+      (!selected ? players[0] : null);
 +    // Optional sound ranges are rendered under player/utility glyphs.
 +    drawSoundRadarRanges(c,project,options.soundRanges||[],w,h,compact);
 +    canvas.dataset.soundRangeCount=String(options.soundRanges?.length||0);
@@ -22633,7 +22797,7 @@ index 0000000..f931651
 +}
 diff --git a/web/replay-sound-esp.js b/web/replay-sound-esp.js
 new file mode 100644
-index 0000000..b9a02c2
+index 0000000..0abda2f
 --- /dev/null
 +++ b/web/replay-sound-esp.js
 @@ -0,0 +1,97 @@
@@ -22694,7 +22858,7 @@ index 0000000..b9a02c2
 +export function soundEspPoint(origin,camera,w,h){
 + if(!vec(origin)||!vec(camera?.origin)||!vec(camera?.angles)||!Number.isFinite(camera.fov)||camera.fov<1||camera.fov>179||!(w>0&&h>0))return null;
 + const b=angleBasis(camera.angles),d=origin.map((v,i)=>v-camera.origin[i]),z=dot(d,b.forward);if(z<4)return null;
-+ const projectionFov=camera.projectionFov??camera.fov;if(!Number.isFinite(projectionFov)||projectionFov<=0||projectionFov>=179)return null;
++ const projectionFov=camera.projectionFov??camera.fov;if(!Number.isFinite(projectionFov)||projectionFov<=0||projectionFov>179)return null;
 + const aspect=w/h,tan=Math.tan(projectionFov*Math.PI/360)*(aspect>1.5?aspect*.75:1),nx=dot(d,b.right)/z/tan,ny=dot(d,b.up)/z/(tan/aspect);
 + if(!Number.isFinite(nx)||!Number.isFinite(ny)||Math.abs(nx)>1||Math.abs(ny)>1)return null;
 + const x=w*(.5+.5*nx),y=h*(.5-.5*ny);
@@ -24331,10 +24495,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..5efbcae
+index 0000000..91aedc8
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3291 @@
+@@ -0,0 +1,3307 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27626,6 +27790,22 @@ index 0000000..5efbcae
 +   independently and retains its fixed navigation footer. */
 +#viewer .jump-inspector .jump-chart svg{max-height:none!important}
 +#viewer .jump-inspector .jump-svg-label{font-size:12px}
++
++/* Navigation is scoped to the standalone map, never the mini-radar. */
++#mapViewportControls{position:absolute;z-index:5;top:8px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:3px;padding:3px;border-radius:6px;background:#142332eb;color:#dcecff;white-space:nowrap;pointer-events:auto;}
++#mapViewportControls button{min-width:28px;min-height:28px;padding:2px 6px;font-size:12px;font-variant-numeric:tabular-nums;}
++#mapViewportControls label{display:flex;align-items:center;gap:4px;padding:0 6px;font-size:11px;font-weight:600;cursor:pointer;}
++#mapViewportControls input{width:14px;height:14px;margin:0;accent-color:#6fb38f;}
++#replayMain:not([data-replay-ready="true"]) #mapViewportControls,#canvas[hidden]+#mapViewportControls,#viewer:is(:fullscreen,.immersive)[data-controls-idle="true"] #mapViewportControls{display:none!important;}
++#viewer:is(:fullscreen,.immersive) #mapViewportControls{top:calc(var(--hud-score,60px) + 8px);}
++#replayMain[data-replay-ready="true"] #canvas{touch-action:none;cursor:grab;}
++#replayMain[data-replay-ready="true"] #canvas[data-dragging="true"]{cursor:grabbing;}
++#firstPersonFovSetting{display:grid;gap:4px;}
++#firstPersonFovSetting .fov-slider-row{display:flex;align-items:center;gap:8px;}
++#firstPersonFovSetting input[type=range]{flex:1;max-width:none;min-width:40px;width:100%;accent-color:#6fb38f;}
++#firstPersonFovSetting output{font-variant-numeric:tabular-nums;color:#dcecff;}
++#firstPersonFovReset{min-height:27px;font-size:11px;}
++@media (pointer:coarse){#mapViewportControls button{min-width:32px;min-height:32px;}#mapViewportControls label{min-height:32px;} #firstPersonFovSetting input{min-height:32px;}}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -30475,10 +30655,10 @@ index 0000000..349341d
 +}finally{await browser.close()}
 diff --git a/web/test-first-person-fov-browser.mjs b/web/test-first-person-fov-browser.mjs
 new file mode 100644
-index 0000000..6345146
+index 0000000..aa80a33
 --- /dev/null
 +++ b/web/test-first-person-fov-browser.mjs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
 +const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS,cache=process.env.REPLAY_CACHE||assets;
 +const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json')),pending=new Map();
@@ -30524,10 +30704,12 @@ index 0000000..6345146
 + await p.locator('#observerSettings > summary').click();
 + assert(await p.locator('#firstPersonFov').isVisible());
 + async function useFov(fov,expected=fov) {
-+  await p.locator('#firstPersonFov').selectOption(String(fov));
++  if(fov===0)await p.locator('#firstPersonFovReset').click();else await p.locator('#firstPersonFov').evaluate((e,v)=>{e.value=String(v);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));},fov);
 +  await p.waitForFunction(expected=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===expected,expected);
 +  return pose(p);
 + }
++ await p.locator('#firstPersonFov').focus();await p.keyboard.press('End');await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===179);assert.equal((await pose(p)).projectionFov,179);
++ await p.keyboard.press('Home');await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===20);assert.equal((await pose(p)).projectionFov,20);
 + const wide=await useFov(120);assert.equal(wide.fov,90);assert.equal(wide.projectionFov,120);assert.deepEqual(wide.origin,base.origin);assert.deepEqual(wide.angles,base.angles);assert(wide.gunOrigin);assert.deepEqual(await radar(p),rv);assert.deepEqual(await reticle(p),aim);assert.equal(await p.locator('#view3d').getAttribute('data-replay-frame-time'),time);
 + assert.notDeepEqual(await p.locator('#canvas3d').screenshot(),before);
 + const narrow=await useFov(60);assert.equal(narrow.fov,90);assert.equal(narrow.projectionFov,60);assert(narrow.gunOrigin);assert.deepEqual(await reticle(p),aim);
@@ -30557,7 +30739,7 @@ index 0000000..6345146
 +  const original=await pose(mobile);assert.equal(original.fov,90);assert(original.recorded);
 +  await mobile.locator('#mobileMore').click();await mobile.locator('#control-tab-settings').click();
 +  assert(await mobile.locator('#firstPersonFov').isVisible());
-+  await mobile.locator('#firstPersonFov').selectOption('110');
++  await mobile.locator('#firstPersonFov').evaluate(e=>{e.value='110';e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));});
 +  await mobile.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===110);
 +  const adjusted=await pose(mobile);assert.equal(adjusted.fov,90);assert.equal(adjusted.projectionFov,110);assert.deepEqual(adjusted.origin,original.origin);assert.deepEqual(adjusted.angles,original.angles);
 +  assert.equal(await mobile.evaluate(()=>localStorage.getItem('replay.firstPersonFov')),'110');
@@ -32965,6 +33147,91 @@ index 0000000..e10c3ea
 +assert.equal(world.perpendicular(normal.point,normal),null);
 +assert.throws(()=>createMeasurementWorld(new Uint8Array(20)),/BSP/);
 +console.log("PASS actual BSP world surface count",world.faceCount,"perpendicular",normal.distance,"units; projection roundtrip, malformed input, distance");
+diff --git a/web/test-map-viewport-browser.mjs b/web/test-map-viewport-browser.mjs
+new file mode 100644
+index 0000000..639e7c3
+--- /dev/null
++++ b/web/test-map-viewport-browser.mjs
+@@ -0,0 +1,56 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile),root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS;const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
++const errors=[];
++const observe=async p=>{
++ await p.evaluate(async()=>{const {ReplayRadar}=await import('./replay-radar.js'),original=ReplayRadar.prototype.draw;ReplayRadar.prototype.draw=function(c,...args){const result=original.call(this,c,...args);if(c.id==='canvas'){window.mapHits=this.playerHits.get(c);window.mapActors=args[0];window.mapTime=args[6];}return result;};});
++};
++const state=p=>p.locator('#canvas').evaluate(c=>({z:+c.dataset.mapZoom,center:JSON.parse(c.dataset.mapCenter),scale:+c.dataset.mapScale,follow:c.dataset.mapFollow==='true',slot:+c.dataset.mapFollowSlot,w:c.clientWidth,h:c.clientHeight,rasters:+c.dataset.staticRasters}));
++const at=(s,x,y)=>[s.center[0]+(x-s.w/2)/s.scale,s.center[1]-(y-s.h/2)/s.scale];
++const near=(a,b,tol=.03)=>a.forEach((v,i)=>assert(Math.abs(v-b[i])<tol,JSON.stringify({a,b})));
++const seek=(p,t)=>p.locator('#seek').evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++const waitZoom=(p,z)=>p.waitForFunction(z=>Math.abs(+document.querySelector('#canvas').dataset.mapZoom-z)<.001,z);
++async function open(p,demo,bsp){
++ p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});await p.goto(process.env.REPLAY_URL);await observe(p);
++ await p.locator('#demo').setInputFiles(demo);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:150000});
++ if(bsp)await p.locator('#bsp').setInputFiles(bsp);
++ await p.waitForFunction(()=>+document.querySelector('#canvas').dataset.staticVector>0&&window.mapHits?.players?.length>0,null,{timeout:120000});
++}
++try{
++ const p=await browser.newPage({viewport:{width:1440,height:900}});await open(p,process.env.REPLAY_HLTV);await seek(p,178.7);await p.waitForFunction(()=>Math.abs(window.mapTime-178.7)<.05);
++ const original=await state(p),box=await p.locator('#canvas').boundingBox(),x=box.width*.64,y=box.height*.40;
++ const anchor=at(original,x,y);
++ await p.mouse.move(box.x+x,box.y+y);await p.mouse.wheel(0,-320);await p.waitForFunction(()=>+document.querySelector('#canvas').dataset.mapZoom>2);
++ const zoom=await state(p);near(at(zoom,x,y),anchor,2/zoom.scale);assert.equal(zoom.follow,false);
++ // Press and drag. The raster tile reuses its padded buffer; player hits
++ // and map projection both move by the actual CSS-pixel drag delta.
++ await p.mouse.down();await p.mouse.move(box.x+x+44,box.y+y-32,{steps:5});await p.mouse.up();
++ await p.waitForFunction(a=>Math.abs(JSON.parse(document.querySelector('#canvas').dataset.mapCenter)[0]-a)>1,zoom.center[0]);const drag=await state(p);
++ near(at(drag,x+44,y-32),anchor,2/drag.scale);
++ assert.equal(drag.z,zoom.z);assert.equal(drag.rasters,zoom.rasters);
++ await p.locator('[data-map-fit]').click();await waitZoom(p,1);near((await state(p)).center,original.center);
++ // Click actual unobstructed actor; the existing selection path disables director.
++ const mark=await p.evaluate(()=>{const h=window.mapHits,r=document.querySelector('#canvas').getBoundingClientRect();return h.players.map(a=>({slot:a.slot,x:r.x+a.x,y:r.y+a.y})).find(a=>document.elementFromPoint(a.x,a.y)?.id==='canvas');});
++ assert(mark);await p.mouse.click(mark.x,mark.y);await p.locator('input[data-map-follow]').check();await p.waitForFunction(slot=>+document.querySelector('#canvas').dataset.mapFollowSlot===slot,mark.slot);
++ let followed=await state(p);assert(followed.follow);assert.equal(followed.z,2);
++ const actor=await p.evaluate(slot=>window.mapActors.find(a=>a.slot===slot).origin.slice(0,2),mark.slot);near(followed.center,actor);
++ await seek(p,180.7);await p.waitForFunction(()=>Math.abs(window.mapTime-180.7)<.05);
++ const moved=await state(p),actual=await p.evaluate(slot=>window.mapActors.find(a=>a.slot===slot)?.origin.slice(0,2),mark.slot);if(moved.slot===mark.slot)near(moved.center,actual);
++ await p.screenshot({path:'/tmp/map-follow-desktop.png'});
++ // Manual anchored zoom (including ctrl-wheel browser trackpad pinch)
++ // releases follow; mini-radar/timeline wheel remain independent.
++ await p.locator('#canvas').evaluate(c=>{const r=c.getBoundingClientRect();c.dispatchEvent(new WheelEvent('wheel',{clientX:r.x+r.width*.55,clientY:r.y+r.height*.45,deltaY:-100,ctrlKey:true,bubbles:true,cancelable:true}));});await p.waitForFunction(()=>document.querySelector('#canvas').dataset.mapFollow==='false');assert(!(await p.locator('input[data-map-follow]').isChecked()));
++ const zoomed=await state(p);await p.locator('#timelineViewport').evaluate(c=>c.dispatchEvent(new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true})));assert.equal((await state(p)).z,zoomed.z);
++ await p.locator('[data-map-fit]').click();await waitZoom(p,1);
++ await p.evaluate(()=>{const c=document.querySelector('#canvas'),r=c.getBoundingClientRect();for(const [type,scale] of [['gesturestart',1],['gesturechange',1.5],['gestureend',1.5]]){const e=new Event(type,{bubbles:true,cancelable:true});Object.assign(e,{scale,clientX:r.x+r.width*.5,clientY:r.y+r.height*.5});c.dispatchEvent(e);}});await waitZoom(p,1.5);
++ await p.locator('#fullscreen').click();await p.waitForFunction(()=>document.fullscreenElement||document.querySelector('#viewer').classList.contains('immersive'));await p.mouse.move(box.x+50,box.y+50);await p.locator('[data-map-fit]').waitFor();await p.locator('[data-map-fit]').click();await waitZoom(p,1);
++ await p.locator('#fullscreen').click();await p.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector('#viewer').classList.contains('immersive'));
++ await p.locator('#demo').setInputFiles(process.env.REPLAY_KZ);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled);assert.equal((await state(p)).z,1);assert(!(await p.locator('input[data-map-follow]').isChecked()));await p.close();
++ console.log('PASS actual HLTV pointer-anchor wheel, left drag, cached vector tile, player click/follow, seek, trackpad wheel/Safari events, fullscreen, reset');
++ const mobile=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:3});await open(mobile,process.env.REPLAY_KZ,process.env.REPLAY_KZ_BSP);await seek(mobile,711.7);await mobile.waitForFunction(()=>Math.abs(window.mapTime-711.7)<.05);
++ const b=await mobile.locator('#canvas').boundingBox(),mx=b.x+b.width*.5,my=b.y+b.height*.55,cdp=await mobile.context().newCDPSession(mobile);
++ const pts=n=>[{x:mx-n,y:my,id:1},{x:mx+n,y:my,id:2}];await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:pts(20)});await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:pts(42)});await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await mobile.waitForFunction(()=>+document.querySelector('#canvas').dataset.mapZoom>1.8);
++ await mobile.locator('input[data-map-follow]').check();await mobile.waitForFunction(()=>+document.querySelector('#canvas').dataset.mapFollowSlot>0);await mobile.screenshot({path:'/tmp/map-follow-mobile.png'});
++ assert(await mobile.locator('[data-map-fit]').isVisible());await mobile.locator('[data-map-fit]').tap();await waitZoom(mobile,1);assert(!(await mobile.locator('input[data-map-follow]').isChecked()));
++ await mobile.close();assert.deepEqual(errors,[]);console.log('PASS real KZ POV, 390×844 DPR3 two-finger pinch and follow');
++}finally{await browser.close();}
+diff --git a/web/test-map-viewport.mjs b/web/test-map-viewport.mjs
+new file mode 100644
+index 0000000..d20d4a8
+--- /dev/null
++++ b/web/test-map-viewport.mjs
+@@ -0,0 +1,17 @@
++import assert from 'node:assert/strict';
++import {MapViewport,MAP_ZOOM_MAX} from './replay-map-viewport.js';
++const cam=new MapViewport();
++const base=(w,h)=>Object.assign(p=>[w/2+(p[0]-400)*.25,h/2-(p[1]+200)*.25],{scale:.25,center:[400,-200]});
++const near=(a,b)=>a.forEach((v,i)=>assert(Math.abs(v-b[i])<1e-8));
++let p=cam.sync(base(1000,600),1000,600,null);near(p([400,-200]),[500,300]);
++const at=[730,114],anchor=cam.world(...at);
++assert(cam.zoomAt(3,...at));near(cam.project(anchor),at);
++cam.pan(49,-32);near(cam.project(anchor),[779,82]);
++cam.followPlayer(true);p=cam.sync(base(1000,600),1000,600,[42,96]);near(p([42,96]),[500,300]);
++p=cam.sync(base(1000,600),1000,600,[55,123]);near(p([55,123]),[500,300]);
++p=cam.sync(base(390,640),390,640,null);near(p([55,123]),[195,320]);
++cam.pan(10,20);assert(!cam.follow);near(cam.project([55,123]),[205,340]);
++cam.zoomAt(100,195,320);assert.equal(cam.zoom,MAP_ZOOM_MAX);
++cam.fit();p=cam.sync(base(390,640),390,640,null);near(p([400,-200]),[195,320]);assert.equal(cam.zoom,1);
++cam.reset();assert.equal(cam.base,null);assert(!cam.zoomAt(2,0,0));
++console.log('PASS anchored zoom, drag, follow, resize, fit, bounds and reset');
 diff --git a/web/test-mobile-layout-dpr-browser.mjs b/web/test-mobile-layout-dpr-browser.mjs
 new file mode 100644
 index 0000000..82dcc4a
@@ -33324,7 +33591,7 @@ index 0000000..3d31e72
 +}finally{await browser.close();}
 diff --git a/web/test-movement-telemetry.mjs b/web/test-movement-telemetry.mjs
 new file mode 100644
-index 0000000..07fdce7
+index 0000000..50bea6a
 --- /dev/null
 +++ b/web/test-movement-telemetry.mjs
 @@ -0,0 +1,61 @@
@@ -33367,7 +33634,7 @@ index 0000000..07fdce7
 + const data=[sample(0,false),...Array.from({length:n},(_,i)=>sample((i+1)*.01,true)),sample((n+1)*.01,false,2),sample((n+2)*.01,false)];
 + const index=new MovementFogIndex(),f=index.at({rows:data},3,-Infinity);
 + assert.equal(f.count,n);assert.equal(f.complete,true);
-+ assert.deepEqual(fogPresentation(f),{label:String(n),quality:n<=1?"good":n<=3?"fair":"poor"});
++ assert.deepEqual(fogPresentation(f),{label:String(n),quality:n<=1?"good":n===2?"fair":"poor"});
 + const after=[...data,sample((n+3)*.01,true)];
 + assert.deepEqual(index.at({rows:after},3,-Infinity),f,"landing does not replace last takeoff score");
 +}

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/d076355bc74e8ca7b707fa59/style.css" />
+    <link rel="stylesheet" href="./releases/cf69511aa4402e71b9425efd/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -55,6 +55,12 @@
           <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
           <div id="directorIndicator" class="director-indicator" hidden></div>
           <canvas id="canvas" aria-label="Top-down replay map"></canvas>
+          <div id="mapViewportControls" role="group" aria-label="2D map camera">
+            <button type="button" data-map-minus aria-label="Zoom out map" title="Zoom out">−</button>
+            <button type="button" data-map-fit aria-label="Fit entire map" title="Fit map (double-click the map)">1×</button>
+            <button type="button" data-map-plus aria-label="Zoom in map" title="Zoom in">+</button>
+            <label title="Center the selected player. Pan or wheel to return to manual navigation."><input type="checkbox" data-map-follow /> Follow player</label>
+          </div>
           <div id="view3d" hidden>
             <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
             <div class="viewport-zoom" id="viewportZoom" role="group" aria-label="Observer magnification">
@@ -239,7 +245,10 @@
                 <option value="webgl2">WebGL 2</option>
               </select>
             </label>
-                <label title="Observer-only field of view for unzoomed first-person cameras. Recorded zoom, chase and free cameras are unchanged.">First-person FOV <select id="firstPersonFov" aria-label="First-person field of view"><option value="0" selected>Recorded</option><option value="60">60°</option><option value="65">65°</option><option value="70">70°</option><option value="75">75°</option><option value="80">80°</option><option value="85">85°</option><option value="90">90°</option><option value="95">95°</option><option value="100">100°</option><option value="105">105°</option><option value="110">110°</option><option value="115">115°</option><option value="120">120°</option></select></label>
+                <div id="firstPersonFovSetting" class="fov-setting" title="Observer-only horizontal reference FOV for unzoomed first-person cameras. Recorded scopes, chase and free cameras are unchanged.">
+                  <label for="firstPersonFov">First-person FOV <output id="firstPersonFovValue" for="firstPersonFov">Recorded</output></label>
+                  <div class="fov-slider-row"><input id="firstPersonFov" type="range" min="20" max="179" step="1" value="90" aria-valuetext="Recorded" /><button type="button" id="firstPersonFovReset" aria-label="Restore recorded FOV" title="Restore recorded FOV">Recorded</button></div>
+                </div>
                 <label id="handLabel" hidden
               >Hand
               <select id="rightHand" aria-label="View model hand">
@@ -436,6 +445,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/d076355bc74e8ca7b707fa59/app.js"></script>
+    <script type="module" src="./releases/cf69511aa4402e71b9425efd/app.js"></script>
   </body>
 </html>
