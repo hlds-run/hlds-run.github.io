@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/dcc24085f6046b94d6be3fb2/style.css" />
+    <link rel="stylesheet" href="./releases/f707c5c82a9926b12f9ea507/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -261,7 +261,7 @@
                 <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
                 <label title="Mark recorded spatial sound sources in first-person 3D, including through geometry. Not an audibility simulation. (Z)">Sound ESP <input id="soundEspToggle" type="checkbox" aria-keyshortcuts="Z" /></label>
                 <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
-                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
+                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob" title="Stable disables reconstructed motion. Recorded POV camera positions remain original."><option value="off" selected>Stable</option><option value="on">Original bob</option></select></label>
                 <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
                 <label id="classicPlayerLabel" hidden
               >Player
@@ -430,6 +430,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/dcc24085f6046b94d6be3fb2/app.js"></script>
+    <script type="module" src="./releases/f707c5c82a9926b12f9ea507/app.js"></script>
   </body>
 </html>

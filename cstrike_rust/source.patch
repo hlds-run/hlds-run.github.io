@@ -532,7 +532,7 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..f90b321
+index 0000000..7b1b7aa
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
 @@ -0,0 +1,1528 @@
@@ -1330,7 +1330,7 @@ index 0000000..f90b321
 +        view.time = frame["time"].as_f64().unwrap_or_default();
 +        let estimated_eye=!recorded_pov&&!third_person&&alive;
 +        let bob_elapsed=target["gait"]["bobElapsed"].as_f64().filter(|v|v.is_finite()&&*v>=0.);
-+        let bob=if estimated_eye&&frame["replayBob"]!=false {
++        let bob=if estimated_eye&&frame["replayBob"]==true {
 +            let velocity=vec3(&target["gait"]["viewVelocity"]).or_else(||vec3(&target["velocity"])).unwrap_or([0.;3]);
 +            bob_elapsed.map_or(0.,|elapsed|gs_render::camera::replay_weapon_bob(elapsed,velocity))
 +        }else{0.};
@@ -1374,7 +1374,7 @@ index 0000000..f90b321
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
 +            "fov":recorded_fov,"projectionFov":view.fov,"viewportZoom":viewport_zoom,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
 +            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array()),"stableAim":stable_aim,"eyeSource":if clean_eye.is_some(){"recordedSimulationEye"}else if clean_remote{"recordedModelEye"}else if recorded_pov{"recordedRefdef"}else if stable_aim{"stableModelEye"}else{"renderedEye"}});
-+        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]==false{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
++        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]!=true{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
 +        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
 +        if director_pose.is_some(){
 +            self.camera_pose["directorSource"]=director["source"].clone();
@@ -1923,7 +1923,7 @@ index 0000000..f90b321
 +                    // Start from the unbobbed eye and unpunched angles. A
 +                    // cl_bob=0/Stable view retains the native -1 gun offset.
 +                    gun_view.origin=view.origin-gs_render::camera::replay_bob_camera_offset(camera_bob)
-+                        +gs_render::camera::replay_bob_gun_offset(input_view_angles,bob);
++                        +gs_render::camera::replay_bob_gun_offset_for_camera(input_view_angles,bob,camera_bob);
 +                    gun_view.angles=input_view_angles+gs_render::camera::replay_bob_gun_angle_offset(bob);
 +                    self.camera_pose["gunAngleSource"]=serde_json::json!("estimatedNativeInEye");
 +                }
@@ -9377,7 +9377,7 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..ce4cb4d 100644
+index 4f38bcf..abd6c8e 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
 @@ -28,0 +29,2 @@ pub struct View {
@@ -9421,7 +9421,7 @@ index 4f38bcf..ce4cb4d 100644
 +        assert_eq!(replay_zoom_fov(1., 6.), 1.);
 +    }
 +
-@@ -120,0 +158,114 @@ mod tests {
+@@ -120,0 +158,131 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -9491,8 +9491,14 @@ index 4f38bcf..ce4cb4d 100644
 +/// unpunched input forward vector and the separate constant -1 unit offset.
 +pub fn replay_bob_camera_offset(bob:f32)->Vec3{Vec3::Z*bob+Vec3::splat(1./32.)}
 +pub fn replay_bob_gun_offset(input_angles:Vec3,bob:f32)->Vec3{
++    replay_bob_gun_offset_for_camera(input_angles,bob,bob)
++}
++/// The native vertical term is shared by the gun and eye. When No Recoil
++/// stabilizes the eye, remove that same shared translation from the weapon.
++/// Retain the native relative forward motion and rest offset.
++pub fn replay_bob_gun_offset_for_camera(input_angles:Vec3,bob:f32,camera_bob:f32)->Vec3{
 +    let (forward,_,_)=angle_vectors(input_angles);
-+    forward*(0.4*bob)+Vec3::Z*(bob-1.)
++    forward*(0.4*bob)+Vec3::Z*(camera_bob-1.)
 +}
 +/// Native studio pitch is inverted; convert to the camera-basis convention
 +/// used by camera_viewmodel_rotation.
@@ -9521,6 +9527,17 @@ index 4f38bcf..ce4cb4d 100644
 +        assert!((replay_weapon_bob(0.6,[250.,0.,300.])+1.).abs()<0.01);
 +        assert!((replay_weapon_bob_with_settings(0.1,[250.,0.,0.],[0.02,0.8,0.25])-4.).abs()<0.01);
 +        assert_eq!(replay_weapon_bob_with_settings(0.2,[250.,0.,0.],[0.,0.8,0.5]),0.);
++    }
++    #[test]fn stabilized_camera_and_weapon_share_vertical_motion(){
++        let base=Vec3::new(1.,2.,3.);
++        let input=Vec3::new(6.,90.,0.);
++        for b in [-2.4,0.,0.9,2.5]{
++            let original_eye=base+replay_bob_camera_offset(b);
++            let original_gun=base+replay_bob_gun_offset(input,b);
++            let stable_eye=base+replay_bob_camera_offset(0.);
++            let stable_gun=base+replay_bob_gun_offset_for_camera(input,b,0.);
++            assert!(((original_gun-original_eye)-(stable_gun-stable_eye)).length()<0.00001);
++        }
 +    }
 +    #[test]fn reconstruct_orientation_term_from_exact_positions(){
 +        let base=Vec3::new(123.,-849.,64.);
@@ -9820,10 +9837,10 @@ index de4c4b4..2fe4a81 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
 new file mode 100644
-index 0000000..698ceac
+index 0000000..e90e4c9
 --- /dev/null
 +++ b/crates/gs-render/src/replay_outline.rs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,244 @@
 +//! Offline replay-only outline compositing. Capture *world/brush* occlusion
 +//! before submitting any players, so a model cannot occlude its own triangles.
 +//! Include reconstructed smoke occlusion, then suppress unobscured player pixels.
@@ -9926,8 +9943,8 @@ index 0000000..698ceac
 +fn team_tint(v:vec4<f32>,f:f32)->vec3<f32>{
 + if v.a<=0.001{return vec3<f32>(0.);}
 + let t=team_ratio(v);
-+ let blue=vec3<f32>(0.39,0.67,0.91);
-+ let gold=vec3<f32>(0.88,0.66,0.27);
++ let blue=vec3<f32>(0.34,0.68,0.98);
++ let gold=vec3<f32>(0.98,0.73,0.25);
 + let neutral=vec3<f32>(0.72,0.78,0.84);
 + let base=select(select(neutral,gold,t>=0.7),blue,t<=0.3);
 + return mix(base,vec3<f32>(1.),f*0.16);
@@ -9944,7 +9961,7 @@ index 0000000..698ceac
 + // Distinct thin contour and soft falloff around it. The bounded 5x5
 + // neighborhood remains shared with the glow; only covered interiors need
 + // four extra cardinal taps to keep the near silhouette rim readable.
-+ let radius=select(2.65,2.95,dims.y>=900);
++ let radius=select(2.80,2.95,dims.y>=900);
 + if center.a<0.999 {
 +  for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
 +   let distance=sqrt(f32(x*x+y*y));
@@ -9963,24 +9980,31 @@ index 0000000..698ceac
 + let fill_focus=focus(center);let edge_focus=focus(best);
 + let damage=select(0.,clamp(center.b/max(center.a,0.001),0.,1.),center.a>0.001);
 + let lit=volume(center);
-+ let volume_alpha=center.a*lit*0.82;
++ // Distant actors keep a cheap flat translucent team fill plus the
++ // contrasting contour; only near actors receive surface detail.
++ let volume_alpha=center.a*(0.15+lit*0.69);
 + let focus_alpha=volume_alpha+(1.-volume_alpha)*center.a*fill_focus*0.44;
 + let damage_alpha=center.a*damage*(0.68+0.12*fill_focus);
 + let fill_alpha=damage_alpha+focus_alpha*(1.-damage_alpha);
 + let damage_tint=mix(vec3<f32>(0.65,0.045,0.055),vec3<f32>(0.96,0.19,0.18),fill_focus);
 + let body_tint=mix(team_tint(center,fill_focus),vec3<f32>(1.),lit*0.17);
 + let fill_rgb=(damage_tint*damage_alpha+body_tint*focus_alpha*(1.-damage_alpha))/max(fill_alpha,0.001);
-+ let glow_alpha=pow(clamp(halo-center.a,0.,1.),0.8)*(0.78+0.12*edge_focus);
-+ let outer_stroke=clamp(outer_coverage-center.a,0.,1.)*(0.62+0.10*edge_focus);
-+ let inner_stroke=clamp(center.a-inner_coverage,0.,1.)*(0.74+0.10*fill_focus);
-+ let rim_alpha=max(outer_stroke,inner_stroke);
++ // The dark outer stroke is intentionally independent of the bright
++ // inner rim and colored glow. This preserves contrast on bright smoke
++ // and light walls while still reading against dark world geometry.
++ let glow_alpha=pow(clamp(halo-center.a,0.,1.),0.8)*(0.90+0.1*edge_focus);
++ let outer_stroke=clamp(outer_coverage-center.a,0.,1.)*(0.78+0.08*edge_focus);
++ let inner_stroke=clamp(center.a-inner_coverage,0.,1.)*(0.82+0.10*fill_focus);
 + let tint=team_tint(best,edge_focus);
-+ let rim_tint=mix(tint,vec3<f32>(1.),0.28);
-+ let base_alpha=fill_alpha+glow_alpha*(1.-fill_alpha);
-+ let base_rgb=fill_rgb*fill_alpha+tint*glow_alpha*(1.-fill_alpha);
-+ let alpha=rim_alpha+base_alpha*(1.-rim_alpha);
++ let shadow_tint=mix(vec3<f32>(0.045,0.055,0.07),tint,0.12);
++ let rim_tint=mix(team_tint(center,fill_focus),vec3<f32>(1.),0.30);
++ let back_alpha=outer_stroke+glow_alpha*(1.-outer_stroke);
++ let back_rgb=shadow_tint*outer_stroke+tint*glow_alpha*(1.-outer_stroke);
++ let base_alpha=fill_alpha+back_alpha*(1.-fill_alpha);
++ let base_rgb=fill_rgb*fill_alpha+back_rgb*(1.-fill_alpha);
++ let alpha=inner_stroke+base_alpha*(1.-inner_stroke);
 + if alpha<=0.001{return vec4<f32>(0.);}
-+ let rgb=(rim_tint*rim_alpha+base_rgb*(1.-rim_alpha))/alpha;
++ let rgb=(rim_tint*inner_stroke+base_rgb*(1.-inner_stroke))/alpha;
 + return vec4<f32>(clamp(rgb,vec3<f32>(0.),vec3<f32>(1.)),alpha);
 +}
 +"#;
@@ -10237,10 +10261,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..fed5e46
+index 0000000..417efea
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,615 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10732,10 +10756,11 @@ index 0000000..fed5e46
 +
 +Occluded replay-only silhouettes use the posed MDL geometry and its
 +bone-transformed normals for close actors: smooth directional illumination
-+reveals the head, body, limbs and held weapon, with a small soft team-colored
-+halo with a thin brighter contour rather than a thick border. Detail fades smoothly when the projected
++reveals the head, body, limbs and held weapon. A bright inner rim, thin dark
++outer contour and a soft team-colored halo remain distinct for contrast against
++both light smoke and dark walls. Detail fades smoothly when the projected
 +standing model covers 4.5–12% of the viewport height; distant players retain
-+the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
++the lightweight flat translucent fill, outline and glow. The LOD adapts to viewport zoom and FOV rather
 +than physical pixel density. No extra full-screen pass or mask texture is
 +added. Visible geometry is suppressed by the original world/smoke depth mask. Recorded world HE, flashbang and smoke grenade models use the same occlusion-aware contour and glow, in the recorded thrower’s team color when known (neutral otherwise). Deployed/spent grenade tracks are not marked again.
 +
@@ -10766,8 +10791,10 @@ index 0000000..fed5e46
 +using continuous observed player-state time and velocity, not absolute
 +server time. The gun uses pre-punch input angles and the native forward,
 +vertical, and angular offsets. Bob continues airborne as in the pinned CS
-+implementation. The Stable mode disables only estimated bob, retaining
-+native rest offset. Native POV keeps the exact recorded eye/gun positions
++implementation. Stable is the default and disables estimated bob, retaining
++the native rest offset. With original bob enabled and No Recoil stabilizing
++the eye, the gun's shared vertical translation is also removed; its relative
++forward movement and native angle offsets remain. Native POV keeps the exact recorded eye/gun positions
 +and view angles; when the observed position differential supports it, a
 +separate orientation-only estimate recovers the recorded bob term without
 +assuming private cvar values. Missing evidence remains unknown; HLTV phase
@@ -10986,7 +11013,7 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..b0e7e00
+index 0000000..90bd2c4
 --- /dev/null
 +++ b/web/app.js
 @@ -0,0 +1,2461 @@
@@ -11194,7 +11221,7 @@ index 0000000..b0e7e00
 +  hudMode = "broadcast",
 +  scopeStyle = "vector",
 +  replayGazeBeams = false,
-+  replayBob = true,
++  replayBob = false,
 +  replayFlash = true,
 +  replayPunch = true,
 +  hltvRecoilEstimateEnabled = false,
@@ -13580,7 +13607,7 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..4eecdfb
+index 0000000..f23cd0f
 --- /dev/null
 +++ b/web/index.html
 @@ -0,0 +1,435 @@
@@ -13847,7 +13874,7 @@ index 0000000..4eecdfb
 +                <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
 +                <label title="Mark recorded spatial sound sources in first-person 3D, including through geometry. Not an audibility simulation. (Z)">Sound ESP <input id="soundEspToggle" type="checkbox" aria-keyshortcuts="Z" /></label>
 +                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
-+                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob"><option value="on">Original bob</option><option value="off">Stable</option></select></label>
++                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob" title="Stable disables reconstructed motion. Recorded POV camera positions remain original."><option value="off" selected>Stable</option><option value="on">Original bob</option></select></label>
 +                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
 +                <label id="classicPlayerLabel" hidden
 +              >Player
@@ -32210,10 +32237,10 @@ index 0000000..07fdce7
 +console.log("PASS FOG last takeoff, color thresholds, estimated no stored ground sample, long contact cap and deterministic seek");
 diff --git a/web/test-native-bob-browser.mjs b/web/test-native-bob-browser.mjs
 new file mode 100644
-index 0000000..5ee983d
+index 0000000..42da63c
 --- /dev/null
 +++ b/web/test-native-bob-browser.mjs
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,78 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';
 +import {chromium} from 'playwright';
 +const backend=process.env.BACKEND||'webgpu',base=process.env.REPLAY_URL||'http://127.0.0.1:8806/',root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',web=process.env.REPLAY_WEB||'/tmp/replay59-build';
@@ -32266,6 +32293,7 @@ index 0000000..5ee983d
 +}
 +try{
 + const dust='/tmp/dust-radio.dem';let r=await decoder(dust),p=await open(dust,133.6,5);
++ assert.equal(await p.locator('#weaponBob').inputValue(),'off');verifyHltv(r,await get(p),5,false);await toggle(p,'on');
 + const before=await at(p,133.6),a=verifyHltv(r,before,5);assert(Math.abs(a.bob)>.05);
 + const fire=await at(p,134.0585),b=verifyHltv(r,fire,5);assert(Math.hypot(...b.punch)>.05);
 + await toggle(p,'off');verifyHltv(r,await get(p),5,false);
@@ -32286,10 +32314,66 @@ index 0000000..5ee983d
 + let train=null;
 + if(process.env.TRAIN==='1'){
 +  const file='/tmp/train-radio.dem';r=await decoder(file);p=await open(file,1347.5,1);
-+  train=verifyHltv(r,await at(p,1347.5),1);await p.locator('#canvas3d').screenshot({path:'/tmp/native-bob-train-'+backend+'.png'});await p.close();r.free();
++  await toggle(p,'on');train=verifyHltv(r,await at(p,1347.5),1);await p.locator('#canvas3d').screenshot({path:'/tmp/native-bob-train-'+backend+'.png'});await p.close();r.free();
 + }
 + assert.deepEqual(errors,[]);
 + console.log('PASS',backend,{dust:a,fire:b,pov:{measured:c.recordedBob,residual:c.recordedBobResidual,angles:c.gunAngles},train});
++}finally{await browser.close();}
+diff --git a/web/test-native-bob-stable-browser.mjs b/web/test-native-bob-stable-browser.mjs
+new file mode 100644
+index 0000000..dd28673
+--- /dev/null
++++ b/web/test-native-bob-stable-browser.mjs
+@@ -0,0 +1,50 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS;const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
++const backend=process.env.BACKEND||'webgpu',args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++try{
++ const p=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.addInitScript(()=>{const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==='render')window.lastRenderFrame=m.frame;return post.call(this,m,...a);};});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(process.env.REPLAY_DEM);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:180000});
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ async function seek(t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);}
++ const pose=()=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++ const at=async t=>p.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.04,t,{timeout:120000});
++ const dist=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
++ // The exact Train HLTV replay and screenshot moment.
++ const t=2397.079986328125,peak=t+.25,slot=11;
++ await seek(t);await p.locator('.player[data-slot="11"]').click();await p.locator('#view3').click();await at(t);
++ const waitPose=async(expected,stable)=>p.waitForFunction(({expected,stable})=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null');return c?.bobSource===expected&&c.stableAim===stable&&c.gunOrigin;},{expected,stable},{timeout:120000});
++ const near=(a,b,tol=.006)=>{assert(a&&b&&a.length===b.length);a.forEach((v,i)=>assert(Math.abs(v-b[i])<tol,JSON.stringify({a,b,i,tol})));};
++ const actor=async()=>{const f=await p.evaluate(()=>window.lastRenderFrame);return f.players.find(e=>e.slot===slot);};
++ function base(a){return a.origin.map((v,i)=>v+(i===2?(a.hull===1?12:17):0));}
++ const forward=([pitch,yaw])=>{pitch*=Math.PI/180;yaw*=Math.PI/180;return [Math.cos(pitch)*Math.cos(yaw),Math.cos(pitch)*Math.sin(yaw),-Math.sin(pitch)];};
++ const input=a=>[Math.max(-89,Math.min(89,-3*(((a.angles[0]+180)%360+360)%360-180))),a.angles[1],a.angles[2]];
++ const diff=(a,b)=>a.map((v,i)=>v-b[i]);
++ async function verify(enabled,stable){
++  const c=await pose(),a=await actor(),b=base(a),f=forward(input(a));
++  assert.equal(c.firstPersonPlayer,slot);assert.equal(c.recorded,false);assert.equal(c.bobSource,enabled?'estimatedContinuousActor':'disabled');
++  const g=a.gait,cycle=Math.fround(.8),phase=(g.bobElapsed%cycle)/cycle;
++  const expected=enabled?Math.max(-7,Math.min(4,Math.hypot(...g.viewVelocity.slice(0,2))*.01*(.3+.7*Math.sin(phase*2*Math.PI)))):0;
++  assert(Math.abs(c.bob-expected)<.004);
++  const cameraBob=stable?0:expected;
++  near(c.origin,b.map((v,i)=>v+1/32+(i===2?cameraBob:0)));
++  near(c.gunOrigin,b.map((v,i)=>v+.4*expected*f[i]+(i===2?cameraBob-1:0)));
++  near(c.gunAngles,input(a).map((v,i)=>v+[.3,-.5,-1][i]*expected));
++  return c;
++ }
++ async function setBob(value){await p.locator('#weaponBob').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},value);}
++ async function setNoRecoil(value){await p.locator('#noRecoil').evaluate((e,v)=>{e.checked=v;e.dispatchEvent(new Event('change',{bubbles:true}));},value);}
++ assert.equal(await p.locator('#weaponBob').inputValue(),'off');await waitPose('disabled',false);await verify(false,false);
++ await seek(peak);await at(peak);await verify(false,false);
++ await setBob('on');await waitPose('estimatedContinuousActor',false);
++ const normal=await verify(true,false);assert(Math.abs(normal.bob)>.5,'actual walking bob');
++ await setNoRecoil(true);await waitPose('estimatedContinuousActor',true);
++ const stable=await verify(true,true);
++ near(diff(normal.gunOrigin,normal.origin),diff(stable.gunOrigin,stable.origin));
++ assert(Math.abs(normal.origin[2]-stable.origin[2]-normal.bob)<.005);
++ await setBob('off');await waitPose('disabled',true);const disabled=await verify(false,true);
++ await p.screenshot({path:'/tmp/bob-stable-train-'+backend+'.png'});
++ await seek(t);await at(t);await verify(false,true);
++ await seek(peak);await at(peak);const later=await verify(false,true);near(later.gunOrigin,disabled.gunOrigin);near(later.gunAngles,disabled.gunAngles);
++ assert.deepEqual(errors,[]);console.log('PASS',backend,'actual Train 30:00 default off, explicit stock bob, No Recoil common vertical motion, rewind',{bob:normal.bob,normalOffset:diff(normal.gunOrigin,normal.origin),stableOffset:diff(stable.gunOrigin,stable.origin),disabledBob:disabled.bob});
 +}finally{await browser.close();}
 diff --git a/web/test-observer-browser.mjs b/web/test-observer-browser.mjs
 new file mode 100644
@@ -38604,10 +38688,10 @@ index 0000000..cc0b953
 +}finally{await browser.close()}
 diff --git a/web/test-xray-volume-browser.mjs b/web/test-xray-volume-browser.mjs
 new file mode 100644
-index 0000000..7b5efb7
+index 0000000..6a21083
 --- /dev/null
 +++ b/web/test-xray-volume-browser.mjs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';
 +import {chromium} from 'playwright';
 +import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
@@ -38685,15 +38769,17 @@ index 0000000..7b5efb7
 + assert(volume.changed>2000,'near model has volume without aim focus '+JSON.stringify(volume));
 + const shade=await page.evaluate(async({on,off,bounds})=>{
 +  const load=async s=>{const im=new Image();im.src='data:image/png;base64,'+s;await im.decode();const c=new OffscreenCanvas(im.width,im.height),ctx=c.getContext('2d');ctx.drawImage(im,0,0);return {w:c.width,h:c.height,data:ctx.getImageData(0,0,c.width,c.height).data};};
-+  const [a,b]=await Promise.all([load(on),load(off)]);let bins=new Set(),interior=0,brightRim=0;
++  const [a,b]=await Promise.all([load(on),load(off)]);let bins=new Set(),interior=0,brightRim=0,darkRim=0;
 +  for(let y=Math.max(2,Math.ceil(bounds.min[1]*a.h));y<Math.min(a.h-2,Math.floor(bounds.max[1]*a.h));y++)for(let x=Math.max(2,Math.ceil(bounds.min[0]*a.w));x<Math.min(a.w-2,Math.floor(bounds.max[0]*a.w));x++){
 +   const k=(y*a.w+x)*4,delta=(i)=>Math.abs(a.data[i]-b.data[i])+Math.abs(a.data[i+1]-b.data[i+1])+Math.abs(a.data[i+2]-b.data[i+2]);
 +   if([k,k-8,k+8,k-a.w*8,k+a.w*8].every(i=>delta(i)>20)){interior++;bins.add(Math.floor((a.data[k]-b.data[k])/8));}
 +   if(delta(k)>20&&a.data[k]>200&&a.data[k+1]>150&&a.data[k+2]<160&&a.data[k]-a.data[k+2]>45)brightRim++;
-+  }return {interior,shadeBins:bins.size,brightRim};
++   if(b.data[k]-a.data[k]>35&&b.data[k+1]-a.data[k+1]>35&&b.data[k+2]-a.data[k+2]>35)darkRim++;
++  }return {interior,shadeBins:bins.size,brightRim,darkRim};
 + },{on:baseSmoke.img.toString('base64'),off:baseSmokeOff.img.toString('base64'),bounds:closeBounds});
 + assert(shade.interior>1000&&shade.shadeBins>=5,'lit inner model surfaces, not just outer glow '+JSON.stringify(shade));
 + assert(shade.brightRim>100&&shade.brightRim<shade.interior*.3,'bright thin silhouette rim, not a flat flood fill '+JSON.stringify(shade));
++ assert(shade.darkRim>100&&shade.darkRim<shade.interior*.3,'thin dark contrast ring against smoke '+JSON.stringify(shade));
 + const smoke=await stats(baseSmoke,focusSmoke,actor(focusSmoke,11));
 + assert(smoke.changed>150,'focused smoke-hidden interior fill '+JSON.stringify(smoke));
 + const side=await stats(baseSmoke,focusSmoke,actor(focusSmoke,12));
