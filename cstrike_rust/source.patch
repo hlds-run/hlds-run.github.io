@@ -10261,10 +10261,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..ee47ac0
+index 0000000..0a30a24
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,664 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10916,12 +10916,25 @@ index 0000000..ee47ac0
 +Escape closes the tool before exiting free camera. Measurements are in GoldSrc
 +units, not meters, and omit moving brush entities, players and sky. Map revision
 +status is explicit. No per-frame picking or additional renderer is used.
++
++### KZ distance, block and recorded technique
++For a same-height jump, KZ JumpStats measures horizontal origin displacement
++plus the 32-unit player hull (except ladder-specific methods). Crouched origins
++are normalized by the 18-unit standing/crouched hull difference before checking
++height. This matches the [HNS-JumpStats ready_jumps implementation](https://github.com/OpenHNS/HNS-JumpStats/blob/main/scripting/include/jumpstats/front/readyjumps.inc).
++The Inspector uses uniquely matched server HUD receipts for the displayed KZ
++distance and technique, with a matching block HUD packet when present. It
++keeps center travel, graphs and calculated input/speed metrics separate.
++Without a corroborated receipt, equal-height jumps are labeled estimated
++(+32), while unequal or unknown landing heights show center travel only.
++The Drewbie record contains eleven verified reports: block 248 LJ 251.913055
++and block 250 DCJ 256.779266, with all eleven sampled estimates within 0.02 u.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
-index 0000000..965eae0
+index 0000000..6d2e995
 --- /dev/null
 +++ b/web/UX-PRINCIPLES.md
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,126 @@
 +# Replay Lab interface principles
 +
 +**Cinema first. Evidence on demand.** The primary object is the recording, not
@@ -11026,9 +11039,10 @@ index 0000000..965eae0
 +for explicit navigation; frame/strafe clicks seek to recorded times and A–B
 +repeat uses the original clock. Gain sync and input-direction agreement are
 +distinct measurements. Recorded local POV velocity and usercmd view angles
-+are the sources, not raw input or simulated physics. Distance is horizontal
-+origin displacement; FOG counts stored samples, and incomplete contacts are
-+marked. HLTV/remote POV ground and input metrics remain unavailable.
++are the sources, not raw input or simulated physics. KZ distance uses a uniquely matched JumpStats HUD or a labeled same-height
++center displacement + 32-unit hull estimate. Unequal or unknown landings
++retain center travel; reported block gaps remain separate. FOG counts
++stored samples, and incomplete contacts are marked. HLTV/remote POV ground and input metrics remain unavailable.
 +
 +### Idle and performance diagnostics
 +
@@ -19059,14 +19073,19 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..2e755c0
+index 0000000..556e3b5
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,275 @@
 +import {displayText} from "./replay-messages.js";
 +import {preciseClock} from "./replay-time.js";
++import {parseJumpHudReports,resolveJumpDistance} from "./replay-jump-stats.js";
 +const finite=Number.isFinite,fmt=(n,d=1)=>finite(n)?n.toFixed(d):"—",signed=n=>finite(n)?(n>=0?"+":"")+n.toFixed(1):"—",percent=n=>finite(n)?n+"%":"—";
 +const ns="http://www.w3.org/2000/svg";
++const distanceLabel=d=>d.source==="recorded"?"KZ distance · HUD":d.source==="estimated"?"KZ distance · est.":"Center travel · u";
++const distanceValue=d=>d.source==="estimated"?"≈"+fmt(d.value,2):fmt(d.value,d.source==="recorded"?2:1);
++const distanceHint=d=>d.source==="recorded"?"Recorded server JumpStats HUD; block is a separate measurement.":d.source==="estimated"?"Sampled horizontal center displacement + 32-unit player hull. Not a measured block.":"Sampled horizontal center displacement. No verified KZ distance for this landing.";
++function distanceMetric(root,d){const box=metric(root,distanceLabel(d),distanceValue(d));box.title=distanceHint(d);box.dataset.distanceSource=d.source;return box;}
 +const colors={A:"#77b8fb",D:"#e8b66d",none:"#586879",unknown:"#424d59"};
 +const lateral=k=>k==="A"||k==="D";
 +// An overlap is literally both recorded commands across the same interval.
@@ -19134,11 +19153,11 @@ index 0000000..2e755c0
 + const recorded=make("details","jump-recorded-hud");recorded.hidden=true;
 + const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.start,current.end);});
 + nav.append(prev,next,loop);
-+ const caveat=make("small","jump-caveat","POV only. Distance is horizontal recorded origin displacement, not a KZ block-edge result. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks.");
++ const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks.");
 + const panelBody=make("div","jump-inspector-body");
 + panelBody.append(message,summary,plot,selection,list,recorded,caveat);
 + detail.append(head,panelBody,nav);viewer.append(detail);
-+ let context=null,enabled=false,current=null,latest=null,pending=0,serial=0,focusTime=null,searchAnchor=null,searchDirection=0,lastCompactKey="",receipts=[],graph=null,range=null,sampleLabel=null;
++ let context=null,enabled=false,current=null,latest=null,pending=0,serial=0,focusTime=null,searchAnchor=null,searchDirection=0,lastCompactKey="",receipts=[],jumpReports=[],graph=null,range=null,sampleLabel=null;
 + let selectedSample=-1,lastPlayhead=null,seekPending=null;
 + const controlsBar=viewer.querySelector(".controls"),scoreBar=viewer.querySelector(".scoreline");
 + const fullscreen=()=>document.fullscreenElement===viewer||viewer.classList.contains("immersive");
@@ -19223,7 +19242,7 @@ index 0000000..2e755c0
 + const review=()=>viewer.dataset.profile==="review"&&viewer.dataset.hudMode!=="clean";
 + const setStatus=s=>{if(status.textContent!==s)status.textContent=s;};
 + function hide(){detail.hidden=true;pending=0;serial++;current=null;focusTime=null;searchAnchor=null;searchDirection=0;lastCompactKey="";selectedSample=-1;lastPlayhead=null;seekPending=null;drag=null;delete detail.dataset.dragging;drawCompact();}
-+ function reset(){hide();position=null;delete detail.dataset.floating;receipts=[];context=null;latest=null;compact.hidden=true;setStatus("Open a POV recording to analyze jumps.");openButton.disabled=true;}
++ function reset(){hide();position=null;delete detail.dataset.floating;receipts=[];jumpReports=[];context=null;latest=null;compact.hidden=true;setStatus("Open a POV recording to analyze jumps.");openButton.disabled=true;}
 + function controls(){
 +  const unavailable=!permitted();openButton.disabled=unavailable;check.disabled=unavailable;fallback.hidden=!context?.meta||!unavailable;
 +  if(!context?.meta)setStatus("Open a POV recording to analyze jumps.");
@@ -19233,26 +19252,29 @@ index 0000000..2e755c0
 + function drawCompact(){
 +  const show=enabled&&review()&&permitted()&&!!latest&&detail.hidden;
 +  compact.hidden=!show;if(!show)return;
-+  const j=latest,id=j.start+":"+j.end;if(id===lastCompactKey)return;lastCompactKey=id;
-+  const top=make("div","jump-compact-head");top.append(make("strong","",j.label.toUpperCase()),make("span","jump-badge","POV"));
-+  const hero=make("div","jump-compact-hero");metric(hero,"Distance · u",fmt(j.distance));metric(hero,"Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor");
++  const j=latest,d=resolveJumpDistance(j,jumpReports,context.time),id=j.start+":"+j.end+":"+d.source;if(id===lastCompactKey)return;lastCompactKey=id;
++  const top=make("div","jump-compact-head");top.append(make("strong","",d.label.toUpperCase()),make("span","jump-badge","POV"));
++  const hero=make("div","jump-compact-hero");distanceMetric(hero,d);metric(hero,"Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor");
 +  const stats=make("div","jump-compact-metrics");metric(stats,"Pre",fmt(j.pre));metric(stats,"Peak",fmt(j.peak));metric(stats,"Net",signed(j.net),j.net>=0?"good":"poor");
 +  const strip=make("div","jump-mini-strip");
 +  for(const [i,g] of j.groups.entries()){const bar=make("span");
 +   if(g.key==="both"){const [a,b]=overlapKeys(j.groups,i);bar.style.background=`linear-gradient(to bottom,${colors[a]} 0 50%,${colors[b]} 50% 100%)`;bar.dataset.overlap="true";}
 +   else bar.style.background=colors[g.key];
 +   bar.style.flex=String(Math.max(1,g.ms));strip.append(bar);}
-+  const foot=make("div","jump-compact-foot");foot.append(make("small","",j.strafes+" strafes · "+j.airMs+"ms · FOG "+j.fog.label),button("jumpCompactDetails","Details ↗",()=>inspect(j.start)));
++  const foot=make("div","jump-compact-foot");foot.append(make("small","",(d.block!==null?"Block "+d.block+" · ":"")+j.strafes+" strafes · "+j.airMs+"ms · FOG "+j.fog.label),button("jumpCompactDetails","Details ↗",()=>inspect(j.start)));
 +  compact.replaceChildren(top,hero,stats,strip,foot);
 + }
 + function showDetails(j){
 +  current=j;panelBody.scrollTop=0;list.scrollTop=0;summary.replaceChildren();plot.replaceChildren();selection.replaceChildren();list.replaceChildren();recorded.replaceChildren();recorded.hidden=true;recorded.open=false;graph=range=sampleLabel=null;selectedSample=-1;lastPlayhead=null;seekPending=null;loop.disabled=!j;
 +  if(!j)return;
-+  title.textContent=j.label+" · "+preciseClock(j.start-context.meta.start);
-+  const items=[["Distance · u",fmt(j.distance)],["Pre · u/s",fmt(j.pre)],["Peak · u/s",fmt(j.peak)],["Net gain",signed(j.net),j.net>=0?"good":"poor"],["Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor"],
++  const d=resolveJumpDistance(j,jumpReports);
++  title.textContent=d.label+" · "+preciseClock(j.start-context.meta.start);
++  distanceMetric(summary,d);
++  const items=[["Pre · u/s",fmt(j.pre)],["Peak · u/s",fmt(j.peak)],["Net gain",signed(j.net),j.net>=0?"good":"poor"],["Gain Sync",percent(j.sync),j.sync>=80?"good":j.sync>=60?"fair":"poor"],
 +   ["Gain / loss",signed(j.gain)+" / −"+fmt(j.loss)],["Input Match",percent(j.inputMatch)],["FOG",j.fog.label,j.fog.quality],["Air time",j.airMs+" ms"],["Strafes",String(j.strafes)]];
 +  for(const a of items)metric(summary,...a);
-+  const stat=make("small","jump-coverage",j.airSamples+" stored air samples · A+D "+j.overlapMs+" ms · no A/D "+j.deadAirMs+" ms · height "+fmt(j.height)+" u · landing ΔZ "+signed(j.landingHeight)+" u"+(j.unknown?" · "+j.unknown+" input intervals unknown":""));
++  const stat=make("small","jump-coverage",(d.source!=="travel"?"Center travel "+fmt(j.centerDistance,2)+" u · ":"")+j.airSamples+" stored air samples · A+D "+j.overlapMs+" ms · no A/D "+j.deadAirMs+" ms · center height "+fmt(j.height)+" u · "+(finite(j.landingLevelDelta)?"landing level ΔZ "+signed(j.landingLevelDelta):"center landing ΔZ "+signed(j.landingHeight))+" u"+(j.unknown?" · "+j.unknown+" input intervals unknown":""));
++  if(d.block!==null){const block=make("strong","jump-block-summary","Block · HUD "+d.block);block.title="Recorded block gap from the paired JumpStats HUD";stat.prepend(block," · ");}
 +  summary.append(stat);
 +  graph=graphFor(j,i=>select(i,true));plot.append(graph.chart);
 +  range=make("input");range.type="range";range.min=0;range.max=j.points.length-1;range.step=1;range.id="jumpFrameSlider";range.setAttribute("aria-label","Inspect stored jump sample");range.addEventListener("input",()=>select(Number(range.value),true));
@@ -19263,13 +19285,13 @@ index 0000000..2e755c0
 +   cell.append(b);row.append(cell);
 +   for(const [s,q] of [[signed(g.gain),"good"],["−"+fmt(g.loss),"poor"],[signed(g.net),g.net>=0?"good":"poor"],[percent(g.sync),""],[percent(g.inputMatch),""],[g.ms+"ms",""]]){const td=make("td","",s);if(q)td.dataset.quality=q;row.append(td);}body.append(row);}
 +  table.append(body);list.append(table);
-+  // A server plugin's HUD is an exact receipt, but it can arrive earlier or
-+  // later than the locally sampled landing. Show it separately, never
-+  // substitute its distance or sync for the derived sample metrics.
++  // Keep raw nearby receipts available even when matching is ambiguous.
++  // Only a corroborated landing report supplies the main KZ distance/type;
++  // the graph and input statistics remain independently derived.
 +  const nearby=receipts.filter(e=>Math.abs(e.time-j.end)<=.35).slice(0,4);
 +  if(nearby.length){recorded.hidden=false;recorded.append(make("summary","","Recorded jump HUD · "+nearby.length+" nearby"));
 +   for(const e of nearby){const pre=make("pre","",e.text),seek=button("","At "+preciseClock(e.time-context.meta.start),()=>onSeek(e.time));seek.removeAttribute("id");recorded.append(seek,pre);}
-+   recorded.append(make("small","jump-caveat","Original server text near this landing. Timing and metrics may differ; association is not guaranteed."));}
++   recorded.append(make("small","jump-caveat","Original server text near this landing. Only a matched report sets KZ distance and block; graph stats remain derived. Other nearby receipts may be unrelated."));}
 +
 +  // The graph uses real recorded samples, never invented interpolation.
 +  syncPlayhead(context.time);schedulePanelLayout();
@@ -19325,16 +19347,17 @@ index 0000000..2e755c0
 +  latest=frame?.jumpStats?.slot===slot?frame.jumpStats.jump:null;
 +  drawCompact();
 + },receive,reset,setRecordedMessages(rows){
++  jumpReports=parseJumpHudReports(rows);
 +  receipts=(rows||[]).filter(e=>e.kind==="hud"&&finite(e.time)&&/distance\s*:/i.test(e.format||"")&&/prestrafe\s*:/i.test(e.format||"")&&/sync\s*:/i.test(e.format||""))
 +    .map(e=>({time:e.time,text:displayText(e)})).filter(e=>e.text);
 + },refresh(){drawCompact();},get wantsHistory(){return enabled&&review()&&permitted();},get open(){return !detail.hidden;},hide};
 +}
 diff --git a/web/replay-jump-stats.js b/web/replay-jump-stats.js
 new file mode 100644
-index 0000000..b1711c7
+index 0000000..439ef2f
 --- /dev/null
 +++ b/web/replay-jump-stats.js
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,175 @@
 +// Offline analysis of original, contiguous stored movement samples.
 +// The DEM clock and original commands are evidence; no simulated input,
 +// FPS-based interpolation, or inference of engine-frame ground contact.
@@ -19348,6 +19371,64 @@ index 0000000..b1711c7
 +const jumpInput=s=>Number.isInteger(s.buttons)&&!!(s.buttons&2);
 +const pct=(n,total)=>total?Math.round(n/total*100):null;
 +const EPS=.001;
++export const KZ_HULL_WIDTH=32;
++// GoldSrc standing/crouching origins differ by 18 units at the same floor.
++// Refdef view height is 17 standing / 12 crouched; other heights are often
++// transitioning and cannot safely establish an equal-height landing.
++function standingZ(s){
++ if(!finite(s?.origin?.[2])||!finite(s.eyeHeight))return null;
++ if(Math.abs(s.eyeHeight-17)<.05)return s.origin[2];
++ if(Math.abs(s.eyeHeight-12)<.05)return s.origin[2]+18;
++ return null;
++}
++export function kzDistanceEstimate(ground,land){
++ const a=standingZ(ground),b=standingZ(land);
++ if(a===null||b===null||Math.abs(a-b)>.1)return null;
++ const center=Math.hypot(land.origin[0]-ground.origin[0],land.origin[1]-ground.origin[1]);
++ return finite(center)?center+KZ_HULL_WIDTH:null;
++}
++// Recognize only actual server HUD jump summaries, not chat or arbitrary
++// occurrences of "distance". Original plugin reports remain distinct from
++// reconstructed samples and block dimensions.
++const jumpTypes=new Map([
++ ["lj","LongJump"],["longjump","LongJump"],["hj","HighJump"],["highjump","HighJump"],
++ ["cj","CountJump"],["countjump","CountJump"],["dcj","Double CountJump"],["doublecountjump","Double CountJump"],
++ ["mcj","Multi CountJump"],["multicountjump","Multi CountJump"],["scj","StandUp CountJump"],["standupcountjump","StandUp CountJump"],
++ ["dscj","Double StandUp CountJump"],["doublestandupcountjump","Double StandUp CountJump"],["mscj","Multi StandUp CountJump"],["multistandupcountjump","Multi StandUp CountJump"],
++ ["bj","Bhop"],["bhop","Bhop"],["bhopjump","Bhop"],["sbj","StandUp Bhop"],["standupbhop","StandUp Bhop"],
++ ["dbj","Duck Bhop"],["duckbhop","Duck Bhop"],["bid","Bhop in Duck"],["bhopinduck","Bhop in Duck"],
++ ["mbj","Multi Bhop"],["multibhop","Multi Bhop"],["msbj","Multi StandUp Bhop"],["multistandupbhop","Multi StandUp Bhop"],
++ ["wj","WeirdJump"],["weirdjump","WeirdJump"],["ldj","LadderJump"],["ladderjump","LadderJump"],
++]);
++const normalizeType=value=>value.trim().toLowerCase().replace(/[-_ ]+/g,"");
++export function parseJumpHudReports(rows){
++ const summaries=[],blocks=[];
++ for(const e of rows||[]){
++  if(e.kind!=="hud"||e.source!=="TE_TEXTMESSAGE"||!finite(e.time)||typeof e.format!=="string")continue;
++  const lines=e.format.split(/\r?\n/),first=lines[0].match(/^\s*([A-Za-z _-]{0,48}?)\s*Distance:\s*(\d+(?:\.\d+)?)\s*(?:u(?:nits)?)?\s*$/i);
++  if(first&&lines.some(l=>/^\s*Prestrafe:\s*(?:\(\d+(?:\.\d+)?\)\s*)*\d+(?:\.\d+)?\s*$/i.test(l))&&lines.some(l=>/^\s*Sync:\s*(?:100|\d{1,2})%\s*$/i.test(l))&&lines.some(l=>/^\s*Strafes:\s*\d+\s*$/i.test(l))){
++   const raw=first[1].trim(),modifier=raw.match(/^(Up|Drop)\s+/i),t=normalizeType(modifier?raw.slice(modifier[0].length):raw),name=jumpTypes.get(t);
++   const distance=Number(first[2]);if((name||!t)&&distance>0&&distance<4096)summaries.push({time:e.time,distance,type:name?(modifier?modifier[1]+" ":"")+name:null,text:e.format});
++  }
++  const block=lines.find(l=>/^\s*Block\s*--\s*\d+(?:\.\d+)?\s*$/i.test(l));
++  if(block&&lines.some(l=>/^\s*Jumpoff\s*--\s*\d+(?:\.\d+)?\s*$/i.test(l))){const value=Number(block.match(/\d+(?:\.\d+)?/)[0]);if(value>0&&value<=4096)blocks.push({time:e.time,block:value});}
++ }
++ // Avoid duplicate identical repeated messages; conflicting same-time
++ // summaries/blocks stay ambiguous rather than choosing a convenient value.
++ const unique=items=>[...new Map(items.map(e=>[JSON.stringify(e),e])).values()];
++ return unique(summaries).map(r=>{const b=[...new Set(blocks.filter(e=>Math.abs(e.time-r.time)<=.001).map(e=>e.block))];return {...r,block:b.length===1?b[0]:null};}).sort((a,b)=>a.time-b.time);
++}
++export function resolveJumpDistance(j,reports=[],until=Infinity){
++ // The HUD arrives on the landing packet in many POVs, but some reports
++ // refer to another crossing (e.g. a failstat during a drop). Require close
++ // timing and agreement with the sampled KZ distance for level jumps.
++ const matches=reports.filter(r=>r.time<=until+.00001&&Math.abs(r.time-j.end)<=.06&&
++  (j.kzDistance!==null&&finite(j.kzDistance)?Math.abs(r.distance-j.kzDistance)<=1:Math.abs(r.time-j.end)<=.002));
++ const receipt=matches.length===1?matches[0]:null;
++ if(receipt)return {label:receipt.type||j.label,value:receipt.distance,source:"recorded",block:receipt.block,receipt};
++ if(finite(j.kzDistance))return {label:j.label,value:j.kzDistance,source:"estimated",block:null,receipt:null};
++ return {label:j.label,value:j.centerDistance??j.distance,source:"travel",block:null,receipt:null};
++}
 +function crossedReset(a,b,resets){
 + let lo=0,hi=resets.length;while(lo<hi){const m=(lo+hi)>>1;if(resets[m]<=a)lo=m+1;else hi=m;}
 + return lo<resets.length&&resets[lo]<=b;
@@ -19372,11 +19453,13 @@ index 0000000..b1711c7
 + }
 + for(const g of groups){g.net=g.gain-g.loss;g.sync=pct(g.positive,g.intervals);g.inputMatch=g.known===g.intervals?pct(g.match,g.known):null;g.ms=Math.round((g.end-g.start)*1000);}
 + // Ground transition is a recorded boundary, not a simulated collision.
-+ // Distance is origin-to-origin in XY, not block-edge distance (+ hull).
-+ const distance=Math.hypot(land.sample.origin[0]-ground.sample.origin[0],land.sample.origin[1]-ground.sample.origin[1]);
++ // Keep measured origin distance separate from the KZ hull-width convention.
++ const centerDistance=Math.hypot(land.sample.origin[0]-ground.sample.origin[0],land.sample.origin[1]-ground.sample.origin[1]);
++ const kzDistance=kzDistanceEstimate(ground.sample,land.sample);
++ const zFrom=standingZ(ground.sample),zTo=standingZ(land.sample),landingLevelDelta=zFrom===null||zTo===null?null:zTo-zFrom;
 + const hasJump=jumpInput(first.sample)||jumpInput(ground.sample);
 + const label=!hasJump?"Air segment":fog.complete&&fog.count<=3?"Hop":"Jump";
-+ return {start,end,pre,peak,endSpeed,distance,gain,loss,net:gain-loss,sync:pct(positive,intervals),
++ return {start,end,pre,peak,endSpeed,distance:kzDistance??centerDistance,centerDistance,kzDistance,landingLevelDelta,gain,loss,net:gain-loss,sync:pct(positive,intervals),
 +  inputMatch:known===intervals?pct(match,known):null,known,unknown,intervals,overlapMs:Math.round(overlap*1000),deadAirMs:Math.round(deadAir*1000),
 +  label,fog:fogPresentation(fog),fogCount:fog.count,fogComplete:fog.complete,airMs:Math.round((end-start)*1000),airSamples:air.length,
 +  strafes:groups.filter(g=>g.key==="A"||g.key==="D").length,groups,points,
@@ -24173,10 +24256,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..1b82eed
+index 0000000..62ca563
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3285 @@
+@@ -0,0 +1,3286 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27462,6 +27545,7 @@ index 0000000..1b82eed
 +#view3d[data-measuring="true"] #canvas3d{cursor:crosshair}
 +@media (max-width:700px){.map-measure{top:5px;font-size:10px;padding:3px 6px}.map-measure-controls button{min-height:30px}}
 +.map-measure [data-measure-source]{color:#a1b0c1;font-size:9px}
++.jump-block-summary{color:#d5e5f4;font-variant-numeric:tabular-nums;}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -31508,6 +31592,90 @@ index 0000000..8b724c0
 +assert.equal(knifeViewEvent(index,3,.99,null),null);
 +assert(index.get(3).every(e=>e.fire===false&&e.muzzleFlash===false&&e.estimatedVariant));
 +console.log("PASS knife cues distinguish unique hits, preserve direct events and do not claim a button for shared sounds");
+diff --git a/web/test-kz-distance-browser.mjs b/web/test-kz-distance-browser.mjs
+new file mode 100644
+index 0000000..0a57ea2
+--- /dev/null
++++ b/web/test-kz-distance-browser.mjs
+@@ -0,0 +1,31 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1});
++ const errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_DREWBIE);await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:90000});
++ const seek=async t=>page.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++ if(process.env.REPLAY_DREWBIE_BSP){await page.locator("#bsp").setInputFiles(process.env.REPLAY_DREWBIE_BSP);await page.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:90000});}
++ await seek(511.0);await page.locator("#profile-review").click();await page.locator("#observerSettings>summary").click();await page.locator("#control-tab-review").click();
++ const group=page.locator("details[data-review-group=jumps]");if(!(await group.evaluate(e=>e.open)))await group.locator("summary").click();
++ await page.locator("#jumpOverlayToggle").check();await page.locator("#controlPanelClose").click();
++ const compact=page.locator("#jumpCompact");await page.waitForFunction(()=>document.querySelector("#jumpCompact")?.innerText.includes("256.78"));
++ assert.match(await compact.innerText(),/DOUBLE COUNTJUMP/);assert.match(await compact.innerText(),/Block 250/);
++ assert.equal(await compact.locator("[data-distance-source]").getAttribute("data-distance-source"),"recorded");
++ await page.setViewportSize({width:390,height:844});await compact.waitFor();assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
++ await page.screenshot({path:"/tmp/kz-dcj-compact.png"});
++ await compact.locator("#jumpCompactDetails").click();const detail=page.locator("#jumpInspector");await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("256.78"));
++ assert.match(await detail.innerText(),/Double CountJump/);assert.match(await detail.innerText(),/Block · HUD\s+250/);assert.match(await detail.innerText(),/Center travel 224\.78/);
++ await page.setViewportSize({width:1440,height:900});await page.screenshot({path:"/tmp/kz-dcj-inspector.png"});
++ await page.locator("#jumpPrev").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("251.20"));
++ assert.match(await detail.innerText(),/LongJump/);assert.match(await detail.innerText(),/Block · HUD\s+249/);
++ await page.locator("#jumpPrev").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("251.91"));
++ assert.match(await detail.innerText(),/Block · HUD\s+248/);
++ await page.screenshot({path:"/tmp/kz-lj-inspector.png"});
++ await page.locator("#jumpInspectorClose").click();await seek(511.60);await page.waitForFunction(()=>document.querySelector("#jumpCompact")?.querySelector("[data-distance-source=estimated]"));
++ assert.match(await compact.innerText(),/≈193\.15/);assert.doesNotMatch(await compact.innerText(),/Block 250/);
++ assert.deepEqual(errors,[]);console.log("PASS actual Drewbie compact/mobile and expanded DCJ 256.78 / block 250; prev LJ block 248; no block on unreported bhop");
++}finally{await browser.close();}
+diff --git a/web/test-kz-distance.mjs b/web/test-kz-distance.mjs
+new file mode 100644
+index 0000000..6af420f
+--- /dev/null
++++ b/web/test-kz-distance.mjs
+@@ -0,0 +1,41 @@
++import fs from "node:fs";
++import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++import {collectJumps,readMovementRange,kzDistanceEstimate,parseJumpHudReports,resolveJumpDistance} from "./replay-jump-stats.js";
++const a={origin:[0,0,36],eyeHeight:17},b={origin:[220,0,18],eyeHeight:12};
++assert.equal(kzDistanceEstimate(a,b),252);assert.equal(kzDistanceEstimate(a,{...b,origin:[220,0,0]}),null);assert.equal(kzDistanceEstimate(a,{...b,eyeHeight:14}),null);
++const hud=(time,format,kind="hud")=>({time,kind,source:"TE_TEXTMESSAGE",format});
++const text="DCJ Distance: 256.779266\nMaxspeed: 312.014770 (18.946)\nPrestrafe: (267.3) (277.8) 293.067932\nStrafes: 8\nSync: 28%\nPrestrafe Sync: 84%";
++const block="\tBlock -- 250\n\tJumpoff -- 5.588256\n\tLanding -- 0.944824";
++const reports=parseJumpHudReports([hud(10,text),hud(10,block),hud(10,text,"chat"),hud(10,text)]);
++assert.equal(reports.length,1);assert.equal(reports[0].block,250);assert.equal(reports[0].type,"Double CountJump");
++const j={end:10,kzDistance:256.7778,centerDistance:224.7778,label:"Hop"};
++assert.equal(resolveJumpDistance(j,reports).value,256.779266);
++assert.equal(resolveJumpDistance(j,reports,9.999).source,"estimated");
++assert.equal(resolveJumpDistance({...j,kzDistance:220},reports).source,"estimated","mismatched value cannot be attached");
++assert.equal(resolveJumpDistance({...j,end:10.1},reports).source,"estimated","delayed unrelated report cannot be attached");
++assert.equal(resolveJumpDistance({...j,kzDistance:null,end:10.1},reports).source,"travel");
++assert.equal(parseJumpHudReports([hud(10,text),hud(10,block),hud(10,block.replace("250","251"))])[0].block,null);
++assert.equal(resolveJumpDistance(j,[...reports,{...reports[0],distance:256.1}]).source,"estimated","ambiguous HUD summaries not chosen");
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++function read(path){
++ const replay=new Replay(fs.readFileSync(path));while(!replay.step(512)){}
++ const meta=JSON.parse(replay.metadata());replay.frame(meta.playbackStart??meta.start);
++ const rows=readMovementRange(replay,meta.localSlot,meta.playbackStart??meta.start,meta.end);
++ const reports=parseJumpHudReports(JSON.parse(replay.display_messages()));
++ const jumps=collectJumps(rows);replay.free();return {meta,jumps,reports};
++}
++const {meta,jumps,reports:recorded}=read(process.env.REPLAY_DREWBIE);
++assert.equal(meta.map,"drewbie_longjumps");
++const matched=jumps.map(j=>({j,r:resolveJumpDistance(j,recorded)})).filter(x=>x.r.source==="recorded");
++assert.equal(matched.length,11);
++const dcj=matched.find(x=>x.r.block===250);
++assert(dcj);assert.equal(dcj.r.label,"Double CountJump");assert.equal(dcj.r.value,256.779266);
++assert(Math.abs(dcj.j.centerDistance-224.777803)<.001);assert(Math.abs(dcj.j.kzDistance-dcj.r.value)<.003);
++const lj=matched.find(x=>x.r.block===248);assert(lj);assert.equal(lj.r.label,"LongJump");assert.equal(lj.r.value,251.913055);
++assert(Math.max(...matched.map(x=>Math.abs(x.j.kzDistance-x.r.value)))<.02,"11 actual plugin distances corroborate +32 hull");
++console.table(matched.map(x=>({elapsed:(x.j.end-meta.playbackStart).toFixed(3),type:x.r.label,center:x.j.centerDistance.toFixed(3),estimated:x.j.kzDistance.toFixed(3),hud:x.r.value.toFixed(3),block:x.r.block})));
++if(process.env.REPLAY_KZ){
++ const h=read(process.env.REPLAY_KZ);const drop=h.jumps.find(q=>Math.abs(q.end-711.670593)<.01);assert(drop);assert.equal(drop.kzDistance,null);assert.equal(resolveJumpDistance(drop,h.reports).source,"travel","early drop HUD cannot replace sampled landing");
++}
++console.log("PASS actual Drewbie 11 matching JumpStats distances/types, exact block 248/250, no invented block or false drop match");
 diff --git a/web/test-kz-examples-browser.mjs b/web/test-kz-examples-browser.mjs
 new file mode 100644
 index 0000000..3a1961d

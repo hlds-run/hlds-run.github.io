@@ -898,9 +898,14 @@ cursor, sample details and slider follow committed playback frames, physical
 comma/period step keys (Б/Ю), timeline seeks and loop wraps without triggering
 a new seek. The expanded panel docks by default, can be moved by its header
 (in both desktop and fullscreen), stays within the viewer above the transport,
-and keeps Prev/Next/Loop anchored in a non-scrolling footer. Distance
-is horizontal recorded origin displacement (not a competition block-edge
-result); HLTV and remote POV input/ground contact remain unavailable.
+and keeps Prev/Next/Loop anchored in a non-scrolling footer. KZ distance
+uses the matched original JumpStats HUD when corroborated by landing time
+and sampled motion. Otherwise same-height jumps use horizontal center
+displacement plus the 32-unit player hull (estimated); different-height
+landings without a matching report show center travel. The reported block
+gap and technique are distinct from jump distance, and block is shown only
+from a uniquely paired recorded HUD. HLTV/remote POV input and ground
+contact remain unavailable.
 
 X-ray also highlights actual dropped and planted C4 world-model triangles
 only where hidden by BSP geometry or smoke. Visible model pixels and the
