@@ -24,6 +24,7 @@ documented in `web/UX-PRINCIPLES.md` within the source patch.
 
 ### Extended Review workspace
 
+- **Fullscreen on rotation:** touch devices automatically expand a loaded replay in landscape and return to normal on portrait. Native Fullscreen API is attempted during orientation changes; immersive viewport fallback fills the web viewport if not permitted. Manual fullscreen and manual exit stay under user control. Opt out under Settings / Display.
 - **Screen wake lock:** enabled by default during visible playback in normal
   or fullscreen mode, released on pause, background, end or decoder error.
   Opt out under Settings / Display; availability depends on browser/device.

@@ -10464,10 +10464,10 @@ index 0000000..fd00c9d
 +mouse input or a cheat-detection verdict.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
-index 0000000..6e2514c
+index 0000000..fbadc6c
 --- /dev/null
 +++ b/web/UX-PRINCIPLES.md
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,97 @@
 +# Replay Lab interface principles
 +
 +**Cinema first. Evidence on demand.** The primary object is the recording, not
@@ -10551,6 +10551,8 @@ index 0000000..6e2514c
 +fingerprint (sampled portions, not a full integrity checksum). Only known
 +public examples can produce a shareable replay link; local DEMs never upload.
 +
++Touch-screen replay automatically enters fullscreen on landscape orientation and returns to the normal player on portrait, but never overrides a manually owned fullscreen session or reopens after a manual exit in the same orientation. Prefer the actual Screen Orientation event, try native fullscreen when permitted, and use the existing immersive viewport otherwise. The Display opt-out is persisted. Desktop window resizing and a mobile keyboard are not orientation changes.
++
 +Visible active playback requests the standard Screen Wake Lock API. Settings / Display can disable it; pause, end, hidden tab and decoder error release it. Device power-saving policy can deny or release a lock, and the player does not continuously retry or emulate video.
 +
 +Favor qualitative review and repeatable observations over automatic cheat
@@ -10565,10 +10567,11 @@ index 0000000..6e2514c
 +until requested; don't start permanent render loops for hidden tooling.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..7072105
+index 0000000..8f88ee5
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2328 @@
+@@ -0,0 +1,2358 @@
++import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
 +import {createReviewMoments} from "./replay-review-moments.js";
 +import {eventReport,reviewFile,downloadReview} from "./replay-review-export.js";
 +import {createReplayWakeLock} from "./replay-wake-lock.js";
@@ -10683,7 +10686,7 @@ index 0000000..7072105
 +const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"),$("timelineRail"),$("seek"));
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
-+let wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
++let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
 +const reviewLoop=new ReviewLoop();let reviewLoopUi=null,bookmarks=null,reviewMoments=null,soundEvidence=null,aimTelemetry=null,visibilityHistory=null,geometry=null,movement=null,reviewDataRetry="",movementRetry="";
 +function markReviewLoop(edge){if(!meta)return;stop();if(reviewLoop.setEdge(edge,time)){reviewLoopUi.refresh();shortcutNotice((edge==="a"?"A":"B")+" · "+preciseClock(time-meta.start));}}
 +function toggleReviewLoop(){if(!reviewLoop.valid)return;const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutToggle("A–B repeat",enabled);}
@@ -11428,6 +11431,7 @@ index 0000000..7072105
 +function setPlayerReady(ready){
 +  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);
 +  if(!ready)replayLayout?.close();
++  rotationFullscreen?.setReady(ready);
 +  updateShareButton();
 +}
 +function updateShareButton(){
@@ -12624,7 +12628,7 @@ index 0000000..7072105
 +  updateHUD();
 +  draw();
 +};
-+let fullscreenPending=false;
++let fullscreenPending=false,autoNativePending=false;
 +const fullscreenControls=$("viewer").querySelector(".controls");
 +let fullscreenIdleTimer,fullscreenPointerHeld=false,fullscreenPointerOverControls=false;
 +const fullscreenActive=()=>document.fullscreenElement===$("viewer")||$("viewer").classList.contains("immersive");
@@ -12669,15 +12673,43 @@ index 0000000..7072105
 +window.addEventListener("blur",()=>{fullscreenPointerHeld=fullscreenPointerOverControls=false;if(fullscreenActive())fullscreenControlsAwake();});
 +document.addEventListener("keydown",e=>{if(fullscreenActive()&&(e.key==="Tab"||e.key==="Escape"))fullscreenControlsAwake();},true);
 +new ResizeObserver(()=>viewerPointer.style.setProperty("--hud-controls",fullscreenControls.offsetHeight+"px")).observe(fullscreenControls);
-+function setImmersive(enabled){
++function setImmersive(enabled,notice=true){
 +  $("viewer").classList.toggle("immersive",enabled);document.body.classList.toggle("replay-immersive",enabled);
 +  fullscreenModeChanged();
-+  draw();if(meta)shortcutToggle("Immersive view",enabled);
++  draw();if(meta&&notice)shortcutToggle("Immersive view",enabled);
++}
++// Automatic entry first uses the existing immersive viewport, so a denied
++// native Fullscreen API never leaves a rotated phone with a tiny player.
++// Try native fullscreen in the actual orientation-change event if allowed.
++function enterRotationFullscreen(native){
++  const viewer=$("viewer");
++  if(fullscreenActive()||document.fullscreenElement||fullscreenPending)return false;
++  setImmersive(true);
++  if(native&&typeof viewer.requestFullscreen==="function"&&!autoNativePending){
++    autoNativePending=true;
++    void (async()=>{
++      try{
++        await viewer.requestFullscreen();
++        if(document.fullscreenElement!==viewer)return;
++        if(rotationFullscreen?.owned)setImmersive(false,false);
++        else{try{await document.exitFullscreen();}catch{}}
++      }catch{}finally{autoNativePending=false;}
++    })();
++  }
++  return true;
++}
++function exitRotationFullscreen(){
++  if($("viewer").classList.contains("immersive"))setImmersive(false);
++  if(document.fullscreenElement===$("viewer"))void document.exitFullscreen().catch(()=>{});
 +}
 +$("fullscreen").onclick=async()=>{
-+  const viewer=$("viewer");if(fullscreenPending)return;
-+  if(viewer.classList.contains("immersive")){setImmersive(false);return;}
++  const viewer=$("viewer");
++  if(fullscreenPending)return;
++  // A manual exit wins over orientation, including a pending native request.
++  rotationFullscreen?.manualExit();
++  if(viewer.classList.contains("immersive")){setImmersive(false);if(document.fullscreenElement===viewer)try{await document.exitFullscreen();}catch{}return;}
 +  if(document.fullscreenElement){try{await document.exitFullscreen();}catch{}return;}
++  if(autoNativePending)return;
 +  fullscreenPending=true;
 +  try{if(typeof viewer.requestFullscreen==="function"){try{await viewer.requestFullscreen();if(document.fullscreenElement===viewer)return;}catch{}}setImmersive(true);}
 +  finally{fullscreenPending=false;}
@@ -12771,7 +12803,7 @@ index 0000000..7072105
 +  if(key==="escape"){
 +    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
 +    if(freeCamera.active){e.preventDefault();toggleFreeCamera();return;}
-+    if($("viewer").classList.contains("immersive")){e.preventDefault();setImmersive(false);return;}
++    if($("viewer").classList.contains("immersive")){e.preventDefault();rotationFullscreen?.manualExit();setImmersive(false);return;}
 +    if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
 +    return;
 +  }
@@ -12816,7 +12848,7 @@ index 0000000..7072105
 +});
 +document.addEventListener("keyup",e=>{freeCamera.keyUp(e);releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
 +window.addEventListener("blur",()=>{releaseFrameStep();scoreboardHeld=false;showScoreboard();});
-+document.addEventListener("fullscreenchange",()=>{fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
++document.addEventListener("fullscreenchange",()=>{rotationFullscreen?.observeExit();fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 +new ResizeObserver(draw).observe(canvas);
 +new ResizeObserver(() => {
 +  renderSize = null;
@@ -12857,7 +12889,7 @@ index 0000000..7072105
 +}
 +replayLayout=installReplayLayout({
 +  onProfile:applyViewingProfile,
-+  onDisplay:root=>{wakeLock=createReplayWakeLock(root);},
++  onDisplay:root=>{wakeLock=createReplayWakeLock(root);rotationFullscreen=attachRotationFullscreen(root,{active:()=>fullscreenActive()||!!document.fullscreenElement||fullscreenPending,enter:enterRotationFullscreen,exit:exitRotationFullscreen});},
 +  onNameLabels:value=>{xrayNamesEnabled=value;draw();},
 +  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
 +  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
@@ -13467,7 +13499,7 @@ index 0000000..4eecdfb
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..5a8105c
+index 0000000..0825b70
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -13481,7 +13513,7 @@ index 0000000..5a8105c
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-wake-lock.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -20732,6 +20764,60 @@ index 0000000..6ecd189
 + render();
 + return {setRecording(value){record=value;index=null;filtered=[];page=0;if(visible())sync();else render();},reset(){record=index=null;filtered=[];page=0;query.value="";actor.replaceChildren(new Option("All players","all"));round.replaceChildren(new Option("All rounds","all"));render();}};
 +}
+diff --git a/web/replay-rotation-fullscreen.js b/web/replay-rotation-fullscreen.js
+new file mode 100644
+index 0000000..280013c
+--- /dev/null
++++ b/web/replay-rotation-fullscreen.js
+@@ -0,0 +1,48 @@
++// Device orientation is distinct from a responsive viewport resize (e.g.
++// mobile keyboard or desktop window). Prefer Screen Orientation API or
++// legacy handset angle; viewport orientation is only a final fallback.
++export function screenLandscape(screen,legacyAngle,viewportLandscape){
++ const type=screen?.orientation?.type;
++ if(typeof type==="string"&&/^(portrait|landscape)-/.test(type))return type.startsWith("landscape");
++ if(Number.isFinite(legacyAngle))return Math.abs(legacyAngle)%180===90;
++ return !!viewportLandscape;
++}
++export class RotationFullscreen{
++ constructor({active,enter,exit}){this.active=active;this.enter=enter;this.exit=exit;this.owned=false;this.eligible=false;this.landscape=null;}
++ sync({mobile,landscape,ready,enabled},native=false){
++  const eligible=!!(mobile&&ready&&enabled),changed=this.landscape!==landscape,started=eligible&&!this.eligible;
++  this.eligible=eligible;this.landscape=landscape;
++  if(!eligible||!landscape){if(this.owned){this.owned=false;this.exit();}return;}
++  // Never claim a manual fullscreen session. An explicit exit remains in
++  // effect through resizes and secondary landscape orientations.
++  if((changed||started)&&!this.active()){this.owned=true;if(this.enter(native)===false)this.owned=false;}
++ }
++ manualExit(){this.owned=false;}
++ observeExit(){if(this.owned&&!this.active())this.owned=false;}
++}
++export function attachRotationFullscreen(root,{active,enter,exit,doc=document,win=window,nav=navigator}={}){
++ const label=doc.createElement("label");label.textContent="Fullscreen on rotation";
++ const check=doc.createElement("input");check.type="checkbox";check.id="autoRotateFullscreen";label.append(check);
++ const note=doc.createElement("small");note.className="layout-note";note.textContent="Rotate to landscape to expand the replay; rotate back to return. Native fullscreen when permitted.";
++ root.append(label,note);
++ const coarse=win.matchMedia("(pointer: coarse)"),viewport=win.matchMedia("(orientation: landscape)");
++ const mobile=()=>coarse.matches&&nav.maxTouchPoints>0;
++ let ready=false;try{check.checked=win.localStorage.getItem("replay-lab:fullscreen-on-rotation")!=="false";}catch{check.checked=true;}
++ const controller=new RotationFullscreen({active,enter,exit});
++ function sync(native=false,force=false){
++  const touch=mobile();label.hidden=note.hidden=!touch;
++  if(doc.hidden&&!force)return;
++  controller.sync({mobile:touch,landscape:screenLandscape(win.screen,win.orientation,viewport.matches),ready,enabled:check.checked},native);
++ }
++ check.addEventListener("change",()=>{try{win.localStorage.setItem("replay-lab:fullscreen-on-rotation",String(check.checked));}catch{}sync(false,true);});
++ // Use the real orientation event task for native fullscreen, since some
++ // browsers allow a request specifically during a user-generated rotation.
++ const orientation=win.screen?.orientation;
++ if(orientation&&typeof orientation.addEventListener==="function")orientation.addEventListener("change",()=>sync(true));
++ else if(Number.isFinite(win.orientation))win.addEventListener("orientationchange",()=>sync(true));
++ else viewport.addEventListener("change",()=>sync(false));
++ coarse.addEventListener("change",()=>sync(false));
++ doc.addEventListener("visibilitychange",()=>{if(!doc.hidden)sync(false);});
++ sync();
++ return {setReady(v){ready=!!v;sync(false,true);},manualExit:()=>controller.manualExit(),observeExit:()=>controller.observeExit(),get owned(){return controller.owned;}};
++}
 diff --git a/web/replay-snapshot-inspector.js b/web/replay-snapshot-inspector.js
 new file mode 100644
 index 0000000..f931651
@@ -26918,7 +27004,7 @@ index 0000000..e23eb3a
 +}finally{await browser.close();}
 diff --git a/web/test-cinema-layout-browser.mjs b/web/test-cinema-layout-browser.mjs
 new file mode 100644
-index 0000000..e268091
+index 0000000..023f4bd
 --- /dev/null
 +++ b/web/test-cinema-layout-browser.mjs
 @@ -0,0 +1,77 @@
@@ -26941,7 +27027,7 @@ index 0000000..e268091
 +async function newPage(opts={}){
 + const p=await browser.newPage({viewport:{width:1440,height:900},...opts});p.on("pageerror",e=>{errors.push(e.message);console.log("PAGE ERROR",e.message)});
 + await p.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
-+ await p.goto(process.env.REPLAY_URL);await p.evaluate(v=>{globalThis.__testBackend=v;},process.env.BACKEND||"webgl2");await p.waitForSelector("#profileSwitch");
++ await p.addInitScript(()=>localStorage.setItem("replay-lab:fullscreen-on-rotation","false"));await p.goto(process.env.REPLAY_URL);await p.evaluate(v=>{globalThis.__testBackend=v;},process.env.BACKEND||"webgl2");await p.waitForSelector("#profileSwitch");
 + return p;
 +}
 +async function load(p,file,time,slot){
@@ -33692,7 +33778,7 @@ index 0000000..61bba67
 +console.log("PASS burst groups split on recorded gap, duplicate timestamp and source");
 diff --git a/web/test-review-suite-browser.mjs b/web/test-review-suite-browser.mjs
 new file mode 100644
-index 0000000..7168afd
+index 0000000..3743b28
 --- /dev/null
 +++ b/web/test-review-suite-browser.mjs
 @@ -0,0 +1,113 @@
@@ -33715,7 +33801,7 @@ index 0000000..7168afd
 +async function newPage(opts={}){
 + const p=await browser.newPage({viewport:{width:1440,height:900},...opts});p.on("pageerror",e=>{errors.push(e.message);console.log("PAGE ERROR",e.message)});
 + await p.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
-+ await p.goto(process.env.REPLAY_URL);await p.evaluate(v=>{globalThis.__testBackend=v;},process.env.BACKEND||"webgl2");await p.waitForSelector("#profileSwitch");
++ await p.addInitScript(()=>localStorage.setItem("replay-lab:fullscreen-on-rotation","false"));await p.goto(process.env.REPLAY_URL);await p.evaluate(v=>{globalThis.__testBackend=v;},process.env.BACKEND||"webgl2");await p.waitForSelector("#profileSwitch");
 + return p;
 +}
 +async function load(p,file,time,slot){
@@ -33876,6 +33962,124 @@ index 0000000..b797878
 +  assert.deepEqual(errors,[]);await page.close();
 + }
 +}finally{await browser.close();}
+diff --git a/web/test-rotation-fullscreen-browser.mjs b/web/test-rotation-fullscreen-browser.mjs
+new file mode 100644
+index 0000000..8d57177
+--- /dev/null
++++ b/web/test-rotation-fullscreen-browser.mjs
+@@ -0,0 +1,86 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {execFile} from "node:child_process";
++import {promisify} from "node:util";
++import path from "node:path";
++const run=promisify(execFile),root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",cache=process.env.REPLAY_ASSETS;
++const manifest=JSON.parse(await fs.readFile(cache+"/manifest.json")),pending=new Map();
++async function asset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(cache,key);try{return await fs.readFile(dest);}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run("curl",["-fsSL","--max-time","40","--retry","1",root+key,"-o",dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null;}})());
++ return pending.get(key);
++}
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-swiftshader","--use-angle=swiftshader","--disable-dev-shm-usage","--disable-webgpu"]});
++const errors=[];
++async function open(opts){
++ const page=await browser.newPage(opts);page.on("pageerror",e=>errors.push(e.message));
++ await page.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await page.goto(process.env.REPLAY_URL);await page.waitForSelector("#profileSwitch");return page;
++}
++const orientation=async(cdp,landscape,angle=0)=>{const [w,h]=landscape?[844,390]:[390,844];await cdp.send("Emulation.setDeviceMetricsOverride",{width:w,height:h,deviceScaleFactor:3,mobile:true,screenWidth:w,screenHeight:h,screenOrientation:{type:landscape?(angle===270?"landscapeSecondary":"landscapePrimary"):"portraitPrimary",angle:landscape?(angle||90):0}});};
++const full=page=>page.evaluate(()=>document.fullscreenElement===document.querySelector("#viewer")||document.querySelector("#viewer").classList.contains("immersive"));
++const waitFull=(p,v)=>p.waitForFunction(v=>(document.fullscreenElement===document.querySelector("#viewer")||document.querySelector("#viewer").classList.contains("immersive"))===v,v,{timeout:10000});
++async function seek(p,t){await p.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);}
++async function load(p,file){await p.locator("#demo").setInputFiles(file);await p.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});}
++async function wakeControls(p){await p.locator(".field").evaluate(e=>e.dispatchEvent(new PointerEvent("pointermove",{bubbles:true,pointerType:"touch"})));}
++try{
++ const p=await open({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:3});
++ const cdp=await p.context().newCDPSession(p);
++ await orientation(cdp,false);await p.evaluate(()=>{window.nativeAttempts=0;document.querySelector("#viewer").requestFullscreen=async()=>{nativeAttempts++;throw Error("denied by browser");};});
++ // No recording: rotation doesn't hijack file selection or examples.
++ await orientation(cdp,true);await p.waitForTimeout(300);assert(!(await full(p)));
++ await orientation(cdp,false);await load(p,process.env.REPLAY_DEM);await seek(p,178.7);
++ assert(!(await full(p)));
++ // A keyboard-like viewport change without changing physical screen
++ // orientation must not trigger the rotate behavior.
++ await cdp.send("Emulation.setDeviceMetricsOverride",{width:390,height:250,deviceScaleFactor:3,mobile:true,screenWidth:390,screenHeight:844,screenOrientation:{type:"portraitPrimary",angle:0}});
++ await p.waitForTimeout(200);assert(!(await full(p)),"viewport-only orientation must not trigger fullscreen");await orientation(cdp,false);
++ const t0=Number(await p.locator("#seek").inputValue());
++ await p.locator("#play").tap();await orientation(cdp,true);await waitFull(p,true);
++ assert.equal(await p.locator("#viewer").evaluate(e=>e.classList.contains("immersive")),true);
++ assert.equal(await p.evaluate(()=>nativeAttempts),1,"attempt native fullscreen during orientation event");
++ await p.waitForTimeout(300);assert(Number(await p.locator("#seek").inputValue())>t0,"playback continues");
++ let box=await p.locator(".field").boundingBox();assert(box.width>=843&&box.height>=389,JSON.stringify(box));
++ await orientation(cdp,false);await waitFull(p,false);
++ assert.equal(await p.locator("#play").getAttribute("aria-label"),"Pause");await p.locator("#play").tap();
++ const paused=Number(await p.locator("#seek").inputValue());
++ await orientation(cdp,true);await waitFull(p,true);await p.waitForTimeout(200);assert.equal(Number(await p.locator("#seek").inputValue()),paused);
++ await wakeControls(p);await p.locator("#fullscreen").tap();await waitFull(p,false);
++ await orientation(cdp,true,270);await p.waitForTimeout(350);assert(!(await full(p)),"manual exit is respected across opposite landscape");
++ await orientation(cdp,false);await orientation(cdp,true);await waitFull(p,true);
++ await orientation(cdp,false);await waitFull(p,false);
++ console.log("PASS real HLTV mobile rotation, viewport filling fallback, playback/pause retention and manual exit");
++ // Native manual fullscreen should stay in the user's control.
++ await p.locator("#fullscreen").tap();await waitFull(p,true);await orientation(cdp,true);await orientation(cdp,false);await p.waitForTimeout(200);assert(await full(p),"manual fullscreen not auto exited");
++ await wakeControls(p);await p.locator("#fullscreen").tap();await waitFull(p,false);
++ // Explicit display opt-out.
++ await p.locator("#mobileMore").tap();await p.locator("#control-tab-settings").tap();assert(await p.locator("#autoRotateFullscreen").isChecked());await p.locator("#autoRotateFullscreen").uncheck();assert.equal(await p.evaluate(()=>localStorage.getItem("replay-lab:fullscreen-on-rotation")),"false");await p.locator("#controlPanelClose").tap();
++ await orientation(cdp,true);await p.waitForTimeout(350);assert(!(await full(p)));
++ await orientation(cdp,false);await p.locator("#mobileMore").tap();await p.locator("#control-tab-settings").tap();await p.locator("#autoRotateFullscreen").check();await p.locator("#controlPanelClose").tap();
++ // Actual 3D POV, paused, landscape and return. Native browser orientation
++ // grant is platform-dependent; keep the explicit fallback deterministic.
++ await load(p,process.env.REPLAY_POV);
++ await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:150000});await seek(p,4974.084863281316);
++ await p.locator("#gpuBackend").evaluate(e=>{e.value="webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ await p.locator("#view3").tap();await p.waitForFunction(()=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-4974.084863281316)<.04,null,{timeout:120000});
++ const poseOf=async()=>{const v=JSON.parse(await p.locator("#view3d").getAttribute("data-camera-pose"));return {origin:v.origin,angles:v.angles,firstPersonPlayer:v.firstPersonPlayer,fov:v.fov,projectionFov:v.projectionFov,viewportZoom:v.viewportZoom};};
++ const pose=await poseOf();
++ await orientation(cdp,true);await waitFull(p,true);await p.waitForTimeout(200);
++ box=await p.locator("#canvas3d").boundingBox();assert(box.width>=843&&box.height>=389,JSON.stringify(box));
++ assert.deepEqual(await poseOf(),pose);
++ await orientation(cdp,false);await waitFull(p,false);await p.waitForTimeout(200);
++ assert.deepEqual(await poseOf(),pose);
++ console.log("PASS real 3D POV landscape fullscreen, same paused camera and exact clock, return to portrait");
++ // Exercise the browser's real native API while it has a trusted gesture.
++ await p.evaluate(()=>{delete document.querySelector("#viewer").requestFullscreen;});
++ await p.locator(".field").tap({position:{x:140,y:65}});await orientation(cdp,true);await waitFull(p,true);await p.waitForTimeout(500);
++ const native=await p.evaluate(()=>document.fullscreenElement===document.querySelector("#viewer"));
++ console.log("Native rotation request:",native?"granted":"browser used immersive fallback");
++ if(native)assert(!(await p.locator("#viewer").evaluate(e=>e.classList.contains("immersive"))),"native fullscreen must remove CSS fallback");
++ await orientation(cdp,false);await waitFull(p,false);
++ await p.close();
++ const desktop=await open({viewport:{width:1440,height:900}});await load(desktop,process.env.REPLAY_DEM);await desktop.setViewportSize({width:390,height:844});await desktop.setViewportSize({width:844,height:390});await desktop.waitForTimeout(300);assert(!(await full(desktop)),"desktop resize must not start immersive mode");
++ await desktop.close();assert.deepEqual(errors,[]);console.log("PASS desktop isolation and no page errors");
++}finally{await browser.close();}
+diff --git a/web/test-rotation-fullscreen.mjs b/web/test-rotation-fullscreen.mjs
+new file mode 100644
+index 0000000..b96e664
+--- /dev/null
++++ b/web/test-rotation-fullscreen.mjs
+@@ -0,0 +1,20 @@
++import assert from "node:assert/strict";
++import {RotationFullscreen,screenLandscape} from "./replay-rotation-fullscreen.js";
++assert.equal(screenLandscape({orientation:{type:"portrait-primary"}},90,true),false,"keyboard/viewport must not trigger fullscreen");
++assert.equal(screenLandscape({orientation:{type:"landscape-secondary"}},0,false),true);
++assert.equal(screenLandscape({},-90,false),true);assert.equal(screenLandscape({},180,true),false);assert.equal(screenLandscape({},undefined,true),true);
++let fullscreen=false,entered=[],exited=0;
++const c=new RotationFullscreen({active:()=>fullscreen,enter:n=>{entered.push(n);fullscreen=true;},exit:()=>{exited++;fullscreen=false;}});
++const s=(landscape,ready=true,mobile=true,enabled=true,native=false)=>c.sync({landscape,ready,mobile,enabled},native);
++s(false,false);s(true,false,true,true,true);assert.equal(entered.length,0);
++s(true);assert.deepEqual(entered,[false]);assert(c.owned);
++s(true);assert.equal(entered.length,1);
++s(false);assert(!fullscreen);assert.equal(exited,1);
++s(true,true,true,true,true);assert(c.owned);assert.deepEqual(entered,[false,true]);
++c.manualExit();fullscreen=false;s(true);assert.equal(entered.length,2,"manual exit stays exited until next orientation");
++s(false);s(true);assert.equal(entered.length,3);
++fullscreen=false;c.observeExit();s(true);assert(!c.owned);assert.equal(entered.length,3,"native Back exit does not reenter");
++s(false);fullscreen=true;s(true);s(false);assert(fullscreen,"manual fullscreen untouched");
++fullscreen=false;s(true,true,false);assert.equal(entered.length,3,"desktop resize untouched");
++s(true,true,true);assert(c.owned);s(true,true,true,false);assert(!fullscreen,"disable setting exits auto fullscreen");
++console.log("PASS physical orientation vs viewport, eligibility, auto ownership, native exit, manual override and disable");
 diff --git a/web/test-round-outcome-browser.mjs b/web/test-round-outcome-browser.mjs
 new file mode 100644
 index 0000000..bc954e9
