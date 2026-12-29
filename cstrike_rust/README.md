@@ -565,10 +565,11 @@ remains available in the examples list.
 
 Occluded replay-only silhouettes use the posed MDL geometry and its
 bone-transformed normals for close actors: smooth directional illumination
-reveals the head, body, limbs and held weapon, with a small soft team-colored
-halo with a thin brighter contour rather than a thick border. Detail fades smoothly when the projected
+reveals the head, body, limbs and held weapon. A bright inner rim, thin dark
+outer contour and a soft team-colored halo remain distinct for contrast against
+both light smoke and dark walls. Detail fades smoothly when the projected
 standing model covers 4.5–12% of the viewport height; distant players retain
-the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
+the lightweight flat translucent fill, outline and glow. The LOD adapts to viewport zoom and FOV rather
 than physical pixel density. No extra full-screen pass or mask texture is
 added. Visible geometry is suppressed by the original world/smoke depth mask. Recorded world HE, flashbang and smoke grenade models use the same occlusion-aware contour and glow, in the recorded thrower’s team color when known (neutral otherwise). Deployed/spent grenade tracks are not marked again.
 
@@ -599,8 +600,10 @@ arithmetic and stock defaults (cl_bob .01, cl_bobcycle .8, cl_bobup .5),
 using continuous observed player-state time and velocity, not absolute
 server time. The gun uses pre-punch input angles and the native forward,
 vertical, and angular offsets. Bob continues airborne as in the pinned CS
-implementation. The Stable mode disables only estimated bob, retaining
-native rest offset. Native POV keeps the exact recorded eye/gun positions
+implementation. Stable is the default and disables estimated bob, retaining
+the native rest offset. With original bob enabled and No Recoil stabilizing
+the eye, the gun's shared vertical translation is also removed; its relative
+forward movement and native angle offsets remain. Native POV keeps the exact recorded eye/gun positions
 and view angles; when the observed position differential supports it, a
 separate orientation-only estimate recovers the recorded bob term without
 assuming private cvar values. Missing evidence remains unknown; HLTV phase
