@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..7b1b7aa
+index 0000000..5a62c99
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1528 @@
+@@ -0,0 +1,1530 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +mod replay_review_geometry;
@@ -1370,9 +1370,11 @@ index 0000000..7b1b7aa
 +        // use the new projection, not a rescaled low-resolution framebuffer.
 +        let recorded_fov=view.fov;
 +        let viewport_zoom=frame["replayViewportZoom"].as_f64().filter(|z|z.is_finite()).unwrap_or(1.).clamp(1.,6.) as f32;
-+        view.fov=gs_render::camera::replay_zoom_fov(recorded_fov,viewport_zoom);
++        let in_eye=!third_person&&alive&&(!recorded_pov||camera_player.is_some()&&local["intermission"]!=true);
++        let base_fov=gs_render::camera::replay_first_person_fov(recorded_fov,frame["replayFirstPersonFov"].as_f64().map(|f|f as f32),in_eye);
++        view.fov=gs_render::camera::replay_zoom_fov(base_fov,viewport_zoom);
 +        self.camera_pose=serde_json::json!({"origin":view.origin.to_array(),"angles":view.angles.to_array(),
-+            "fov":recorded_fov,"projectionFov":view.fov,"viewportZoom":viewport_zoom,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
++            "fov":recorded_fov,"baseProjectionFov":base_fov,"projectionFov":view.fov,"viewportZoom":viewport_zoom,"recorded":recorded_pov,"gunOrigin":null,"bob":bob,"punch":replay_punch.to_array(),"punchSource":if clean_client.is_some(){"recordedClientAngles"}else if clean_remote{"recordedObserverModelAngles"}else if removed_punch.is_some(){"recordedRefdefPunchRemoved"}else if recorded_pov{"recordedRefdef"}else if replay_punch.length_squared()>0.{"eventVisualEstimate"}else{"none"},
 +            "recordedPunch":recorded_punch.map(|p|p.to_array()),"removedPunch":removed_punch.map(|p|p.to_array()),"stableAim":stable_aim,"eyeSource":if clean_eye.is_some(){"recordedSimulationEye"}else if clean_remote{"recordedModelEye"}else if recorded_pov{"recordedRefdef"}else if stable_aim{"stableModelEye"}else{"renderedEye"}});
 +        self.camera_pose["bobSource"]=serde_json::json!(if recorded_pov{"recordedRefdef"}else if !estimated_eye||frame["replayBob"]!=true{"disabled"}else if bob_elapsed.is_some(){"estimatedContinuousActor"}else{"unavailable"});
 +        if estimated_eye{self.camera_pose["bobElapsed"]=serde_json::json!(bob_elapsed);}
@@ -9377,7 +9379,7 @@ index 47806a9..1b6805d 100644
 @@ -19,0 +20 @@ wgpu.workspace = true
 +web-time = "1.1"
 diff --git a/crates/gs-render/src/camera.rs b/crates/gs-render/src/camera.rs
-index 4f38bcf..abd6c8e 100644
+index 4f38bcf..b2fa8cd 100644
 --- a/crates/gs-render/src/camera.rs
 +++ b/crates/gs-render/src/camera.rs
 @@ -28,0 +29,2 @@ pub struct View {
@@ -9385,7 +9387,16 @@ index 4f38bcf..abd6c8e 100644
 +    pub shadow_lift: f32,
 @@ -51,0 +54 @@ impl View {
 +            shadow_lift: 0.0,
-@@ -80,0 +84,11 @@ pub fn field_of_view(fov: f32, width: u32, height: u32) -> (f32, f32) {
+@@ -80,0 +84,20 @@ pub fn field_of_view(fov: f32, width: u32, height: u32) -> (f32, f32) {
++/// Optional observer FOV for an unzoomed first-person replay. Never replace
++/// a recorded zoom, director camera, chase view, or unknown invalid FOV.
++pub fn replay_first_person_fov(recorded: f32, requested: Option<f32>, in_eye: bool) -> f32 {
++    if !in_eye || !(90.0..=179.0).contains(&recorded) {
++        return recorded;
++    }
++    requested.filter(|f| (60.0..=120.0).contains(f)).unwrap_or(recorded)
++}
++
 +/// Observer-only magnification around the original optical center. Scale
 +/// the projection tangent rather than dividing angular FOV by the factor.
 +pub fn replay_zoom_fov(fov: f32, magnification: f32) -> f32 {
@@ -9397,7 +9408,25 @@ index 4f38bcf..abd6c8e 100644
 +    (2.0 * ((fov.to_radians() * 0.5).tan() / zoom).atan().to_degrees()).clamp(1.0, fov)
 +}
 +
-@@ -92,0 +107,23 @@ mod tests {
+@@ -92,0 +116,41 @@ mod tests {
++    #[test]
++    fn replay_first_person_fov_preserves_recorded_optics() {
++        for requested in [60., 90., 120.] {
++            assert_eq!(replay_first_person_fov(90., Some(requested), true), requested);
++            assert_eq!(replay_first_person_fov(90., Some(requested), false), 90.);
++            for zoomed in [10., 40., 55., 85.] {
++                assert_eq!(replay_first_person_fov(zoomed, Some(requested), true), zoomed);
++            }
++        }
++        assert_eq!(replay_first_person_fov(105., None, true), 105.);
++        for invalid in [0., f32::NAN, f32::INFINITY, 121.] {
++            assert_eq!(replay_first_person_fov(90., Some(invalid), true), 90.);
++        }
++        let base = replay_first_person_fov(90., Some(120.), true);
++        let zoomed = replay_zoom_fov(base, 2.);
++        assert!(((base.to_radians() * 0.5).tan() / (zoomed.to_radians() * 0.5).tan() - 2.).abs() < 1e-4);
++    }
++
 +    #[test]
 +    fn replay_zoom_scales_projection_about_the_aim_without_moving_center() {
 +        for base in [10.0_f32, 40.0, 90.0] {
@@ -9421,7 +9450,7 @@ index 4f38bcf..abd6c8e 100644
 +        assert_eq!(replay_zoom_fov(1., 6.), 1.);
 +    }
 +
-@@ -120,0 +158,131 @@ mod tests {
+@@ -120,0 +185,131 @@ mod tests {
 +
 +// HLTV supplies a reconstructed camera, not the client gun angles. Studio
 +// entity_rotation inverts pitch (the native client supplies negated gun
@@ -11063,10 +11092,10 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..07ad55e
+index 0000000..a2e9a2b
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2471 @@
+@@ -0,0 +1,2479 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11826,7 +11855,7 @@ index 0000000..07ad55e
 +  try {
 +    const beforeSubmit=mainStart!==null?performance.now():null;
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:Number($("firstPersonFov").value)||null,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -13125,6 +13154,14 @@ index 0000000..07ad55e
 +  const saved=localStorage.getItem("replay.fpsLimit");
 +  if(["0","30","60","120"].includes(saved)){$("fpsLimit").value=saved;fpsLimit=Number(saved);}
 +}catch{}
++try {
++ const saved=localStorage.getItem("replay.firstPersonFov");
++ if([...$("firstPersonFov").options].some(o=>o.value===saved))$("firstPersonFov").value=saved;
++}catch{}
++$("firstPersonFov").onchange=()=>{
++ try{localStorage.setItem("replay.firstPersonFov",$("firstPersonFov").value);}catch{}
++ schedule3d();
++};
 +$("fpsLimit").onchange = (e) => {
 +  fpsLimit = Number(e.target.value);
 +  lastRenderedAt = 0;lastRequestedAt=-Infinity;performancePanel?.sync();
@@ -13667,10 +13704,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..ad20c97
+index 0000000..aaa896c
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,441 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -13912,6 +13949,7 @@ index 0000000..ad20c97
 +                <option value="webgl2">WebGL 2</option>
 +              </select>
 +            </label>
++                <label title="Observer-only field of view for unzoomed first-person cameras. Recorded zoom, chase and free cameras are unchanged.">First-person FOV <select id="firstPersonFov" aria-label="First-person field of view"><option value="0" selected>Recorded</option><option value="60">60°</option><option value="65">65°</option><option value="70">70°</option><option value="75">75°</option><option value="80">80°</option><option value="85">85°</option><option value="90">90°</option><option value="95">95°</option><option value="100">100°</option><option value="105">105°</option><option value="110">110°</option><option value="115">115°</option><option value="120">120°</option></select></label>
 +                <label id="handLabel" hidden
 +              >Hand
 +              <select id="rightHand" aria-label="View model hand">
@@ -19572,7 +19610,7 @@ index 0000000..a5b9460
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..56dffd6
+index 0000000..98b24d1
 --- /dev/null
 +++ b/web/replay-layout.js
 @@ -0,0 +1,219 @@
@@ -19712,7 +19750,7 @@ index 0000000..56dffd6
 +  });
 + });
 + const options=pageMap.settings;
-+ const display=group(options,"Display",true);move(display,labelOf("fpsLimit"),labelOf("barsSize"));onDisplay(display);
++ const display=group(options,"Display",true);move(display,labelOf("firstPersonFov"),labelOf("fpsLimit"),labelOf("barsSize"));onDisplay(display);
 + const lighting=get("lighting");lighting.classList.add("layout-nested");lighting.querySelector("summary").textContent="Lighting & anti-aliasing";lighting.querySelector("summary").classList.remove("icon-control");move(display,lighting);
 + const audioQuick=get("soundToggle");
 + const audio=get("audioSettings");audio.classList.add("layout-nested");audio.querySelector("summary").textContent="Audio & sound packs";audio.querySelector("summary").classList.remove("icon-control");options.append(audio);
@@ -30435,6 +30473,100 @@ index 0000000..349341d
 + await page.reload();assert.equal(await page.locator('#fpsLimit').inputValue(),'0');
 + assert.deepEqual(errors,[]);console.log('PASS actual 175 MiB recording, default native director, seek and autoplay target cuts, manual override, 3D/mobile, unlimited FPS default and local persistence');
 +}finally{await browser.close()}
+diff --git a/web/test-first-person-fov-browser.mjs b/web/test-first-person-fov-browser.mjs
+new file mode 100644
+index 0000000..6345146
+--- /dev/null
++++ b/web/test-first-person-fov-browser.mjs
+@@ -0,0 +1,88 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS,cache=process.env.REPLAY_CACHE||assets;
++const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json')),pending=new Map();
++async function getAsset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ for(const dir of [assets,cache])try{return await fs.readFile(path.join(dir,key));}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{const dest=path.join(cache,key);await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());
++ return pending.get(key);
++}
++const gl=process.env.BACKEND==='gl',backend=gl?'webgl2':'webgpu';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-dev-shm-usage',...(gl?['--disable-webgpu']:['--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader'])]});
++const errors=[];
++async function open(file,time,slot,options={}){
++ const p=await browser.newPage({viewport:{width:1440,height:900},...options});p.on('pageerror',e=>errors.push(e.message));
++ await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(file);
++ await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:150000});
++ await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++ if(slot)await p.locator('.player[data-slot="'+slot+'"]:not([disabled])').click();
++ await p.locator('#gpuBackend').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await p.locator('#view3').click();await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:90000});assert.equal(await p.locator('#view3d').getAttribute('data-backend'),backend);
++ return p;
++}
++async function seek(p,time){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);await p.waitForFunction(t=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-t)<.04,time,{timeout:60000});}
++const pose=p=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++const radar=p=>p.locator('#radarCanvas').evaluate(e=>[e.dataset.sectorFov,e.dataset.recordedFov,e.dataset.displayFov,e.dataset.sectorSource]);
++const reticle=p=>p.locator('#hudAim').evaluate(e=>[e.dataset.aim,e.dataset.scopeSprite,e.toDataURL()]);
++const current=p=>p.locator('#view3d').evaluate(e=>+e.dataset.viewportZoom);
++const target=p=>p.locator('#view3d').evaluate(e=>+e.dataset.viewportZoomTarget);
++async function waitZoom(p,check=()=>true){
++ await p.waitForFunction(()=>{const e=document.querySelector('#view3d'),c=JSON.parse(e.dataset.cameraPose||'{}'),t=+e.dataset.viewportZoomTarget;return Number.isFinite(t)&&Math.abs(+e.dataset.viewportZoom-t)<.0001&&Math.abs(c.viewportZoom-t)<.001;},null,{timeout:30000});const camera=await pose(p);assert(check(camera.viewportZoom));return camera;
++}
++function near(a,b,epsilon=1e-4){assert(Math.abs(a-b)<epsilon,`${a} != ${b}`);}
++function projectionZoom(c){return Math.tan(c.fov*Math.PI/360)/Math.tan(c.projectionFov*Math.PI/360);}
++function verifyCamera(a,b,factor){assert.equal(b.fov,a.fov);assert.deepEqual(b.origin,a.origin);assert.deepEqual(b.angles,a.angles);assert.equal(b.firstPersonPlayer,a.firstPersonPlayer);near(projectionZoom(b),factor,.001);}
++async function wheel(p,delta,ctrlKey=false,selector='#canvas3d'){return p.locator(selector).evaluate((el,e)=>{const event=new WheelEvent('wheel',{...e,bubbles:true,cancelable:true});el.dispatchEvent(event);return event.defaultPrevented;},{deltaY:delta,ctrlKey});}
++async function capture(p,name){if(process.env.REPLAY_SCREENSHOTS)await p.screenshot({path:process.env.REPLAY_SCREENSHOTS+'/'+backend+'-'+name+'.png'});}
++try {
++ const p=await open(process.env.REPLAY_DEM,178.7,5);
++ await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.fov===90&&c.gunOrigin&&c.firstPersonPlayer===5;});
++ const base=await pose(p),time=await p.locator('#view3d').getAttribute('data-replay-frame-time'),rv=await radar(p),aim=await reticle(p);
++ const before=await p.locator('#canvas3d').screenshot();
++ await p.locator('#observerSettings > summary').click();
++ assert(await p.locator('#firstPersonFov').isVisible());
++ async function useFov(fov,expected=fov) {
++  await p.locator('#firstPersonFov').selectOption(String(fov));
++  await p.waitForFunction(expected=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===expected,expected);
++  return pose(p);
++ }
++ const wide=await useFov(120);assert.equal(wide.fov,90);assert.equal(wide.projectionFov,120);assert.deepEqual(wide.origin,base.origin);assert.deepEqual(wide.angles,base.angles);assert(wide.gunOrigin);assert.deepEqual(await radar(p),rv);assert.deepEqual(await reticle(p),aim);assert.equal(await p.locator('#view3d').getAttribute('data-replay-frame-time'),time);
++ assert.notDeepEqual(await p.locator('#canvas3d').screenshot(),before);
++ const narrow=await useFov(60);assert.equal(narrow.fov,90);assert.equal(narrow.projectionFov,60);assert(narrow.gunOrigin);assert.deepEqual(await reticle(p),aim);
++ await p.locator('#controlPanelClose').click();
++ await wheel(p,-180);const zoom=await waitZoom(p,z=>z>1.3);
++ near(Math.tan(60*Math.PI/360)/Math.tan(zoom.projectionFov*Math.PI/360),zoom.viewportZoom,.001);assert.equal(zoom.fov,90);
++ await p.locator('[data-zoom-reset]').click();await waitZoom(p,z=>z===1);
++ await seek(p,179.6);await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').fov===10&&document.querySelector('#hudAim').dataset.aim==='scope');
++ const scope=await pose(p);assert.equal(scope.baseProjectionFov,10);assert.equal(scope.projectionFov,10);assert.equal(scope.gunOrigin,null);
++ await seek(p,178.7);await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===60);
++ await p.keyboard.press('o');await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').directorSource==='freeCamera');const free=await pose(p);assert.equal(free.baseProjectionFov,free.fov);
++ await p.keyboard.press('o');await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===60);
++ await p.locator('#observerSettings > summary').click();await useFov(0,90);assert.equal((await pose(p)).projectionFov,90);await p.locator('#controlPanelClose').click();
++ assert.deepEqual(errors,[]);await p.close();console.log('PASS',backend,'actual HLTV unscoped FOV 60/120, recorded scope, wheel composition, free camera, reset, radar and reticle unchanged');
++ if(process.env.REPLAY_KZ&&process.env.REPLAY_KZ_BSP){
++  const mobile=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:2});
++  mobile.on('pageerror',e=>errors.push(e.message));
++  await mobile.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++  await mobile.goto(process.env.REPLAY_URL);await mobile.locator('#demo').setInputFiles(process.env.REPLAY_KZ);
++  await mobile.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:150000});
++  await mobile.locator('#bsp').setInputFiles(process.env.REPLAY_KZ_BSP);
++  await mobile.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:90000});
++  await mobile.locator('#gpuBackend').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++  await mobile.locator('#seek').evaluate(e=>{e.value=711.7;e.dispatchEvent(new Event('input',{bubbles:true}));});
++  await mobile.locator('#view3').click();
++  await mobile.waitForFunction(()=>Math.abs(+document.querySelector('#view3d').dataset.replayFrameTime-711.7)<.05,null,{timeout:120000});
++  const original=await pose(mobile);assert.equal(original.fov,90);assert(original.recorded);
++  await mobile.locator('#mobileMore').click();await mobile.locator('#control-tab-settings').click();
++  assert(await mobile.locator('#firstPersonFov').isVisible());
++  await mobile.locator('#firstPersonFov').selectOption('110');
++  await mobile.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').baseProjectionFov===110);
++  const adjusted=await pose(mobile);assert.equal(adjusted.fov,90);assert.equal(adjusted.projectionFov,110);assert.deepEqual(adjusted.origin,original.origin);assert.deepEqual(adjusted.angles,original.angles);
++  assert.equal(await mobile.evaluate(()=>localStorage.getItem('replay.firstPersonFov')),'110');
++  await mobile.screenshot({path:'/tmp/fov-mobile-'+backend+'.png'});
++  await mobile.reload();assert.equal(await mobile.locator('#firstPersonFov').inputValue(),'110');
++  await mobile.close();assert.deepEqual(errors,[]);
++  console.log('PASS',backend,'real KZ POV, 390×844 mobile control and persistent setting');
++ }
++} finally {await browser.close();}
 diff --git a/web/test-follow-card-browser.mjs b/web/test-follow-card-browser.mjs
 new file mode 100644
 index 0000000..ebad332
