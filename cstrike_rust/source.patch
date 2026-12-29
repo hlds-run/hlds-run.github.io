@@ -2890,10 +2890,10 @@ index 0000000..98a64c0
 +workspace = true
 diff --git a/crates/cstrike-web/src/lib.rs b/crates/cstrike-web/src/lib.rs
 new file mode 100644
-index 0000000..88eab66
+index 0000000..bec0feb
 --- /dev/null
 +++ b/crates/cstrike-web/src/lib.rs
-@@ -0,0 +1,2427 @@
+@@ -0,0 +1,2429 @@
 +use gs_common::layout::{
 +    clientdata as cd, demo_entry as d, demo_header as h, demo_info as di, entity_state as e,
 +    ref_params as rp,
@@ -2927,6 +2927,7 @@ index 0000000..88eab66
 +mod replay_local_shells;
 +mod replay_display_text;
 +mod replay_corpse_resets;
++mod replay_local_body;
 +
 +struct LocalDemo(RefCell<Option<Vec<u8>>>);
 +impl Files for LocalDemo {
@@ -4165,6 +4166,7 @@ index 0000000..88eab66
 +                "weaponAnimationTime":anim.map(|(t,_,_,_)|*t),"weaponBody":anim.map(|(_,_,b,_)|*b),
 +                "punchAngle":has_client.then(||xyz(&client,cd::PUNCHANGLE)).flatten(),"weaponId":has_client.then(||i32_at(&client,cd::M_ID)),"weapons":has_client.then(||i32_at(&client,cd::WEAPONS) as u32)}))
 +        }).flatten();
++        if let Some(local)=pov.as_ref(){replay_local_body::resolve(&mut players,&roster,local);}
 +        let lighting=world.replay_lighting_history.iter().rev().find(|l|l.seq<=frame.seqnr).map(|l|{
 +            use gs_common::layout::movevars as mv;
 +            json!({"patterns":l.patterns.iter().map(|p|cstr(p)).collect::<Vec<_>>(),
@@ -5974,6 +5976,114 @@ index 0000000..d260276
 +        assert!(identifier(b"private message").is_none());
 +        assert_eq!(user_coverage("Damage"),"Partial"); // victim-local amounts, no attacker attribution
 +        assert_eq!(temp_name(115),"TE_BLOODSPRITE");
++    }
++}
+diff --git a/crates/cstrike-web/src/replay_local_body.rs b/crates/cstrike-web/src/replay_local_body.rs
+new file mode 100644
+index 0000000..f533d13
+--- /dev/null
++++ b/crates/cstrike-web/src/replay_local_body.rs
+@@ -0,0 +1,102 @@
++//! A POV recorder's own packet entity can be a zero-origin placeholder:
++//! the client's predicted body position is instead captured in ref_params.
++//! Resolve the presentation actor once, before camera, radar, and renderer
++//! selection. Keep the unmodified packet origin and animation receipt.
++use serde_json::{json,Value};
++
++fn vec3(v:&Value)->Option<[f64;3]> {
++    let a=v.as_array()?;
++    if a.len()!=3{return None;}
++    let p=[a[0].as_f64()?,a[1].as_f64()?,a[2].as_f64()?];
++    p.iter().all(|n|n.is_finite()&&n.abs()<1e6).then_some(p)
++}
++fn local_origin(pov:&Value)->Option<[f64;3]> {
++    let slot=pov["slot"].as_i64()?;
++    if !(1..=32).contains(&slot)||pov["cameraPlayer"].as_i64()!=Some(slot)
++        ||pov["spectator"]!=false||pov["intermission"]!=false
++        ||pov["health"].as_i64().is_none_or(|h|h<=0)
++        ||pov["observerMode"].as_i64().is_some_and(|m|m!=0)
++        ||!matches!(pov["cameraPlayerSource"].as_str(),Some("recordedLocalPlayer"|"recordedViewEntity")){
++        return None;
++    }
++    let body=vec3(&pov["simulationOrigin"])?;
++    let eye=vec3(&pov["origin"])?;
++    let height=vec3(&pov["viewHeight"])?;
++    if height.iter().any(|n|n.abs()>64.){return None;}
++    // Refdef may contain bob, punch, and native epsilon. A nearby simulated
++    // eye is independent confirmation of the correct body; don't treat an
++    // uninitialized simulation vector in an external camera as its body.
++    let d=(0..3).map(|i|(eye[i]-body[i]-height[i]).powi(2)).sum::<f64>();
++    (d<=64.*64.).then_some(body)
++}
++pub(crate) fn resolve(players:&mut Vec<Value>,roster:&[Value],pov:&Value){
++    let Some(slot)=pov["slot"].as_i64().filter(|n|(1..=32).contains(n))else{return;};
++    let index=players.iter().position(|p|p["slot"].as_i64()==Some(slot));
++    let Some(body)=local_origin(pov) else {
++        // Dead/spectating recorder: its refdef now may describe somebody
++        // else's camera. Never transplant our body to that camera. Hide only
++        // a clearly unusable local packet placeholder, not a valid recorded
++        // death pose. ClCorpse events still draw their own exact origin.
++        if let Some(i)=index {
++            let p=&players[i];
++            let no_own_camera=pov["cameraPlayer"].as_i64()!=Some(slot)||pov["health"].as_i64().is_some_and(|h|h<=0)
++                ||pov["spectator"]==true||pov["intermission"]==true||pov["observerMode"].as_i64().is_some_and(|m|m!=0);
++            let placeholder=vec3(&p["origin"]).is_some_and(|o|o==[0.;3]);
++            let hidden=p["solid"].as_i64()==Some(0)&&p["effects"].as_i64().is_some_and(|v|v&128!=0);
++            if no_own_camera&&(placeholder||hidden){players.remove(i);}
++        }
++        return;
++    };
++    let velocity=vec3(&pov["simulationVelocity"]);
++    if let Some(i)=index{
++        let p=&mut players[i];
++        p["packetOrigin"]=p["origin"].clone();
++        p["origin"]=json!(body);
++        p["positionSource"]=json!("recordedLocalSimulation");
++        p["health"]=pov["health"].clone();
++        // Keep player entity bounds, model, sequence, and controller receipt.
++        if !matches!(p["solid"].as_i64(),Some(2|3)){p["solid"]=json!(3);}
++        if let Some(v)=velocity{
++            p["packetVelocity"]=p["velocity"].clone();p["velocity"]=json!(v);
++        }
++    }else{
++        // A missing entity supplies no original animation. If the demo
++        // identifies the recorder's model through userinfo, we can still
++        // display its evidenced position, with explicitly approximate pose.
++        let Some(identity)=roster.iter().find(|p|p["slot"].as_i64()==Some(slot))else{return;};
++        let Some(model)=identity["model"].as_str().filter(|s|!s.is_empty())else{return;};
++        let Some(angles)=vec3(&pov["clientAngles"]).or_else(||vec3(&pov["angles"]))else{return;};
++        let crouched=vec3(&pov["viewHeight"]).is_some_and(|v|v[2]<=13.);
++        let z=if crouched{18}else{36};
++        let weapon=pov["viewModel"].as_str().and_then(|s|s.strip_prefix("models/v_")).map(|s|format!("models/p_{s}"));
++        players.push(json!({"slot":slot,"name":identity["name"],"model":model,
++            "origin":body,"positionSource":"recordedLocalSimulation","packetOrigin":null,
++            "angles":[-angles[0]/3.,angles[1],0.],"velocity":velocity,"health":pov["health"],"solid":3,
++            "weapon":weapon,"sequence":0,"frame":0,"gaitsequence":0,"framerate":1,
++            "hull":if crouched{1}else{0},"mins":[-16,-16,-z],"maxs":[16,16,z],
++            "controller":[127,127,127,127],"blending":[127,127],"body":0,"skin":0,"effects":0,
++            "animationSource":"approximateMissingLocalEntity"}));
++    }
++}
++
++#[cfg(test)]
++mod tests{
++    use super::*;
++    fn own()->Value{json!({"slot":1,"cameraPlayer":1,"cameraPlayerSource":"recordedViewEntity","health":100,"spectator":false,"intermission":false,"observerMode":0,"simulationOrigin":[-1000,1283,-188],"simulationVelocity":[130,-224,0],"origin":[-999.97,1283.03,-170.97],"clientAngles":[18,-76,0],"viewHeight":[0,0,17]})}
++    fn packet()->Value{json!({"slot":1,"model":"guerilla","origin":[0,0,0],"velocity":[0,0,0],"solid":3,"sequence":56,"gaitsequence":4})}
++    #[test]fn local_body_anchor_not_packet_placeholder(){
++        let mut p=vec![packet(),json!({"slot":2,"origin":[5,9,1]})];let remote=p[1].clone();resolve(&mut p,&[],&own());
++        assert_eq!(p[0]["origin"],json!([-1000.,1283.,-188.]));assert_eq!(p[0]["packetOrigin"],json!([0,0,0]));assert_eq!(p[0]["sequence"],56);assert_eq!(p[0]["velocity"],json!([130.,-224.,0.]));assert_eq!(p[1],remote);
++    }
++    #[test]fn spectator_reference_is_never_used_for_recorder(){
++        let mut obs=own();obs["cameraPlayer"]=json!(2);obs["observerMode"]=json!(4);let mut p=vec![packet(),json!({"slot":2,"origin":[5,9,1]})];resolve(&mut p,&[],&obs);assert_eq!(p.len(),1);assert_eq!(p[0]["slot"],2);
++        let mut dead=packet();dead["origin"]=json!([10.,-50.,2.]);dead["solid"]=json!(0);let mut p=vec![dead.clone()];resolve(&mut p,&[],&obs);assert_eq!(p[0],dead);
++    }
++    #[test]fn invalid_refdef_is_not_applied(){
++        let mut pov=own();pov["simulationOrigin"]=json!([0.,0.,0.]);let mut p=vec![packet()];resolve(&mut p,&[],&pov);assert_eq!(p[0],packet());
++    }
++    #[test]fn missing_packet_entity_uses_only_recorded_identity_and_position(){
++        let mut p=vec![];resolve(&mut p,&[],&own());assert!(p.is_empty());
++        resolve(&mut p,&[json!({"slot":1,"model":"guerilla","name":"POV"})],&own());assert_eq!(p[0]["origin"],json!([-1000.,1283.,-188.]));assert_eq!(p[0]["animationSource"],"approximateMissingLocalEntity");
 +    }
 +}
 diff --git a/crates/cstrike-web/src/replay_local_client.rs b/crates/cstrike-web/src/replay_local_client.rs
@@ -10738,10 +10848,10 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..4869fd7
+index 0000000..b0e7e00
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2447 @@
+@@ -0,0 +1,2461 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -10864,8 +10974,19 @@ index 0000000..4869fd7
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
 +let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false,fastcupAdr=null;
 +const reviewLoop=new ReviewLoop();let reviewLoopUi=null,bookmarks=null,reviewMoments=null,soundEvidence=null,aimTelemetry=null,visibilityHistory=null,geometry=null,movement=null,jumpInspector=null,reviewDataRetry="",movementRetry="",jumpRetry="";
-+function markReviewLoop(edge){if(!meta)return;stop();if(reviewLoop.setEdge(edge,time)){reviewLoopUi.refresh();shortcutNotice((edge==="a"?"A":"B")+" · "+preciseClock(time-meta.start));}}
-+function toggleReviewLoop(){if(!reviewLoop.valid)return;const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutToggle("A–B repeat",enabled);}
++function markReviewLoop(edge){
++  if(!meta)return;stop();reviewLoop.enabled=false;if(!reviewLoop.setEdge(edge,time))return;reviewLoopUi.refresh();
++  const stamp=preciseClock(time-meta.start),label=edge.toUpperCase()+" set · "+stamp;
++  if(reviewLoop.valid)shortcutNotice(label+" · Shift+L to repeat",3200);
++  else if(reviewLoop.a===null)shortcutNotice(label+" · Seek earlier, Set A: Shift+I",3200);
++  else if(reviewLoop.b===null)shortcutNotice(label+" · Seek to end, Set B: Shift+O",3200);
++  else shortcutNotice("B must be after A · Set B with Shift+O",3200);
++}
++function toggleReviewLoop(){
++  if(!reviewLoop.valid){shortcutNotice("Set A (Shift+I) and B (Shift+O) first",3200);return;}
++  const enabled=reviewLoop.toggle();reviewLoopUi.refresh();if(enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);
++  shortcutNotice(enabled?(playing?"A–B repeat on · Shift+L to stop":"A–B repeat on · Space to play · Shift+L to stop"):"A–B repeat off · Shift+L to enable",3200);
++}
 +function clearReviewLoop(){reviewLoop.clear();reviewLoopUi.refresh();shortcutNotice("A–B cleared");}
 +let soundEspEnabled=false,soundEspReceipts=[],soundEspIndex=null;
 +let radarRoundStarts=[],lastVisibleRadar="auto",soundRadar=new SoundRadarIndex(),radarFovIndex=new RadarFovIndex();
@@ -11957,7 +12078,7 @@ index 0000000..4869fd7
 +    if(m.stepEpoch!==undefined){
 +      if(m.stepTime===time&&stepDirection===m.stepDirection&&!stepTaps.length)releaseFrameStep();
 +      time=requestedTime=m.stepTime;
-+      if(reviewLoop.manualSeek(time))reviewLoopUi.refresh();
++      if(reviewLoop.manualSeek(time)){reviewLoopUi.refresh();shortcutNotice("A–B repeat off · left segment",2400);}
 +      updateReplayClock();
 +    }
 +    if (m.request >= drawnReq) {
@@ -12066,7 +12187,7 @@ index 0000000..4869fd7
 +  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
 +  if(!continuous){
-+    if(reviewLoop.manualSeek(time))reviewLoopUi.refresh();
++    if(reviewLoop.manualSeek(time)){reviewLoopUi.refresh();shortcutNotice("A–B repeat off · left segment",2400);}
 +    urgentFrame = true;
 +    audio.stop(time);
 +    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
@@ -13002,10 +13123,10 @@ index 0000000..4869fd7
 +$("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
 +$("trailsToggle").onclick=()=>{grenadeTrailsEnabled=!grenadeTrailsEnabled;$("trailsToggle").setAttribute("aria-pressed",String(grenadeTrailsEnabled));draw();};
 +let shortcutToastTimer;
-+function shortcutNotice(label){
++function shortcutNotice(label,duration=1300){
 +  const el=$("shortcutToast");clearTimeout(shortcutToastTimer);
 +  el.textContent=label;el.hidden=false;
-+  shortcutToastTimer=setTimeout(()=>{el.hidden=true;},1300);
++  shortcutToastTimer=setTimeout(()=>{el.hidden=true;},duration);
 +}
 +function shortcutToggle(label,value){shortcutNotice(label+(value?" on":" off"));}
 +function playerNotice(){const player=currentRows.find(p=>p.slot===selected);shortcutNotice(player?player.name:"Auto follow");}
@@ -13024,7 +13145,7 @@ index 0000000..4869fd7
 +    return;
 +  }
 +  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
-+  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&e.target?.id==="seek";
++  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&["seek","speed"].includes(e.target?.id);
 +  if(inspector.open||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
 +  const key=shortcutKey(e);
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
@@ -13038,7 +13159,7 @@ index 0000000..4869fd7
 +    return;
 +  }
 +  if(!meta)return;
-+  if(!freeCamera.active&&e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)){e.preventDefault();if(!e.repeat){if(e.code==="KeyL")toggleReviewLoop();else markReviewLoop(e.code==="KeyI"?"a":"b");}return;}
++  if(e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)){e.preventDefault();if(!e.repeat){if(e.code==="KeyL")toggleReviewLoop();else markReviewLoop(e.code==="KeyI"?"a":"b");}return;}
 +  if(e.code==="KeyY"){e.preventDefault();if(!e.repeat)chatHistory.show(true);return;}
 +  if(mode3d&&e.code==="KeyO"){e.preventDefault();if(!e.repeat)toggleFreeCamera();return;}
 +  if(freeCamera.keyDown(e))return;
@@ -13146,7 +13267,10 @@ index 0000000..4869fd7
 +  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
 +  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
 +  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();},
-+  onReviewLoop:root=>{reviewLoopUi=attachReviewLoopUi(reviewLoop,root,$("timelineRail"),{onMark:markReviewLoop,onToggle:toggleReviewLoop,onClear:clearReviewLoop,onGo:()=>{if(reviewLoop.a!==null){stop();seek(reviewLoop.a);}}});},
++  onReviewLoop:root=>{reviewLoopUi=attachReviewLoopUi(reviewLoop,root,$("timelineRail"),{onMark:markReviewLoop,onToggle:toggleReviewLoop,onClear:clearReviewLoop,onGo:()=>{if(reviewLoop.a!==null){stop();seek(reviewLoop.a);}},
++    onDragStart:()=>{const wasPlaying=playing;roundPreview.hide();stop();return wasPlaying;},
++    onDragEnd:(resume,changed)=>{if(changed){if(reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutNotice(reviewLoop.valid?"A–B adjusted · "+(reviewLoop.b-reviewLoop.a).toFixed(2)+" s":"A–B boundary adjusted",2400);}if(resume&&!playing)toggle();}
++  });},
 +  reviewTools:{
 +    moments:root=>{bookmarks=createReplayBookmarks(root,{
 +      getMoment:()=>{if(!meta)return null;const p=observedTarget(frame,selected,chase||!!directorView);return {elapsed:time-meta.start,slot:p?.slot||selected||0,name:p?.name||""};},
@@ -18971,7 +19095,7 @@ index 0000000..b1711c7
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..f873d75
+index 0000000..d9dcc41
 --- /dev/null
 +++ b/web/replay-layout.js
 @@ -0,0 +1,219 @@
@@ -19138,7 +19262,7 @@ index 0000000..f873d75
 + panel.replaceChildren(top,pages);
 + // Existing transport/seek timeline remains the only timeline.
 + const transport=element("div",{class:"cinema-transport"}),main=element("div",{class:"cinema-main-actions"}),view=element("div",{class:"cinema-view-actions"});
-+ move(transport,get("prev"),get("play"),get("next"),get("time"),get("speed").closest("label"),audioQuick);
++ move(transport,get("prev"),get("play"),get("next"),get("time"),get("speed").closest("label"),audioQuick,get("reviewLoopPrompt"));
 + move(main,profiles,get("scoreboardToggle"));
 + move(view,toolbar.querySelector(".view-switch"),get("chase"),get("directorAuto"),get("xrayToggle"),layers,settings,more,get("fullscreen"));
 + toolbar.replaceChildren(transport,main,view);
@@ -20163,7 +20287,7 @@ index 0000000..b72f672
 +}
 diff --git a/web/replay-radar.js b/web/replay-radar.js
 new file mode 100644
-index 0000000..550fb4a
+index 0000000..7130f25
 --- /dev/null
 +++ b/web/replay-radar.js
 @@ -0,0 +1,833 @@
@@ -20176,7 +20300,7 @@ index 0000000..550fb4a
 + // both overview modes; the camera cone must not point from another location.
 +export function radarActors(snapshot,state=null,meta=null){
 +  const players=snapshot?.players||[],pov=snapshot?.pov;
-+  if(!pov||pov.intermission||recordedCameraPlayer(pov)!==pov.slot||
++  if(!pov||pov.intermission||pov.spectator||pov.health<=0||pov.observerMode!=null&&pov.observerMode!==0||recordedCameraPlayer(pov)!==pov.slot||
 +     !pov.simulationOrigin?.every(Number.isFinite)||pov.simulationOrigin.length!==3)return players;
 +  const actor=players.find(p=>p.slot===pov.slot),identity=snapshot.roster?.find(p=>p.slot===pov.slot);
 +  const local={...actor,slot:pov.slot,name:actor?.name||identity?.name||"Recorded POV",origin:pov.simulationOrigin,angles:pov.angles,
@@ -21258,10 +21382,10 @@ index 0000000..c5450b2
 +}
 diff --git a/web/replay-review-loop.js b/web/replay-review-loop.js
 new file mode 100644
-index 0000000..29c4e5d
+index 0000000..75e9cf1
 --- /dev/null
 +++ b/web/replay-review-loop.js
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,117 @@
 +import {preciseClock} from "./replay-time.js";
 +
 +// All values live on the decoder's original clock. This is a playback
@@ -21285,31 +21409,97 @@ index 0000000..29c4e5d
 +    return true;
 +  }
 +  clear(){this.a=this.b=null;this.enabled=false;}
++  // Drag constraints preserve the selected duration when moving the whole
++  // segment and prevent an edge from crossing its counterpart.
++  drag(which,t,a=this.a,b=this.b){
++    if(!this.ready||!Number.isFinite(t))return false;
++    const clamp=(n,min,max)=>Math.min(max,Math.max(min,n));
++    if(which==="range"&&a!==null&&b!==null&&b-a>=.05){
++      const d=clamp(t,this.start-a,this.end-b);this.a=a+d;this.b=b+d;return true;
++    }
++    if(which==="a"&&a!==null){this.a=clamp(a+t,this.start,b!==null&&b>=this.start+.05?b-.050001:this.end);if(!this.valid)this.enabled=false;return true;}
++    if(which==="b"&&b!==null){this.b=clamp(b+t,a!==null&&a<=this.end-.05?a+.050001:this.start,this.end);if(!this.valid)this.enabled=false;return true;}
++    return false;
++  }
 +  toggle(){this.enabled=this.valid&&!this.enabled;return this.enabled;}
 +  contains(t){return this.valid&&t>=this.a&&t<this.b;}
 +  manualSeek(t){if(this.enabled&&!this.contains(t)){this.enabled=false;return true;}return false;}
 +  wraps(time,target){return this.enabled&&this.valid&&this.contains(time)&&target>=this.b;}
 +}
-+export function attachReviewLoopUi(loop,root,rail,{onMark,onToggle,onClear,onGo}){
++export function attachReviewLoopUi(loop,root,rail,{onMark,onToggle,onClear,onGo,onDragStart=()=>{},onDragEnd=()=>{}}){
 +  const button=(id,label,fn)=>{const e=document.createElement("button");e.id=id;e.type="button";e.textContent=label;e.onclick=fn;return e;};
 +  const status=document.createElement("small");status.id="reviewLoopStatus";status.setAttribute("role","status");
 +  const edges=document.createElement("div");edges.className="review-loop-buttons";
 +  const a=button("reviewLoopA","Set A",()=>onMark("a")),b=button("reviewLoopB","Set B",()=>onMark("b"));
 +  const go=button("reviewLoopGo","Go to A",onGo),toggle=button("reviewLoopToggle","Repeat A–B",onToggle),clear=button("reviewLoopClear","Clear",onClear);
 +  edges.append(a,b,go,toggle,clear);root.append(status,edges);
-+  const hint=document.createElement("small");hint.textContent="Pause or seek to a moment, set A and B, then repeat. Shift+I / Shift+O set boundaries; Shift+L repeats.";root.append(hint);
-+  const range=document.createElement("div");range.id="reviewLoopRange";range.setAttribute("aria-hidden","true");
-+  const marker=edge=>{const el=document.createElement("span");el.className="review-loop-edge";el.dataset.edge=edge;el.textContent=edge.toUpperCase();el.setAttribute("aria-hidden","true");return el;};
++  const hint=document.createElement("small");root.append(hint);
++  // Contextual action appears only while a segment exists. No extra permanent
++  // control; this also works in 2D and on touch screens outside Review.
++  const prompt=document.createElement("div");prompt.id="reviewLoopPrompt";prompt.className="review-loop-prompt";prompt.hidden=true;
++  const promptText=document.createElement("span");promptText.setAttribute("role","status");
++  const next=button("reviewLoopNext","Set B",()=>{
++    if(loop.a===null)onMark("a");else if(!loop.valid)onMark("b");else onToggle();
++  });
++  const dismiss=button("reviewLoopPromptClear","×",onClear);dismiss.setAttribute("aria-label","Clear A–B segment");
++  prompt.append(promptText,next,dismiss);rail.closest(".controls")?.append(prompt);
++  const range=document.createElement("div");range.id="reviewLoopRange";
++  const grip=document.createElement("button");grip.type="button";grip.className="review-loop-grip";grip.setAttribute("aria-label","Move A–B selection");grip.title="Drag to move the entire A–B selection";range.append(grip);
++  const marker=edge=>{const el=document.createElement("button");el.type="button";el.className="review-loop-edge";el.dataset.edge=edge;el.textContent=edge.toUpperCase();el.setAttribute("aria-label","Move "+edge.toUpperCase()+" boundary");el.title="Drag "+edge.toUpperCase()+" boundary";return el;};
 +  const edgeA=marker("a"),edgeB=marker("b");rail.append(range,edgeA,edgeB);
++  let dragging=null;
++  function railTime(clientX){
++    const box=rail.getBoundingClientRect();return box.width>0?loop.start+(clientX-box.left)/box.width*(loop.end-loop.start):null;
++  }
++  function bindDrag(el,which){
++    el.addEventListener("pointerdown",e=>{
++      if(!loop.ready||dragging||e.button!==0&&e.pointerType!=="touch")return;
++      const t=railTime(e.clientX);if(!Number.isFinite(t))return;
++      e.stopPropagation();e.preventDefault();dragging={which,id:e.pointerId,x:e.clientX,time:t,a:loop.a,b:loop.b,enabled:loop.enabled,moved:false,state:null};
++      try{el.setPointerCapture(e.pointerId);}catch{}
++    });
++    el.addEventListener("pointermove",e=>{
++      const d=dragging;if(!d||d.id!==e.pointerId)return;e.stopPropagation();e.preventDefault();
++      if(!d.moved&&Math.abs(e.clientX-d.x)<3)return;
++      if(!d.moved){d.moved=true;d.state=onDragStart();rail.dataset.loopDragging="true";}
++      const t=railTime(e.clientX);if(Number.isFinite(t)&&loop.drag(d.which,t-d.time,d.a,d.b))refresh();
++    });
++    const finish=(e,cancelled)=>{
++      const d=dragging;if(!d||d.id!==e.pointerId)return;e.stopPropagation();e.preventDefault();dragging=null;rail.dataset.loopDragging="false";
++      if(d.moved){
++        if(cancelled){loop.a=d.a;loop.b=d.b;loop.enabled=d.enabled;refresh();}
++        onDragEnd(d.state,!cancelled);
++      }
++    };
++    el.addEventListener("pointerup",e=>finish(e,false));el.addEventListener("pointercancel",e=>finish(e,true));el.addEventListener("lostpointercapture",e=>finish(e,true));
++    // Do not bubble a synthetic click to the normal rail scrub or bomb hit.
++    el.addEventListener("click",e=>{e.preventDefault();e.stopPropagation();});
++    el.addEventListener("keydown",e=>{
++      if(!["ArrowLeft","ArrowRight"].includes(e.key))return;e.preventDefault();e.stopPropagation();
++      const saved=onDragStart(),amount=(e.key==="ArrowLeft"?-1:1)*(e.shiftKey?1:.1);loop.drag(which,amount);refresh();onDragEnd(saved,true);
++    });
++  }
++  bindDrag(edgeA,"a");bindDrag(edgeB,"b");bindDrag(grip,"range");
 +  function refresh(){
 +    const fmt=t=>t===null?"—":preciseClock(t-loop.start);
 +    status.textContent=!loop.ready?"Open a recording first.":`A ${fmt(loop.a)} · B ${fmt(loop.b)}`+(loop.valid?` · ${((loop.b-loop.a)).toFixed(3)} s`:loop.a!==null&&loop.b!==null?" · B must be after A (≥ 50 ms)":"");
 +    a.disabled=b.disabled=!loop.ready;go.disabled=loop.a===null;toggle.disabled=!loop.valid;clear.disabled=loop.a===null&&loop.b===null;
-+    toggle.textContent=loop.enabled?"Stop repeat":"Repeat A–B";toggle.setAttribute("aria-pressed",String(loop.enabled));
++    toggle.textContent=loop.enabled?"Stop repeat · Shift+L":"Repeat A–B · Shift+L";toggle.setAttribute("aria-pressed",String(loop.enabled));
++    a.title="Set start point · Shift+I";b.title="Set end point · Shift+O";toggle.title="Toggle segment repetition · Shift+L";
++    prompt.hidden=!loop.ready||loop.a===null&&loop.b===null;
++    let message,action;
++    if(loop.a===null){message=loop.b===null?"Seek to the start, then Set A (Shift+I).":"B set · Seek to an earlier start";action="Set A · Shift+I";}
++    else if(!loop.valid){message=loop.b===null?"A set · Seek to the end of the segment":"B must be after A · Seek to a later end";action="Set B · Shift+O";}
++    else if(loop.enabled){message="Repeating A–B · "+(loop.b-loop.a).toFixed(2)+" s";action="Stop · Shift+L";}
++    else{message="A–B ready · "+(loop.b-loop.a).toFixed(2)+" s";action="Repeat · Shift+L";}
++    promptText.textContent=loop.valid?"A–B · "+(loop.b-loop.a).toFixed(2)+"s":loop.a===null?"B set":loop.b===null?"A set":"B ≤ A";
++    promptText.title=message+(loop.valid?" · Drag A or B to resize; drag the purple top strip to move the segment.":"");
++    const [label,keys]=action.split(" · ");const shortcut=document.createElement("kbd");shortcut.textContent=" · "+keys;next.replaceChildren(document.createTextNode(label),shortcut);next.title=message+" · "+action;next.setAttribute("aria-pressed",String(loop.enabled));prompt.dataset.repeating=String(loop.enabled);
++    hint.textContent=message+(loop.valid&&!loop.enabled?" · Use Repeat then Play.":" · "+action);
 +    range.hidden=!loop.valid;
 +    if(loop.valid){range.style.left=100*(loop.a-loop.start)/(loop.end-loop.start)+"%";range.style.width=100*(loop.b-loop.a)/(loop.end-loop.start)+"%";}
 +    range.dataset.enabled=String(loop.enabled);
-+    for(const [el,t] of [[edgeA,loop.a],[edgeB,loop.b]]){el.hidden=t===null;if(t!==null)el.style.left=100*(t-loop.start)/(loop.end-loop.start)+"%";}
++    for(const [el,t] of [[edgeA,loop.a],[edgeB,loop.b]]){el.hidden=t===null;if(t!==null){el.style.left=100*(t-loop.start)/(loop.end-loop.start)+"%";el.setAttribute("aria-label","Move "+el.dataset.edge.toUpperCase()+" boundary at "+fmt(t));}}
 +  }
 +  refresh();return {refresh};
 +}
@@ -23338,10 +23528,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..5d98f8c
+index 0000000..cd0295a
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3205 @@
+@@ -0,0 +1,3233 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -23878,7 +24068,7 @@ index 0000000..5d98f8c
 +/* World overlays < recorded text < aiming marks. Both canvases are transparent. */
 +#hudUnderlay { z-index: 1; }
 +#hudAim { z-index: 3; }
-+#noFrame { z-index: 4; }
++#noFrame { z-index: 0; pointer-events: none; }
 +#classicTarget {
 +  position: absolute;
 +  bottom: 0;
@@ -26547,6 +26737,34 @@ index 0000000..5d98f8c
 +/* Private FASTCUP damage evidence only appears on the original POV owner. */
 +#viewer .follow-adr,#viewer .scoreboard-adr[data-adr-reports]{color:#a7d8c6;font-variant-numeric:tabular-nums;white-space:nowrap}
 +#viewer .scoreboard-adr{font-variant-numeric:tabular-nums}
++/* Guided repeat controls appear only for a marked segment, then provide an
++   obvious repeat/stop action. No permanent toolbar growth. */
++#viewer .review-loop-prompt{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 8px;padding:4px 6px;margin-top:3px;background:#1a2030;border-top:1px solid #46375d;color:#d4c2ed;font-size:12px;line-height:1.2}
++#viewer .review-loop-prompt[hidden],#viewer[data-profile="clean"] .review-loop-prompt{display:none!important}
++#viewer .review-loop-prompt span{min-width:0;overflow-wrap:anywhere}
++#viewer .review-loop-prompt button{min-height:28px;padding:3px 8px;font-size:11px;color:#dfcfff;background:#342948;border:1px solid #66518d}
++#viewer .review-loop-prompt button[aria-pressed="true"]{background:#554077}
++#viewer .review-loop-prompt #reviewLoopPromptClear{min-width:27px;font-size:15px;line-height:1;padding:2px 6px;background:transparent}
++@media (max-width:700px){#viewer .review-loop-prompt{font-size:10px;gap:3px 5px}#viewer .review-loop-prompt button{min-height:32px;font-size:10px}}
++@media (pointer:coarse){#viewer .review-loop-prompt button{min-height:38px}}
++/* The thin purple top strip moves the selection; the rest of the rail still
++   scrubs and activates round/bomb events. Edge handles resize directly. */
++#viewer #reviewLoopRange .review-loop-grip{position:absolute;inset:0 0 auto;height:9px;min-height:0;min-width:0;padding:0;border:0;border-radius:0;background:#bba2ed80;cursor:grab;pointer-events:auto;touch-action:none}
++#viewer .review-loop-edge{display:flex;align-items:center;justify-content:center;min-width:16px;min-height:17px;padding:1px 3px;border:1px solid #e8d8ff;cursor:ew-resize;pointer-events:auto;touch-action:none;font-size:10px}
++#viewer #timelineRail[data-loop-dragging="true"] .review-loop-grip{cursor:grabbing;background:#dfc5ff}
++#viewer .review-loop-edge:focus-visible,#viewer #reviewLoopRange .review-loop-grip:focus-visible{outline:2px solid white;outline-offset:1px}
++@media (pointer:coarse){#viewer .review-loop-edge{min-width:22px;min-height:24px}#viewer #reviewLoopRange .review-loop-grip{height:13px}}
++/* Fit into the existing transport rather than adding a permanent row. */
++#viewer .cinema-transport .review-loop-prompt{flex:none;flex-wrap:nowrap;gap:3px;padding:2px 3px;margin:0;background:#1a2030;border:1px solid #46375d;border-radius:5px;font-size:10px;white-space:nowrap;line-height:1}
++#viewer .cinema-transport .review-loop-prompt button{min-height:25px;padding:3px 5px}
++#viewer .cinema-transport .review-loop-prompt #reviewLoopPromptClear{min-width:20px;min-height:22px;font-size:13px}
++#viewer .review-loop-prompt kbd{font-size:9px;color:#c5b5d6;font-family:inherit}
++#viewer #reviewLoopRange .review-loop-grip{left:50%;right:auto;width:100%;min-width:16px;transform:translateX(-50%)}
++#viewer .review-loop-edge[data-edge="a"]{top:9px;transform:translateX(-100%)}
++#viewer .review-loop-edge[data-edge="b"]{top:9px;transform:none}
++@media (max-width:1100px){#viewer .review-loop-prompt kbd{display:none}}
++@media (max-width:700px){#viewer .cinema-transport .review-loop-prompt{order:6;gap:3px}#viewer .cinema-transport .review-loop-prompt span{display:none}}
++@media (pointer:coarse){#viewer .cinema-transport .review-loop-prompt button{min-height:34px}}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -32785,6 +33003,65 @@ index 0000000..9c9ef4a
 + const hits=[];for(let t=meta.start;t<meta.end;t+=.4){const f=JSON.parse(decoder.frame(t)),p=f.pov;if(!p?.origin||!p?.angles)continue;const [pitch,yaw]=p.angles.map(x=>x*Math.PI/180),dir=[Math.cos(pitch)*Math.cos(yaw),Math.cos(pitch)*Math.sin(yaw),-Math.sin(pitch)];for(const c of f.corpses||[]){const d=c.origin.map((x,i)=>x-p.origin[i]),len=Math.hypot(...d),dot=d.reduce((s,x,i)=>s+x*dir[i],0)/len;if(len>30&&len<280&&dot>.85)hits.push({t,slot:c.slot,model:c.model,seq:c.sequence,len,dot,score:dot-len/1500,time:c.time,cam:p.origin,origin:c.origin,fallback:c.modelFallback});}}
 + hits.sort((a,b)=>b.score-a.score);const best=hits.find(x=>x.fallback);if(process.env.CORPSE_HITS)fs.writeFileSync(file.replace(/\.dem$/,'-fixed-hits.json'),JSON.stringify(hits.slice(0,200)));console.log('PASS actual POV',file,raw.length,'corpse records',substitutions.length,'stock replacements; reset/rewind, first visible fallback candidate',best);decoder.free();
 +}
+diff --git a/web/test-pov-local-body-browser.mjs b/web/test-pov-local-body-browser.mjs
+new file mode 100644
+index 0000000..063e892
+--- /dev/null
++++ b/web/test-pov-local-body-browser.mjs
+@@ -0,0 +1,31 @@
++import fs from 'node:fs/promises';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
++const run=promisify(execFile), root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/',assets=process.env.REPLAY_ASSETS;const manifest=JSON.parse(await fs.readFile(assets+'/manifest.json'));const pending=new Map();const getAsset=async key=>{if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{} if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);};
++const backend=process.env.BACKEND||'webgpu',args=backend==='webgl2'?['--no-sandbox','--disable-webgpu','--enable-unsafe-swiftshader','--use-angle=swiftshader']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++try{
++ const p=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];p.on('pageerror',e=>errors.push(e.message));await p.route(root+'**',async r=>{const key=r.request().url().slice(root.length),body=key==='manifest.json'?await fs.readFile(assets+'/manifest.json'):await getAsset(key);return r.fulfill(body?{body,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404})});
++ await p.addInitScript(()=>{const post=Worker.prototype.postMessage;Worker.prototype.postMessage=function(m,...a){if(m.kind==='render')window.lastRenderFrame=m.frame;return post.call(this,m,...a);};});
++ await p.goto(process.env.REPLAY_URL);await p.locator('#demo').setInputFiles(process.env.REPLAY_POV);await p.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:180000});
++ await p.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ async function seek(t){await p.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);}
++ const pose=()=>p.locator('#view3d').evaluate(e=>JSON.parse(e.dataset.cameraPose));
++ const at=async t=>p.waitForFunction(t=>Math.abs(Number(document.querySelector('#view3d').dataset.replayFrameTime)-t)<.04,t,{timeout:120000});
++ const dist=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
++ const t=1207.117;await seek(t);await p.locator('#view3').click();await at(t);const first=await pose();assert.equal(first.firstPersonPlayer,1);assert.equal(first.recorded,true);
++ let frame=await p.evaluate(()=>window.lastRenderFrame);const own=frame.players.find(x=>x.slot===1);assert.equal(own.positionSource,'recordedLocalSimulation');assert.deepEqual(own.origin,frame.pov.simulationOrigin);assert.deepEqual(own.packetOrigin,[0,0,0]);assert(dist(first.origin,own.origin)<24);
++ // C cycles in-eye → chase → free. Chase must be next to the real owner
++ // near the stairs, not next to map origin (the transformer).
++ await p.keyboard.press('c');await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return document.querySelector('#viewer').dataset.cameraMode==='chase'&&c.firstPersonPlayer===null&&c.renderedPlayers?.includes(1);},null,{timeout:120000});const chase=await pose();assert(dist(chase.origin,own.origin)<100,JSON.stringify(chase.origin));
++ await p.screenshot({path:'/tmp/pov-local-body-chase-'+backend+'.png'});
++ await p.keyboard.press('c');await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.directorSource==='freeCamera'&&c.renderedPlayers?.includes(1);});
++ const free=await pose();assert.deepEqual(free.origin,chase.origin);frame=await p.evaluate(()=>window.lastRenderFrame);assert.deepEqual(frame.players.find(x=>x.slot===1).origin,own.origin);
++ await p.keyboard.press("Shift+I");assert.match(await p.locator("#shortcutToast").textContent(),/Set B/);assert.equal(await p.locator("#viewer").getAttribute("data-camera-mode"),"free");await p.locator("#reviewLoopPromptClear").click();
++ // Look from a different recorded player's perspective. The owner's world
++ // model remains at exactly the same recorded simulation position.
++ const other=p.locator(".player:not([data-slot='1']):not([disabled])").first();const otherSlot=Number(await other.getAttribute('data-slot'));assert(otherSlot>1);
++ await other.click();await p.waitForFunction(slot=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.firstPersonPlayer===slot&&c.renderedPlayers?.includes(1);},otherSlot);
++ frame=await p.evaluate(()=>window.lastRenderFrame);assert.deepEqual(frame.players.find(x=>x.slot===1).origin,own.origin);
++ // After death, the other camera's simulation origin must not move the
++ // recorder; the real ClCorpse receipt has its independent position.
++ await seek(1232);await p.locator(".player[data-slot='1']").click();await at(1232);await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}').recordedCorpses?.some(x=>x.slot===1),null,{timeout:120000});const corpse=(await pose()).recordedCorpses.find(x=>x.slot===1);assert.deepEqual(corpse.origin,[-606.6640625,-883.3828125,-278.9765625]);frame=await p.evaluate(()=>window.lastRenderFrame);assert(!frame.players.some(x=>x.slot===1));
++ await seek(t);await at(t);frame=await p.evaluate(()=>window.lastRenderFrame);assert.deepEqual(frame.players.find(x=>x.slot===1).origin,own.origin);assert.deepEqual(errors,[]);console.log('PASS',backend,'actual Train screenshot time, in-eye, chase, free, other player, corpse, rewind; local pose',own.origin);
++}finally{await browser.close();}
+diff --git a/web/test-pov-local-body.mjs b/web/test-pov-local-body.mjs
+new file mode 100644
+index 0000000..e625e97
+--- /dev/null
++++ b/web/test-pov-local-body.mjs
+@@ -0,0 +1,16 @@
++import fs from "node:fs";import assert from "node:assert/strict";
++import {initSync,Replay} from "./pkg/cstrike_web.js";
++initSync({module:fs.readFileSync(new URL("./pkg/cstrike_web_bg.wasm",import.meta.url))});
++const decode=file=>{const r=new Replay(new Uint8Array(fs.readFileSync(file)));while(!r.step(64)){}return r;};
++const replay=decode(process.argv[2]),meta=JSON.parse(replay.metadata());assert.equal(meta.hltv,false);assert.equal(meta.localSlot,1);
++const times=[1207.117,1207.127,1207.5,1215,1240];
++const records=times.map(t=>JSON.parse(replay.frame(t)));
++for(const f of records){const p=f.players.find(p=>p.slot===meta.localSlot);assert(p);assert.equal(p.positionSource,"recordedLocalSimulation");assert.deepEqual(p.origin,f.pov.simulationOrigin);assert.deepEqual(p.velocity,f.pov.simulationVelocity);assert.deepEqual(p.packetOrigin,[0,0,0]);assert(Math.hypot(...p.origin)>500);}
++assert.equal(records[0].players.find(p=>p.slot===1).sequence,56);
++const dead=JSON.parse(replay.frame(1232));assert.equal(dead.pov.cameraPlayer,4);assert(!dead.players.some(p=>p.slot===1),"zero-origin ghost eliminated while observing another player");const corpse=dead.corpses.find(p=>p.slot===1);assert.deepEqual(corpse.origin,[-606.6640625,-883.3828125,-278.9765625]);assert.notDeepEqual(corpse.origin,dead.pov.simulationOrigin);assert(dead.players.some(p=>p.slot===4));
++const preCorpse=JSON.parse(replay.frame(1409.172));assert(!preCorpse.players.some(p=>p.slot===1),"do not draw a dead zero-origin body before a corpse is received");
++assert.deepEqual(JSON.parse(replay.frame(times[0])),records[0],"backward seek restores exact local actor");
++replay.free();console.log("PASS exact screenshot time, recorded simulated position/velocity, spectator isolation, actual corpse and seek");
++if(process.argv[3]){
++ const h=decode(process.argv[3]);const m=JSON.parse(h.metadata());assert(m.hltv);const f=JSON.parse(h.frame(178.7));assert(f.players.length);assert(f.players.every(p=>!p.positionSource&&!p.packetOrigin));h.free();console.log("PASS HLTV players retain packet-origin semantics");
++}
 diff --git a/web/test-pov-no-radar-zoom-browser.mjs b/web/test-pov-no-radar-zoom-browser.mjs
 new file mode 100644
 index 0000000..011bca4
@@ -35117,12 +35394,59 @@ index 0000000..b939a19
 + }
 + assert.deepEqual(errors,[]);
 +}finally{await browser.close();}
+diff --git a/web/test-review-loop-guidance-browser.mjs b/web/test-review-loop-guidance-browser.mjs
+new file mode 100644
+index 0000000..35631fb
+--- /dev/null
++++ b/web/test-review-loop-guidance-browser.mjs
+@@ -0,0 +1,41 @@
++import {chromium} from "playwright";import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage"]});
++try{
++ for(const [w,h] of [[1440,900],[390,844]]){
++  const page=await browser.newPage({viewport:{width:w,height:h},isMobile:w<600,hasTouch:w<600,deviceScaleFactor:w<600?3:1});const errors=[];page.on("pageerror",e=>errors.push(e.message));
++  await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++  await page.goto(process.env.REPLAY_URL);await page.locator("#demo").setInputFiles(process.env.REPLAY_DEM);await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++  const base=await page.locator("#seek").evaluate(e=>+e.min),a=base+12,b=a+1.25;
++  const seek=async t=>page.locator("#seek").evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++  const toast=page.locator("#shortcutToast"),prompt=page.locator("#reviewLoopPrompt"),next=page.locator("#reviewLoopNext");
++  assert(await prompt.isHidden());await page.keyboard.press("Shift+L");assert.match(await toast.textContent(),/Set A.*Set B|Set A.*and B/);
++  await seek(a);
++  if(w<600){await page.locator("#mobileMore").tap();await page.locator("#control-tab-review").tap();const group=page.locator("#reviewLoopA").locator("xpath=ancestor::details[1]");if(!(await group.evaluate(e=>e.open)))await group.locator("summary").tap();await page.locator("#reviewLoopA").tap();await page.locator("#controlPanelClose").tap();}
++  else{await page.keyboard.press("Shift+I");}
++  assert(await prompt.isVisible());assert.match(await next.textContent(),/Set B · Shift\+O/);assert.match(await toast.textContent(),/Set B: Shift\+O/);
++  await seek(b);await next.click();assert.match(await next.textContent(),/Repeat · Shift\+L/);assert.match(await toast.textContent(),/Shift\+L to repeat/);
++  await next.click();assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"true");assert.match(await toast.textContent(),/Space to play.*Shift\+L to stop/);assert.match(await next.textContent(),/Stop · Shift\+L/);
++  if(w>=600){
++    // Zoom around the selection. Actual pointer drags operate on the full
++    // scrolled rail coordinate system without scrubbing the playhead.
++    const timeline=page.locator("#timelineViewport");const rect=await timeline.boundingBox();
++    await page.mouse.move(rect.x+rect.width*.02,rect.y+rect.height*.5);await page.mouse.wheel(0,-1200);await page.waitForTimeout(100);
++    const rail=page.locator("#timelineRail"),range=page.locator("#reviewLoopRange");
++    await timeline.evaluate((e,t)=>{const rail=document.querySelector("#timelineRail"),start=+document.querySelector("#seek").min,end=+document.querySelector("#seek").max;e.scrollLeft=(t-start)/(end-start)*rail.clientWidth-e.clientWidth/2;},a);
++    const before=await range.evaluate(e=>[parseFloat(e.style.left),parseFloat(e.style.width)]);
++    const geom=await rail.boundingBox(),grip=await page.locator(".review-loop-grip").boundingBox();assert(grip&&geom);
++    await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);await page.mouse.down();await page.mouse.move(grip.x+grip.width/2+40,grip.y+grip.height/2,{steps:5});await page.mouse.up();
++    const moved=await range.evaluate(e=>[parseFloat(e.style.left),parseFloat(e.style.width)]);assert(moved[0]>before[0]+.001);assert(Math.abs(moved[1]-before[1])<.00001);
++    const edge=await page.locator(".review-loop-edge[data-edge=b]").boundingBox();await page.mouse.move(edge.x+edge.width/2,edge.y+edge.height/2);await page.mouse.down();await page.mouse.move(edge.x+edge.width/2+20,edge.y+edge.height/2,{steps:5});await page.mouse.up();
++    const resized=await range.evaluate(e=>[parseFloat(e.style.left),parseFloat(e.style.width)]);assert(resized[1]>moved[1]);assert.equal(await range.getAttribute("data-enabled"),"true");
++    // restore original interval using direct explicit marks.
++    await page.locator("#reviewLoopPromptClear").click();await seek(a);await page.keyboard.press("Shift+I");await seek(b);await next.click();await next.click();
++    await page.locator("#timelineZoomReset").click();await page.screenshot({path:"/tmp/ab-guided-actual.png"});
++  }
++
++  await page.locator("#play").click();await page.waitForFunction(({a,b})=>{const t=+document.querySelector("#seek").value;if(window.loopBefore!==undefined&&t<window.loopBefore-.15)window.loopWraps=(window.loopWraps||0)+1;window.loopBefore=t;return window.loopWraps>=1&&t>=a&&t<b;},{a,b},{timeout:20000});await page.locator("#play").click();
++  await page.keyboard.press("Shift+L");assert.equal(await page.locator("#reviewLoopRange").getAttribute("data-enabled"),"false");assert.match(await toast.textContent(),/repeat off/);
++  await page.locator("#reviewLoopPromptClear").click();assert(await prompt.isHidden());assert.deepEqual(errors,[]);
++  console.log("PASS guided Set A/B, Repeat/Stop, keyboard notices and real looping on",w,h);await page.close();
++ }
++}finally{await browser.close();}
 diff --git a/web/test-review-loop.mjs b/web/test-review-loop.mjs
 new file mode 100644
-index 0000000..9284e2d
+index 0000000..7b2862a
 --- /dev/null
 +++ b/web/test-review-loop.mjs
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,23 @@
 +import assert from "node:assert/strict";
 +import {ReviewLoop} from "./replay-review-loop.js";
 +const r=new ReviewLoop();
@@ -35140,6 +35464,12 @@ index 0000000..9284e2d
 +r.clear();assert.equal(r.ready,true);assert.equal(r.valid,false);assert.equal(r.enabled,false);
 +r.reset();assert.equal(r.ready,false);
 +console.log("PASS review interval boundaries, wrap, manual seeking, prefix upgrade, reset");
++const movable=new ReviewLoop();movable.setBounds(0,100);movable.setEdge("a",10);movable.setEdge("b",20);movable.toggle();
++assert(movable.drag("range",95));assert.equal(movable.a,90);assert.equal(movable.b,100);assert(movable.enabled);
++assert(movable.drag("range",-100));assert.equal(movable.a,0);assert.equal(movable.b,10);
++movable.drag("a",20);assert(movable.valid);assert(movable.b-movable.a>=.05);
++movable.drag("b",-20);assert(movable.valid);assert(movable.enabled);
++console.log("PASS draggable selection clamped to recording, duration and repeat preserved");
 diff --git a/web/test-review-moments.mjs b/web/test-review-moments.mjs
 new file mode 100644
 index 0000000..61bba67
