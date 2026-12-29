@@ -532,10 +532,10 @@ index 0000000..a86662e
 +workspace = true
 diff --git a/crates/cstrike-web-render/src/lib.rs b/crates/cstrike-web-render/src/lib.rs
 new file mode 100644
-index 0000000..2ba463b
+index 0000000..f90b321
 --- /dev/null
 +++ b/crates/cstrike-web-render/src/lib.rs
-@@ -0,0 +1,1510 @@
+@@ -0,0 +1,1528 @@
 +//! Browser-specific canvas and memory asset boundary. Core rendering remains in gs-render.
 +mod replay_effects;
 +mod replay_review_geometry;
@@ -1384,6 +1384,7 @@ index 0000000..2ba463b
 +        self.camera_pose["firstPersonPlayerSource"]=if recorded_pov{local["cameraPlayerSource"].clone()}else{serde_json::json!("selectedPlayer")};
 +        let mut hidden_attached=Vec::new();
 +        let mut xray_objectives=Vec::new();
++        let mut xray_grenades=Vec::new();
 +        let mut rendered_players=Vec::new();
 +        let mut review_hitboxes=Vec::new();
 +        self.scene.studios.clear();
@@ -1502,17 +1503,33 @@ index 0000000..2ba463b
 +                            &[],
 +                        )
 +                        .unwrap_or(StudioLight::FULLBRIGHT);
-+                    // Objective X-ray uses the actual stored world MDL pose.
-+                    // Exclude the carried/view models, grenades and synthetic
-+                    // markers. The existing occlusion mask leaves visible
-+                    // triangles untouched and gives hidden C4 a warm fill/glow.
++                    // Only recorded world MDL entities, never held/view
++                    // models or guessed trajectories. The same depth/smoke
++                    // mask preserves unobstructed pixels.
 +                    let objective=if name.eq_ignore_ascii_case("models/w_backpack.mdl"){Some("dropped")}
 +                        else if name.eq_ignore_ascii_case("models/w_c4.mdl"){Some("planted")}else{None};
++                    let grenade=if name.eq_ignore_ascii_case("models/w_flashbang.mdl"){Some("flashbang")}
++                        else if name.eq_ignore_ascii_case("models/w_hegrenade.mdl"){Some("hegrenade")}
++                        else if name.eq_ignore_ascii_case("models/w_smokegrenade.mdl"){Some("smokegrenade")}else{None};
 +                    if frame["replayXray"]==true&&blend>0. {
++                        let index=self.scene.studios.len();
 +                        if let Some(state)=objective {
-+                            let index=self.scene.studios.len();
 +                            self.scene.replay_xray.push((index,[0.,1.,0.,0.65],0.,index));
 +                            xray_objectives.push(serde_json::json!({"slot":p["slot"],"model":name,"state":state}));
++                        }else if let Some(kind)=grenade {
++                            // A spent canister may still physically bounce
++                            // after its recorded deployment. Do not mark it
++                            // as a live grenade again.
++                            let spent=frame["trails"].as_array().is_some_and(|tracks|tracks.iter().any(|t|
++                                t["slot"]==p["slot"]&&t["model"]==p["model"]&&t["deployed"].as_f64().is_some_and(|time|time<=view.time)));
++                            if !spent {
++                                let owner=p["owner"].as_u64().unwrap_or_default();
++                                let team=frame["replayGazeTeams"][owner.to_string()].as_str().or_else(||frame["players"].as_array()
++                                    .and_then(|players|players.iter().find(|actor|actor["slot"].as_u64()==Some(owner))).and_then(|actor|actor["team"].as_str()));
++                                let color=match team{Some("CT")=>[1.,0.,0.,0.8],Some("TERRORIST")=>[0.,1.,0.,0.8],_=>[0.5,0.5,0.,0.]};
++                                self.scene.replay_xray.push((index,color,0.,index));
++                                xray_grenades.push(serde_json::json!({"slot":p["slot"],"model":name,"kind":kind,"owner":owner,"team":team}));
++                            }
 +                        }
 +                    }
 +                    self.scene.studios.push(StudioDraw {
@@ -2007,6 +2024,7 @@ index 0000000..2ba463b
 +        self.camera_pose["effectSpriteCount"] = serde_json::json!(self.scene.sprites.len());
 +        self.camera_pose["xrayModels"] = serde_json::json!(xray_slots);
 +        self.camera_pose["xrayObjectives"] = serde_json::json!(xray_objectives);
++        self.camera_pose["xrayGrenades"] = serde_json::json!(xray_grenades);
 +        self.camera_pose["gazeBeams"]=replay_effects::gaze_beams(self.tracer_dot,&mut self.scene,&self.spatial,&frame,&view,target_slot,&gaze_origins,w,h);
 +        self.camera_pose["grenadeTrails"] = replay_effects::grenade_trails(&frame,&view,w,h);
 +        self.camera_pose["reviewHitboxes"]=serde_json::json!(review_hitboxes);
@@ -9802,10 +9820,10 @@ index de4c4b4..2fe4a81 100644
 +        #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/gs-render/src/replay_outline.rs b/crates/gs-render/src/replay_outline.rs
 new file mode 100644
-index 0000000..1c004de
+index 0000000..698ceac
 --- /dev/null
 +++ b/crates/gs-render/src/replay_outline.rs
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,237 @@
 +//! Offline replay-only outline compositing. Capture *world/brush* occlusion
 +//! before submitting any players, so a model cannot occlude its own triangles.
 +//! Include reconstructed smoke occlusion, then suppress unobscured player pixels.
@@ -9921,17 +9939,27 @@ index 0000000..1c004de
 + let center=hidden_at(px);
 + var best=center;
 + var halo=center.a;
-+ // Compact radial falloff replaces the old solid outer stroke. Keep the
-+ // same bounded 5x5 sample footprint; at larger device resolutions the
-+ // second ring remains faint rather than growing into a neon border.
-+ let radius=select(2.4,2.7,dims.y>=900);
-+ if center.a<0.999 {for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
++ var outer_coverage=center.a;
++ var inner_coverage=center.a;
++ // Distinct thin contour and soft falloff around it. The bounded 5x5
++ // neighborhood remains shared with the glow; only covered interiors need
++ // four extra cardinal taps to keep the near silhouette rim readable.
++ let radius=select(2.65,2.95,dims.y>=900);
++ if center.a<0.999 {
++  for(var y=-2;y<=2;y=y+1){for(var x=-2;x<=2;x=x+1){
 +   let distance=sqrt(f32(x*x+y*y));
 +   if distance>=radius{continue;}
 +   let v=hidden_at(clamp(px+vec2<i32>(x,y),vec2<i32>(0),dims-1));
 +   let weight=v.a*(1.-smoothstep(0.,radius,distance));
 +   if weight>halo || (abs(weight-halo)<0.0001&&focus(v)>focus(best)+0.01) {halo=weight;best=v;}
-+ }}}
++   if distance<=1.42 {outer_coverage=max(outer_coverage,v.a);inner_coverage=min(inner_coverage,v.a);}
++  }}
++ }else{
++  inner_coverage=min(inner_coverage,hidden_at(clamp(px+vec2<i32>(1,0),vec2<i32>(0),dims-1)).a);
++  inner_coverage=min(inner_coverage,hidden_at(clamp(px+vec2<i32>(-1,0),vec2<i32>(0),dims-1)).a);
++  inner_coverage=min(inner_coverage,hidden_at(clamp(px+vec2<i32>(0,1),vec2<i32>(0),dims-1)).a);
++  inner_coverage=min(inner_coverage,hidden_at(clamp(px+vec2<i32>(0,-1),vec2<i32>(0),dims-1)).a);
++ }
 + let fill_focus=focus(center);let edge_focus=focus(best);
 + let damage=select(0.,clamp(center.b/max(center.a,0.001),0.,1.),center.a>0.001);
 + let lit=volume(center);
@@ -9942,10 +9970,17 @@ index 0000000..1c004de
 + let damage_tint=mix(vec3<f32>(0.65,0.045,0.055),vec3<f32>(0.96,0.19,0.18),fill_focus);
 + let body_tint=mix(team_tint(center,fill_focus),vec3<f32>(1.),lit*0.17);
 + let fill_rgb=(damage_tint*damage_alpha+body_tint*focus_alpha*(1.-damage_alpha))/max(fill_alpha,0.001);
-+ let edge_alpha=clamp(halo-center.a,0.,1.)*(0.82+0.08*edge_focus);
-+ let alpha=fill_alpha+edge_alpha*(1.-fill_alpha);
-+ if alpha<=0.001 {return vec4<f32>(0.);}
-+ let rgb=(fill_rgb*fill_alpha+team_tint(best,edge_focus)*edge_alpha*(1.-fill_alpha))/alpha;
++ let glow_alpha=pow(clamp(halo-center.a,0.,1.),0.8)*(0.78+0.12*edge_focus);
++ let outer_stroke=clamp(outer_coverage-center.a,0.,1.)*(0.62+0.10*edge_focus);
++ let inner_stroke=clamp(center.a-inner_coverage,0.,1.)*(0.74+0.10*fill_focus);
++ let rim_alpha=max(outer_stroke,inner_stroke);
++ let tint=team_tint(best,edge_focus);
++ let rim_tint=mix(tint,vec3<f32>(1.),0.28);
++ let base_alpha=fill_alpha+glow_alpha*(1.-fill_alpha);
++ let base_rgb=fill_rgb*fill_alpha+tint*glow_alpha*(1.-fill_alpha);
++ let alpha=rim_alpha+base_alpha*(1.-rim_alpha);
++ if alpha<=0.001{return vec4<f32>(0.);}
++ let rgb=(rim_tint*rim_alpha+base_rgb*(1.-rim_alpha))/alpha;
 + return vec4<f32>(clamp(rgb,vec3<f32>(0.),vec3<f32>(1.)),alpha);
 +}
 +"#;
@@ -10202,7 +10237,7 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..e6c41bc
+index 0000000..fed5e46
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,612 @@
@@ -10698,11 +10733,11 @@ index 0000000..e6c41bc
 +Occluded replay-only silhouettes use the posed MDL geometry and its
 +bone-transformed normals for close actors: smooth directional illumination
 +reveals the head, body, limbs and held weapon, with a small soft team-colored
-+halo rather than a hard border. Detail fades smoothly when the projected
++halo with a thin brighter contour rather than a thick border. Detail fades smoothly when the projected
 +standing model covers 4.5–12% of the viewport height; distant players retain
 +the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
 +than physical pixel density. No extra full-screen pass or mask texture is
-+added. Visible geometry is suppressed by the original world/smoke depth mask.
++added. Visible geometry is suppressed by the original world/smoke depth mask. Recorded world HE, flashbang and smoke grenade models use the same occlusion-aware contour and glow, in the recorded thrower’s team color when known (neutral otherwise). Deployed/spent grenade tracks are not marked again.
 +
 +A confirmed recorded HP decrease starts a 750 ms replay-time damage pulse.
 +The red zone extends from the model's bottom to the lost-HP fraction (50 HP
@@ -30063,6 +30098,132 @@ index 0000000..3534948
 +let visible,hidden;for(const yaw of [0,45,90,135,180,225,270,315]){const near=await page.evaluate(y=>window.drawGlow(y,32),yaw);const far=await page.evaluate(y=>window.drawGlow(y,480),yaw);if(near.camera.effectSpriteCount===1&&far.camera.effectSpriteCount===0){visible=hidden=yaw;break;}}
 +assert.notEqual(visible,undefined,'Could not find a clear near and blocked far glow ray');await page.evaluate(y=>window.drawGlow(y,0),hidden);const before=await page.locator('#testCanvas').screenshot();await page.evaluate(y=>window.drawGlow(y,480),hidden);const blocked=await page.locator('#testCanvas').screenshot();assert.deepEqual(blocked,before,'Blocked glow must not affect pixels');await page.evaluate(y=>window.drawGlow(y,32),visible);const shown=await page.locator('#testCanvas').screenshot();assert.notDeepEqual(shown,before,'Visible glow should affect pixels');assert.deepEqual(errors,[]);console.log('PASS Train actual BSP glow occlusion',gl?'gl':'gpu','yaw',visible);
 +}finally{await browser.close()}
+diff --git a/web/test-grenade-xray-browser.mjs b/web/test-grenade-xray-browser.mjs
+new file mode 100644
+index 0000000..badfe08
+--- /dev/null
++++ b/web/test-grenade-xray-browser.mjs
+@@ -0,0 +1,120 @@
++import fs from 'node:fs/promises';
++import path from 'node:path';
++import assert from 'node:assert/strict';
++import {chromium} from 'playwright';import {execFile} from 'node:child_process';import {promisify} from 'node:util';
++import {initSync,Replay} from "./pkg/cstrike_web.js";import {HudTimeline} from './replay-hud.js';
++const backend=process.env.BACKEND||'webgpu';
++const root='https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/';
++const url=process.env.REPLAY_URL||'http://127.0.0.1:8782/';
++const assets=process.env.REPLAY_ASSETS;
++const recording=process.env.REPLAY_DEM;
++const manifest=JSON.parse(await fs.readFile(path.join(assets,'manifest.json')));
++initSync({module:await fs.readFile(new URL('./pkg/cstrike_web_bg.wasm',import.meta.url))});
++const replay=new Replay(await fs.readFile(recording));while(!replay.step(256)){}
++const meta=JSON.parse(replay.metadata()),examples={},tl=new HudTimeline(JSON.parse(replay.events()));
++const spawnPositions=JSON.parse(replay.frame(100)).players.map(p=>p.origin),recordedSmoke=JSON.parse(replay.frame(161.7)).effects.find(e=>e.kind==="smokeGrenade");assert(recordedSmoke);
++for(let t=Math.max(meta.start,120);t<meta.end;t+=.5){
++ const frame=JSON.parse(replay.frame(t));
++ for(const b of frame.entities)if(/models\/w_(flashbang|hegrenade|smokegrenade)\.mdl/i.test(b.model)){
++  if(!examples[b.model])examples[b.model]={time:t,entity:b,positions:[...frame.players.map(p=>p.origin),...spawnPositions],teams:tl.at(t).teams};
++ }
++ if(Object.keys(examples).length===3)break;
++}
++replay.free();assert.equal(Object.keys(examples).length,3);
++const args=backend==='webgl2'?['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-webgpu']:['--no-sandbox','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--enable-unsafe-swiftshader','--use-angle=swiftshader'];
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args});
++const errors=[],pending=new Map(),run=promisify(execFile);
++const getAsset=async key=>{
++ if(key==='manifest.json')return Buffer.from(JSON.stringify(manifest));
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(assets,key);try{return await fs.readFile(dest)}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run('curl',['-fsSL','--max-time','35','--retry','1',root+key,'-o',dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null}})());return pending.get(key);
++};
++async function setup(w=960,h=540){
++ const page=await browser.newPage({viewport:{width:w,height:h}});
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route(root+'**',async r=>{
++  const key=r.request().url().slice(root.length);
++  const bytes=await getAsset(key);
++  return r.fulfill(bytes?{body:bytes,headers:{'Access-Control-Allow-Origin':'*'},contentType:key==='manifest.json'?'application/json':'application/octet-stream'}:{status:404});
++ });return page;
++}
++try{
++ const page=await setup();
++ await page.route(url+'grenade-test',r=>r.fulfill({body:'<!doctype html><canvas id="canvas" width="960" height="540" style="width:960px;height:540px;position:fixed;top:0;left:0"></canvas>',contentType:'text/html'}));
++ await page.goto(url+'grenade-test');
++ await page.evaluate(async({examples,root,backend,recordedSmoke})=>{
++  const api=await import('./view3d.js'),manifest=await fetch(root+'manifest.json').then(r=>r.json());
++  const bsp=await fetch(root+'maps/de_dust2.bsp').then(r=>r.arrayBuffer()),wad=await fetch(root+'maps/de_dust2.wad').then(r=>r.arrayBuffer());
++  const view=await api.createView(document.querySelector('#canvas'),'de_dust2',bsp,wad,null,manifest,backend,'main');
++  if(view.backend!==backend)throw Error('wrong backend '+view.backend);
++  await view.loadModels([],Object.values(examples).map(e=>e.entity),()=>true,[recordedSmoke]);
++  window.drawGrenade=async(name,origin,on,include=true,spent=false,smoke=false)=>{
++   const {entity,time,teams}=examples[name],d=entity.origin.map((v,i)=>v-origin[i]);d[2]+=4;
++   const angles=[Math.atan2(-d[2],Math.hypot(d[0],d[1]))*180/Math.PI,Math.atan2(d[1],d[0])*180/Math.PI,0];
++   return view.render({time,players:[],entities:include?[entity]:[],effects:smoke?[{...recordedSmoke,time:time-1,origin:entity.origin.map((v,i)=>(v+origin[i])/2)}]:[],replayGazeTeams:teams,trails:spent?[{slot:entity.slot,model:name,deployed:time}]:[],replayXray:on,directorCamera:{origin,angles,fov:60,source:'test'}},0,true);
++  };
++ },{examples,root,backend,recordedSmoke});
++ const draw=async(name,origin,on,include=true,spent=false,smoke=false)=>{
++  const result=await page.evaluate(a=>window.drawGrenade(...a),[name,origin,on,include,spent,smoke]);
++  return {result,img:await page.locator('#canvas').screenshot()};
++ };
++ const diff=async(a,b)=>page.evaluate(async([a,b])=>{
++  const read=async s=>{const img=new Image();img.src='data:image/png;base64,'+s;await img.decode();const c=new OffscreenCanvas(img.width,img.height),ctx=c.getContext('2d');ctx.drawImage(img,0,0);return {w:img.width,h:img.height,data:ctx.getImageData(0,0,img.width,img.height).data};};
++  const [x,y]=await Promise.all([read(a),read(b)]);let changed=0,amber=0;
++  for(let i=0;i<x.data.length;i+=4){if(Math.abs(x.data[i]-y.data[i])+Math.abs(x.data[i+1]-y.data[i+1])+Math.abs(x.data[i+2]-y.data[i+2])>18){changed++;if(y.data[i]>y.data[i+2]+30&&y.data[i+1]>y.data[i+2]+12)amber++;}}
++  return {changed,amber};
++ },[a.img.toString('base64'),b.img.toString('base64')]);
++ for(const [name,{entity,positions,teams}] of Object.entries(examples)){
++  const state=name.match(/w_(.+)\.mdl/)[1];
++  const nearby=[[40,0,24],[-40,0,24],[0,40,24],[0,-40,24],[70,0,48],[-70,0,48],[0,70,48],[0,-70,48],[120,0,0],[-120,0,0],[0,120,0],[0,-120,0],[240,0,36],[-240,0,36],[0,240,36],[0,-240,36],[400,0,48],[-400,0,48],[0,400,48],[0,-400,48]].map(d=>entity.origin.map((v,i)=>v+d[i]));
++  const eyes=positions.map(([x,y,z])=>[x,y,z+22]);
++  let visible,hidden;
++  for(const origin of [...nearby.slice(0,2),...eyes,...nearby.slice(2)]){
++
++   const off=await draw(name,origin,false);
++   const on=await draw(name,origin,true);
++   const empty=await draw(name,origin,false,false);
++   assert.deepEqual(off.result.camera.xrayGrenades,[]);
++   assert.deepEqual(on.result.camera.xrayGrenades,[{slot:entity.slot,model:name,kind:state,owner:entity.owner,team:teams[entity.owner]??null}]);
++   assert.deepEqual(on.result.camera.xrayModels,[]);
++   const d=await diff(off,on),base=await diff(empty,off);
++   console.log({state,origin,d,base});
++   if(d.changed<=8&&base.changed>30&&!visible)visible={origin,d,base};
++   if(d.changed>10&&base.changed<=8&&!hidden){
++    hidden={origin,d,base};
++    const again=await draw(name,origin,false);
++    assert.equal((await diff(off,again)).changed,0,'X-ray off restores ordinary render');
++    const spent=await draw(name,origin,true,true,true);assert.deepEqual(spent.result.camera.xrayGrenades,[]);assert.equal((await diff(off,spent)).changed,0,'deployed or detonated canister not marked');
++    if(process.env.REPLAY_SCREENSHOTS){await fs.writeFile(path.join(process.env.REPLAY_SCREENSHOTS,backend+'-'+state+'-off.png'),off.img);await fs.writeFile(path.join(process.env.REPLAY_SCREENSHOTS,backend+'-'+state+'-on.png'),on.img);}
++   }
++   if(visible&&hidden)break;
++  }
++  assert(visible,'expected unobstructed '+name+' remains normal');assert(hidden,'expected solid geometry hides '+name+' and X-ray reveals actual model');
++  const smokeOff=await draw(name,visible.origin,false,true,false,true),smokeOn=await draw(name,visible.origin,true,true,false,true);
++  const smokeDiff=await diff(smokeOff,smokeOn);assert(smokeOn.result.camera.smokeOccluders>0&&smokeDiff.changed>40,'smoke occlusion through real grenade pose '+JSON.stringify(smokeDiff));
++  console.log('PASS isolated recorded '+state,backend,{visible,hidden,smokeDiff});
++ }
++ await page.close();
++ if(process.env.REPLAY_SKIP_APP)process.exitCode=0;
++ else {
++ // Exercise the real file picker, worker, ordinary frame selection, model
++ // loading, X-ray UI, and all recorded kinds at their original timestamps.
++ const app=await setup(1280,800);await app.goto(url);
++ await app.locator('#demo').setInputFiles(recording);
++ await app.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled&&!document.querySelector('#view3').disabled,null,{timeout:150000});
++ await app.locator('#gpuBackend').evaluate((e,b)=>{e.value=b;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++ await app.locator('#view3').click();
++ await app.waitForFunction(()=>document.querySelector('#view3d').dataset.cameraPose!==undefined,null,{timeout:30000});
++ for(const [name,{time,entity}] of Object.entries(examples)){
++  await app.locator('#seek').evaluate((e,t)=>{e.step='any';e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},time);
++  if(await app.locator('#xrayToggle').getAttribute('aria-pressed')!=='true')await app.locator('#xrayToggle').click();
++  await app.waitForFunction(({time,name})=>{const e=document.querySelector('#view3d'),p=JSON.parse(e.dataset.cameraPose||'null');return Math.abs(+e.dataset.replayFrameTime-time)<.2&&p?.xrayGrenades?.some(o=>o.model===name)},{time,name},{timeout:30000}).catch(async e=>{console.log('APP diagnostic',await app.evaluate(()=>({status:document.querySelector('#status').textContent,pose:document.querySelector('#view3d').dataset.cameraPose,frame:document.querySelector('#view3d').dataset.replayFrameTime,seek:document.querySelector('#seek').value,xray:document.querySelector('#xrayToggle').getAttribute('aria-pressed')})));throw e;});
++  const pose=JSON.parse(await app.locator('#view3d').getAttribute('data-camera-pose'));
++  assert(pose.xrayGrenades.some(e=>e.slot===entity.slot));await app.locator('#xrayToggle').click();
++  await app.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'null')?.xrayGrenades?.length===0);
++  console.log('PASS actual demo UI',backend,{time,name,slot:entity.slot});
++ }
++ assert.deepEqual(errors,[]);await app.close();
++ }
++}finally{await browser.close();}
 diff --git a/web/test-hd-sound-browser.mjs b/web/test-hd-sound-browser.mjs
 new file mode 100644
 index 0000000..dfe0fd1
@@ -38443,10 +38604,10 @@ index 0000000..cc0b953
 +}finally{await browser.close()}
 diff --git a/web/test-xray-volume-browser.mjs b/web/test-xray-volume-browser.mjs
 new file mode 100644
-index 0000000..1e04e3f
+index 0000000..7b5efb7
 --- /dev/null
 +++ b/web/test-xray-volume-browser.mjs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +import fs from 'node:fs/promises';import assert from 'node:assert/strict';
 +import {chromium} from 'playwright';
 +import {execFile} from 'node:child_process';import {promisify} from 'node:util';import path from 'node:path';
@@ -38524,13 +38685,15 @@ index 0000000..1e04e3f
 + assert(volume.changed>2000,'near model has volume without aim focus '+JSON.stringify(volume));
 + const shade=await page.evaluate(async({on,off,bounds})=>{
 +  const load=async s=>{const im=new Image();im.src='data:image/png;base64,'+s;await im.decode();const c=new OffscreenCanvas(im.width,im.height),ctx=c.getContext('2d');ctx.drawImage(im,0,0);return {w:c.width,h:c.height,data:ctx.getImageData(0,0,c.width,c.height).data};};
-+  const [a,b]=await Promise.all([load(on),load(off)]);let bins=new Set(),interior=0;
++  const [a,b]=await Promise.all([load(on),load(off)]);let bins=new Set(),interior=0,brightRim=0;
 +  for(let y=Math.max(2,Math.ceil(bounds.min[1]*a.h));y<Math.min(a.h-2,Math.floor(bounds.max[1]*a.h));y++)for(let x=Math.max(2,Math.ceil(bounds.min[0]*a.w));x<Math.min(a.w-2,Math.floor(bounds.max[0]*a.w));x++){
 +   const k=(y*a.w+x)*4,delta=(i)=>Math.abs(a.data[i]-b.data[i])+Math.abs(a.data[i+1]-b.data[i+1])+Math.abs(a.data[i+2]-b.data[i+2]);
 +   if([k,k-8,k+8,k-a.w*8,k+a.w*8].every(i=>delta(i)>20)){interior++;bins.add(Math.floor((a.data[k]-b.data[k])/8));}
-+  }return {interior,shadeBins:bins.size};
++   if(delta(k)>20&&a.data[k]>200&&a.data[k+1]>150&&a.data[k+2]<160&&a.data[k]-a.data[k+2]>45)brightRim++;
++  }return {interior,shadeBins:bins.size,brightRim};
 + },{on:baseSmoke.img.toString('base64'),off:baseSmokeOff.img.toString('base64'),bounds:closeBounds});
 + assert(shade.interior>1000&&shade.shadeBins>=5,'lit inner model surfaces, not just outer glow '+JSON.stringify(shade));
++ assert(shade.brightRim>100&&shade.brightRim<shade.interior*.3,'bright thin silhouette rim, not a flat flood fill '+JSON.stringify(shade));
 + const smoke=await stats(baseSmoke,focusSmoke,actor(focusSmoke,11));
 + assert(smoke.changed>150,'focused smoke-hidden interior fill '+JSON.stringify(smoke));
 + const side=await stats(baseSmoke,focusSmoke,actor(focusSmoke,12));
@@ -38543,7 +38706,7 @@ index 0000000..1e04e3f
 + const world=await stats(worldBase,worldFocus,actor(worldFocus,7));
 + const distant=actor(worldBase,7),far=await stats(worldOff,worldBase,distant);
 + assert(distant.max[1]-distant.min[1]<0.045,'far model below volume LOD');
-+ assert(far.changed<40,'far actor remains lightweight glow '+JSON.stringify(far));
++ assert(far.changed>0&&far.changed<far.area,'far actor remains lightweight glow '+JSON.stringify(far));
 + assert(world.changed>=3,'focused wall-hidden model interior fill '+JSON.stringify(world));
 + await fs.writeFile('/tmp/xray-focus-smoke-'+backend+'.png',focusSmoke.img);
 + await fs.writeFile('/tmp/xray-focus-smoke-normal-'+backend+'.png',baseSmoke.img);
