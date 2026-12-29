@@ -10261,10 +10261,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..29ee322
+index 0000000..ee47ac0
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,651 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10905,6 +10905,17 @@ index 0000000..29ee322
 +[EdgeBugStatsWithJumpBug plugin](https://github.com/xPaw/AMXX-Plugins/blob/master/plugins/EdgeBugStatsWithJumpBug.sma).
 +Jump Inspector represents simultaneous A+D with the two original colors in the
 +same time interval, while retaining the actual combined-input statistics.
++
++### Static map measurements
++Review → Map measurements → Measure map (in the free spectator camera) opens
++a temporary compact picker. Click two surfaces for the 3D distance, horizontal
++distance and signed height difference. In perpendicular mode click the first
++point and then the target surface; the foot must land on finite static geometry
++without another surface blocking it. The numbered anchors and line are projected
++from actual BSP world coordinates as the camera moves. Drag still looks around;
++Escape closes the tool before exiting free camera. Measurements are in GoldSrc
++units, not meters, and omit moving brush entities, players and sky. Map revision
++status is explicit. No per-frame picking or additional renderer is used.
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
 index 0000000..965eae0
@@ -11038,10 +11049,10 @@ index 0000000..965eae0
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..2c748a0
+index 0000000..07ad55e
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2466 @@
+@@ -0,0 +1,2471 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11050,6 +11061,7 @@ index 0000000..2c748a0
 +import {createReplayWakeLock} from "./replay-wake-lock.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {createJumpInspector} from "./replay-jump-inspector.js";
++import {createMapMeasurement} from "./replay-measurement.js";
 +import {createTechniqueTimeline,movementTechniqueMap} from "./replay-movement-techniques.js";
 +import {createMovementTelemetry} from "./replay-movement.js";
 +import {POSE_HISTORY_MS,attachReviewGeometryControls,drawReviewGeometry} from "./replay-review-geometry.js";
@@ -11135,7 +11147,7 @@ index 0000000..2c748a0
 +  const active=freeCamera.active;
 +  $("viewer").dataset.freeCamera=String(active);
 +  $("freeCameraToggle").setAttribute("aria-pressed",String(active));
-+  $("freeCameraHint").hidden=$("freeCameraPad").hidden=!active;
++  $("freeCameraHint").hidden=$("freeCameraPad").hidden=!active;measurement?.sync();
 +}
 +function leaveFreeCamera(){
 +  if(!freeCamera.active)return;
@@ -11164,6 +11176,7 @@ index 0000000..2c748a0
 +const roundPreview=createRoundPreview({rail:$("timelineRail"),viewport:$("timelineViewport"),popup:$("roundPreview"),zoom:timelineZoom,formatTime:t=>clock(t-(meta?.start??0)),onSeek:t=>{stop();seek(t);}});
 +const radar = new ReplayRadar();
 +let rotationFullscreen=null,wakeLock=null,replayLayout=null,replayContextMenu=null, xrayNamesEnabled=true;
++let measurement=null;
 +let performancePanel=null,demoInputBytes=null,hiddenPlayIntent=false,fastcupAdr=null;
 +const reviewLoop=new ReviewLoop();let reviewLoopUi=null,bookmarks=null,reviewMoments=null,soundEvidence=null,aimTelemetry=null,visibilityHistory=null,geometry=null,movement=null,jumpInspector=null,reviewDataRetry="",movementRetry="",jumpRetry="";
 +function markReviewLoop(edge){
@@ -11494,7 +11507,7 @@ index 0000000..2c748a0
 +  $("observedPlayer").hidden = true;
 +  setControl($("reset"), "users", "All players", "Escape");
 +  $("noFrame").hidden = true;
-+  mapBytes = null;
++  mapBytes = null;measurement?.setMap(null,false);
 +  exampleSky = null;
 +  mapWad = null;
 +  mapSky = null;
@@ -11505,7 +11518,7 @@ index 0000000..2c748a0
 +}
 +function setMode3d(value) {
 +  if(!value){leaveFreeCamera();viewportZoom.finish();}$("freeCameraToggle").hidden=!value;
-+  mode3d = value;
++  mode3d = value;measurement?.sync();
 +  if(!value){aimTelemetry?.clear();geometry?.refresh({mode3d:false});}else if(meta&&replayLayout?.profile==="review"&&(geometry?.state().history||aimTelemetry?.enabled)){urgentFrame=true;request();}
 +  renderSize = null;
 +  $("view3d").hidden = !value;
@@ -11841,6 +11854,7 @@ index 0000000..2c748a0
 +      if(hudMode!=="clean"){
 +        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
 +        drawReviewGeometry(underlay,camera,{...reviewGeometry,slot:chosen.slot});
++        measurement?.draw(camera);
 +        drawXray(underlay,camera,snapshot.players||[],xrayEnabled&&xrayNamesEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
 +        if(soundEspEnabled&&!third&&camera?.firstPersonPlayer>0&&chosen.solid!==0&&chosen.health!==0)drawSoundEsp(underlay,camera,soundEspIndex?.at(snapshot.time,radarFrameOptions.roundCutoff)||[],safeArea);
 +        if(!third)drawActionProgress(underlay,actionProgress);
@@ -12244,7 +12258,7 @@ index 0000000..2c748a0
 +    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable,m.overviewSeeds||[],m.map.overviewDetails||[],m.map.buyZones||null);
 +    mapSky = m.map.sky;
 +    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
-+    visibilityHistory?.setMap(mapBytes,matchMapCrc);
++    visibilityHistory?.setMap(mapBytes,matchMapCrc);measurement?.setMap(mapBytes,matchMapCrc);
 +    updateSprayControls();updateHDControls();
 +    const marks=m.surfaceMarks||{available:false,count:0};
 +    $("bulletMarks").disabled=!marks.available;
@@ -12423,7 +12437,7 @@ index 0000000..2c748a0
 +  $("viewer").dataset.radar = mode3d && hudMode !== "clean" ? size : "off";
 +  $("viewer").dataset.rosterMode = rosterMode;
 +  $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast" || freeCamera.active;
-+  showRecordedMessages();
++  measurement?.sync();showRecordedMessages();
 +}
 +function choosePlayer(slot) {
 +  leaveFreeCamera();setDirectorEnabled(false);
@@ -13347,6 +13361,7 @@ index 0000000..2c748a0
 +  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
 +  if(key==="escape"){
 +    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
++    if(measurement?.active){e.preventDefault();measurement.close();return;}
 +    if(freeCamera.active){e.preventDefault();toggleFreeCamera();return;}
 +    if($("viewer").classList.contains("immersive")){e.preventDefault();rotationFullscreen?.manualExit();setImmersive(false);return;}
 +    if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
@@ -13448,7 +13463,7 @@ index 0000000..2c748a0
 +  $("soundEspToggle").checked=soundEspEnabled;$("gazeBeams").checked=replayGazeBeams;
 +  hudMode=state.hud;$("hudMode").value=hudMode;
 +  aimHistoryRetry="";hltvRecoilRetry="";syncAimReviewControls();applyHudMode();
-+  aimTelemetry?.setActive(next==="review");movement?.refreshLayout();jumpInspector?.refresh();jumpRetry=movementRetry=reviewDataRetry="";
++  measurement?.sync();aimTelemetry?.setActive(next==="review");movement?.refreshLayout();jumpInspector?.refresh();jumpRetry=movementRetry=reviewDataRetry="";
 +  if(meta&&(aimHistoryEnabled||aimTelemetry?.enabled||hltvRecoilEstimateEnabled||next==="review"&&(geometry?.state().history||movement?.wantsHistory||jumpInspector?.wantsHistory))){urgentFrame=true;request();}
 +  performancePanel?.sync();draw();if(meta)shortcutNotice(next[0].toUpperCase()+next.slice(1)+" profile");
 +}
@@ -13491,6 +13506,7 @@ index 0000000..2c748a0
 +      onLoop:(a,b)=>{if(!meta)return;stop();reviewLoop.clear();reviewLoop.setEdge("a",a);reviewLoop.setEdge("b",b);if(reviewLoop.valid){reviewLoop.toggle();seek(a);reviewLoopUi.refresh();shortcutNotice("Jump A–B repeat enabled");}}
 +    });},
 +    movement:root=>{movement=createMovementTelemetry(root,{onChange:()=>{movementRetry="";if(meta&&movement.wantsHistory){urgentFrame=true;request();}updateHUD();draw();}});},
++    measure:root=>{measurement=createMapMeasurement(root,{surface:$("view3d"),panel:$("mapMeasure"),canvas:$("hudUnderlay"),getCamera:()=>{try{return JSON.parse($("view3d").dataset.cameraPose||"null");}catch{return null;}},available:()=>mode3d&&freeCamera.active&&!!frame&&replayLayout?.profile==="review"&&hudMode!=="clean",onChange:()=>schedule3d(),onOpen:()=>{freeCamera.cancelInputs();replayLayout.close();fullscreenControlsAwake();}});measurement.sync();},
 +    geometry:root=>{geometry=attachReviewGeometryControls(root,()=>{reviewDataRetry="";if(meta&&mode3d&&replayLayout?.profile==="review"&&geometry.state().history){urgentFrame=true;request();}draw();});},
 +    sound:root=>{soundEvidence=createSoundEvidence(root,{getTime:()=>time,onSeek:t=>{stop();seek(t);}});}
 +  }
@@ -13502,7 +13518,7 @@ index 0000000..2c748a0
 + onClose:fullscreenControlsAwake,
 + actions:{setCamera:setManualCamera,canChase,previousPlayer:()=>nextPlayer(-1),nextPlayer:()=>nextPlayer(1),
 +   openControls:page=>replayLayout.openTab(page),
-+   reviewRows:()=>[["moments","Moments & bookmarks"],["find","Find match events"],["movement","Movement telemetry"],["jumps","Jump Inspector"],["aim","Aim telemetry"],["visibility","Visibility history"],["geometry","Historical poses & hitboxes"],["sound","Sound evidence"]].map(([id,label])=>({id,label,enabled:true,state:null,run:()=>{replayLayout.selectProfile("review");replayLayout.openTab("review",id);}}))
++   reviewRows:()=>[["moments","Moments & bookmarks"],["find","Find match events"],["movement","Movement telemetry"],["jumps","Jump Inspector"],["aim","Aim telemetry"],["visibility","Visibility history"],["geometry","Historical poses & hitboxes"],["measure","Map measurements"],["sound","Sound evidence"]].map(([id,label])=>({id,label,enabled:true,state:null,run:()=>{replayLayout.selectProfile("review");replayLayout.openTab("review",id);}}))
 + }
 +});
 +restart();
@@ -13637,10 +13653,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..cf7bd4d
+index 0000000..ad20c97
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,440 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -13709,6 +13725,10 @@ index 0000000..cf7bd4d
 +            <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
 +              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
 +              <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
++            </div>
++            <div id="mapMeasure" class="map-measure" hidden role="group" aria-label="Map measurement">
++              <div class="map-measure-controls"><button type="button" data-measure-mode="points" title="Distance between two points">1–2</button><button type="button" data-measure-mode="normal" title="Perpendicular to selected surface">⊥</button><button type="button" data-measure-clear>Clear</button><button type="button" data-measure-close aria-label="Close measurement">×</button></div>
++              <span data-measure-status role="status"></span><strong data-measure-result></strong><small data-measure-source></small>
 +            </div>
 +            <canvas id="hudUnderlay" aria-hidden="true"></canvas>
 +            <canvas id="hudAim" aria-hidden="true"></canvas>
@@ -14079,7 +14099,7 @@ index 0000000..cf7bd4d
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..41ffe85
+index 0000000..36364cd
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -14093,7 +14113,7 @@ index 0000000..41ffe85
 +  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
-+  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
++  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-measurement.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
 +  'render-pkg/cstrike_web_render.js','render-pkg/cstrike_web_render_bg.wasm.gz',
 +  'render-gl-pkg/cstrike_web_render.js','render-gl-pkg/parts.json',
 +];
@@ -19432,7 +19452,7 @@ index 0000000..b1711c7
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..d9dcc41
+index 0000000..56dffd6
 --- /dev/null
 +++ b/web/replay-layout.js
 @@ -0,0 +1,219 @@
@@ -19552,7 +19572,7 @@ index 0000000..d9dcc41
 + portraitTelemetry.addEventListener("change",relocateTelemetry);document.addEventListener("fullscreenchange",relocateTelemetry);
 + new MutationObserver(relocateTelemetry).observe(viewer,{attributes:true,attributeFilter:["class"]});queueMicrotask(relocateTelemetry);
 + const reviewGroups=new Map([["repeat",loopGroup]]);
-+ for(const [id,title] of [["moments","Moments & bookmarks"],["find","Find match events"],["aim","Aim telemetry"],["movement","Movement telemetry"],["jumps","Jump Inspector"],["visibility","Visibility history"],["geometry","Historical poses & hitboxes"],["sound","Sound evidence"]]){
++ for(const [id,title] of [["moments","Moments & bookmarks"],["find","Find match events"],["aim","Aim telemetry"],["movement","Movement telemetry"],["jumps","Jump Inspector"],["visibility","Visibility history"],["geometry","Historical poses & hitboxes"],["measure","Map measurements"],["sound","Sound evidence"]]){
 +  if(reviewTools[id]){const section=group(pageMap.review,title);section.parentElement.dataset.reviewGroup=id;reviewTools[id](section,analysisDock);if(id==="aim")note(section,"Recorded view angles, not raw mouse input. Full sample graph and inspection are available on wider screens.");reviewGroups.set(id,section);}
 + }
 + // One disclosure at a time: on a phone the Review sheet must not
@@ -19654,6 +19674,127 @@ index 0000000..d9dcc41
 +  return settings.open&&(settings.contains(e.target)||e.target===layers||e.target===more)
 +    ||e.key==="Tab"&&profiles.contains(e.target)&&e.target.matches(":focus-visible");
 + }};
++}
+diff --git a/web/replay-measurement.js b/web/replay-measurement.js
+new file mode 100644
+index 0000000..1259193
+--- /dev/null
++++ b/web/replay-measurement.js
+@@ -0,0 +1,115 @@
++// Offline static BSP world-surface measurements, in GoldSrc world units.
++// No screen-space approximation, moving brush or player collisions.
++import {angleBasis} from "./replay-aim-history.js";
++const vec=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
++const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
++const sub=(a,b)=>a.map((v,i)=>v-b[i]);
++const add=(a,b,k=1)=>a.map((v,i)=>v+k*b[i]);
++const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
++const unit=v=>{const n=Math.hypot(...v);return n>1e-8?v.map(x=>x/n):null;};
++const maxRange=65536;
++const inside=(face,p)=> {
++ let pos=false,neg=false;
++ for(let i=0;i<face.vertices.length;i++){const a=face.vertices[i],b=face.vertices[(i+1)%face.vertices.length],s=dot(cross(sub(b,a),sub(p,a)),face.normal);if(s>.02)pos=true;if(s<-.02)neg=true;if(pos&&neg)return false;}
++ return true;
++};
++export function createMeasurementWorld(bytes){
++ const d=bytes instanceof ArrayBuffer?new DataView(bytes):ArrayBuffer.isView(bytes)?new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength):null;
++ if(!d||d.byteLength<124||d.getInt32(0,true)!==30)throw Error("Expected BSP v30");
++ const lump=(i,size)=>{const o=d.getInt32(4+i*8,true),l=d.getInt32(8+i*8,true);if(o<124||l<0||o+l>d.byteLength||l%size)throw Error("Invalid BSP geometry");return {o,l,n:l/size};};
++ const planes=lump(1,20),textures=lump(2,1),verts=lump(3,12),texinfo=lump(6,40),faces=lump(7,20),edges=lump(12,4),surf=lump(13,4),models=lump(14,64);
++ const xyz=o=>[d.getFloat32(o,true),d.getFloat32(o+4,true),d.getFloat32(o+8,true)];
++ if(!models.n||textures.l<4)throw Error("Missing BSP world");
++ const start=d.getInt32(models.o+56,true),count=d.getInt32(models.o+60,true);
++ if(start<0||count<0||count>100000||start+count>faces.n)throw Error("Invalid BSP world faces");
++ const textureCount=d.getInt32(textures.o,true);
++ if(textureCount<0||textureCount>65536||4+textureCount*4>textures.l)throw Error("Invalid BSP textures");
++ const skip=i=>{if(i<0||i>=texinfo.n)return true;const id=d.getInt32(texinfo.o+i*40+32,true);if(id<0||id>=textureCount)return true;const off=d.getInt32(textures.o+4+id*4,true);if(off<0)return false;if(off+16>textures.l)return true;let name="";for(let j=0;j<16;j++){const v=d.getUint8(textures.o+off+j);if(!v)break;name+=String.fromCharCode(v);}return /^(sky|clip|origin|hint|skip|aaatrigger|null|nodraw)$/i.test(name);};
++ const world=[];
++ for(let i=start;i<start+count;i++){
++  const o=faces.o+i*20,pi=d.getUint16(o,true),side=d.getUint16(o+2,true),first=d.getInt32(o+4,true),n=d.getUint16(o+8,true),ti=d.getUint16(o+10,true);
++  if(pi>=planes.n||first<0||n<3||n>512||first+n>surf.n||skip(ti))continue;
++  const normal=unit(xyz(planes.o+pi*20));if(!normal)continue;if(side)for(let k=0;k<3;k++)normal[k]*=-1;
++  const vertices=[];for(let j=0;j<n;j++){const e=d.getInt32(surf.o+(first+j)*4,true),ei=Math.abs(e);if(ei>=edges.n)break;const vi=d.getUint16(edges.o+ei*4+(e<0?2:0),true);if(vi>=verts.n)break;const v=xyz(verts.o+vi*12);if(!vec(v))break;vertices.push(v);}
++  if(vertices.length!==n)continue;
++  const dist=dot(normal,vertices[0]);world.push({id:i,normal,dist,vertices});
++ }
++ function ray(origin,direction,limit=maxRange){
++  const dir=vec(direction)?unit(direction):null;if(!vec(origin)||!dir||!Number.isFinite(limit)||limit<=0)return null;
++  let best=null,near=Math.min(limit,maxRange);
++  for(const f of world){const den=dot(dir,f.normal);if(Math.abs(den)<1e-7)continue;const t=(f.dist-dot(origin,f.normal))/den;if(t<.001||t>near)continue;const p=add(origin,dir,t);if(!inside(f,p))continue;near=t;best={point:p,normal:f.normal,face:f.id,distance:t};}
++  return best;
++ }
++ function perpendicular(a,hit){
++  if(!vec(a)||!vec(hit?.point)||!vec(hit?.normal))return null;
++  const normal=unit(hit.normal);if(!normal)return null;const offset=dot(sub(hit.point,a),normal),distance=Math.abs(offset);
++  if(distance<.005)return null;
++  const direction=normal.map(v=>v*Math.sign(offset)),foot=add(a,direction,distance);
++  const target=ray(add(a,direction,.005),direction,distance+.025);
++  // A finite wall is required: do not report the distance to an infinite
++  // extension of a selected plane, or through an intervening surface.
++  if(!target||Math.hypot(...sub(target.point,foot))>.05||Math.abs(dot(target.normal,normal))<.9999)return null;
++  return {...target,point:foot,distance};
++ }
++ return {ray,perpendicular,faceCount:world.length};
++}
++export function cameraRay(camera,x,y,w,h){
++ if(!vec(camera?.origin)||!vec(camera?.angles)||!(w>0&&h>0)||!Number.isFinite(x)||!Number.isFinite(y))return null;
++ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<179))return null;
++ const b=angleBasis(camera.angles),aspect=w/h,tan=Math.tan(fov*Math.PI/360)*(aspect>1.5?aspect*.75:1);
++ return unit(add(add(b.forward,b.right,(2*x/w-1)*tan),b.up,(1-2*y/h)*tan/aspect));
++}
++export function measurementProject(p,camera,w,h){
++ if(!vec(p)||!vec(camera?.origin)||!vec(camera?.angles)||!(w>0&&h>0))return null;
++ const fov=camera.projectionFov??camera.fov;if(!(fov>0&&fov<179))return null;
++ const b=angleBasis(camera.angles),v=sub(p,camera.origin),z=dot(v,b.forward),aspect=w/h,tan=Math.tan(fov*Math.PI/360)*(aspect>1.5?aspect*.75:1);if(z<1)return null;
++ return [w*(.5+.5*dot(v,b.right)/z/tan),h*(.5-.5*dot(v,b.up)/z/(tan/aspect))];
++}
++export function measurementDistance(a,b){if(!vec(a)||!vec(b))return null;const d=sub(b,a);return {distance:Math.hypot(...d),horizontal:Math.hypot(d[0],d[1]),vertical:d[2]};}
++export function createMapMeasurement(root,{surface,panel,canvas,getCamera,available,onChange,onOpen}){
++ let bytes=null,world=null,confirmed=false,active=false,mode="points",a=null,b=null,pointer=null;
++ const button=document.createElement("button");button.type="button";button.id="measureMapOpen";button.textContent="Measure map";root.append(button);
++ const hint=document.createElement("small");hint.textContent="Pick static world surfaces in Free camera. Distances are GoldSrc units; moving brushes are excluded.";root.append(hint);
++ const status=panel.querySelector("[data-measure-status]"),result=panel.querySelector("[data-measure-result]");
++ function sync(){
++  const allowed=available()&&!!bytes;button.disabled=!allowed;button.title=allowed?"Open measurement tool":"Load a 3D map and enter Free camera";
++  if(!allowed&&active){active=false;pointer=null;}
++  panel.hidden=!active;surface.dataset.measuring=String(active);if(!active)delete canvas.dataset.measurement;
++  for(const e of panel.querySelectorAll("[data-measure-mode]"))e.setAttribute("aria-pressed",String(e.dataset.measureMode===mode));
++  panel.querySelector("[data-measure-clear]").disabled=!a;
++  const m=a&&b?measurementDistance(a.point,b.point):null;
++  result.textContent=m?`${m.distance.toFixed(2)} u · XY ${m.horizontal.toFixed(2)} · ΔZ ${m.vertical.toFixed(2)}`:"";
++  status.textContent=!a?"Click a surface for point 1":!b?mode==="normal"?"Click the target wall or surface":"Click a surface for point 2":"Click to start a new measurement";
++  panel.title=confirmed?"Static BSP · CRC matches recording":"Static BSP · map revision not confirmed";panel.querySelector("[data-measure-source]").textContent=confirmed?"Static BSP":"Static BSP · revision unconfirmed";
++ }
++ function clear(){a=b=null;sync();onChange();}
++ function close(){active=false;pointer=null;sync();onChange();}
++ button.onclick=()=>{if(!available()||!bytes)return;try{world||=createMeasurementWorld(bytes);}catch(e){hint.textContent=e.message;return;}active=true;onOpen();sync();onChange();};
++ for(const e of panel.querySelectorAll("[data-measure-mode]"))e.onclick=()=>{if(mode===e.dataset.measureMode)return;mode=e.dataset.measureMode;b=null;sync();onChange();};
++ panel.querySelector("[data-measure-clear]").onclick=clear;
++ panel.querySelector("[data-measure-close]").onclick=close;
++ surface.addEventListener("pointerdown",e=>{if(active&&available()&&e.target.id==="canvas3d"&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.altKey)pointer={id:e.pointerId,x:e.clientX,y:e.clientY,camera:getCamera(),moved:false};});
++ surface.addEventListener("pointermove",e=>{if(pointer?.id===e.pointerId&&Math.hypot(e.clientX-pointer.x,e.clientY-pointer.y)>4)pointer.moved=true;});
++ surface.addEventListener("pointercancel",()=>{pointer=null;});
++ surface.addEventListener("pointerup",e=>{
++  if(pointer?.id!==e.pointerId)return;const p=pointer;pointer=null;
++  if(!active||!available()||p.moved||Math.hypot(e.clientX-p.x,e.clientY-p.y)>4)return;
++  const c=p.camera,rect=surface.querySelector("#canvas3d").getBoundingClientRect(),ray=cameraRay(c,p.x-rect.x,p.y-rect.y,rect.width,rect.height),hit=ray&&world?.ray(c.origin,ray);
++  if(!hit){status.textContent="No static world surface here";return;}
++  if(!a||b){a=hit;b=null;}else if(mode==="points")b=hit;else{b=world.perpendicular(a.point,hit);if(!b){status.textContent="No unobstructed perpendicular on this surface";return;}}
++  sync();onChange();
++ });
++ surface.addEventListener("dblclick",e=>{if(active&&e.target.id==="canvas3d"){e.stopImmediatePropagation();e.preventDefault();}},true);
++ function draw(camera){
++  delete canvas.dataset.measurement; if(!active||!available()||!a)return;
++  const ctx=canvas.getContext("2d"),w=canvas.width,h=canvas.height,s=Math.max(1,w/Math.max(1,canvas.clientWidth)),p=measurementProject(a.point,camera,w,h),q=b&&measurementProject(b.point,camera,w,h);
++  canvas.dataset.measurement=JSON.stringify({mode,a:a.point,b:b?.point??null,metrics:b?measurementDistance(a.point,b.point):null});
++  if(!p&&!q)return;ctx.save();ctx.lineCap="round";ctx.lineJoin="round";
++  if(p&&q){ctx.beginPath();ctx.moveTo(...p);ctx.lineTo(...q);ctx.strokeStyle="#121722";ctx.lineWidth=3*s;ctx.stroke();ctx.strokeStyle="#ffd27d";ctx.lineWidth=1.3*s;ctx.stroke();
++   const x=(p[0]+q[0])/2,y=(p[1]+q[1])/2-9*s;ctx.font=`600 ${11*s}px system-ui`;ctx.textAlign="center";ctx.textBaseline="bottom";ctx.lineWidth=3*s;ctx.strokeStyle="#101822";const label=measurementDistance(a.point,b.point).distance.toFixed(2)+" u";ctx.strokeText(label,x,y);ctx.fillStyle="#fff0bd";ctx.fillText(label,x,y);
++  }
++  for(const [v,i] of [[p,1],[q,2]])if(v&&v[0]>=0&&v[0]<=w&&v[1]>=0&&v[1]<=h){ctx.beginPath();ctx.arc(v[0],v[1],7*s,0,Math.PI*2);ctx.fillStyle="#ffd27d";ctx.fill();ctx.strokeStyle="#191b21";ctx.lineWidth=1.2*s;ctx.stroke();ctx.font=`700 ${9*s}px system-ui`;ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillStyle="#171b22";ctx.fillText(String(i),v[0],v[1]);}
++  ctx.restore();
++ }
++ return {get active(){return active;},draw,sync,close,setMap(next,match){if(next!==bytes){active=false;pointer=null;a=b=null;world=null;bytes=next;}confirmed=match;sync();}};
 +}
 diff --git a/web/replay-messages.js b/web/replay-messages.js
 new file mode 100644
@@ -24032,10 +24173,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..5ed0397
+index 0000000..1b82eed
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3273 @@
+@@ -0,0 +1,3285 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27309,6 +27450,18 @@ index 0000000..5ed0397
 +   the document viewport or an implicit named grid track. */
 +#viewer:not(:is(:fullscreen,.immersive)):has(>.jump-inspector[data-floating="true"]){position:relative}
 +#viewer:is(:fullscreen,.immersive)>.jump-inspector,#viewer>.jump-inspector[data-floating="true"]{grid-area:auto;align-self:start;justify-self:start}
++
++/* Map measurement is a temporary free-camera review tool, not a HUD mode. */
++#mapMeasure[hidden]{display:none!important;}
++.map-measure{position:absolute;z-index:6;left:50%;top:12px;transform:translateX(-50%);display:grid;justify-items:center;gap:4px;padding:5px 8px;background:#111b26ee;border:1px solid #53677c;border-radius:6px;color:#dcdfeb;font-size:11px;max-width:92%;text-align:center;pointer-events:auto}
++.map-measure-controls{display:flex;gap:4px}
++.map-measure-controls button{min-width:30px;min-height:26px;padding:3px 8px;background:#1d2b3a;border:1px solid #40546a;border-radius:4px;color:#dae7f8;cursor:pointer}
++.map-measure-controls button[aria-pressed="true"]{background:#5b4b30;border-color:#ffd27d;color:#fff0bd}
++.map-measure-controls button:disabled{opacity:.5;cursor:default}
++.map-measure [data-measure-result]{color:#ffe0a0;font-variant-numeric:tabular-nums;white-space:nowrap}
++#view3d[data-measuring="true"] #canvas3d{cursor:crosshair}
++@media (max-width:700px){.map-measure{top:5px;font-size:10px;padding:3px 6px}.map-measure-controls button{min-height:30px}}
++.map-measure [data-measure-source]{color:#a1b0c1;font-size:9px}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -32344,6 +32497,99 @@ index 0000000..e1e04ee
 +audio.schedule(1.6,1,1.5);assert(call);assert.equal(call[0].path,dog);assert.equal(call[3],10);assert.equal(call[6].offset,.5);
 +assert.equal(audio.resumeAmbientTime,null);audio.schedule(1.7,1,1.6);
 +console.log("PASS exact named approved paths, entity-channel replacement, no duplicate/static source stack, stop, pitch/volume-preserving seek state and bounded replay");
+diff --git a/web/test-map-measurement-browser.mjs b/web/test-map-measurement-browser.mjs
+new file mode 100644
+index 0000000..eaaca4a
+--- /dev/null
++++ b/web/test-map-measurement-browser.mjs
+@@ -0,0 +1,54 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1});
++ const errors=[];page.on("pageerror",e=>errors.push(e.message));
++ await page.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",r=>r.fulfill({status:404}));
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator("#demo").setInputFiles(process.env.REPLAY_KZ);
++ await page.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled,null,{timeout:150000});
++ await page.locator("#bsp").setInputFiles(process.env.REPLAY_KZ_BSP);
++ await page.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:90000});
++ await page.locator("#seek").evaluate(e=>{e.value=711.7;e.dispatchEvent(new Event("input",{bubbles:true}));});
++ await page.locator("#gpuBackend").evaluate(e=>{e.value="webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ await page.locator("#view3").click();
++ await page.waitForFunction(()=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-711.7)<.05,null,{timeout:120000});
++ await page.locator("#profile-review").click();
++ await page.keyboard.press("o");
++ await page.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"{}").directorSource==="freeCamera");
++ await page.locator("#observerSettings>summary").click();await page.locator("#control-tab-review").click();
++ const g=page.locator("details[data-review-group=measure]");if(!(await g.evaluate(e=>e.open)))await g.locator("summary").click();
++ await page.locator("#measureMapOpen").click();
++ await page.locator("#mapMeasure").waitFor();
++ const bytes=Array.from(await fs.readFile(process.env.REPLAY_KZ_BSP));
++ const picks=await page.evaluate(async data=>{
++  const {createMeasurementWorld,cameraRay,measurementDistance}=await import("./replay-measurement.js");
++  const world=createMeasurementWorld(new Uint8Array(data)),camera=JSON.parse(document.querySelector("#view3d").dataset.cameraPose),r=document.querySelector("#canvas3d").getBoundingClientRect();
++  const pts=[];
++  for(let y=.30;y<.68;y+=.06)for(let x=.30;x<.80;x+=.06){const xx=r.width*x,yy=r.height*y;if(document.elementFromPoint(r.x+xx,r.y+yy)?.id!=="canvas3d")continue;const hit=world.ray(camera.origin,cameraRay(camera,xx,yy,r.width,r.height));if(hit)pts.push({x:r.x+xx,y:r.y+yy,hit});}
++  let pairs=null;for(const a of pts)for(const b of pts){if(measurementDistance(a.hit.point,b.hit.point).distance<30)continue;const n=world.perpendicular(a.hit.point,b.hit);if(n&&n.distance>10){pairs={a,b,n};break;}}
++  return pairs;
++ },bytes);
++ assert(picks,"need real visible surface pair with perpendicular");
++ const click=p=>page.mouse.click(p.x,p.y);
++ const get=()=>page.locator("#hudUnderlay").evaluate(e=>JSON.parse(e.dataset.measurement||"null"));
++ const verify=async(expected)=>{await page.waitForFunction(m=>{const d=JSON.parse(document.querySelector("#hudUnderlay").dataset.measurement||"null");return !!d?.metrics&&Math.abs(d.metrics.distance-m)<.05},expected);};
++ await click(picks.a);await page.waitForFunction(()=>!!JSON.parse(document.querySelector("#hudUnderlay").dataset.measurement||"null")?.a);
++ await click(picks.b);const expected=Math.hypot(...picks.a.hit.point.map((v,i)=>v-picks.b.hit.point[i]));await verify(expected);
++ const first=await get();assert.equal(first.mode,"points");
++ await page.screenshot({path:"/tmp/map-measurement-points.png"});
++ await page.locator("[data-measure-mode=normal]").click();await click(picks.b);await verify(picks.n.distance);
++ const second=await get();assert.equal(second.mode,"normal");assert(Math.abs(second.metrics.distance-expected)>0.01);
++ await page.screenshot({path:"/tmp/map-measurement-perpendicular.png"});
++ // Camera drag must not replace the two anchors; paused measurement stays fixed.
++ const box=await page.locator("#canvas3d").boundingBox();await page.mouse.move(box.x+box.width*.7,box.y+box.height*.45);await page.mouse.down();await page.mouse.move(box.x+box.width*.7+40,box.y+box.height*.45+10,{steps:5});await page.mouse.up();
++ await page.waitForTimeout(300);assert.deepEqual(await get(),second);
++ await page.locator("#fullscreen").click();await page.waitForFunction(()=>document.fullscreenElement===document.querySelector("#viewer")||document.querySelector("#viewer").classList.contains("immersive"));
++ await page.waitForTimeout(300);assert(await page.locator("#mapMeasure").isVisible());assert.deepEqual(await get(),second);
++ await page.locator("#fullscreen").click();await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector("#viewer").classList.contains("immersive"));
++ await page.keyboard.press("Escape");assert(await page.locator("#mapMeasure").isHidden());assert.equal(await page.locator("#viewer").getAttribute("data-camera-mode"),"free");
++ await page.keyboard.press("Escape");await page.waitForFunction(()=>document.querySelector("#viewer").dataset.cameraMode!=="free");
++ assert.deepEqual(errors,[]);console.log("PASS real KZ free camera surface picks, "+expected.toFixed(2)+" u, perpendicular "+picks.n.distance.toFixed(2)+" u, drag, escape, no page errors");
++}finally{await browser.close();}
+diff --git a/web/test-map-measurement.mjs b/web/test-map-measurement.mjs
+new file mode 100644
+index 0000000..e10c3ea
+--- /dev/null
++++ b/web/test-map-measurement.mjs
+@@ -0,0 +1,27 @@
++import fs from "node:fs";
++import assert from "node:assert/strict";
++import {createMeasurementWorld,cameraRay,measurementProject,measurementDistance} from "./replay-measurement.js";
++const file=process.env.REPLAY_KZ_BSP;
++assert(file,"REPLAY_KZ_BSP required");
++const world=createMeasurementWorld(fs.readFileSync(file));
++assert(world.faceCount>100);
++for(const camera of [{origin:[0,0,0],angles:[0,90,0],fov:90},{origin:[100,200,300],angles:[-20,160,0],fov:90,projectionFov:30}]){
++ for(const [w,h] of [[1440,900],[390,844],[844,390]])for(const [x,y] of [[w/2,h/2],[w*.8,h*.2],[w*.1,h*.7]]){
++  const ray=cameraRay(camera,x,y,w,h),point=camera.origin.map((v,i)=>v+500*ray[i]),back=measurementProject(point,camera,w,h);
++  assert(Math.hypot(back[0]-x,back[1]-y)<1e-8);
++ }
++}
++assert.deepEqual(measurementDistance([0,0,0],[3,4,12]),{distance:13,horizontal:5,vertical:12});
++let all=[],normal=null;
++// Use actual surfaces from the map, including arbitrary angled faces.
++for(let x=-2048;x<=2048;x+=256)for(let y=-2048;y<=2048;y+=256){const a=world.ray([x,y,4096],[0,0,-1]);if(a)all.push(a);}
++for(const hit of all){
++ const origin=hit.point.map((v,i)=>v+hit.normal[i]*50);
++ const target=world.ray(origin,hit.normal.map(x=>-x));
++ if(!target||Math.abs(target.distance-50)>.01)continue;
++ const p=world.perpendicular(origin,target);if(p&&Math.abs(p.distance-50)<.01){normal=p;break;}
++}
++assert(normal,"real perpendicular static BSP hit");
++assert.equal(world.perpendicular(normal.point,normal),null);
++assert.throws(()=>createMeasurementWorld(new Uint8Array(20)),/BSP/);
++console.log("PASS actual BSP world surface count",world.faceCount,"perpendicular",normal.distance,"units; projection roundtrip, malformed input, distance");
 diff --git a/web/test-mobile-layout-dpr-browser.mjs b/web/test-mobile-layout-dpr-browser.mjs
 new file mode 100644
 index 0000000..82dcc4a
