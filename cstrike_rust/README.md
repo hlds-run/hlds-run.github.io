@@ -880,3 +880,16 @@ between uniquely matched consecutive recorded AK47 shot anchors with a
 continuous actor and no conflicting recorded boundaries. It does not
 replace the camera, crosshair, recorded trail or events. The estimate
 vanishes when evidence is insufficient, including after the last shot.
+
+### Jump Inspector
+Review → Jump Inspector adds an optional compact post-landing card and a
+responsive, expandable graph of original POV jump samples. Inspect speed,
+prestrafe, gains/losses, gain sync, A/D and command-yaw alignment, FOG,
+overlap/dead air, and per-strafe intervals. Click stored frames or strafe rows
+to seek, navigate nearby completed jumps, or loop their A–B segment. Distance
+is horizontal recorded origin displacement (not a competition block-edge
+result); HLTV and remote POV input/ground contact remain unavailable.
+
+X-ray also highlights actual dropped and planted C4 world-model triangles
+only where hidden by BSP geometry or smoke. Visible model pixels and the
+normal non-X-ray view are unchanged.
