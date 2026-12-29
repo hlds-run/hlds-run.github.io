@@ -396,7 +396,7 @@ In offline replays, dense reconstructed grenade smoke now occludes the posed pla
 ### Match timeline, statistics and render scheduling
 
 Numbered score-backed round segments use translucent winner-team backgrounds and a strong matching bottom edge (unknown outcomes are neutral), with team-colored kills and striped recorded C4 countdown intervals. The timeline is one direct-manipulation seek rail: click, tap or drag the playhead on the round segments themselves. Click the bomb interval itself to seek to its exact plant time; there are no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
-rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
+rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. Round summaries open only after a 600 ms stationary pointer dwell (four CSS pixels of tolerance); moving, scrubbing, zooming and scrolling cancel the pending preview. Touch long press and keyboard focus remain available. The scoreboard
 shows scored round history between the teams and explicitly distinguishes unavailable armor,
 clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
 intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.

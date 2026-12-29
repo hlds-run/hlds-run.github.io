@@ -10202,7 +10202,7 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..d3282ce
+index 0000000..e6c41bc
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,612 @@
@@ -10540,7 +10540,7 @@ index 0000000..d3282ce
 +### Match timeline, statistics and render scheduling
 +
 +Numbered score-backed round segments use translucent winner-team backgrounds and a strong matching bottom edge (unknown outcomes are neutral), with team-colored kills and striped recorded C4 countdown intervals. The timeline is one direct-manipulation seek rail: click, tap or drag the playhead on the round segments themselves. Click the bomb interval itself to seek to its exact plant time; there are no separate diamond markers. Post-round plant broadcasts do not show a countdown. Unscored outcomes remain separate from numbered match
-+rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. The scoreboard
++rounds, and repeated HLTV HUD broadcasts do not create duplicate plant markers. Round summaries open only after a 600 ms stationary pointer dwell (four CSS pixels of tolerance); moving, scrubbing, zooming and scrolling cancel the pending preview. Touch long press and keyboard focus remain available. The scoreboard
 +shows scored round history between the teams and explicitly distinguishes unavailable armor,
 +clip and ADR from observed HP loss. FPS Off remains the default: playback coalesces redundant
 +intermediate work, stops the paused RAF heartbeat, and avoids redundant DOM and resize updates.
@@ -22314,10 +22314,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..6ed5bd0
+index 0000000..a598ac7
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,717 @@
 +import {adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {preciseClock} from "./replay-time.js";
@@ -22914,9 +22914,11 @@ index 0000000..6ed5bd0
 +}
 +
 +export function createRoundPreview({rail,viewport,popup,zoom,formatTime,onSeek}){
-+  let rounds=[],summary=null,selected=-1,hideTimer,touchTimer,pinned=false,anchorX=0;
++  let rounds=[],summary=null,selected=-1,hideTimer,touchTimer,hoverTimer,pinned=false,anchorX=0,hoverAnchor=null;
++  const HOVER_DWELL_MS=600,HOVER_SLOP=4;
 +  const cancelTouch=()=>{clearTimeout(touchTimer);touchTimer=null;};
-+  const hide=()=>{clearTimeout(hideTimer);popup.hidden=true;selected=-1;pinned=false;};
++  const cancelHover=()=>{clearTimeout(hoverTimer);hoverTimer=null;hoverAnchor=null;};
++  const hide=()=>{clearTimeout(hideTimer);cancelTouch();cancelHover();popup.hidden=true;selected=-1;pinned=false;};
 +  const laterHide=()=>{clearTimeout(hideTimer);if(!pinned)hideTimer=setTimeout(hide,180);};
 +  const teamClass=team=>team==="CT"?"ct":team==="TERRORIST"?"t":"";
 +  function place(x){
@@ -22977,15 +22979,30 @@ index 0000000..6ed5bd0
 +    const time=zoom.start+(zoom.end-zoom.start)*(x-rect.left)/rect.width;
 +    return rounds.findIndex((r,i)=>time>=r.start&&(time<r.end||i===rounds.length-1&&time<=r.end));
 +  }
-+  rail.addEventListener("pointermove",e=>{
++  function hover(e){
 +    if(e.pointerType==="touch"){
-+      if(zoom.drag?.moved||zoom.touchGesture){cancelTouch();hide();}
++      if(zoom.drag?.moved||zoom.touchGesture){hide();}
 +      return;
 +    }
-+    if(e.buttons||zoom.drag){hide();return;}
-+    pinned=false;show(indexAt(e.clientX),e.clientX);
-+  });
-+  rail.addEventListener("pointerleave",laterHide);
++    if(e.buttons||zoom.drag||zoom.gesture||e.target.closest?.(".review-loop-grip,.review-loop-edge")){hide();return;}
++    clearTimeout(hideTimer);
++    const x=e.clientX,y=e.clientY,index=indexAt(x);
++    if(index<0||!summary){hide();return;}
++    // Ignore tiny hand tremors but reset the dwell on meaningful movement,
++    // even within a single round. Do not query or build event rows until
++    // the pointer settles. The millisecond cursor is independent.
++    if(hoverAnchor&&hoverAnchor.index===index&&Math.hypot(x-hoverAnchor.x,y-hoverAnchor.y)<=HOVER_SLOP)return;
++    hide();hoverAnchor={x,y,index};
++    const anchor=hoverAnchor;
++    hoverTimer=setTimeout(()=>{
++      hoverTimer=null;
++      if(hoverAnchor!==anchor||zoom.drag||zoom.touchGesture||zoom.gesture||indexAt(x)!==index)return;
++      show(index,x);
++    },HOVER_DWELL_MS);
++  }
++  rail.addEventListener("pointerenter",hover);
++  rail.addEventListener("pointermove",hover);
++  rail.addEventListener("pointerleave",()=>{cancelHover();laterHide();});
 +  rail.addEventListener("contextmenu",e=>{if(pinned)e.preventDefault();});
 +  rail.addEventListener("pointerdown",e=>{
 +    cancelTouch();hide();
@@ -23002,8 +23019,9 @@ index 0000000..6ed5bd0
 +  document.addEventListener("pointerdown",e=>{if(!rail.contains(e.target)&&!popup.contains(e.target))hide();},true);
 +  document.addEventListener("keydown",e=>{if(e.key==="Escape"||e.key==="Tab")hide();},true);
 +  viewport.addEventListener("wheel",hide,{passive:true});
++  for(const name of ["gesturestart","gesturechange","gestureend"])viewport.addEventListener(name,hide,{passive:true});
 +  viewport.addEventListener("scroll",hide,{passive:true});
-+  window.addEventListener("resize",()=>{if(!popup.hidden)place(anchorX);});
++  window.addEventListener("resize",()=>{cancelHover();if(!popup.hidden)place(anchorX);});
 +  window.addEventListener("blur",hide);
 +  // Keyboard users can focus a timeline marker with the normal Tab flow,
 +  // or focus the rail's native range at its actual current playback time.
@@ -36030,10 +36048,10 @@ index 0000000..de97cec
 +console.log("PASS explicit outcome tokens, duplicated score/message reasons, fully corroborated elimination, incomplete/stale/contradictory evidence unknown, and pure historical state read");
 diff --git a/web/test-round-preview-browser.mjs b/web/test-round-preview-browser.mjs
 new file mode 100644
-index 0000000..9440304
+index 0000000..cfad724
 --- /dev/null
 +++ b/web/test-round-preview-browser.mjs
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,59 @@
 +import fs from "node:fs/promises";import assert from "node:assert/strict";import {chromium} from "playwright";
 +import {initSync,Replay} from "./pkg/cstrike_web.js";import {HudTimeline,replayTimelineSegments,buildBombTimeline,roundEventSummary} from "./replay-hud.js";
 +const root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -36051,8 +36069,12 @@ index 0000000..9440304
 + await page.locator("#view2").click();
 + const round=page.locator(".timeline-round").nth(index),tooltip=page.locator("#roundPreview");
 + const initial=await page.locator("#seek").inputValue(),rect=await round.boundingBox();assert(rect&&rect.width>2);
-+ await page.mouse.move(rect.x+rect.width/2,rect.y+Math.min(7,rect.height/2));
-+ await tooltip.waitFor({state:"visible"});assert.equal(await tooltip.getAttribute("data-round"),String(expected.round.number));assert.equal(await tooltip.locator(".round-preview-score").textContent(),expected.scores.ct+":"+expected.scores.t);
++ const cy=rect.y+Math.min(7,rect.height/2),cx=rect.x+rect.width/2;
++ // Sweep across rounds: no summary may appear during scrubbing or transient hover.
++ for(let i=0;i<8;i++){await page.mouse.move(cx-100+i*12,cy);await page.waitForTimeout(100);assert(await tooltip.isHidden(),"sweeping hover stays clear");}
++ await page.mouse.move(cx,cy);await page.waitForTimeout(300);assert(await tooltip.isHidden(),"dwell not reached");
++ await page.mouse.move(cx+1,cy+1); // tiny tremor does not restart dwell
++ await tooltip.waitFor({state:"visible",timeout:1000});assert.equal(await tooltip.getAttribute("data-round"),String(expected.round.number));assert.equal(await tooltip.locator(".round-preview-score").textContent(),expected.scores.ct+":"+expected.scores.t);
 + assert.equal(await tooltip.locator('[data-kind="kill"]').count(),expected.kills);
 + assert.deepEqual(await tooltip.locator('[data-kind="kill"]').evaluateAll(els=>els.map(e=>({time:+e.dataset.time,names:[...e.querySelectorAll(".round-preview-name")].map(x=>x.textContent),hs:!!e.querySelector(".headshot")}))),expected.rows.filter(x=>x.kind==="kill").map(x=>({time:x.time,names:[x.killerName,x.victimName],hs:x.headshot})));
 + assert.equal(await tooltip.locator('[data-kind="plant"]').count(),1);
@@ -36062,8 +36084,13 @@ index 0000000..9440304
 + await page.locator("#viewer").screenshot({path:"/tmp/round-preview-desktop.png"});
 + const click=tooltip.locator('[data-kind="kill"]').first(),target=+await click.getAttribute("data-time");
 + await click.click();await page.waitForFunction(t=>Math.abs(+document.querySelector("#seek").value-t)<.1,target);assert(await tooltip.isHidden());
-+ // Wheel zoom/pan stays independent of the popup.
-+ await page.mouse.move(rect.x+rect.width/2,rect.y+7);await tooltip.waitFor({state:"visible"});await page.mouse.wheel(0,-90);
++ // Cancel pending hover when the mouse exits before dwell.
++ await page.mouse.move(cx,cy);await page.waitForTimeout(180);await page.mouse.move(cx,cy-100);await page.waitForTimeout(650);assert(await tooltip.isHidden());
++ // Wheel zoom/pan cancels both a pending and a visible popup.
++ await page.mouse.move(cx,cy);await page.waitForTimeout(160);await page.mouse.wheel(0,-90);
++ await page.waitForTimeout(650);assert(await tooltip.isHidden());
++ await page.locator("#timelineZoomReset").click();await page.waitForTimeout(150);
++ const resetRect=await round.boundingBox();await page.mouse.move(resetRect.x+resetRect.width/2,resetRect.y+Math.min(7,resetRect.height/2));await tooltip.waitFor({state:"visible",timeout:2000});await page.mouse.wheel(0,-90);
 + await page.waitForFunction(()=>+document.querySelector("#timelineViewport").dataset.zoom>1);assert(await tooltip.isHidden());
 + await page.locator("#timelineZoomReset").click();
 + // Long press on touch opens a pinned card without changing playback time.
