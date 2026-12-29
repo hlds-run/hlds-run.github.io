@@ -566,11 +566,11 @@ remains available in the examples list.
 Occluded replay-only silhouettes use the posed MDL geometry and its
 bone-transformed normals for close actors: smooth directional illumination
 reveals the head, body, limbs and held weapon, with a small soft team-colored
-halo rather than a hard border. Detail fades smoothly when the projected
+halo with a thin brighter contour rather than a thick border. Detail fades smoothly when the projected
 standing model covers 4.5–12% of the viewport height; distant players retain
 the lightweight outline/glow. The LOD adapts to viewport zoom and FOV rather
 than physical pixel density. No extra full-screen pass or mask texture is
-added. Visible geometry is suppressed by the original world/smoke depth mask.
+added. Visible geometry is suppressed by the original world/smoke depth mask. Recorded world HE, flashbang and smoke grenade models use the same occlusion-aware contour and glow, in the recorded thrower’s team color when known (neutral otherwise). Deployed/spent grenade tracks are not marked again.
 
 A confirmed recorded HP decrease starts a 750 ms replay-time damage pulse.
 The red zone extends from the model's bottom to the lost-HP fraction (50 HP
