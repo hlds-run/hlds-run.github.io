@@ -951,3 +951,11 @@ receipts and nearby damage are marked separately. The scan runs cooperatively
 in the worker. Jump Inspector displays A+D in the same interval using both
 original strafe colors, without introducing a third color or changing the
 input statistics. HLTV has no equivalent local-ground/input evidence.
+
+### Free-camera map measurements
+The optional Review → Map measurements tool picks numbered anchors on the
+loaded static BSP world. It shows 3D, horizontal and vertical distance in
+GoldSrc units; perpendicular mode requires a finite, unobstructed target
+surface. Anchors remain fixed in world coordinates during camera movement.
+Moving brush entities and players are excluded, and unmatched map revisions
+are labeled. The tool is hidden outside Review/Free camera.

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <title>GoldSrc Replay | HLDS.run</title>
-    <link rel="stylesheet" href="./releases/b746403010e756f052dcdc5f/style.css" />
+    <link rel="stylesheet" href="./releases/1e337d4bf70be8c71486ebdc/style.css" />
   </head>
   <body>
     <main id="replayMain" data-replay-ready="false">
@@ -66,6 +66,10 @@
             <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
               <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
               <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
+            </div>
+            <div id="mapMeasure" class="map-measure" hidden role="group" aria-label="Map measurement">
+              <div class="map-measure-controls"><button type="button" data-measure-mode="points" title="Distance between two points">1–2</button><button type="button" data-measure-mode="normal" title="Perpendicular to selected surface">⊥</button><button type="button" data-measure-clear>Clear</button><button type="button" data-measure-close aria-label="Close measurement">×</button></div>
+              <span data-measure-status role="status"></span><strong data-measure-result></strong><small data-measure-source></small>
             </div>
             <canvas id="hudUnderlay" aria-hidden="true"></canvas>
             <canvas id="hudAim" aria-hidden="true"></canvas>
@@ -431,6 +435,6 @@
         game assets are bundled.
       </footer>
     </main>
-    <script type="module" src="./releases/b746403010e756f052dcdc5f/app.js"></script>
+    <script type="module" src="./releases/1e337d4bf70be8c71486ebdc/app.js"></script>
   </body>
 </html>
