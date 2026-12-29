@@ -10297,7 +10297,7 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..0a30a24
+index 0000000..79ea084
 --- /dev/null
 +++ b/web/README.md
 @@ -0,0 +1,664 @@
@@ -10518,7 +10518,7 @@ index 0000000..0a30a24
 +
 +### Public examples
 +
-+Open any of 14 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. No demo recordings or map resources are redistributed by Replay Lab. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
++Open any of 18 curated examples directly (or share its `?example=` link), including [Na’Vi vs Frag eXecutors — Dust II](?example=navi-fx-dust2), [KZ Highblock](?example=kz-highblock), [Aztec](?example=aztec-public), [Inferno](?example=inferno-public), [Assault](?example=assault-ak47) and [Dust II 2×2](?example=dust2-2x2-pov), and [f0rest — FASTCUP Nuke (2022)](?example=f0rest-nuke-2022). The examples list is searchable, scrollable and collapses during playback. The browser downloads pinned original public recording files from exact approved sources only when selected, validates their expected size and SHA-256, decodes locally, and starts playback in 3D when available. The KZ fixture includes its exactly matching public BSP and sky textures from the same upstream repository. The Goldbhop 01:25.32 world record by topoviygus is the sole same-origin demo archive, with the original [Kreedz record #1175](https://kreedz.com/record/bkz_goldbhop/watch/1175) credited because its download is not CORS-enabled. No custom map resources are redistributed. Original source links appear beside the examples. The public **Share** control copies a link to the current elapsed replay moment and selected player, opening paused when followed. Direct links use `?example=<id>&t=<elapsed-seconds>&slot=<player>&paused=1`; POV links with a corrected start include `clock=playback` to identify the normalized clock. Older links without it continue to use elapsed seconds from the original first decoded frame. Normal example links retain autoplay. Only approved pinned public examples are shareable; local files and manually replaced maps are never uploaded or encoded into a URL.
 +
 +Recorded HLTV director commands are decoded as typed data in Event Inspector. Watch → Follow director uses recorded primary targets when present, with reconstructed first-person/chase viewing; selecting a player or camera manually overrides it. Explicit recorded camera cuts and waypoint data can produce a roaming camera (interpolation is derived from the recorded points). Recorded spectator counts appear in Observer. Recorded slow motion independently applies actual svc_timescale transitions to playback speed and game-effect scheduling. Unsupported or absent director targets are labeled, and embedded director text, music, sounds or commands are never executed.
 +
@@ -17320,12 +17320,13 @@ index 0000000..f49d3cd
 +}
 diff --git a/web/replay-examples.js b/web/replay-examples.js
 new file mode 100644
-index 0000000..325b2b3
+index 0000000..7888b0b
 --- /dev/null
 +++ b/web/replay-examples.js
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,187 @@
 +// Curated publicly hosted demo fixtures. Links fetch directly from the original
-+// repositories; no recordings or custom map assets are mirrored by Replay Lab.
++// repositories whenever CORS permits. One original Kreedz ZIP is hosted
++// with attribution, because its public download does not allow cross-origin fetch.
 +const kzRoot="https://raw.githubusercontent.com/skyrim/hlviewer.js/7b002358b6863c2f7e94b531fa9b599a28cefeba/res/";
 +const asset=(url,bytes,sha256)=>({url,bytes,sha256});
 +const skyHashes=[
@@ -17364,7 +17365,11 @@ index 0000000..325b2b3
 +const balticGoldbhopMeel=balticZip("bkz_goldbhop_MEEL_0135.73.zip",1652791,"9f6739685952d34297847a449c2498d99b766e0cc1afc69fc2bd6b5001297645",{offset:59,packedBytes:1652599,method:8,bytes:6320262,sha256:"003b6b2230dbac7341568e72d24ab7c4d1b0458e3306c71aefc1851ac5d9cb5b"});
 +const balticGoldbhopLsd=balticZip("bkz_goldbhop_LSD_0135.98.zip",1768740,"092ab77478f11ffd5298cba6a00b2238aebddb0885f9f6ccd3581a274ed255c3",{offset:58,packedBytes:1768586,method:8,bytes:6870426,sha256:"c20884c86d92ceda9bd11e2391091161f5b2f540a19d9f171bb9b1583d42e220"});
 +const balticDrewbie=balticZip("drewbie_longjumps_MEEL_0027.43.zip",518292,"fa6b105d17b3e6e728599885dcb474acc6313795210162cfd104b78c545d7c11",{offset:64,packedBytes:518090,method:8,bytes:2278449,sha256:"e3b143852309f542393154861d750bc312effe9549f076fb356e8df9b4a91d91"});
-+const archiveMembers=[f0restNukeDemo,balticHighblock,balticGoldbhopMeel,balticGoldbhopLsd,balticDrewbie,goldbhopBsp,drewbieBsp];
++// Original official download, record #1175. The archive and its exact DEM
++// member are independently pinned; the unchanged ZIP is served same-origin
++// because Kreedz does not permit direct cross-origin browser downloading.
++const topoviygusGoldbhop={...asset("./examples/bkz_goldbhop_topoviygus_0125.32.zip",1554474,"a28d63b2aed686ca3a0af3c590a85361339911fc59f8e225b0dc06704b1e1f56"),entry:{offset:65,packedBytes:1554270,method:8,bytes:6064894,sha256:"1241d7ae795477d5d40fdd16e25cda214fa8bd4cc19fc55b24b3458d1b0b43fd"}};
++const archiveMembers=[f0restNukeDemo,balticHighblock,balticGoldbhopMeel,balticGoldbhopLsd,balticDrewbie,goldbhopBsp,drewbieBsp,topoviygusGoldbhop];
 +const halfLifeWad=asset(stockRoot+"wads/halflife.wad",37914096,"38ababf773463fdf6133005d13e543098fc42392b458057f239469b764691300");
 +
 +export const examples=[
@@ -17377,8 +17382,8 @@ index 0000000..325b2b3
 +  bsp:highblockBsp,skyName:"tsccity_",sky:highblockSky},
 + {id:"kz-highblock-meel",label:"KZ Highblock · MEEL",detail:"kz_ea_highblock · Climb · POV · 03:08.65",map:"kz_ea_highblock",slot:1,startAt:1222.396973,
 +  demo:balticHighblock,filename:"kz_ea_highblock_MEEL_0308.65.dem",source:balticSource,bsp:highblockBsp,skyName:"tsccity_",sky:highblockSky},
-+ {id:"bhop-goldbhop-meel",label:"Goldbhop · MEEL",detail:"bkz_goldbhop · Bhop · POV · 01:35.73",map:"bkz_goldbhop",slot:1,startAt:643.075195,
-+  demo:balticGoldbhopMeel,filename:"bkz_goldbhop_MEEL_0135.73.dem",source:balticSource,bsp:goldbhopBsp},
++ {id:"bhop-goldbhop-topoviygus",label:"Goldbhop · topoviygus (WR)",detail:"bkz_goldbhop · Bhop · POV · 01:25.32",map:"bkz_goldbhop",slot:1,startAt:2288.154296875,
++  demo:topoviygusGoldbhop,filename:"bkz_goldbhop_topoviygus_0125.32.dem",source:"https://kreedz.com/record/bkz_goldbhop/watch/1175",bsp:goldbhopBsp},
 + {id:"bhop-goldbhop-lsd",label:"Goldbhop · LSD",detail:"bkz_goldbhop · Bhop · POV · 01:35.98",map:"bkz_goldbhop",slot:1,startAt:934.772583,
 +  demo:balticGoldbhopLsd,filename:"bkz_goldbhop_LSD_0135.98.dem",source:balticSource,bsp:goldbhopBsp},
 + {id:"kz-drewbie-longjumps",label:"Drewbie Longjumps · MEEL",detail:"drewbie_longjumps · Longjumps · POV · 00:27.43",map:"drewbie_longjumps",slot:1,startAt:483.934021,
@@ -17409,7 +17414,12 @@ index 0000000..325b2b3
 + {id:"f0rest-nuke-2022",label:"f0rest · FASTCUP ranked",detail:"Nuke · HLTV · 16 Sep 2022",map:"de_nuke",startAt:250,slot:3,
 +  demo:f0restNukeDemo,filename:"8981956_8923620-2209162010-de_nuke.dem",source:"https://archive.org/details/officialf0rest-it-is-time-to-play-cs1.6-HLTV-demos"}
 +];
-+export function findExample(id){return examples.find(e=>e.id===id)||null;}
++// Do not redirect older MEEL share links to a different player's recording.
++const legacyExamples=[
++ {id:"bhop-goldbhop-meel",label:"Goldbhop · MEEL",detail:"bkz_goldbhop · Bhop · POV · 01:35.73",map:"bkz_goldbhop",slot:1,startAt:643.075195,
++  demo:balticGoldbhopMeel,filename:"bkz_goldbhop_MEEL_0135.73.dem",source:balticSource,bsp:goldbhopBsp},
++];
++export function findExample(id){return examples.find(e=>e.id===id)||legacyExamples.find(e=>e.id===id)||null;}
 +// Legacy links use elapsed seconds from the first decoded (possibly sign-on)
 +// frame. The explicit playback clock uses elapsed seconds from real playback.
 +export function readExampleLink(search){
@@ -30434,10 +30444,10 @@ index 0000000..2993e15
 +}finally{await browser.close()}
 diff --git a/web/test-examples.mjs b/web/test-examples.mjs
 new file mode 100644
-index 0000000..117a30b
+index 0000000..0bebb5b
 --- /dev/null
 +++ b/web/test-examples.mjs
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,45 @@
 +import assert from "node:assert/strict";
 +import {examples,findExample,fetchPinned,fetchExampleDemo,mergeExampleWads} from "./replay-examples.js";
 +assert.equal(examples.length,18);
@@ -30446,8 +30456,13 @@ index 0000000..117a30b
 +assert.equal(findExample("https://example.com/evil.dem"),null);
 +const nuke=findExample("f0rest-nuke-2022");
 +assert(nuke&&nuke.map==="de_nuke"&&nuke.slot===3);
-+const archiveIds=["f0rest-nuke-2022","kz-highblock-meel","bhop-goldbhop-meel","bhop-goldbhop-lsd","kz-drewbie-longjumps"];
++const archiveIds=["f0rest-nuke-2022","kz-highblock-meel","bhop-goldbhop-topoviygus","bhop-goldbhop-meel","bhop-goldbhop-lsd","kz-drewbie-longjumps"];
 +assert(examples.every(e=>(e.demo.url.startsWith("https://raw.githubusercontent.com/")||archiveIds.includes(e.id))&&e.demo.sha256.length===64));
++const wr=findExample("bhop-goldbhop-topoviygus");
++assert.equal(wr.detail,"bkz_goldbhop · Bhop · POV · 01:25.32");
++assert(!examples.some(e=>e.id==="bhop-goldbhop-meel"));
++assert.equal(findExample("bhop-goldbhop-meel").filename,"bkz_goldbhop_MEEL_0135.73.dem");
++for(const invalid of [{...wr.demo,url:wr.demo.url+"?fake=1"},{...wr.demo,bytes:wr.demo.bytes-1},{...wr.demo,sha256:"0".repeat(64)}])await assert.rejects(fetchPinned(invalid,{fetcher:async()=>{throw Error("must never fetch")}}),/Invalid/);
 +const archiveFiles=archiveIds.flatMap(id=>{const e=findExample(id);assert(e);return [e.demo,e.bsp].filter(file=>file&&file.url.includes("view_archive.php"));});
 +for(const original of archiveFiles){
 + for(const file of [{...original,url:original.url+"&other=1"},{...original,bytes:original.bytes-1},{...original,sha256:"0".repeat(64)}]){
@@ -32067,7 +32082,7 @@ index 0000000..fc21b79
 +console.log("PASS actual Drewbie 11 matching JumpStats distances/types, exact block 248/250, no invented block or false drop match");
 diff --git a/web/test-kz-examples-browser.mjs b/web/test-kz-examples-browser.mjs
 new file mode 100644
-index 0000000..3a1961d
+index 0000000..14e0090
 --- /dev/null
 +++ b/web/test-kz-examples-browser.mjs
 @@ -0,0 +1,38 @@
@@ -32076,7 +32091,7 @@ index 0000000..3a1961d
 +import {chromium} from "playwright";
 +import {examples,findExample} from "./replay-examples.js";
 +
-+const ids=(process.env.EXAMPLE_IDS||"kz-highblock-meel,bhop-goldbhop-meel,bhop-goldbhop-lsd,kz-drewbie-longjumps").split(",");
++const ids=(process.env.EXAMPLE_IDS||"kz-highblock-meel,bhop-goldbhop-topoviygus,bhop-goldbhop-lsd,kz-drewbie-longjumps").split(",");
 +const base=process.env.REPLAY_URL||"http://127.0.0.1:8795/";
 +const fixtures=process.env.EXAMPLE_FIXTURES?JSON.parse(await fs.readFile(process.env.EXAMPLE_FIXTURES,"utf8")):{};
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.CHROMIUM_FLAGS?.split(" ").filter(Boolean)||[]});
@@ -32101,7 +32116,7 @@ index 0000000..3a1961d
 +  assert(pose.recorded&&pose.origin.every(Number.isFinite));
 +  assert(Math.abs(Number(await viewport.getAttribute("data-replay-frame-time"))-example.startAt)<.5);
 +  assert((await page.locator("#status").textContent()).includes("CRC matches"));
-+  assert(responses.some(([url,status])=>url===example.demo.url&&status===200),"original DEM archive response");
++  assert(responses.some(([url,status])=>url===new URL(example.demo.url,base).href&&status===200),"original DEM archive response");
 +  assert(responses.some(([url,status])=>url===example.bsp.url&&status===200),"matching BSP response");
 +  console.log("PASS",id,example.map,await viewport.getAttribute("data-backend"),await page.locator("#status").textContent());
 + }
