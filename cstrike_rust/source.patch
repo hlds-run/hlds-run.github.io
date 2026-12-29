@@ -19073,10 +19073,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..556e3b5
+index 0000000..982f19c
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,299 @@
 +import {displayText} from "./replay-messages.js";
 +import {preciseClock} from "./replay-time.js";
 +import {parseJumpHudReports,resolveJumpDistance} from "./replay-jump-stats.js";
@@ -19100,33 +19100,55 @@ index 0000000..556e3b5
 + const box=make("div","jump-metric"),name=make("small","",label),val=make("b","",value);if(quality)val.dataset.quality=quality;box.append(name,val);root.append(box);return box;
 +}
 +function graphFor(j,onSeek){
-+ const chart=svg("svg",{viewBox:"0 0 640 204",role:"img","aria-label":"Stored speed, lateral commands, recorded command yaw and gain by adjacent sample. Select a frame using the slider."});
-+ const points=j.points,first=j.start,span=j.end-first,left=78,right=632,width=right-left;
-+ const x=t=>left+width*Math.max(0,Math.min(1,(t-first)/span)),min=Math.max(0,Math.floor(Math.min(...points.map(p=>p.speed))/25)*25-10),max=Math.max(min+25,Math.ceil(j.peak/25)*25);
-+ const y=v=>94-(v-min)/(max-min)*72;
++ const chart=svg("svg",{viewBox:"0 0 640 262",role:"img","aria-label":"Stored speed, A/D, view yaw, gain, Duck, Jump and ground contact. Preparation before takeoff is shaded."});
++ const points=j.trace,first=points[0].time,span=j.end-first,left=86,right=632,width=right-left;
++ const x=t=>left+width*Math.max(0,Math.min(1,(t-first)/span)),min=Math.max(0,Math.floor(Math.min(...points.map(p=>p.speed))/25)*25-10),max=Math.max(min+25,Math.ceil(Math.max(...points.map(p=>p.speed))/25)*25);
++ const y=v=>90-(v-min)/(max-min)*64;
 + const add=(tag,at,value)=>{const el=svg(tag,at);if(value!=null)el.textContent=value;chart.append(el);return el;};
-+ add("rect",{x:left,y:15,width,height:153,rx:4,fill:"#101923"});
++ add("rect",{x:left,y:15,width,height:216,rx:4,fill:"#101923"});
 + for(let i=0;i<4;i++){const value=min+(max-min)*i/3,yy=y(value);add("path",{d:"M"+left+" "+yy+"H"+right,stroke:"#2d3b49"});add("text",{x:left-6,y:yy+3,"text-anchor":"end",class:"jump-svg-label"},Math.round(value));}
++ const takeoff=x(j.start);
++ add("rect",{x:left,y:15,width:takeoff-left,height:216,fill:"#304760",opacity:.34,"data-phase":"preparation"});
++ if(takeoff-left>75)add("text",{x:(left+takeoff)/2,y:12,"text-anchor":"middle",class:"jump-svg-label"},"PREPARATION");
++ if(right-takeoff>55)add("text",{x:(takeoff+right)/2,y:12,"text-anchor":"middle",class:"jump-svg-label"},"FLIGHT");
++ function lateralBar(k,a,b,order=["A","D"]){
++  const w=Math.max(.4,b-a);
++  if(k==="both"){for(const [lane,key] of order.entries())add("rect",{x:a,y:102+lane*7.5,width:w,height:7.5,fill:colors[key],"data-overlap":"true","data-key":key});}
++  else add("rect",{x:a,y:102,width:w,height:15,rx:1,fill:colors[k]});
++ }
++ // Preserve the airborne grouping and show the actual preceding A/D samples.
++ for(let i=1;i<points.length&&points[i].time<=j.start;i++)lateralBar(points[i].key,x(points[i-1].time),x(points[i].time));
 + for(const [i,g] of j.groups.entries()){
-+  const a=x(g.start),b=x(g.end),c=colors[g.key];
-+  add("path",{d:"M"+a+" 15V168",stroke:"#354355","stroke-width":.6});
-+  if(g.key==="both"){
-+   const [prior,following]=overlapKeys(j.groups,i);
-+   for(const [lane,k] of [prior,following].entries())add("rect",{x:a,y:108+lane*7.5,width:Math.max(.5,b-a),height:7.5,fill:colors[k],"data-overlap":"true","data-key":k});
-+  }else add("rect",{x:a+.5,y:108,width:Math.max(.5,b-a-1),height:15,rx:2,fill:c});
-+  if(b-a>18)add("text",{x:(a+b)/2,y:119,"text-anchor":"middle",fill:"#121a23","font-size":9,"font-weight":700},g.key==="none"?"–":g.key==="both"?"A+D":g.key==="unknown"?"?":g.key);
-+  if(g.key==="A"||g.key==="D"&&b-a>16){if(b-a>18)add("text",{x:(a+b)/2,y:12,"text-anchor":"middle",fill:c,"font-size":9},g.key);}
++  const a=x(g.start),b=x(g.end);add("path",{d:"M"+a+" 15V164",stroke:"#354355","stroke-width":.6});
++  lateralBar(g.key,a,b,g.key==="both"?overlapKeys(j.groups,i):undefined);
++  if(b-a>18)add("text",{x:(a+b)/2,y:113,"text-anchor":"middle",fill:"#121a23","font-size":10,"font-weight":700},g.key==="none"?"–":g.key==="both"?"A+D":g.key==="unknown"?"?":g.key);
 + }
 + for(let i=1;i<points.length;i++){
 +  const p=points[i],a=x(points[i-1].time),b=x(p.time),w=Math.max(.4,b-a-.35),dir=p.yawDelta===null?"unknown":p.yawDelta>.001?"A":p.yawDelta<-.001?"D":"none";
-+  add("rect",{x:a,y:128,width:w,height:15,fill:colors[dir],opacity:p.match===false?.65:1});
-+  add("rect",{x:a,y:148,width:w,height:15,fill:p.delta>.001?"#57d6a0":p.delta<-.001?"#f17c83":"#586879"});
++  add("rect",{x:a,y:121,width:w,height:15,fill:colors[dir]});
++  add("rect",{x:a,y:140,width:w,height:15,fill:p.delta===null?colors.unknown:p.delta>.001?"#57d6a0":p.delta<-.001?"#f17c83":"#586879"});
++ }
++ // Render sampled action state as independent lanes: Duck and Jump can
++ // overlap, and missing command bits are unknown, not released.
++ for(const [field,row,color] of [["duck",159,"#c3a9ff"],["jump",178,"#77b8fb"],["ground",197,"#57d6a0"]]){
++  add("rect",{x:left,y:row,width,height:15,rx:2,fill:"#233140"});
++  let begin=0;
++  while(begin<points.length){
++   const state=points[begin][field];let end=begin+1;while(end<points.length&&points[end][field]===state)end++;
++   const a=x(points[begin].time),b=x(points[Math.min(end,points.length-1)].time);
++   if(state!==false){
++    const rect=add("rect",{x:Math.min(a,right-1),y:row,width:Math.max(1,b-a),height:15,rx:1,fill:state===null?"#586879":color,"data-action":field,"data-state":state===null?"unknown":"active","data-start":points[begin].time,"data-end":points[Math.min(end,points.length-1)].time});
++    rect.append(svg("title"));rect.lastChild.textContent=field+" · "+(state===null?"unknown":"active")+" · "+Math.round((points[begin].time-j.start)*1000)+" ms";
++   }
++   begin=end;
++  }
 + }
 + add("path",{d:points.map((p,i)=>(i?"L":"M")+x(p.time).toFixed(2)+" "+y(p.speed).toFixed(2)).join(" "),fill:"none",stroke:"#57d6a0","stroke-width":1.8,"stroke-linejoin":"round"});
-+ for(const [row,lab] of [[116,"A / D"],[136,"View Δyaw"],[156,"Δ speed"]])add("text",{x:left-6,y:row+3,"text-anchor":"end",class:"jump-svg-label"},lab);
-+ const cursor=add("line",{x1:left,x2:left,y1:16,y2:168,stroke:"#c3a9ff","stroke-width":1.6});
++ for(const [row,lab] of [[109,"A / D"],[128,"View Δyaw"],[147,"Δ speed"],[166,"Duck"],[185,"Jump"],[204,"On Ground"]])add("text",{x:left-6,y:row+4,"text-anchor":"end",class:"jump-svg-label"},lab);
++ add("line",{x1:takeoff,x2:takeoff,y1:15,y2:231,stroke:"#e8b66d","stroke-width":1.2,"stroke-dasharray":"3 3","data-takeoff":"true"});
++ const cursor=add("line",{x1:left,x2:left,y1:15,y2:231,stroke:"#c3a9ff","stroke-width":1.6});
 + const dot=add("circle",{cx:left,cy:y(points[0].speed),r:3,fill:"#c3a9ff"});
-+ for(let i=0;i<=4;i++){const t=first+span*i/4;add("text",{x:x(t),y:184,"text-anchor":i===0?"start":i===4?"end":"middle",class:"jump-svg-label"},Math.round((t-first)*1000)+" ms");}
++ for(const [t,anchor] of [...(takeoff-left>45?[[first,"start"]]:[]),[j.start,takeoff-left>45?"middle":"start"],[j.end,"end"]])add("text",{x:x(t),y:248,"text-anchor":anchor,class:"jump-svg-label"},Math.round((t-j.start)*1000)+" ms");
 + const pick=i=>{const p=points[i];cursor.setAttribute("x1",x(p.time));cursor.setAttribute("x2",x(p.time));dot.setAttribute("cx",x(p.time));dot.setAttribute("cy",y(p.speed));};
 + chart.addEventListener("pointerdown",e=>{const matrix=chart.getScreenCTM();if(!matrix)return;const at=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse()).x;if(at<left||at>right)return;const t=first+span*(at-left)/width;let i=0;for(let k=1;k<points.length;k++)if(Math.abs(points[k].time-t)<Math.abs(points[i].time-t))i=k;onSeek(i);});
 + return {chart,pick};
@@ -19151,9 +19173,9 @@ index 0000000..556e3b5
 + const message=make("p","jump-status");message.setAttribute("role","status");
 + const summary=make("div","jump-summary"),plot=make("div","jump-chart"),selection=make("div","jump-selection"),list=make("div","jump-table-scroll");
 + const recorded=make("details","jump-recorded-hud");recorded.hidden=true;
-+ const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.start,current.end);});
-+ nav.append(prev,next,loop);
-+ const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks.");
++ const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.prepStart,current.end);});
++ loop.title="Repeat preparation and flight";nav.append(prev,next,loop);
++ const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks. Preparation shows up to 1 s of contiguous recorded samples before takeoff. Duck / Jump are recorded actions; On Ground is recorded contact. Air stats exclude preparation and landing.");
 + const panelBody=make("div","jump-inspector-body");
 + panelBody.append(message,summary,plot,selection,list,recorded,caveat);
 + detail.append(head,panelBody,nav);viewer.append(detail);
@@ -19277,10 +19299,10 @@ index 0000000..556e3b5
 +  if(d.block!==null){const block=make("strong","jump-block-summary","Block · HUD "+d.block);block.title="Recorded block gap from the paired JumpStats HUD";stat.prepend(block," · ");}
 +  summary.append(stat);
 +  graph=graphFor(j,i=>select(i,true));plot.append(graph.chart);
-+  range=make("input");range.type="range";range.min=0;range.max=j.points.length-1;range.step=1;range.id="jumpFrameSlider";range.setAttribute("aria-label","Inspect stored jump sample");range.addEventListener("input",()=>select(Number(range.value),true));
++  range=make("input");range.type="range";range.min=0;range.max=j.trace.length-1;range.step=1;range.id="jumpFrameSlider";range.setAttribute("aria-label","Inspect stored jump sample");range.addEventListener("input",()=>select(Number(range.value),true));
 +  sampleLabel=make("small","jump-sample");selection.append(range,sampleLabel);
 +  const table=make("table","jump-table"),thead=make("thead"),tr=make("tr");for(const h of ["Strafe","Gain","Loss","Net","Sync","Match","Air"])tr.append(make("th","",h));thead.append(tr);table.append(thead);const body=make("tbody");
-+  let n=0;for(const g of j.groups){const row=make("tr");const cell=make("td"),b=button("","",()=>{const i=j.points.findIndex(p=>p.time===g.seekTime);if(i>=0)select(i,true);});b.removeAttribute("id");if(g.key==="both"){const aa=make("span","","A"),dd=make("span","","D");aa.style.color=colors.A;dd.style.color=colors.D;b.append(aa,"+",dd);}
++  let n=0;for(const g of j.groups){const row=make("tr");const cell=make("td"),b=button("","",()=>{const i=j.trace.findIndex(p=>p.time===g.seekTime);if(i>=0)select(i,true);});b.removeAttribute("id");if(g.key==="both"){const aa=make("span","","A"),dd=make("span","","D");aa.style.color=colors.A;dd.style.color=colors.D;b.append(aa,"+",dd);}
 +   else{b.textContent=(g.key==="A"||g.key==="D"?String(++n).padStart(2,"0")+" ":"")+labels[g.key];b.style.color=colors[g.key];}
 +   cell.append(b);row.append(cell);
 +   for(const [s,q] of [[signed(g.gain),"good"],["−"+fmt(g.loss),"poor"],[signed(g.net),g.net>=0?"good":"poor"],[percent(g.sync),""],[percent(g.inputMatch),""],[g.ms+"ms",""]]){const td=make("td","",s);if(q)td.dataset.quality=q;row.append(td);}body.append(row);}
@@ -19297,10 +19319,12 @@ index 0000000..556e3b5
 +  syncPlayhead(context.time);schedulePanelLayout();
 + }
 + function select(i,seek){
-+  if(!current||!current.points[i]||!range)return;const p=current.points[i];
++  if(!current||!current.trace[i]||!range)return;const p=current.trace[i];
 +  if(selectedSample!==i){selectedSample=i;range.value=i;graph.pick(i);
 +   range.dataset.sampleTime=String(p.time);detail.dataset.sampleTime=String(p.time);
-+   sampleLabel.textContent="+"+Math.round((p.time-current.start)*1000)+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · yaw "+signed(p.yawDelta)+"°";
++   const ms=Math.round((p.time-current.start)*1000);
++   const state=(v,label)=>v===null?label+" ?":v?label:"";
++   sampleLabel.textContent=(ms>=0?"+":"")+ms+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · "+[state(p.duck,"Duck"),state(p.jump,"Jump"),p.ground?"Ground":"Air"].filter(Boolean).join(" / ")+" · yaw "+signed(p.yawDelta)+"°";
 +  }
 +  if(seek){seekPending={from:context.time,to:p.time};onSeek(p.time);focusTime=p.time;}
 + }
@@ -19311,7 +19335,7 @@ index 0000000..556e3b5
 +  // replay frames (including B/U and A–B repeat) drive the same selection.
 +  if(seekPending&&Math.abs(t-seekPending.from)<.000001&&Math.abs(t-seekPending.to)>.000001)return;
 +  seekPending=null;if(t===lastPlayhead)return;lastPlayhead=t;
-+  const points=current.points;
++  const points=current.trace;
 +  let lo=0,hi=points.length-1;
 +  while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].time<t)lo=mid+1;else hi=mid;}
 +  const i=lo>0&&Math.abs(points[lo-1].time-t)<=Math.abs(points[lo].time-t)?lo-1:lo;
@@ -19331,9 +19355,9 @@ index 0000000..556e3b5
 +  if(m.request!==pending||detail.hidden||!review()||!permitted())return;pending=0;prev.disabled=next.disabled=false;
 +  if(!m.jump){if(searchDirection)searchAnchor=Math.min(context.meta.end,Math.max(context.meta.start,focusTime+searchDirection*20));message.textContent=m.error||"No complete jump in this 20 s window. Continue with Prev / Next.";if(!current)title.textContent="Jump Inspector";loop.disabled=!current;return;}
 +  message.textContent="";searchAnchor=null;const old=current;showDetails(m.jump);
-+  // Prev/next moves to the start of the selected jump. Opening inspection
++  // Prev/next moves to the start of the recorded lead-in. Opening inspection
 +  // alone leaves the current replay clock unchanged.
-+  if(searchDirection&&(!old||old.start!==m.jump.start)){onSeek(m.jump.start);select(0,false);}
++  if(searchDirection&&(!old||old.start!==m.jump.start)){onSeek(m.jump.prepStart);select(0,false);}
 + }
 + check.addEventListener("change",()=>{enabled=check.checked;lastCompactKey="";drawCompact();onChange();});
 + const observer=new MutationObserver(()=>{if(!review())hide();drawCompact();});observer.observe(viewer,{attributes:true,attributeFilter:["data-profile","data-hud-mode"]});
@@ -19354,10 +19378,10 @@ index 0000000..556e3b5
 +}
 diff --git a/web/replay-jump-stats.js b/web/replay-jump-stats.js
 new file mode 100644
-index 0000000..439ef2f
+index 0000000..a5b9460
 --- /dev/null
 +++ b/web/replay-jump-stats.js
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,188 @@
 +// Offline analysis of original, contiguous stored movement samples.
 +// The DEM clock and original commands are evidence; no simulated input,
 +// FPS-based interpolation, or inference of engine-frame ground contact.
@@ -19369,6 +19393,13 @@ index 0000000..439ef2f
 +const yaw=s=>finite(s.commandAngles?.[1])?s.commandAngles[1]:null;
 +const angleDelta=(a,b)=>((b-a+180)%360+360)%360-180;
 +const jumpInput=s=>Number.isInteger(s.buttons)&&!!(s.buttons&2);
++export const PREPARATION_SECONDS=1;
++const action=(s,bit)=>Number.isInteger(s.buttons)?Boolean(s.buttons&bit):null;
++function tracePoint(r,previous){
++ const s=r.sample,v=speed(s),y=yaw(s),prior=previous?.sample,py=prior?yaw(prior):null;
++ return {time:r.time,speed:v,key:key(s),yaw:y,delta:prior?v-speed(prior):null,
++  yawDelta:y===null||py===null?null:angleDelta(py,y),duck:action(s,4),jump:action(s,2),ground:s.ground};
++}
 +const pct=(n,total)=>total?Math.round(n/total*100):null;
 +const EPS=.001;
 +export const KZ_HULL_WIDTH=32;
@@ -19434,7 +19465,7 @@ index 0000000..439ef2f
 + return lo<resets.length&&resets[lo]<=b;
 +}
 +function adjacent(a,b,resets){return valid(a)&&valid(b)&&movementAdjacent(a,b)&&!crossedReset(a.time,b.time,resets);}
-+function stats(air,land,fog,ground){
++function stats(air,land,fog,ground,preparation){
 + const first=air[0],last=air.at(-1),start=first.time,end=land.time;
 + const pre=speed(first.sample),peak=Math.max(...air.map(r=>speed(r.sample))),endSpeed=speed(last.sample);
 + const points=[{time:start,speed:pre,key:key(first.sample),yaw:yaw(first.sample),delta:null,yawDelta:null,match:null}];
@@ -19457,23 +19488,27 @@ index 0000000..439ef2f
 + const centerDistance=Math.hypot(land.sample.origin[0]-ground.sample.origin[0],land.sample.origin[1]-ground.sample.origin[1]);
 + const kzDistance=kzDistanceEstimate(ground.sample,land.sample);
 + const zFrom=standingZ(ground.sample),zTo=standingZ(land.sample),landingLevelDelta=zFrom===null||zTo===null?null:zTo-zFrom;
++ // Include the contiguous lead-in (including short duck hops), plus the
++ // landing receipt. Keep it independent of the existing airborne metrics.
++ const traceRows=[...preparation,...air,land];
++ const trace=traceRows.map((r,i)=>tracePoint(r,traceRows[i-1]));
 + const hasJump=jumpInput(first.sample)||jumpInput(ground.sample);
 + const label=!hasJump?"Air segment":fog.complete&&fog.count<=3?"Hop":"Jump";
 + return {start,end,pre,peak,endSpeed,distance:kzDistance??centerDistance,centerDistance,kzDistance,landingLevelDelta,gain,loss,net:gain-loss,sync:pct(positive,intervals),
 +  inputMatch:known===intervals?pct(match,known):null,known,unknown,intervals,overlapMs:Math.round(overlap*1000),deadAirMs:Math.round(deadAir*1000),
 +  label,fog:fogPresentation(fog),fogCount:fog.count,fogComplete:fog.complete,airMs:Math.round((end-start)*1000),airSamples:air.length,
-+  strafes:groups.filter(g=>g.key==="A"||g.key==="D").length,groups,points,
++  strafes:groups.filter(g=>g.key==="A"||g.key==="D").length,groups,points,trace,prepStart:trace[0].time,
 +  height:Math.max(...air.map(r=>r.sample.origin[2]))-ground.sample.origin[2],
 +  landingHeight:land.sample.origin[2]-ground.sample.origin[2],jumpInput:hasJump};
 +}
 +export function collectJumps(rows,resets=[]){
-+ const out=[];let run=null,groundStart=null,groundComplete=false;
++ const out=[];let run=null,groundStart=null,groundComplete=false,segmentStart=0;
 + for(let i=0;i<rows.length;i++){
 +  const r=rows[i],a=rows[i-1],connected=i>0&&adjacent(a,r,resets);
-+  if(!connected){run=null;groundStart=valid(r)&&r.sample.ground?i:null;groundComplete=false;continue;}
++  if(!connected){segmentStart=i;run=null;groundStart=valid(r)&&r.sample.ground?i:null;groundComplete=false;continue;}
 +  if(r.sample.ground){
 +   if(run&&run.air.length>=3&&r.time-run.air[0].time<=3&&r.time-run.air[0].time>=.08){
-+    out.push(stats(run.air,r,run.fog,run.ground));
++    out.push(stats(run.air,r,run.fog,run.ground,run.preparation));
 +   }
 +   run=null;
 +   if(!a.sample.ground){groundStart=i;groundComplete=true;}
@@ -19483,7 +19518,9 @@ index 0000000..439ef2f
 +   // ladder, water transition, death, teleport or missing sample isn't LJ.
 +   if(r.sample.velocity[2]>100&&(jumpInput(r.sample)||jumpInput(a.sample)||r.sample.velocity[2]>150)){
 +    const j=groundStart??i-1;
-+    run={air:[r],ground:a,fog:{count:i-j,spanMs:Math.round((a.time-rows[j].time)*1000),complete:groundComplete}};
++    let prep=i-1;
++    while(prep>segmentStart&&rows[prep-1].time>=r.time-PREPARATION_SECONDS)prep--;
++    run={air:[r],ground:a,preparation:rows.slice(prep,i),fog:{count:i-j,spanMs:Math.round((a.time-rows[j].time)*1000),complete:groundComplete}};
 +   }else run=null;
 +   groundStart=null;
 +  }else if(run){
@@ -19529,7 +19566,7 @@ index 0000000..439ef2f
 +  const jumps=collectJumps(readMovementRange(decoder,slot,a,b),resets);
 +  const best=direction<0?jumps.filter(j=>j.start<time-.00001&&j.end>=time-20).at(-1):
 +   direction>0?jumps.find(j=>j.start>time+.00001&&j.start<=time+20):
-+   jumps.find(j=>j.start<=time&&j.end>=time)??jumps.filter(j=>j.end<=time).at(-1)??jumps[0];
++   jumps.find(j=>j.start<=time&&j.end>=time)??jumps.find(j=>j.prepStart<=time&&j.start>time)??jumps.filter(j=>j.end<=time).at(-1)??jumps[0];
 +  return {jump:best??null,from:a,to:b};
 + }
 +}
@@ -24256,10 +24293,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..62ca563
+index 0000000..5efbcae
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3286 @@
+@@ -0,0 +1,3291 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27546,6 +27583,11 @@ index 0000000..62ca563
 +@media (max-width:700px){.map-measure{top:5px;font-size:10px;padding:3px 6px}.map-measure-controls button{min-height:30px}}
 +.map-measure [data-measure-source]{color:#a1b0c1;font-size:9px}
 +.jump-block-summary{color:#d5e5f4;font-variant-numeric:tabular-nums;}
++
++/* Jump evidence stays legible at narrow dock widths; the panel body scrolls
++   independently and retains its fixed navigation footer. */
++#viewer .jump-inspector .jump-chart svg{max-height:none!important}
++#viewer .jump-inspector .jump-svg-label{font-size:12px}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -31361,7 +31403,7 @@ index 0000000..78c6ee7
 +}finally{await browser.close()}
 diff --git a/web/test-jump-inspector-browser.mjs b/web/test-jump-inspector-browser.mjs
 new file mode 100644
-index 0000000..c56dab0
+index 0000000..36ac64f
 --- /dev/null
 +++ b/web/test-jump-inspector-browser.mjs
 @@ -0,0 +1,109 @@
@@ -31407,7 +31449,7 @@ index 0000000..c56dab0
 + const recordedHUD=detail.locator(".jump-recorded-hud");assert(await recordedHUD.isVisible());await recordedHUD.locator("summary").click();assert.match(await recordedHUD.innerText(),/Up StandUp Bhop Distance: 182\.828979/);await recordedHUD.locator("summary").click();
 + const seekBefore=Number(await page.locator("#seek").inputValue());
 + await page.locator("#jumpFrameSlider").evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
-+ const clock=Number(await page.locator("#seek").inputValue());assert(Math.abs(clock-710.87054)<.03,clock);
++ const clock=Number(await page.locator("#seek").inputValue());assert(Math.abs(clock-709.88054)<.04,clock);
 + assert(clock<seekBefore);
 + const slider=page.locator("#jumpFrameSlider"),sample=()=>slider.evaluate(e=>({i:+e.value,time:+e.dataset.sampleTime}));
 + await page.waitForFunction(t=>Math.abs(+document.querySelector("#jumpFrameSlider").dataset.sampleTime-t)<.03,clock);
@@ -31419,7 +31461,7 @@ index 0000000..c56dab0
 + await page.keyboard.press("Comma");await page.waitForFunction(i=>+document.querySelector("#jumpFrameSlider").value<i,stepped.i);
 + await seek(clock+.30);await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>15);
 + const middle=await sample();assert(Math.abs(middle.time-(clock+.30))<.03);
-+ await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/0\.800 s/);
++ await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/1\.79\d s/);
 + await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value===0);
 + await page.evaluate(()=>{window.jumpTrace=[];new MutationObserver(()=>{const e=document.querySelector("#jumpFrameSlider");if(e)window.jumpTrace.push(+e.value)}).observe(document.querySelector("#jumpInspector"),{attributes:true,attributeFilter:["data-sample-time"]});});
 + await page.locator("#play").click();
@@ -31476,10 +31518,10 @@ index 0000000..c56dab0
 +}finally{await browser.close();}
 diff --git a/web/test-jump-stats.mjs b/web/test-jump-stats.mjs
 new file mode 100644
-index 0000000..dd619f8
+index 0000000..7ecd52e
 --- /dev/null
 +++ b/web/test-jump-stats.mjs
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,35 @@
 +import assert from "node:assert/strict";
 +import {collectJumps,readMovementRange,JumpWindowIndex} from "./replay-jump-stats.js";
 +const row=(time,ground,vx,vy,vz,buttons=0,yaw=0,origin=[time*200,0,ground?0:30],extra={})=>({time,sample:{source:"recordedRefdef",identity:1,ground,velocity:[vx,vy,vz],water:0,buttons,commandAngles:[0,yaw,0],origin,...extra}});
@@ -31488,6 +31530,15 @@ index 0000000..dd619f8
 + row(.06,false,263,0,200,512|1024,-178),row(.07,false,273,0,180,1024,-180),
 + row(.12,false,280,0,-10,1024,176),row(.20,true,240,0,0)];
 +const [j]=collectJumps(rows);assert(j);assert.equal(j.fog.label,"2");assert.equal(j.fog.quality,"fair");assert.equal(j.start,.03);assert.equal(j.end,.20);assert.equal(j.pre,250);assert.equal(j.peak,280);assert.equal(j.net,30);assert.equal(j.gain,32);assert.equal(j.loss,2);assert.equal(j.sync,80);assert.equal(j.strafes,2);assert.equal(j.inputMatch,80);assert.equal(j.overlapMs,10);assert.equal(j.groups[0].seekTime,.04);assert.equal(j.points[1].yawDelta,2);
++assert.equal(j.trace[0].time,0);assert.equal(j.trace.at(-1).time,j.end);
++assert.equal(j.trace.find(p=>p.time===.02).jump,true);
++assert.equal(j.trace.find(p=>p.time===.02).ground,true);
++assert.equal(j.trace.find(p=>p.time===.03).ground,false);
++assert.equal(j.trace.find(p=>p.time===.03).duck,false);
++const withMissingInput=collectJumps(rows.map((r,i)=>i===1?{...r,sample:{...r.sample,buttons:null}}:r))[0];
++assert.equal(withMissingInput.trace.find(p=>p.time===.01).duck,null);
++assert.equal(withMissingInput.trace.find(p=>p.time===.01).jump,null);
++assert.equal(collectJumps(rows,[.005])[0].prepStart,.01,"preparation cannot cross reset");
 +assert.equal(collectJumps(rows,[.1]).length,0,"reset splits jump");
 +assert.equal(collectJumps(rows.map((r,i)=>i===4?{...r,sample:null}:r)).length,0,"missing native sample splits jump");
 +assert.equal(collectJumps(rows.map((r,i)=>i===4?{...r,sample:{...r.sample,water:1}}:r)).length,0,"water excluded");
@@ -31594,10 +31645,10 @@ index 0000000..8b724c0
 +console.log("PASS knife cues distinguish unique hits, preserve direct events and do not claim a button for shared sounds");
 diff --git a/web/test-kz-distance-browser.mjs b/web/test-kz-distance-browser.mjs
 new file mode 100644
-index 0000000..0a57ea2
+index 0000000..eea61a5
 --- /dev/null
 +++ b/web/test-kz-distance-browser.mjs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,47 @@
 +import {chromium} from "playwright";
 +import assert from "node:assert/strict";
 +const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
@@ -31619,7 +31670,23 @@ index 0000000..0a57ea2
 + await page.screenshot({path:"/tmp/kz-dcj-compact.png"});
 + await compact.locator("#jumpCompactDetails").click();const detail=page.locator("#jumpInspector");await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("256.78"));
 + assert.match(await detail.innerText(),/Double CountJump/);assert.match(await detail.innerText(),/Block · HUD\s+250/);assert.match(await detail.innerText(),/Center travel 224\.78/);
-+ await page.setViewportSize({width:1440,height:900});await page.screenshot({path:"/tmp/kz-dcj-inspector.png"});
++ const chart=detail.locator(".jump-chart svg");
++ const readActions=field=>chart.locator(`[data-action=${field}][data-state=active]`).evaluateAll(es=>es.map(e=>({start:+e.dataset.start,end:+e.dataset.end})));
++ const ducks=await readActions("duck"),jumps=await readActions("jump"),ground=await readActions("ground");
++ assert(ducks.filter(p=>p.start<510.2011).length>=2,JSON.stringify(ducks));assert(jumps.length>=2);assert(ground.length>=3);
++ assert(await chart.locator("[data-phase=preparation]").count()===1);
++ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
++ const slider=page.locator("#jumpFrameSlider");
++ await slider.evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
++ const clock=+await page.locator("#seek").inputValue();assert(Math.abs(clock-509.21)<.03,clock);
++ assert.match(await detail.locator(".jump-sample").textContent(),/^-9\d\d ms/);
++ await page.waitForTimeout(300);
++ await slider.focus();await page.keyboard.press("Period");
++ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>0);
++ await page.keyboard.press("Comma");await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value===0);
++ await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/1\.7\d+ s/);
++ await page.waitForTimeout(300);
++ await page.setViewportSize({width:1440,height:900});await detail.locator(".jump-inspector-body").evaluate(e=>e.scrollTop=0);await page.waitForTimeout(100);await page.screenshot({path:"/tmp/kz-dcj-inspector.png"});
 + await page.locator("#jumpPrev").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("251.20"));
 + assert.match(await detail.innerText(),/LongJump/);assert.match(await detail.innerText(),/Block · HUD\s+249/);
 + await page.locator("#jumpPrev").click();await page.waitForFunction(()=>document.querySelector("#jumpInspector")?.innerText.includes("251.91"));
@@ -31631,10 +31698,10 @@ index 0000000..0a57ea2
 +}finally{await browser.close();}
 diff --git a/web/test-kz-distance.mjs b/web/test-kz-distance.mjs
 new file mode 100644
-index 0000000..6af420f
+index 0000000..fc21b79
 --- /dev/null
 +++ b/web/test-kz-distance.mjs
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,49 @@
 +import fs from "node:fs";
 +import assert from "node:assert/strict";
 +import {initSync,Replay} from "./pkg/cstrike_web.js";
@@ -31669,6 +31736,14 @@ index 0000000..6af420f
 +const dcj=matched.find(x=>x.r.block===250);
 +assert(dcj);assert.equal(dcj.r.label,"Double CountJump");assert.equal(dcj.r.value,256.779266);
 +assert(Math.abs(dcj.j.centerDistance-224.777803)<.001);assert(Math.abs(dcj.j.kzDistance-dcj.r.value)<.003);
++const trace=dcj.j.trace,prep=trace.filter(p=>p.time<dcj.j.start);
++assert(prep.length>=90 && dcj.j.start-dcj.j.prepStart<=1);
++assert.equal(trace.at(-1).time,dcj.j.end);assert.equal(trace.at(-1).ground,true);
++const duckStarts=prep.filter((p,i)=>p.duck&&i>0&&prep[i-1].duck===false);
++assert(duckStarts.length>=2);
++const contacts=prep.filter((p,i)=>i>0&&p.ground&&!prep[i-1].ground);
++assert(contacts.length>=2);
++console.log("DCJ recorded duck presses (ms before takeoff):",duckStarts.map(p=>Math.round((p.time-dcj.j.start)*1000)),"ground contacts:",contacts.map(p=>Math.round((p.time-dcj.j.start)*1000)));
 +const lj=matched.find(x=>x.r.block===248);assert(lj);assert.equal(lj.r.label,"LongJump");assert.equal(lj.r.value,251.913055);
 +assert(Math.max(...matched.map(x=>Math.abs(x.j.kzDistance-x.r.value)))<.02,"11 actual plugin distances corroborate +32 hull");
 +console.table(matched.map(x=>({elapsed:(x.j.end-meta.playbackStart).toFixed(3),type:x.r.label,center:x.j.centerDistance.toFixed(3),estimated:x.j.kzDistance.toFixed(3),hud:x.r.value.toFixed(3),block:x.r.block})));
@@ -40572,7 +40647,7 @@ index 0000000..fc791da
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..2de7458
+index 0000000..5f0b7d4
 --- /dev/null
 +++ b/web/worker.js
 @@ -0,0 +1,236 @@
@@ -40654,7 +40729,7 @@ index 0000000..2de7458
 +  const report=own?jumpWindows.at(decoder,m.jumpSlot,frame.sampleTime,cutoff,jumpEnd??frame.sampleTime,resets):{slot:m.jumpSlot,jump:null};
 +  // Keep the frame message compact; full graph evidence is fetched only
 +  // on explicit inspection. Never serialize hundreds of points every RAF.
-+  if(report.jump){const {points,groups,...summary}=report.jump;report.jump={...summary,groups:groups.map(({key,ms})=>({key,ms}))};}
++  if(report.jump){const {points,trace,groups,...summary}=report.jump;report.jump={...summary,groups:groups.map(({key,ms})=>({key,ms}))};}
 +  frame.jumpStats=report;
 + }
 + if(m.poseHistoryMs&&m.poseHistorySlot>0&&typeof decoder.pose_history==="function")frame.poseHistory=JSON.parse(decoder.pose_history(frame.time,m.poseHistoryMs,m.poseHistorySlot));
