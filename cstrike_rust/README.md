@@ -1008,3 +1008,29 @@ Tests: `node --test web/test-photo-optics.mjs`; the browser integration test
 `web/test-photo-mode-browser.mjs` accepts REPLAY_URL, CHROMIUM,
 REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
 (the public Dust II movement example and matching stock resources).
+
+#### Animated GIF export
+
+In Photo Mode, open the **GIF** tab (G). Seek the replay and use Set start /
+Set end, enter playback-relative seconds directly, or reuse an existing A–B
+selection. The selected interval is highlighted on the main timeline. Choose
+10/15/20/24/30 FPS, 480/640/960-pixel long edge (the viewport aspect is preserved),
+¼×/½×/1×/2× animation speed and whether to loop forever. Fixed uses the authored
+photo pose; Follow player translates it with the selected player's recorded
+position, preserving viewing angle and lens, holding the last known camera
+position if a player is missing. Both modes use the current photo optics and
+color grade, including 12-sample depth of field. No UI, audio or guides are
+embedded in GIF. GIF itself is limited to 256 colors per frame.
+
+Export samples recording time independently of the visible replay playhead
+and encodes frames on a dedicated worker with gifenc 1.0.3 (MIT; vendored code
+and license included). The decoder and renderer process one frame at a time;
+export does not advance the replay clock or change the authored photo camera.
+GIFs are bounded to 12 output seconds, 240 frames and 64 MiB. Progress and cancel
+are available in the inspector and header; changing the scene or hiding the tab
+cancels safely. FPS, size, speed, motion and loop preferences are saved locally.
+
+Tests: `node --test web/test-photo-gif.mjs`; browser regression
+`web/test-photo-gif-browser.mjs` uses the same Dust II fixture variables as
+Photo Mode, with optional REPLAY_GIF_MODELS (gsg9.mdl, p_knife.mdl, v_knife.mdl)
+and REPLAY_GIF_FIXED=1 for the fixed-camera model-motion check.
