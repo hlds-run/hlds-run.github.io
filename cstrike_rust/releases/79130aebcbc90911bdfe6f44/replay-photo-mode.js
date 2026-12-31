@@ -1,0 +1,160 @@
+import {BOKEH_SHAPES,PHOTO_DEFAULTS,focusPlaneDistance} from "./replay-photo-optics.js";
+import {cameraRay,createMeasurementWorld} from "./replay-measurement.js";
+import {moveFreeCamera} from "./replay-free-camera.js";
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),wrap=v=>((v+180)%360+360)%360-180;
+const copy=p=>({...p,origin:[...p.origin],angles:[...p.angles]});
+const editable=e=>e.target?.matches?.("input,textarea,select")||e.target?.isContentEditable;
+const flyKeys=new Set(["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","ShiftLeft","ShiftRight"]);
+export function seedPhotoCamera(camera){
+ if(!camera?.origin?.every(Number.isFinite)||!camera?.angles?.every(Number.isFinite)||camera.origin.length!==3||camera.angles.length!==3)return null;
+ return {origin:[...camera.origin],angles:[clamp(wrap(camera.angles[0]),-89,89),wrap(camera.angles[1]),wrap(camera.angles[2])],fov:clamp(camera.projectionFov??camera.fov??90,20,160),source:"photoCamera"};
+}
+const el=(tag,attrs={},value="")=>{const e=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==="class")e.className=v;else e.setAttribute(k,v);}e.textContent=value;return e;};
+const button=(label,fn,attrs={})=>{const b=el("button",{type:"button",...attrs},label);b.onclick=fn;return b;};
+export function createPhotoMode({viewer,surface,toggle,getCamera,getMap,getTarget,getFilename,onOpen,onClose,onChange,onNotice}){
+ const canvas=el("canvas",{id:"photoCanvas","aria-label":"Photo preview",hidden:""});
+ const grid=el("div",{id:"photoGrid","aria-hidden":"true",hidden:""});
+ const panel=el("section",{id:"photoPanel",class:"photo-panel","aria-label":"Photo mode",hidden:""});
+ const head=el("header",{class:"photo-head"}),title=el("strong",{},"Photo Mode"),collapse=button("Settings",()=>showSettings(body.hidden),{"aria-controls":"photoSettings","aria-expanded":"true"}),save=button("PNG",()=>requestExport(),{"aria-label":"Export photo PNG",title:"Export PNG · Enter"}),exit=button("×",()=>close(),{"aria-label":"Exit photo mode",title:"Exit photo mode · Esc"});
+ save.id="photoExport";head.append(title,collapse,save,exit);
+ const body=el("div",{id:"photoSettings",class:"photo-settings"});
+ const tabbar=el("div",{class:"photo-tabs",role:"group","aria-label":"Photo settings"}),pages={};
+ function tab(id,label){const b=button(label,()=>selectTab(id),{"data-photo-tab":id,"aria-pressed":String(id==="camera")});tabbar.append(b);const page=el("div",{class:"photo-settings-page","data-photo-page":id});page.hidden=id!=="camera";pages[id]=page;return page;}
+ const cameraTab=tab("camera","Camera"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade");
+ function selectTab(id){for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));}
+ const status=el("small",{class:"photo-status",role:"status"},"Paused · free lens camera");
+ body.append(tabbar,cameraTab,lensTab,gradeTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
+ const controls=new Map(),outputs=new Map();
+ let pose=null,initial=null,optics={...PHOTO_DEFAULTS},session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=false,gridOn=false,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
+ const held=new Set(),touchHeld=new Map();
+ const active=()=>pose!==null;
+ const notify=text=>{status.textContent=text;};
+ function layoutPanel(){
+  if(!active())return;const c=surface.querySelector("#canvas3d")?.getBoundingClientRect(),s=surface.getBoundingClientRect(),v=viewer.getBoundingClientRect();if(!c||!c.height)return;
+  const score=viewer.querySelector(".scoreline")?.getBoundingClientRect(),transport=viewer.querySelector(".controls")?.getBoundingClientRect();
+  // Portrait fullscreen already has its transport under the 16:9 video.
+  // Use that otherwise empty lower region as a real inspector instead of
+  // covering the composition or shoving the transport down.
+  if(matchMedia("(max-width:700px) and (orientation:portrait)").matches&&transport&&transport.bottom>=c.bottom-2&&v.bottom-transport.bottom>180){
+   if(panel.parentElement!==viewer)viewer.append(panel);panel.dataset.portraitDock="true";
+   panel.style.top=(transport.bottom-v.top+6)+"px";panel.style.maxHeight=Math.max(44,v.bottom-transport.bottom-12)+"px";return;
+  }
+  if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
+  let top=c.top+6,bottom=c.bottom-6;if(score&&score.bottom>c.top&&score.bottom<c.bottom)top=Math.max(top,score.bottom+6);if(transport&&transport.top>top&&transport.top<c.bottom)bottom=Math.min(bottom,transport.top-6);
+  panel.style.top=(top-s.top)+"px";panel.style.maxHeight=Math.max(44,bottom-top)+"px";
+ }
+ const panelResize=new ResizeObserver(layoutPanel);for(const node of [surface,viewer,viewer.querySelector(".scoreline"),viewer.querySelector(".controls")])if(node)panelResize.observe(node);
+ document.addEventListener("fullscreenchange",layoutPanel);
+ function showSettings(show){body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
+ function updateControls(){
+  for(const [key,input] of controls){const value=key==="fov"?pose?.fov:key.startsWith("p")?pose?.origin[Number(key[1])]:key.startsWith("a")&&key.length===2?pose?.angles[Number(key[1])]:optics[key];
+   if(input.type==="checkbox")input.checked=!!value;else if(value!=null&&document.activeElement!==input)input.value=String(Number.isFinite(value)?+value.toFixed(2):value);
+   if(outputs.has(key))outputs.get(key).textContent=input.type==="range"?String(Number.isFinite(value)?+value.toFixed(2):value??"")+(key==="fov"?"°":key==="focus"?" u":key==="exposure"?" EV":"%"):"";
+  }
+  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
+ }
+ function changed({moving=false}={}){
+  if(!active())return;
+  revision++;if(exportRevision!==null){exportRevision=null;notify("Export canceled · settings changed");}
+  clearTimeout(settleTimer);draft=!!(moving&&optics.dof&&!bypass);
+  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
+  updateControls();onChange();
+ }
+ function setVal(key,value,move=false){if(!active())return;if(key==="fov")pose.fov=clamp(Number(value),20,160);
+  else if(key.startsWith("p")&&key.length===2)pose.origin[Number(key[1])]=clamp(Number(value),-32768,32768);
+  else if(key.startsWith("a")&&key.length===2)pose.angles[Number(key[1])]=Number(key[1])===0?clamp(Number(value),-89,89):wrap(Number(value));
+  else optics[key]=value;
+  changed({moving:move});
+ }
+ function range(parent,key,label,min,max,step=1){const row=el("label",{class:"photo-slider"}),header=el("span",{},label),value=el("output"),input=el("input",{type:"range",id:"photo-"+key,min,max,step,"aria-label":label});header.append(value);row.append(header,input);parent.append(row);controls.set(key,input);outputs.set(key,value);input.oninput=()=>setVal(key,Number(input.value),true);input.onchange=()=>setVal(key,Number(input.value));return input;}
+ function triple(parent,keys,labels,title,min,max){const field=el("fieldset",{class:"photo-triplet"}),legend=el("legend",{},title);field.append(legend);
+  keys.forEach((key,i)=>{const label=el("label",{},labels[i]),input=el("input",{type:"number",id:"photo-"+key,min,max,step:".1","aria-label":title+" "+labels[i]});controls.set(key,input);input.onchange=()=>{if(input.value!==""&&Number.isFinite(Number(input.value)))setVal(key,Number(input.value));else updateControls();};label.append(input);field.append(label);});parent.append(field);}
+ range(cameraTab,"fov","Field of view",20,160);
+ triple(cameraTab,["p0","p1","p2"],["X","Y","Z"],"Position · units",-32768,32768);
+ triple(cameraTab,["a0","a1","a2"],["Pitch","Yaw","Roll"],"Rotation · °",-180,180);
+ const pad=el("div",{class:"photo-move-pad",role:"group","aria-label":"Camera movement"});
+ for(const [code,label] of [["KeyQ","↓ Z"],["KeyW","↑"],["KeyE","↑ Z"],["KeyA","←"],["KeyS","↓"],["KeyD","→"]]){
+  const b=button(label,()=>{},{"data-photo-fly":code,"aria-label":"Move "+code.slice(3)});pad.append(b);
+  b.addEventListener("pointerdown",e=>{if(!active())return;e.preventDefault();touchHeld.set(e.pointerId,code);b.setPointerCapture?.(e.pointerId);wakeMovement();});
+  for(const event of ["pointerup","pointercancel","lostpointercapture"])b.addEventListener(event,e=>touchHeld.delete(e.pointerId));
+ }
+ cameraTab.append(pad);
+ const cameraTools=el("div",{class:"photo-inline"});
+ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{pose=copy(initial);changed();});
+ cameraTools.append(gridButton,horizon,resetCamera);cameraTab.append(cameraTools);
+ const dof=el("input",{id:"photo-dof",type:"checkbox"}),dofLabel=el("label",{class:"photo-check"},"Depth of field");dofLabel.prepend(dof);lensTab.append(dofLabel);controls.set("dof",dof);dof.onchange=()=>setVal("dof",dof.checked);
+ const shape=el("select",{id:"photo-shape","aria-label":"Bokeh shape"});for(const key of BOKEH_SHAPES)shape.append(el("option",{value:key},key));
+ const shapeLabel=el("label",{class:"photo-select"},"Bokeh shape");shapeLabel.append(shape);lensTab.append(shapeLabel);controls.set("shape",shape);
+ shape.onchange=()=>{optics.dof=true;setVal("shape",shape.value);};
+ range(lensTab,"focus","Focus distance",16,4096,1);
+ const focusAction=button("Focus selected player",()=>{const d=focusPlaneDistance(pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}optics.dof=true;setVal("focus",Math.round(d));});
+ lensTab.append(focusAction);
+ const pickButton=button("Pick map focus",()=>{pickFocus=!pickFocus;surface.dataset.photoFocusPick=String(pickFocus);pickButton.setAttribute("aria-pressed",String(pickFocus));notify(pickFocus?"Click a static world surface":"Focus selection canceled");},{"aria-pressed":"false"});lensTab.append(pickButton);range(lensTab,"aperture","Aperture strength",0,100);
+ range(lensTab,"fisheye","Fisheye",0,100);range(lensTab,"chromatic","Chromatic aberration",0,100);
+ range(gradeTab,"exposure","Exposure",-2,2,.1);range(gradeTab,"contrast","Contrast",50,150);range(gradeTab,"saturation","Saturation",0,150);
+ range(gradeTab,"bloom","Bloom / halation",0,100);range(gradeTab,"vignette","Vignette",0,100);range(gradeTab,"grain","Film grain",0,100);
+ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{optics={...PHOTO_DEFAULTS};bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
+ const resolution=el("select",{id:"photoResolution","aria-label":"PNG output size"});resolution.append(el("option",{value:1},"Viewport"),el("option",{value:2},"2× · max 4K"));const resolutionLabel=el("label",{class:"photo-select"},"PNG resolution");resolutionLabel.append(resolution);body.append(resolutionLabel);
+ const help=el("details",{class:"photo-help"}),summary=el("summary",{},"Photo shortcuts");help.append(summary,el("p",{},"Drag: look · WASD: move · Q/E: down/up · Shift: boost · Wheel: FOV · , / .: tilt · R: level horizon · M: grid · [ / ]: exposure · V: before/after · Enter: PNG · Esc: exit · Shift+P: toggle Photo Mode. Physical keys work in any layout."));body.append(help);
+ function enter(){
+  if(active())return true;const seed=seedPhotoCamera(getCamera());if(!seed){onNotice("3D camera not available yet");return false;}
+  session++;revision=0;lastDisplayed=-1;pose=seed;initial=copy(seed);save.disabled=false;resolution.value="1";optics={...PHOTO_DEFAULTS};bypass=false;draft=false;gridOn=false;exportRevision=null;
+  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(!matchMedia("(max-width:700px), (max-height:480px)").matches);selectTab("camera");updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
+ }
+ function close(redraw=true){
+  if(!active())return;session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
+  const c=canvas.getContext("2d");c?.clearRect(0,0,canvas.width,canvas.height);canvas.width=canvas.height=1;
+  delete viewer.dataset.photoMode;delete viewer.dataset.photoSamples;delete surface.dataset.photoFocusPick;pickFocus=false;pickButton.setAttribute("aria-pressed","false");focusBytes=focusWorld=null;toggle.setAttribute("aria-pressed","false");
+  if(redraw){onClose();onChange();if(!toggle.hidden)toggle.focus({preventScroll:true});}
+ }
+ toggle.onclick=()=>active()?close():enter();
+ function syncAvailable(available){toggle.hidden=!available;toggle.disabled=!available;if(!available&&active())close(false);}
+ function cancelInputs(){held.clear();touchHeld.clear();drag=null;if(raf!==null)cancelAnimationFrame(raf);raf=null;lastTick=null;}
+ function wakeMovement(){if(raf===null)raf=requestAnimationFrame(moveTick);}
+ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;const next=moveFreeCamera(pose,keys,dt);if(next!==pose){pose=next;changed({moving:true});}raf=requestAnimationFrame(moveTick);}
+ surface.addEventListener("pointerdown",e=>{if(!active()||e.target.id!=="canvas3d"||e.button!==0&&e.button!==2)return;
+  if(pickFocus&&e.button===0){e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
+    const bytes=getMap?.();if(!bytes)throw Error("No 3D map loaded");if(bytes!==focusBytes){focusWorld=createMeasurementWorld(bytes);focusBytes=bytes;}
+    const r=e.target.getBoundingClientRect();let x=e.clientX-r.left,y=e.clientY-r.top;
+    // Invert the displayed radial grading map before tracing a world surface.
+    if(!bypass&&optics.fisheye){const a=2*x/r.width-1,b=2*y/r.height-1,k=optics.fisheye/100*.55,f=(1+k*(a*a+b*b))/(1+2*k);x=(a*f+1)*r.width/2;y=(b*f+1)*r.height/2;}
+    const ray=cameraRay(pose,x,y,r.width,r.height),hit=ray&&focusWorld.ray(pose.origin,ray),d=hit&&focusPlaneDistance(pose,hit.point);
+    if(!d)throw Error("No static surface in front of camera");optics.dof=true;setVal("focus",Math.round(d));
+   }catch(error){notify(error.message);}return;}
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
+ surface.addEventListener("pointermove",e=>{if(!active()||drag?.id!==e.pointerId)return;pose.angles[0]=clamp(pose.angles[0]+(e.clientY-drag.y)*.18,-89,89);pose.angles[1]=wrap(pose.angles[1]-(e.clientX-drag.x)*.18);drag.x=e.clientX;drag.y=e.clientY;changed({moving:true});});
+ for(const type of ["pointerup","pointercancel","lostpointercapture"])surface.addEventListener(type,e=>{if(drag?.id===e.pointerId)drag=null;});
+ surface.addEventListener("wheel",e=>{if(!active()||e.target.id!=="canvas3d")return;e.preventDefault();setVal("fov",pose.fov*Math.exp(Math.sign(e.deltaY)*.06),true);},{passive:false});
+ surface.addEventListener("contextmenu",e=>{if(active()&&e.target.id==="canvas3d")e.preventDefault();});
+ window.addEventListener("blur",cancelInputs);document.addEventListener("visibilitychange",()=>{if(document.hidden)cancelInputs();});
+ function handleKey(e){
+  if(e.code==="KeyP"&&e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.isComposing&&!editable(e)){if(toggle.disabled)return false;e.preventDefault();if(!e.repeat){if(active())close();else enter();}return true;}
+  if(!active())return false;
+  if(e.key==="Escape"){e.preventDefault();close();return true;}
+  if(editable(e)||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return false;
+  const key=e.code;
+  if(flyKeys.has(key)){e.preventDefault();held.add(key);wakeMovement();return true;}
+  if(key==="Enter"&&e.target?.tagName==="BUTTON")return false;
+  const action={KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:requestExport}[key];
+  if(action){e.preventDefault();if(!e.repeat||["Comma","Period","BracketLeft","BracketRight"].includes(key))action();return true;}
+  return false;
+ }
+ function requestExport(){if(!active()||exportRevision!==null)return;clearTimeout(settleTimer);draft=false;exportRevision=++revision;save.disabled=true;notify("Rendering high-quality PNG…");onChange();}
+ function renderSpec(){if(!active())return null;return {session,revision,pose:copy(pose),optics:{...optics,...(draft?{dof:false}:{})},bypass,export:exportRevision===revision,exportScale:Number(resolution.value)};}
+ function accept(spec,result){const bitmap=result.bitmap;if(!bitmap)return;
+  try{
+   if(!active()||spec.session!==session||spec.revision<lastDisplayed)return;
+   lastDisplayed=spec.revision;canvas.width=bitmap.width;canvas.height=bitmap.height;canvas.getContext("2d",{alpha:false}).drawImage(bitmap,0,0);canvas.hidden=false;layoutPanel();viewer.dataset.photoSamples=String(result.photoSamples);
+   if(spec.export&&exportRevision===spec.revision){const exportSession=session,exportVersion=spec.revision,filename=getFilename();canvas.toBlob(blob=>{
+    if(!active()||session!==exportSession||exportRevision!==exportVersion)return;
+    exportRevision=null;save.disabled=false;
+    if(!blob){notify("PNG export failed");return;}const a=el("a",{href:URL.createObjectURL(blob),download:filename});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);notify("PNG saved · "+canvas.width+" × "+canvas.height);
+   },"image/png");}
+   else if(exportRevision===null&&spec.revision===revision){save.disabled=false;notify((draft?"Moving · sharp preview":result.photoSamples>1?result.photoSamples+" aperture samples · preview":"Sharp preview")+" · "+canvas.width+" × "+canvas.height);}
+  }finally{bitmap.close();}
+ }
+ function timeChanged(){if(!active())return;revision++;if(exportRevision!==null){exportRevision=null;save.disabled=false;notify("Export canceled · replay time changed");}}
+ function fail(error){if(!active())return;exportRevision=null;save.disabled=false;canvas.hidden=true;notify("Photo effect unavailable · "+String(error?.message||error));onNotice("Photo capture unavailable; exit Photo Mode to resume");}
+ return {get active(){return active();},enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
+}

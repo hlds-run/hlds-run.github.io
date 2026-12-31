@@ -971,3 +971,32 @@ GoldSrc units; perpendicular mode requires a finite, unobstructed target
 surface. Anchors remain fixed in world coordinates during camera movement.
 Moving brush entities and players are excluded, and unmatched map revisions
 are labeled. The tool is hidden outside Review/Free camera.
+
+### Photo Mode
+
+Open a rendered 3D replay, then use the shutter icon beside the camera
+controls (Shift+P). Playback pauses and the lens camera starts at the displayed
+position, with its own position, pitch, yaw, roll, and FOV. Camera, Lens, and
+Grade controls are separate tabs; hide the panel without leaving the mode.
+WASD/QE and drag move the camera, wheel changes its FOV, M toggles a thirds grid,
+R levels the horizon, comma/period change roll, brackets change exposure, V
+compares without optics, and Enter exports PNG. Escape returns to the unchanged
+observer camera and recording time. Press Play to leave Photo Mode and resume.
+
+Depth of field uses the same scene rendered at deterministic parallel lens
+positions, with the focal plane aligned through overscan and compositing.
+Round, triangular, square, hexagonal, star and heart apertures are available.
+Focus distance is in GoldSrc units; pick a static map surface or focus the
+selected player. The renderer integrates twelve samples when settings settle,
+and forty-eight for PNG; while the camera is moving it displays a sharp draft.
+This is a finite-sample artistic optical approximation, not an original CS
+effect or a calibrated real camera. Fisheye, chromatic aberration, bloom,
+exposure, contrast, saturation, vignette and film grain are applied only in
+Photo Mode. PNG contains the scene without replay UI or composition guides;
+viewport or 2× resolution (up to 3840 × 2160) can be selected. Lens samples
+never run in ordinary replay playback.
+
+Tests: `node --test web/test-photo-optics.mjs`; the browser integration test
+`web/test-photo-mode-browser.mjs` accepts REPLAY_URL, CHROMIUM,
+REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
+(the public Dust II movement example and matching stock resources).
