@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..c6b48fd
+index 0000000..3dc09dd
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,787 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -11011,6 +11011,41 @@ index 0000000..c6b48fd
 +REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
 +(the public Dust II movement example and matching stock resources).
 +
++#### Camera animation
++
++Photo Mode adds a **Path** tab and a collapsible **Camera** track below the
++normal timeline. Scrub to a moment, compose a camera, then use Key all
++(Shift+K) or add a key for just one parameter. Expand Camera for 21 separately
++timed channels: X/Y/Z, pitch/yaw/roll, FOV; DOF, focus, aperture, aperture shape,
++signed fisheye, chromatic aberration; exposure, contrast, saturation, warmth,
++tint, bloom, vignette and grain. The Fit keys button zooms the main timeline to the authored interval. The Camera aggregate diamonds represent times
++at which one or more channels have keys. Drag an aggregate key to retime all
++keys at that time, or drag an individual diamond to retime just its channel.
++The Path inspector edits the selected key's time, value and outgoing easing
++(Linear, Ease in, Ease out, Ease in out, Hold). Discrete switches and shapes
++are held until the next key. Yaw/roll use the shortest angular path.
++
++Play camera previews the authored interval in Photo Mode, using fewer aperture
++samples for interactive playback while preserving all parameters. Use path for
++clip selects the interval and Camera keyframes source; MP4/WebM/GIF renders use
++the same time-based interpolation and full photo optics. Move or adjust the
++camera to edit the current composition without moving other keys; key the
++changed parameter to commit it. The bounded paths are stored locally per
++recording fingerprint, not uploaded with the demo, and survive exit/reopen.
++A selected player can instead be captured with **First-person (recorded)**,
++preserving the available viewmodel and replay FOV; animated lens/grade tracks
++apply when Preview animation is enabled. Positional aperture DOF is not used
++in first-person, as that would require replacing the recorded viewmodel camera.
++
++Lens distortion uses a signed radial slider: −100 pincushion, 0 neutral,
+++100 barrel/fisheye. Both directions remain monotonic and inside the image;
++map focus picking uses the same coordinate map. The original source frames
++are not altered.
++
++Tests: `node --test web/test-photo-keyframes.mjs` and
++`web/test-photo-keyframes-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
++for renderer and mobile combinations).
++
 +#### Clip export: MP4, WebM and GIF
 +
 +In Photo Mode open the **Clip** tab (G), select the start/end in playback-relative
@@ -11187,11 +11222,12 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..558a7cc
+index 0000000..cb1ca68
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2606 @@
+@@ -0,0 +1,2630 @@
 +import {renderClipAudio,clipAudioEvents} from "./replay-photo-audio.js";
++import {sampleCameraPath} from "./replay-photo-keyframes.js";
 +import {createGifCameraTrack} from "./replay-photo-gif.js";
 +import {createPhotoMode} from "./replay-photo-mode.js";
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
@@ -11209,7 +11245,7 @@ index 0000000..558a7cc
 +import {createReplayContextMenu} from "./replay-context-menu.js";
 +import {createAimTelemetry,AIM_TELEMETRY_MS} from "./replay-aim-telemetry.js";
 +import {createVisibilityHistory} from "./replay-visibility-history.js";
-+import {createReplayBookmarks} from "./replay-bookmarks.js";
++import {createReplayBookmarks,recordingKey} from "./replay-bookmarks.js";
 +import {createSoundEvidence} from "./replay-sound-evidence.js";
 +import {ReviewLoop,attachReviewLoopUi} from "./replay-review-loop.js";
 +import {installReplayLayout} from "./replay-layout.js";
@@ -11261,7 +11297,7 @@ index 0000000..558a7cc
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
-+let photoMode=null,gifCapture=null,gifFramePending=null,gifFrameSerial=0;
++let photoMode=null,gifCapture=null,gifFramePending=null,gifFrameSerial=0,photoPathEnd=null,photoRecordingKey=null;
 +function receiveGifFrame(m){
 + const p=gifFramePending;if(!p||p.id!==m.request)return;
 + gifFramePending=null;clearTimeout(p.timer);p.signal.removeEventListener("abort",p.abort);
@@ -11279,7 +11315,7 @@ index 0000000..558a7cc
 +}
 +function photoGifRange(){
 + if(!meta)return null;
-+ return {scope:mapBytes,min:meta.start,max:meta.end,time,ready:!previewActive,loop:reviewLoop.valid?{a:reviewLoop.a,b:reviewLoop.b}:null};
++ return {scope:mapBytes,recording:photoRecordingKey,min:meta.start,max:meta.end,time,ready:!previewActive,loop:reviewLoop.valid?{a:reviewLoop.a,b:reviewLoop.b}:null};
 +}
 +function showPhotoGifRange(range){
 + const rail=$("timelineRail");let bar=$("photoGifRange");
@@ -11315,9 +11351,18 @@ index 0000000..558a7cc
 +    const actor=snapshot.players?.find(p=>p.slot===plan.track.slot);
 +    captureSpec=cameraTrack(actor,1/plan.fps);
 +   }
-+   if(soundEntities)cameras.push({origin:[...captureSpec.pose.origin],angles:[...captureSpec.pose.angles],slot:plan.track?.slot??snapshot.pov?.slot??-1,positions:new Map([...(snapshot.entities||[]),...(snapshot.players||[])].filter(e=>soundEntities.has(e.slot)&&e.origin).map(e=>[e.slot,e.origin]))});
-+   const renderFrame={...snapshot,matchMapCrc,replayEstimatedDecals,replayGazeTeams:timeline.at(snapshot.time).teams,replayBob,replayPunch,directorCamera:captureSpec.pose};
-+   const result=await instance.renderPhoto(renderFrame,0,captureSpec,size);
++   if(plan.path)captureSpec=sampleCameraPath(spec,plan.path,plan.frames[i].time,{lensOnly:plan.motion==="first"});
++   const first=plan.motion==="first",slot=first?plan.firstSlot:0;
++   let sourceFrame=snapshot;const hudState=timeline.at(snapshot.time);
++   if(first){
++    const chosen=followTarget(snapshot,slot,false);if(!chosen)throw Error("Selected player has no recorded view at "+preciseClock(snapshot.time-meta.start));
++    const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot?localPredictionPose(snapshot.pov,latestEvent(localPredictionIndex,chosen.slot,snapshot.time),snapshot.time):null;
++    const planting=plantViewPose(bombIndex,hudState,{...snapshot,pov:prediction?.pov??snapshot.pov},chosen,false);
++    sourceFrame={...snapshot,players:planting.players,pov:planting.pov};
++   }
++   const renderFrame={...sourceFrame,matchMapCrc,replayEstimatedDecals,replayGazeTeams:hudState.teams,replayBob,replayPunch,directorCamera:first?null:captureSpec.pose};
++   const result=await instance.renderPhoto(renderFrame,slot,{...captureSpec,firstPerson:first},size);
++   if(soundEntities){const camera=result.camera??captureSpec.pose;cameras.push({origin:[...camera.origin],angles:[...camera.angles],slot:first?(recordedCameraPlayer(snapshot.pov)||slot):plan.track?.slot??snapshot.pov?.slot??-1,positions:new Map([...(snapshot.entities||[]),...(snapshot.players||[])].filter(e=>soundEntities.has(e.slot)&&e.origin).map(e=>[e.slot,e.origin]))});}
 +   if(!valid()){result.bitmap?.close();check();}
 +   // The encoder takes ownership of the bitmap; never accumulate uncompressed frames.
 +   if(!result.bitmap)throw Error("No rendered GIF frame");
@@ -11986,11 +12031,11 @@ index 0000000..558a7cc
 +  const instance = view3d,
 +    snapshot = frame,
 +    slot = selected,
-+    photo=photoMode?.renderSpec(),
++    photo=photoMode?.renderSpec(snapshot.time),
 +    recordedDirector=directorEnabled?directorView:null,
-+    freePose=photo?.pose??freeCamera.pose(),
-+    third = chase||!!recordedDirector||!!freePose;
-+  const chosen = observedTarget(snapshot, slot, third);
++    freePose=photo?.firstPerson?null:photo?.pose??freeCamera.pose(),
++    third = photo?.firstPerson?false:chase||!!recordedDirector||!!freePose;
++  const chosen = photo?.firstPerson?followTarget(snapshot,photo.slot,false):photo?(observedTarget(snapshot,slot,third)||{slot:0,origin:photo.pose.origin,angles:photo.pose.angles,solid:0}):observedTarget(snapshot, slot, third);
 +  const size = resize3d();
 +  // Release the waiting snapshot when it is actually consumed. The decoder
 +  // may prepare one more while the GPU is busy, not an unbounded stream of
@@ -12040,7 +12085,7 @@ index 0000000..558a7cc
 +  try {
 +    const beforeSubmit=mainStart!==null?performance.now():null;
 +    const renderFrame={ ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:(!!reviewGeometry.history||trailActive)&&hudMode!=="clean"&&poseHistory?.slot===chosen.slot,poseHistory,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector };
-+    const renderSlot=chosen.pov?slot:chosen.slot;
++    const renderSlot=photo?.firstPerson?photo.slot:chosen.pov?slot:chosen.slot;
 +    let result;
 +    if(photo){
 +      try{result=await instance.renderPhoto(renderFrame,renderSlot,photo,size);}
@@ -12049,7 +12094,7 @@ index 0000000..558a7cc
 +    const {count,animation,camera,ms}=result;
 +    const afterSubmit=mainStart!==null?performance.now():null;
 +    if (view3d !== instance || !mode3d || document.hidden) {result.bitmap?.close();if(document.hidden&&view3d===instance)submittedSize=null;return;}
-+    if(photo){if(!photoMode.active||snapshot!==frame){result.bitmap?.close();renderDirty=true;return;}photoMode.accept(photo,result);}
++    if(photo){if(!photoMode.active||snapshot!==frame&&!playing){result.bitmap?.close();renderDirty=true;return;}photoMode.accept(photo,result);}
 +    else if(photoMode.active){renderDirty=true;return;}
 +    else photoMode.syncAvailable(!!camera);
 +    submittedSize=size;
@@ -12210,7 +12255,7 @@ index 0000000..558a7cc
 +}
 +$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
 +function stop(present=true) {
-+  hiddenPlayIntent=false;
++  photoPathEnd=null;photoMode?.stopPath();hiddenPlayIntent=false;
 +  audioWarmGeneration++;audioWarming=false;
 +  previewBuffering=false;
 +  audio.stop(time);
@@ -12235,7 +12280,7 @@ index 0000000..558a7cc
 +  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
 +  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
 +  reset3d();
-+  stop();demoInputBytes=null;performancePanel?.reset();
++  stop();demoInputBytes=null;photoRecordingKey=null;performancePanel?.reset();
 +  meta = null;movement?.update(null,null,null);jumpInspector?.reset();jumpRetry=movementRetry=reviewDataRetry="";geometry?.refresh({mode3d:false,clean:true});aimTelemetry?.clear();aimTelemetry?.resetReference();visibilityHistory?.setMap(null,false);visibilityHistory?.update();bookmarks?.reset();reviewMoments?.reset();soundEvidence?.reset();reviewLoop.reset();reviewLoopUi?.refresh();previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
 +  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
 +  frame = null;
@@ -12315,7 +12360,7 @@ index 0000000..558a7cc
 +  }
 +  const gen = ++generation;
 +  clear();
-+  demoInputBytes=file.size;demoMetadata.setFile(file);void bookmarks?.setFile(file,example);
++  demoInputBytes=file.size;demoMetadata.setFile(file);void bookmarks?.setFile(file,example);void recordingKey(file,example).then(key=>{if(generation===gen){photoRecordingKey=key;photoMode?.refreshPath();}}).catch(()=>{});
 +  if(example)examplePlan={example,gen,ready:false,started:false,position,autoplay:position?.autoplay!==false,assetController:new AbortController()};
 +  restart();
 +  $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
@@ -12627,7 +12672,7 @@ index 0000000..558a7cc
 +}
 +function seek(t, continuous = false, inspectorSeek = false) {
 +  if (!meta) return;
-+  if(photoMode?.active&&Math.max(meta.start,Math.min(meta.end,t))!==time){photoMode.timeChanged();view3d?.cancelPhoto();}
++  if(photoMode?.active&&Math.max(meta.start,Math.min(meta.end,t))!==time){photoMode.timeChanged(Math.max(meta.start,Math.min(meta.end,t)),continuous);if(!continuous)view3d?.cancelPhoto();}
 +  if(!continuous){resetRosterDamage();radar.resetFocus();}
 +  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
@@ -12641,7 +12686,7 @@ index 0000000..558a7cc
 +  request();
 +}
 +function updateReplayClock(continuous=false,externalJumpSeek=false,inspectorSeek=false){
-+  if(photoMode?.active)photoMode.refreshGif();
++  if(photoMode?.active)photoMode.refreshGif(playing);
 +  const now=performance.now();
 +  if(continuous&&now-lastClockUpdate<1000/60-.8)return;
 +  lastClockUpdate=now;
@@ -13028,7 +13073,8 @@ index 0000000..558a7cc
 +}
 +
 +function updateAudioListener() {
-+  const p = observedTarget(frame, selected, chase);
++  const photo=photoMode?.renderSpec(frame?.time??time);
++  const p = photo&&!photo.firstPerson?{...photo.pose,slot:-1}:photo?.firstPerson?followTarget(frame,photo.slot,false):observedTarget(frame, selected, chase);
 +  const positions = new Map(
 +    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
 +      e.slot,
@@ -13039,7 +13085,12 @@ index 0000000..558a7cc
 +}
 +function toggle() {
 +  if (!meta) return;
-+  if(photoMode?.active)photoMode.close();
++  if(photoMode?.active){
++    if(photoMode.gifBusy)return;
++    if(playing){stop();schedule3d();return;}
++    if(photoMode.motionPreview)photoMode.startPath();
++    else photoMode.close();
++  }
 +  if(document.hidden){hiddenPlayIntent=!hiddenPlayIntent;return;}
 +  cancelFrameStep();
 +  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
@@ -13048,7 +13099,7 @@ index 0000000..558a7cc
 +    return;
 +  }
 +  playing = true;wakeLock?.setPlaying(true);lastRequestedAt=-Infinity;performancePanel?.sync();
-+  if(reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);
++  if(photoPathEnd===null&&reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);
 +  updateAudioListener();
 +  if (playing && time >= meta.end) {
 +    if(previewActive){playing=false;wakeLock?.setPlaying(false);performancePanel?.sync();previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
@@ -13071,15 +13122,16 @@ index 0000000..558a7cc
 +    const dt = Math.max(0, Math.min(0.25, (t - last) / 1000));
 +    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
 +    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
-+    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
++    const target=Math.min(meta.end,photoPathEnd??Infinity,directorRate?director.advance(time,dt,speed):time+dt*speed);
 +    const boundary=directorRate?director.nextScale(time):Infinity;
-+    if(reviewLoop.wraps(time,target)){
++    if(photoPathEnd===null&&reviewLoop.wraps(time,target)){
 +      // A discontinuity must reset effect/audio state just like a manual seek.
 +      seek(reviewLoop.a,false,true);last=t;ensurePlaybackTick();return;
 +    }
-+    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001,reviewLoop.enabled?reviewLoop.b:Infinity),rate,time);
++    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001,reviewLoop.enabled&&photoPathEnd===null?reviewLoop.b:Infinity,photoPathEnd??Infinity),rate,time);
 +    seek(target, true);
-+    if(time>=meta.end){
++    if(photoPathEnd!==null&&time>=photoPathEnd){stop();schedule3d();}
++    else if(time>=meta.end){
 +      if(previewActive){audio.stop(time);playing=false;wakeLock?.setPlaying(false);previewBuffering=true;performancePanel?.sync();$("previewNotice").textContent="Buffering · waiting for decoded frames";}
 +      else stop();
 +    }
@@ -13739,7 +13791,7 @@ index 0000000..558a7cc
 +  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();},
 +  onReviewLoop:root=>{reviewLoopUi=attachReviewLoopUi(reviewLoop,root,$("timelineRail"),{onMark:markReviewLoop,onToggle:toggleReviewLoop,onClear:clearReviewLoop,onGo:()=>{if(reviewLoop.a!==null){stop();seek(reviewLoop.a);}},
 +    onDragStart:()=>{const wasPlaying=playing;roundPreview.hide();stop();return wasPlaying;},
-+    onDragEnd:(resume,changed)=>{if(changed){if(reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutNotice(reviewLoop.valid?"A–B adjusted · "+(reviewLoop.b-reviewLoop.a).toFixed(2)+" s":"A–B boundary adjusted",2400);}if(resume&&!playing)toggle();}
++    onDragEnd:(resume,changed)=>{if(changed){if(photoPathEnd===null&&reviewLoop.enabled&&!reviewLoop.contains(time))seek(reviewLoop.a);shortcutNotice(reviewLoop.valid?"A–B adjusted · "+(reviewLoop.b-reviewLoop.a).toFixed(2)+" s":"A–B boundary adjusted",2400);}if(resume&&!playing)toggle();}
 +  });},
 +  reviewTools:{
 +    moments:root=>{bookmarks=createReplayBookmarks(root,{
@@ -13773,7 +13825,14 @@ index 0000000..558a7cc
 +});
 +photoMode=createPhotoMode({viewer:$("viewer"),surface:$("view3d"),toggle:$("photoToggle"),
 + getCamera:()=>{try{return JSON.parse($("view3d").dataset.cameraPose||"null");}catch{return null;}},
-+ getMap:()=>mapBytes,
++ getMap:()=>mapBytes,timeline:$("timelineContent"),rail:$("timelineRail"),
++ getFirstPersonSlot:()=>{const p=followTarget(frame,selected,false);return p?.origin?.length===3?(frame?.pov&&(!selected||selected===frame.pov.slot)?frame.pov.slot:p.slot):null;},
++ onPathSeek:t=>{stop();seek(t);},
++ onFitPath:(a,b)=>{if(!meta||!(meta.end>meta.start))return;const viewport=$("timelineViewport"),rail=$("timelineRail"),gutter=parseFloat(getComputedStyle($("timelineContent")).getPropertyValue("--camera-gutter"))||0;
++  const span=Math.max(.2,(b-a)*1.25+.15),duration=meta.end-meta.start;timelineZoom.zoomAt(duration/span,viewport.clientWidth/2);
++  const rect=rail.getBoundingClientRect(),vrect=viewport.getBoundingClientRect(),target=rect.left+((a+b)/2-meta.start)/duration*rect.width;viewport.scrollLeft+=target-(vrect.left+(viewport.clientWidth+gutter)/2);},
++ onPlayPath:(a,b)=>{stop();setDirectorEnabled(false,false);seek(a);photoMode.startPath();photoPathEnd=b;toggle();},
++ onStopPhoto:()=>{if(playing)stop();},
 + getGifRange:photoGifRange,onGifRange:showPhotoGifRange,captureGifFrames:capturePhotoGifFrames,
 + getGifTrackTarget:()=>{const p=followTarget(frame,selected,true);return p?.slot>0&&p.origin?.length===3&&p.origin.every(Number.isFinite)?{slot:p.slot,origin:[...p.origin],yaw:p.angles?.[1]}:null;},
 + mixClipAudio:(plan,cameras,signal,notify)=>renderClipAudio(audio,plan,cameras,signal,notify),
@@ -13781,7 +13840,7 @@ index 0000000..558a7cc
 + getTarget:()=>{const p=followTarget(frame,selected,true);return p?.origin?.map((v,i)=>i===2?v+16:v)??null;},
 + getFilename:()=>("replay-"+(meta?.map||"photo")+"-"+Math.max(0,time-(meta?.start??0)).toFixed(3).replace(".","-")+".png").replace(/[^a-zA-Z0-9._-]/g,"_"),
 + onOpen:()=>{stop();freeCamera.cancelInputs();viewportZoom.finish();replayLayout.close();jumpInspector?.hide();scoreboardHeld=scoreboardPinned=false;showScoreboard();chatHistory.close();measurement?.close();fullscreenControlsAwake();},
-+ onClose:()=>{fullscreenControlsAwake();applyHudMode();},
++ onClose:()=>{if(playing)stop();if(timelineZoom.scale>timelineZoom.maximum)timelineZoom.zoomAt(timelineZoom.maximum,$("timelineViewport").clientWidth/2);fullscreenControlsAwake();applyHudMode();},
 + onChange:()=>{view3d?.cancelPhoto();schedule3d();},onNotice:shortcutNotice
 +});
 +replayContextMenu=createReplayContextMenu({
@@ -14383,7 +14442,7 @@ index 0000000..8dcbd97
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..ef4497a
+index 0000000..57c5de5
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -14394,7 +14453,7 @@ index 0000000..ef4497a
 +
 +const runtime = [
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
-+  'replay-photo-mode.js','replay-photo-optics.js','replay-photo-gif.js','replay-photo-gif-worker.js','replay-photo-video-worker.js','replay-photo-audio.js','vendor/mediabunny.min.mjs','vendor/mediabunny.LICENSE.md','vendor/mediabunny-aac-encoder.min.mjs','vendor/mediabunny-aac-encoder.LICENSE.md','vendor/aac-ffmpeg.LGPL.txt','vendor/aac-ffmpeg.LICENSE.md','vendor/mediabunny.NOTICE.md','vendor/gifenc.js','vendor/gifenc.LICENSE.md','replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
++  'replay-photo-mode.js','replay-photo-keyframes.js','replay-photo-optics.js','replay-photo-gif.js','replay-photo-gif-worker.js','replay-photo-video-worker.js','replay-photo-audio.js','vendor/mediabunny.min.mjs','vendor/mediabunny.LICENSE.md','vendor/mediabunny-aac-encoder.min.mjs','vendor/mediabunny-aac-encoder.LICENSE.md','vendor/aac-ffmpeg.LGPL.txt','vendor/aac-ffmpeg.LICENSE.md','vendor/mediabunny.NOTICE.md','vendor/gifenc.js','vendor/gifenc.LICENSE.md','replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-measurement.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-map-viewport.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
@@ -21319,10 +21378,10 @@ index 0000000..d1ecf15
 +};
 diff --git a/web/replay-photo-gif.js b/web/replay-photo-gif.js
 new file mode 100644
-index 0000000..dec7e47
+index 0000000..3e4941f
 --- /dev/null
 +++ b/web/replay-photo-gif.js
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,208 @@
 +import {preciseClock} from "./replay-time.js";
 +const FPS=[10,15,20,24,30,48,60],SIZES=[480,640,960,1280,1600,1920,2560,3840],SPEEDS=[.25,.5,1,2],MAX_FRAMES=900,MAX_SECONDS=30;
 +const KEY="cstrike.replay.photo.gif.v1";
@@ -21392,7 +21451,7 @@ index 0000000..dec7e47
 +}
 +const el=(tag,attrs={},text="")=>{const e=document.createElement(tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);e.textContent=text;return e;};
 +const button=(id,label,fn)=>{const b=el("button",{id,type:"button"},label);b.onclick=fn;return b;};
-+export function createPhotoGif(root,{getRange,getAspect,getSpec,getTrackTarget,captureFrames,mixAudio,getFilename,onRange,onNotice,onBusy,onAvailability}){
++export function createPhotoGif(root,{getRange,getAspect,getSpec,getTrackTarget,getPath,getPathPreview,getFirstPersonSlot,onMotionChange,captureFrames,mixAudio,getFilename,onRange,onNotice,onBusy,onAvailability}){
 + let prefs={};try{prefs=JSON.parse(localStorage.getItem(KEY)||"{}")||{};}catch{}
 + let start=null,end=null,scope=null,active=false,selected=false,job=null,preview=null,anchor=null;
 + const fields=[];
@@ -21424,8 +21483,10 @@ index 0000000..dec7e47
 + const sound=el("input",{id:"photoClipAudio",type:"checkbox"}),soundRow=el("label",{class:"photo-check"},"Include game audio");soundRow.prepend(sound);sound.checked=prefs.audio!==false;root.append(soundRow);fields.push(sound);sound.onchange=()=>{invalidate();persist();refresh();};
 + const audioBitrate=select("photoClipAudioBitrate","Audio bitrate",[96000,128000,160000,192000,256000],["96 kbps","128 kbps","160 kbps","192 kbps","256 kbps"],prefs.audioBitrate||160000);
 + const speed=select("photoGifSpeed","Animation speed",SPEEDS,["¼×","½×","1×","2×"],SPEEDS.includes(prefs.speed)?prefs.speed:1);
-+ const motion=select("photoGifMotion","Camera motion",["fixed","follow","angle"],["Fixed","Follow player","Follow player angle"],prefs.motion);
-+ motion.title="Follow player angle orbits with the recorded player yaw, retaining the relative composition.";
++ const motion=select("photoGifMotion","Camera motion",["fixed","follow","angle","path","first"],["Fixed","Follow player","Follow player angle","Camera keyframes","First-person (recorded)"],prefs.motion);
++ motion.title="Choose fixed, player-following, authored keyframes or the recorded first-person camera.";
++ const motionHint=el("small",{class:"photo-gif-hint"});root.append(motionHint);
++ motion.onchange=()=>{invalidate();persist();refresh();onMotionChange?.(motion.value);};
 + const bounceRow=el("label",{class:"photo-slider"}),bounceHeader=el("span",{},"Camera bounce"),bounceValue=el("output"),bounce=el("input",{id:"photoGifBounce",type:"range",min:0,max:100,step:5,"aria-label":"Camera bounce"});
 + bounceHeader.append(bounceValue);bounceRow.append(bounceHeader,bounce);root.append(bounceRow);bounce.value=String(clamp(Number(prefs.bounce)||0,0,100));fields.push(bounce);
 + bounce.oninput=()=>{invalidate();persist();refresh();};
@@ -21436,7 +21497,7 @@ index 0000000..dec7e47
 + advanced.append(el("summary",{},"Compression & timing"),advancedBody);
 + root.insertBefore(advanced,bitrateRow);advancedBody.append(bitrateRow,audioBitrate.parentElement,speed.parentElement);
 + const cameraSettings=el("details",{id:"photoClipCameraSettings",class:"photo-clip-details"}),cameraBody=el("div",{class:"photo-clip-detail-body"});
-+ cameraSettings.append(el("summary",{},"Camera motion"),cameraBody);root.insertBefore(cameraSettings,motion.parentElement);cameraBody.append(motion.parentElement,bounceRow,anchorRow);
++ cameraSettings.append(el("summary",{},"Camera motion"),cameraBody);root.insertBefore(cameraSettings,motion.parentElement);cameraBody.append(motion.parentElement,motionHint,bounceRow,anchorRow);
 + if(motion.value!=="fixed")cameraSettings.open=true;
 + preset.onchange=()=>{const p=presets[preset.value];if(!p)return;format.value=p.format;size.value=String(p.size);fps.value=String(p.fps);bitrate.value=String(p.bitrate);sound.checked=p.audio;aspect.value=p.format==="gif"?"viewport":"16:9";invalidate();persist();refresh();};
 + const repeat=el("input",{id:"photoGifLoop",type:"checkbox"}),repeatRow=el("label",{class:"photo-check"},"Loop preview / GIF");repeatRow.prepend(repeat);repeat.checked=prefs.loop!==false;repeat.onchange=()=>{invalidate();persist();refresh();};advancedBody.append(repeatRow);fields.push(repeat);
@@ -21464,10 +21525,14 @@ index 0000000..dec7e47
 + function plan(){
 +  const r=getRange();if(!r?.ready)throw Error("Wait until the demo has finished decoding.");
 +  const p=gifFramePlan({start,end,min:r.min,max:r.max,fps:Number(fps.value),size:Number(size.value),speed:Number(speed.value),aspect:aspect.value==="viewport"?getAspect():(()=>{const [w,h]=aspect.value.split(":").map(Number);return w/h;})(),loop:repeat.checked,format:format.value,compression:Number(bitrate.value),audio:sound.checked,audioBitrate:Number(audioBitrate.value)});
-+  const target=motion.value!=="fixed"?(anchor||getTrackTarget()):null;
-+  if(motion.value!=="fixed"&&!target)throw Error("Select a player with a recorded position to follow.");
++  const following=["follow","angle"].includes(motion.value),target=following?(anchor||getTrackTarget()):null;
++  if(following&&!target)throw Error("Select a player with a recorded position to follow.");
 +  if(motion.value==="angle"&&!Number.isFinite(target?.yaw))throw Error("The selected player has no recorded angle.");
-+  return {...p,track:target,rotate:motion.value==="angle",bounce:Number(bounce.value)};
++  const path=motion.value==="path"||motion.value==="first"&&getPathPreview()?getPath():null;
++  if(motion.value==="path"&&!Object.values(path||{}).some(keys=>keys.length>=2)&&new Set(Object.values(path||{}).flatMap(keys=>keys.map(k=>k.time))).size<2)throw Error("Add at least two camera key times in the Path tab.");
++  const firstSlot=motion.value==="first"?getFirstPersonSlot():null;
++  if(motion.value==="first"&&firstSlot==null)throw Error("Select a recorded first-person player.");
++  return {...p,track:target,rotate:motion.value==="angle",bounce:Number(bounce.value),path,firstSlot,motion:motion.value};
 + }
 + function signature(p){const {frames,...options}=p;return JSON.stringify(options);}
 + function refresh(){
@@ -21478,7 +21543,8 @@ index 0000000..dec7e47
 +  for(const input of fields)input.disabled=!!job;
 +  useLoop.disabled=!!job||!r.loop;
 +  bounceRow.hidden=motion.value!=="angle";bounceValue.textContent=bounce.value==="0"?"Locked":bounce.value+"%";
-+  anchorRow.hidden=motion.value==="fixed";anchorButton.disabled=!!job||!getTrackTarget();
++  anchorRow.hidden=!["follow","angle"].includes(motion.value);anchorButton.disabled=!!job||!getTrackTarget();
++  motionHint.textContent=motion.value==="path"?"Uses independent camera, lens and grade keys.":motion.value==="first"?"Recorded player view and weapon with image-space optics. Enable Preview animation in Path for animated lens and grade; no positional DOF.":"";motionHint.hidden=!motionHint.textContent;
 +  anchorHint.textContent=anchor?"Anchored at "+preciseClock(anchor.time-r.min)+" · player "+anchor.slot:"Uses the current playhead and selected player. Anchor before scrubbing.";
 +  const isGif=format.value==="gif";
 +  preset.value=Object.entries(presets).find(([,p])=>p.format===format.value&&p.size===Number(size.value)&&p.fps===Number(fps.value)&&(isGif||p.bitrate===Number(bitrate.value)&&p.audio===sound.checked&&aspect.value==="16:9"))?.[0]||"custom";
@@ -21522,16 +21588,161 @@ index 0000000..dec7e47
 +  }catch(error){status.textContent=signal.aborted?current.reason:"Clip export failed · "+String(error.message||error);}
 +  finally{encoder?.close();if(job===current){job=null;cancelButton.hidden=true;progress.hidden=true;onBusy(false);if(active)refresh();}}
 + }
-+ return {get busy(){return !!job;},get canExport(){return !exportButton.disabled;},run,open(){active=true;refresh();},close(){active=false;selected=false;onRange(null);cancel();invalidate();},select(v){selected=v;if(!v)previewVideo.pause();if(active)refresh();},refresh,cancel,invalidate, get hasPreview(){return !!preview;},get formatLabel(){return FORMAT_NAMES[format.value];}};
++ return {get busy(){return !!job;},get canExport(){return !exportButton.disabled;},run,open(){active=true;refresh();},close(){active=false;selected=false;onRange(null);cancel();invalidate();},select(v){selected=v;if(!v)previewVideo.pause();if(active)refresh();},refresh,cancel,invalidate, get hasPreview(){return !!preview;},get formatLabel(){return FORMAT_NAMES[format.value];},get motion(){return motion.value;},setMotion(v){if(job||!["fixed","follow","angle","path","first"].includes(v))return;motion.value=v;invalidate();persist();refresh();onMotionChange?.(v);},usePath(a,b){if(job)return;start=a;end=b;this.setMotion("path");refresh();}};
++}
+diff --git a/web/replay-photo-keyframes.js b/web/replay-photo-keyframes.js
+new file mode 100644
+index 0000000..26d6edc
+--- /dev/null
++++ b/web/replay-photo-keyframes.js
+@@ -0,0 +1,138 @@
++import {preciseClock} from "./replay-time.js";
++const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
++const wrap=v=>((v+180)%360+360)%360-180;
++const copySpec=s=>({...s,pose:{...s.pose,origin:[...s.pose.origin],angles:[...s.pose.angles]},optics:{...s.optics}});
++export const EASINGS=Object.freeze({linear:"Linear","ease-in":"Ease in","ease-out":"Ease out","ease-in-out":"Ease in out",hold:"Hold"});
++export const CAMERA_TRACKS=Object.freeze([
++ ...["X","Y","Z"].map((label,i)=>({id:"p"+i,label:"Position "+label,group:"Transform",kind:"number",read:s=>s.pose.origin[i],write:(s,v)=>s.pose.origin[i]=v})),
++ ...["Pitch","Yaw","Roll"].map((label,i)=>({id:"a"+i,label,group:"Transform",kind:i?"angle":"number",read:s=>s.pose.angles[i],write:(s,v)=>s.pose.angles[i]=v})),
++ {id:"fov",label:"FOV",group:"Transform",kind:"number",read:s=>s.pose.fov,write:(s,v)=>s.pose.fov=v},
++ ...[["dof","Depth of field","discrete"],["focus","Focus distance"],["aperture","Aperture"],["shape","Bokeh shape","discrete"],["fisheye","Fisheye"],["chromatic","Chromatic aberration"]].map(([id,label,kind="number"])=>({id,label,group:"Lens",kind,read:s=>s.optics[id],write:(s,v)=>s.optics[id]=v})),
++ ...[["exposure","Exposure"],["contrast","Contrast"],["saturation","Saturation"],["warmth","Warmth"],["tint","Tint"],["bloom","Bloom"],["vignette","Vignette"],["grain","Grain"]].map(([id,label])=>({id,label,group:"Grade",kind:"number",read:s=>s.optics[id],write:(s,v)=>s.optics[id]=v}))
++]);
++const defs=new Map(CAMERA_TRACKS.map(d=>[d.id,d]));
++const STORAGE="cstrike.replay.photo.paths.v1",MAX_KEYS=128,MAX_FILES=12;
++const limits={p0:[-32768,32768],p1:[-32768,32768],p2:[-32768,32768],a0:[-89,89],a1:[-180,180],a2:[-180,180],fov:[20,160],focus:[16,4096],aperture:[0,100],fisheye:[-100,100],chromatic:[0,100],exposure:[-2,2],contrast:[50,150],saturation:[0,200],warmth:[-100,100],tint:[-100,100],bloom:[0,100],vignette:[0,100],grain:[0,100]};
++const shapes=["Round","Triangle","Square","Hexagon","Star","Heart"];
++function validValue(id,value){if(id==="dof")return typeof value==="boolean"?value:undefined;if(id==="shape")return shapes.includes(value)?value:undefined;if(!Number.isFinite(value))return undefined;const [min,max]=limits[id];return clamp(value,min,max);}
++function readSaved(key,min,max){try{const data=JSON.parse(localStorage.getItem(STORAGE)||"{}")[key]||{},tracks={};for(const d of CAMERA_TRACKS)if(Array.isArray(data[d.id]))for(const k of data[d.id].slice(0,MAX_KEYS))if(k&&Number.isFinite(k.time)&&k.time>=min&&k.time<=max)putCameraKey(tracks,d.id,k.time,k.value,k.easing);return tracks;}catch{return {};}}
++function saveTracks(key,tracks){if(!key)return;try{const data=JSON.parse(localStorage.getItem(STORAGE)||"{}");const next=Object.fromEntries(Object.entries(data&&typeof data==="object"?data:{}).filter(([k])=>k!==key).slice(-(MAX_FILES-1)));next[key]=tracks;localStorage.setItem(STORAGE,JSON.stringify(next));}catch{}}
++
++export function easeCamera(t,easing){t=clamp(t,0,1);switch(easing){case "ease-in":return t*t*t;case "ease-out":return 1-(1-t)**3;case "ease-in-out":return t<.5?4*t*t*t:1-(-2*t+2)**3/2;case "hold":return t<1?0:1;default:return t;}}
++export function sampleCameraTrack(keys,time,kind){
++ if(!keys?.length)return undefined;
++ if(time<=keys[0].time)return keys[0].value;
++ if(time>=keys.at(-1).time)return keys.at(-1).value;
++ let lo=0,hi=keys.length-1;while(lo+1<hi){const m=(lo+hi)>>1;if(keys[m].time<=time)lo=m;else hi=m;}
++ const a=keys[lo],b=keys[hi];if(kind==="discrete")return a.value;
++ const t=easeCamera((time-a.time)/(b.time-a.time),a.easing);
++ const value=a.value+(kind==="angle"?wrap(b.value-a.value):b.value-a.value)*t;
++ return kind==="angle"?wrap(value):value;
++}
++export function cameraPathTimes(tracks){return [...new Set(Object.values(tracks||{}).flatMap(keys=>keys.map(k=>k.time)))].sort((a,b)=>a-b);}
++export function sampleCameraPath(spec,tracks,time,{lensOnly=false}={}){
++ const next=copySpec(spec);for(const d of CAMERA_TRACKS){if(lensOnly&&d.group==="Transform")continue;const value=sampleCameraTrack(tracks?.[d.id],time,d.kind);if(value!==undefined)d.write(next,value);}
++ return next;
++}
++export function putCameraKey(tracks,id,time,value,easing="linear"){
++ if(!defs.has(id)||!Number.isFinite(time)||!Object.hasOwn(EASINGS,easing))return false;
++ const d=defs.get(id);value=validValue(id,value);if(value===undefined)return false;
++ const keys=tracks[id]||=[];const i=keys.findIndex(k=>Math.abs(k.time-time)<.0005);
++ if(i>=0)keys[i]={time,value,easing:d.kind==="discrete"?"hold":easing};else if(keys.length>=MAX_KEYS)return false;else keys.push({time,value,easing:d.kind==="discrete"?"hold":easing});keys.sort((a,b)=>a.time-b.time);return true;
++}
++export function moveCameraKeys(tracks,ids,from,to){
++ if(!Number.isFinite(to))return false;
++ const changes=ids.flatMap(id=>{const key=tracks[id]?.find(k=>k.time===from);return key?[[id,key]]:[];});
++ if(!changes.length||changes.some(([id,key])=>tracks[id].some(k=>k!==key&&Math.abs(k.time-to)<.0005)))return false;
++ for(const [id,key] of changes){key.time=to;tracks[id].sort((a,b)=>a.time-b.time);}return true;
++}
++const el=(tag,attrs={},text="")=>{const node=document.createElement(tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);node.textContent=text;return node;};
++const btn=(id,label,fn)=>{const b=el("button",{id,type:"button"},label);b.onclick=fn;return b;};
++export function createCameraPathEditor(root,{timeline,rail,getRange,getSpec,onSeek,onSelect,onChange,onPreview,onPlay,onPause,onFit,onClip,isBusy,isPlaying}){
++ let tracks={},scope=null,recording=null,active=false,expanded=false,preview=false,selection=null,lastTime=null,drag=null;
++ const toolbar=el("div",{class:"photo-inline photo-key-actions"}),add=btn("photoKeyAdd","＋ Key all",()=>addKeys()),prev=btn("photoKeyPrev","‹ Key",()=>adjacent(-1)),next=btn("photoKeyNext","Key ›",()=>adjacent(1));
++ toolbar.append(add,prev,next);
++ const help=el("small",{class:"photo-gif-hint"},"Scrub, compose, then add a key. Expand Camera below the main timeline to key parameters independently.");
++ const selectedParam=el("select",{id:"photoKeyParameter","aria-label":"Keyframe parameter"});selectedParam.append(el("option",{value:"all"},"All parameters"));for(const d of CAMERA_TRACKS)selectedParam.append(el("option",{value:d.id},d.group+" · "+d.label));
++ const paramRow=el("label",{class:"photo-select"},"Parameter");paramRow.append(selectedParam);
++ const easing=el("select",{id:"photoKeyEase","aria-label":"Keyframe easing"});for(const [k,v] of Object.entries(EASINGS))easing.append(el("option",{value:k},v));
++ const easeRow=el("label",{class:"photo-select"},"Ease to next key");easeRow.append(easing);
++ const timeInput=el("input",{id:"photoKeyTime",type:"number",step:".001",min:"0","aria-label":"Selected key time in seconds"});
++ const timeRow=el("label",{class:"photo-key-time"},"Selected key time");timeRow.append(timeInput);
++ const keyValue=el("input",{id:"photoKeyValue",type:"number",step:".1","aria-label":"Selected key value"}),keyChoice=el("select",{id:"photoKeyChoice","aria-label":"Selected key option"}),valueRow=el("label",{class:"photo-key-time",hidden:""},"Value at key");valueRow.append(keyValue,keyChoice);
++ const selectionInfo=el("small",{id:"photoKeyInfo",class:"photo-gif-hint",role:"status"});
++ const update=btn("photoKeyUpdate","Update value",()=>updateSelected()),remove=btn("photoKeyRemove","Delete key",()=>deleteSelected());
++ const edit=el("div",{class:"photo-inline"});edit.append(update,remove);
++ const previewInput=el("input",{type:"checkbox",id:"photoKeyPreview"}),previewRow=el("label",{class:"photo-check"},"Preview animation");previewRow.prepend(previewInput);
++ const play=btn("photoKeyPlay","Play camera",()=>{if(isPlaying()){onPause?.();return;}const times=cameraPathTimes(tracks);if(times.length<2)return;setPreview(true);onPlay(times[0],times.at(-1));});
++ const clip=btn("photoKeyClip","Use path for clip",()=>{const times=cameraPathTimes(tracks);if(times.length>=2){setPreview(true);onClip(times[0],times.at(-1));}});
++ const fit=btn("photoKeyFit","Fit keys",()=>{const times=cameraPathTimes(tracks);if(times.length)onFit(times[0],times.at(-1));});
++ const transport=el("div",{class:"photo-inline"});transport.append(play,clip,fit);
++ root.append(help,toolbar,paramRow,easeRow,timeRow,valueRow,selectionInfo,edit,previewRow,transport);
++ const lane=el("section",{id:"photoCameraLane","aria-label":"Camera animation timeline",hidden:""});
++ const header=el("div",{class:"photo-key-row photo-key-header",role:"group","aria-label":"Camera keyframes"});
++ const expand=btn("photoKeyExpand","▸ Camera",()=>{expanded=!expanded;render();});expand.setAttribute("aria-expanded","false");
++ const headerLabel=el("div",{class:"photo-key-label"});headerLabel.append(expand);
++ const summary=el("div",{class:"photo-key-diamonds","data-track":"all"});header.append(summary,headerLabel);
++ const detail=el("div",{class:"photo-key-track-scroll",hidden:""});lane.append(header,detail);timeline.append(lane);
++ const trackRows=new Map();
++ const viewport=timeline.parentElement;const syncScroll=()=>lane.style.setProperty("--camera-scroll",viewport.scrollLeft+"px");viewport.addEventListener("scroll",syncScroll,{passive:true});
++ detail.addEventListener("wheel",e=>{if(!e.ctrlKey&&Math.abs(e.deltaY)>Math.abs(e.deltaX))e.stopPropagation();},{passive:true});
++ for(const group of ["Transform","Lens","Grade"]){
++  const title=el("div",{class:"photo-key-group"},group);detail.append(title);
++  for(const d of CAMERA_TRACKS.filter(d=>d.group===group)){
++   const row=el("div",{class:"photo-key-row"}),line=el("div",{class:"photo-key-diamonds","data-track":d.id}),label=el("div",{class:"photo-key-label"}),select=btn("photoKeyTrack-"+d.id,d.label,()=>{selectedParam.value=d.id;selection=null;onSelect?.();sync();}),plus=btn("photoKeyAt-"+d.id,"＋",()=>{selectedParam.value=d.id;onSelect?.();addKeys(d.id);});
++   plus.title="Add "+d.label+" key at playhead";line.setAttribute("aria-label",d.label+" keyframes");label.append(select,plus);row.append(line,label);detail.append(row);trackRows.set(d.id,line);
++  }
++ }
++ const idsFor=id=>id==="all"?CAMERA_TRACKS.map(d=>d.id):[id];
++ const setPreview=value=>{const before=preview;preview=!!value;previewInput.checked=preview;if(before!==preview)onPreview(preview);};
++ function timeAt(e){const r=getRange(),rect=rail.getBoundingClientRect();return r&&rect.width?Math.round((r.min+(r.max-r.min)*clamp((e.clientX-rect.left)/rect.width,0,1))*1000)/1000:null;}
++ function timePct(time){const r=getRange();return r&&r.max>r.min?clamp((time-r.min)/(r.max-r.min)*100,0,100):0;}
++ function selectedKeys(){if(!selection)return [];return idsFor(selection.id).flatMap(id=>(tracks[id]||[]).filter(k=>k.time===selection.time));}
++ function changed(){saveTracks(recording,tracks);onChange();render();}
++ function selectKey(id,time,seek=true){selection={id,time};selectedParam.value=id;setPreview(true);if(seek)onSeek(time);onSelect?.();render();}
++ function addKeys(id=selectedParam.value){const r=getRange(),spec=getSpec();if(!active||!r||!spec||isBusy())return;const t=clamp(Math.round(r.time*1000)/1000,r.min,r.max);if(idsFor(id).some(key=>(tracks[key]?.length||0)>=MAX_KEYS&&!tracks[key].some(k=>Math.abs(k.time-t)<.0005))){selectionInfo.textContent="Maximum "+MAX_KEYS+" keys per parameter.";return;}for(const key of idsFor(id))putCameraKey(tracks,key,t,defs.get(key).read(spec),easing.value);selection={id,time:t};selectedParam.value=id;setPreview(true);changed();}
++ function updateSelected(){if(!selection||isBusy())return;const spec=getSpec();if(!spec)return;for(const id of idsFor(selection.id)){const k=tracks[id]?.find(k=>k.time===selection.time);if(k)putCameraKey(tracks,id,k.time,defs.get(id).read(spec),k.easing);}setPreview(true);changed();}
++ function deleteSelected(){if(!selection||isBusy())return;for(const id of idsFor(selection.id))if(tracks[id])tracks[id]=tracks[id].filter(k=>k.time!==selection.time);selection=null;if(!cameraPathTimes(tracks).length)setPreview(false);changed();}
++ function retime(id,from,to){const r=getRange();if(!r||isBusy())return;to=clamp(to,r.min,r.max);if(!moveCameraKeys(tracks,idsFor(id),from,to)){selectionInfo.textContent="A key already exists at that time.";return;}selection={id,time:to};setPreview(true);onSeek(to);changed();}
++ function adjacent(dir){const r=getRange(),times=cameraPathTimes(tracks);if(!r||!times.length)return;const t=dir<0?times.findLast(t=>t<r.time-.0005):times.find(t=>t>r.time+.0005);if(t!==undefined)selectKey("all",t);}
++ function marker(id,time,value){const b=el("button",{type:"button",class:"photo-key-marker","data-track":id,"data-time":String(time),"aria-label":(id==="all"?"Camera":defs.get(id).label)+" key "+preciseClock(time-getRange().min)});
++  b.style.left=timePct(time)+"%";b.title=(id==="all"?"Camera key":defs.get(id).label+" · "+String(value))+" · "+preciseClock(time-getRange().min);
++  b.dataset.selected=String(selection?.time===time&&(selection.id===id||selection.id==="all"||id==="all"));
++  b.onpointerdown=e=>{if(isBusy()||e.button!==0&&e.pointerType!=="touch")return;e.preventDefault();e.stopPropagation();drag={id,time,x:e.clientX,move:false,target:b};b.setPointerCapture?.(e.pointerId);};
++  b.onpointermove=e=>{if(drag?.target!==b)return;const to=timeAt(e);if(to==null)return;if(Math.abs(e.clientX-drag.x)>3)drag.move=true;if(drag.move)b.style.left=timePct(to)+"%";};
++  b.onpointerup=e=>{if(drag?.target!==b)return;const d=drag;drag=null;e.preventDefault();e.stopPropagation();if(d.move)retime(id,time,timeAt(e));else selectKey(id,time);render();};
++  b.onpointercancel=()=>{drag=null;render();};b.onclick=e=>{e.stopPropagation();if(e.detail===0)selectKey(id,time);};
++  b.onkeydown=e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.stopPropagation();e.preventDefault();retime(id,time,time+(e.key==="ArrowLeft"?-1:1)*(e.shiftKey?1:.1));}else if(e.key==="Delete"){e.stopPropagation();e.preventDefault();selection={id,time};deleteSelected();}};
++  return b;
++ }
++ function fillLine(line,id,keys){line.replaceChildren(...keys.map(k=>marker(id,k.time,k.value)));line.onclick=e=>{if(e.target===line){const t=timeAt(e);if(t!==null){setPreview(true);onSeek(t);}}};}
++ function sync(){
++  if(!active)return;const r=getRange(),times=cameraPathTimes(tracks),keys=selectedKeys(),busy=isBusy();
++  add.textContent=selectedParam.value==="all"?"＋ Key all":"＋ Key "+defs.get(selectedParam.value).label;
++  for(const b of [add,prev,next,update,remove,clip,play])b.disabled=busy;
++  update.disabled=remove.disabled=busy||!keys.length;prev.disabled=next.disabled=busy||!times.length;play.disabled=clip.disabled=busy||times.length<2;fit.disabled=busy||!times.length;play.textContent=isPlaying()?"Pause camera":"Play camera";
++  selectedParam.disabled=easing.disabled=previewInput.disabled=busy;timeInput.disabled=busy||!keys.length;
++  if(selection&&r&&document.activeElement!==timeInput)timeInput.value=(selection.time-r.min).toFixed(3);
++  if(!selection)timeInput.value="";
++  const one=selection&&selection.id!=="all"&&keys.length===1,d=one?defs.get(selection.id):null;
++  valueRow.hidden=!one;keyValue.hidden=!one||d.kind==="discrete";keyChoice.hidden=!one||d.kind!=="discrete";keyValue.disabled=keyChoice.disabled=busy;
++  if(one){if(d.kind==="discrete"){
++    const values=d.id==="dof"?["false","true"]:shapes;if(keyChoice.options.length!==values.length||keyChoice.options[0]?.value!==values[0])keyChoice.replaceChildren(...values.map(v=>el("option",{value:v},v==="true"?"On":v==="false"?"Off":v)));keyChoice.value=String(keys[0].value);
++   }else{const [min,max]=limits[d.id];keyValue.min=String(min);keyValue.max=String(max);if(document.activeElement!==keyValue)keyValue.value=String(keys[0].value);}}
++  if(keys.length){const distinct=[...new Set(keys.map(k=>k.easing))];if(distinct.length===1)easing.value=distinct[0];}
++  selectionInfo.textContent=selection&&keys.length?(selection.id==="all"?keys.length+" parameter keys":defs.get(selection.id).label+" · "+String(keys[0].value))+" at "+preciseClock(selection.time-r.min):times.length+" key times · "+Object.values(tracks).reduce((n,k)=>n+k.length,0)+" parameter keys";
++  previewInput.checked=preview;previewInput.disabled=busy||!times.length;
++ }
++ function render(){if(!active)return;syncRecording();syncScroll();const times=cameraPathTimes(tracks);expand.textContent=(expanded?"▾":"▸")+" Camera · "+times.length;expand.setAttribute("aria-expanded",String(expanded));detail.hidden=!expanded;fillLine(summary,"all",times.map(time=>({time})));if(expanded)for(const d of CAMERA_TRACKS)fillLine(trackRows.get(d.id),d.id,tracks[d.id]||[]);sync();updateTime(getRange()?.time);}
++ function updateTime(time){if(!active||!Number.isFinite(time))return;lastTime=time;lane.style.setProperty("--camera-playhead",timePct(time)+"%");}
++ selectedParam.onchange=()=>{selection=null;sync();};
++ easing.onchange=()=>{if(selection){for(const id of idsFor(selection.id)){const d=defs.get(id),k=tracks[id]?.find(k=>k.time===selection.time);if(k&&d.kind!=="discrete")k.easing=easing.value;}changed();}};
++ timeInput.onchange=()=>{if(!selection)return;const r=getRange(),to=Number(timeInput.value);if(r&&timeInput.value!==""&&Number.isFinite(to))retime(selection.id,selection.time,r.min+to);else sync();};
++ function editValue(value){if(!selection||selection.id==="all"||isBusy())return;const key=tracks[selection.id]?.find(k=>k.time===selection.time);if(!key)return;const v=validValue(selection.id,value);if(v===undefined){sync();return;}key.value=v;setPreview(true);changed();}
++ keyValue.onchange=()=>{if(keyValue.value!=="")editValue(Number(keyValue.value));};keyChoice.onchange=()=>editValue(selection?.id==="dof"?keyChoice.value==="true":keyChoice.value);
++ previewInput.onchange=()=>{setPreview(previewInput.checked);sync();};
++ function syncRecording(){const r=getRange();if(!r?.ready||!r.recording||r.recording===recording)return false;recording=r.recording;if(!cameraPathTimes(tracks).length)tracks=readSaved(recording,r.min,r.max);else saveTracks(recording,tracks);return true;}
++ return {open(){const r=getRange();if(scope!==r?.scope){scope=r?.scope;recording=null;tracks={};selection=null;preview=false;}active=true;syncRecording();timeline.dataset.cameraTracks="true";lane.hidden=false;render();},close(){saveTracks(recording,tracks);active=false;lane.hidden=true;delete timeline.dataset.cameraTracks;},get preview(){return preview;},setPreview,edit(){if(preview){preview=false;previewInput.checked=false;sync();}},get tracks(){return tracks;},snapshot(){return structuredClone(tracks);},times:()=>cameraPathTimes(tracks),add:addKeys,render,refresh(){if(active){if(syncRecording())render();else sync();}},updateTime,sync};
 +}
 diff --git a/web/replay-photo-mode.js b/web/replay-photo-mode.js
 new file mode 100644
-index 0000000..a445598
+index 0000000..2fc6537
 --- /dev/null
 +++ b/web/replay-photo-mode.js
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,222 @@
++import {createCameraPathEditor,sampleCameraPath} from "./replay-photo-keyframes.js";
 +import {createPhotoGif} from "./replay-photo-gif.js";
-+import {BOKEH_SHAPES,PHOTO_DEFAULTS,PHOTO_LOOKS,PHOTO_GRADE_KEYS,blendPhotoLook,normalizePhotoSettings,focusPlaneDistance} from "./replay-photo-optics.js";
++import {BOKEH_SHAPES,PHOTO_DEFAULTS,PHOTO_LOOKS,PHOTO_GRADE_KEYS,blendPhotoLook,normalizePhotoSettings,focusPlaneDistance,warpPhotoUv} from "./replay-photo-optics.js";
 +import {cameraRay,createMeasurementWorld} from "./replay-measurement.js";
 +import {moveFreeCamera} from "./replay-free-camera.js";
 +
@@ -21546,7 +21757,7 @@ index 0000000..a445598
 +}
 +const el=(tag,attrs={},value="")=>{const e=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==="class")e.className=v;else e.setAttribute(k,v);}e.textContent=value;return e;};
 +const button=(label,fn,attrs={})=>{const b=el("button",{type:"button",...attrs},label);b.onclick=fn;return b;};
-+export function createPhotoMode({viewer,surface,toggle,getCamera,getMap,getTarget,getFilename,getGifRange,onGifRange,captureGifFrames,mixClipAudio,getGifFilename,getGifTrackTarget,onOpen,onClose,onChange,onNotice}){
++export function createPhotoMode({viewer,surface,toggle,getCamera,getMap,getTarget,getFilename,getGifRange,onGifRange,captureGifFrames,mixClipAudio,getGifFilename,getGifTrackTarget,getFirstPersonSlot,timeline,rail,onPathSeek,onPlayPath,onFitPath,onStopPhoto,onOpen,onClose,onChange,onNotice}){
 + const canvas=el("canvas",{id:"photoCanvas","aria-label":"Photo preview",hidden:""});
 + const grid=el("div",{id:"photoGrid","aria-hidden":"true",hidden:""});
 + const panel=el("section",{id:"photoPanel",class:"photo-panel","aria-label":"Photo mode",hidden:""});
@@ -21555,17 +21766,25 @@ index 0000000..a445598
 + const body=el("div",{id:"photoSettings",class:"photo-settings"});
 + const tabbar=el("div",{class:"photo-tabs",role:"group","aria-label":"Photo settings"}),pages={};
 + function tab(id,label){const b=button(label,()=>selectTab(id),{"data-photo-tab":id,"aria-pressed":String(id==="camera")});tabbar.append(b);const page=el("div",{class:"photo-settings-page","data-photo-page":id});page.hidden=id!=="camera";pages[id]=page;return page;}
-+ const cameraTab=tab("camera","Camera"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade"),gifTab=tab("gif","Clip");
++ const cameraTab=tab("camera","Camera"),pathTab=tab("path","Path"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade"),gifTab=tab("gif","Clip");
 + function selectTab(id){selectedTab=id;for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));gif.select(id==="gif");resolutionLabel.hidden=id==="gif";syncExportButton();queueSave();}
 + const status=el("small",{class:"photo-status",role:"status"},"Paused · free lens camera");
-+ body.append(tabbar,cameraTab,lensTab,gradeTab,gifTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
++ body.append(tabbar,cameraTab,pathTab,lensTab,gradeTab,gifTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
 + const controls=new Map(),outputs=new Map();
 + let stored=null;try{stored=JSON.parse(localStorage.getItem(STORAGE_KEY)||"null");}catch{}
 + const restored=normalizePhotoSettings(stored);
 + let savedPose=null,savedScope=null,savedFov=restored.fov,selectedTab=restored.tab,settingsVisible=null,look=restored.look,intensity=restored.intensity,saveTimer=null;
-+ let pose=null,initial=null,optics=restored.optics,session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=restored.bypass,gridOn=restored.grid,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
++ let pose=null,initial=null,pathPlaying=false,optics=restored.optics,session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=restored.bypass,gridOn=restored.grid,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
 + const held=new Set(),touchHeld=new Map();
 + const active=()=>pose!==null;
++ function baseSpec(){return {session,revision,pose:copy(pose),optics:{...optics},bypass,export:false,exportScale:1};}
++ function effectiveSpec(t=getGifRange()?.time){const base=baseSpec(),first=gif.motion==="first";return pathEditor.preview&&Number.isFinite(t)?sampleCameraPath(base,pathEditor.tracks,t,{lensOnly:first}):base;}
++ function freezeAnimation({camera=false}={}){
++  if(pathEditor.preview){const s=effectiveSpec();pose=copy(s.pose);optics={...s.optics};pathEditor.edit();look="Custom";}
++  if(camera&&gif.motion==="first")gif.setMotion("fixed");
++  if(pathPlaying){pathPlaying=false;onStopPhoto?.();}
++ }
++
 + function persist(){
 +  clearTimeout(saveTimer);saveTimer=null;
 +  if(active()){savedPose=copy(pose);savedScope=getMap?.();savedFov=pose.fov;}
@@ -21587,7 +21806,7 @@ index 0000000..a445598
 +   panel.style.top="";panel.style.maxHeight="";return;
 +  }
 +  delete panel.dataset.portraitInline;
-+  if(portrait&&transport&&transport.bottom>=c.bottom-2&&v.bottom-transport.bottom>180){
++  if(portrait&&transport&&transport.bottom>=c.bottom-2&&v.bottom-transport.bottom>72){
 +   if(panel.parentElement!==viewer)viewer.append(panel);panel.dataset.portraitDock="true";
 +   panel.style.top=(transport.bottom-v.top+6)+"px";panel.style.maxHeight=Math.max(44,v.bottom-transport.bottom-12)+"px";return;
 +  }
@@ -21605,11 +21824,12 @@ index 0000000..a445598
 + }
 + function showSettings(show){settingsVisible=show;body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
 + function updateControls(){
-+  for(const [key,input] of controls){const value=key==="fov"?pose?.fov:key.startsWith("p")?pose?.origin[Number(key[1])]:key.startsWith("a")&&key.length===2?pose?.angles[Number(key[1])]:optics[key];
++  const current=active()?effectiveSpec():null;
++  for(const [key,input] of controls){const value=key==="fov"?current?.pose.fov:key.startsWith("p")?current?.pose.origin[Number(key[1])]:key.startsWith("a")&&key.length===2?current?.pose.angles[Number(key[1])]:current?.optics[key]??optics[key];
 +   if(input.type==="checkbox")input.checked=!!value;else if(value!=null&&document.activeElement!==input)input.value=String(Number.isFinite(value)?+value.toFixed(2):value);
 +   if(outputs.has(key))outputs.get(key).textContent=input.type==="range"?String(Number.isFinite(value)?+value.toFixed(2):value??"")+(key==="fov"?"°":key==="focus"?" u":key==="exposure"?" EV":"%"):"";
 +  }
-+  lookSelect.value=look;lookStrength.value=String(intensity);lookAmount.textContent=intensity+"%";lookStrengthRow.hidden=look==="Custom";
++  lookSelect.value=pathEditor.preview?"Custom":look;lookStrength.value=String(intensity);lookAmount.textContent=intensity+"%";lookStrengthRow.hidden=pathEditor.preview||look==="Custom";firstPersonButton.setAttribute("aria-pressed",String(gif.motion==="first"));
 +  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
 + }
 + function changed({moving=false}={}){
@@ -21619,7 +21839,7 @@ index 0000000..a445598
 +  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
 +  updateControls();queueSave();onChange();
 + }
-+ function setVal(key,value,move=false){if(!active())return;if(key==="fov")pose.fov=clamp(Number(value),20,160);
++ function setVal(key,value,move=false){if(!active())return;freezeAnimation({camera:key==="fov"||/^[pa][0-2]$/.test(key)});if(key==="fov")pose.fov=clamp(Number(value),20,160);
 +  else if(key.startsWith("p")&&key.length===2)pose.origin[Number(key[1])]=clamp(Number(value),-32768,32768);
 +  else if(key.startsWith("a")&&key.length===2)pose.angles[Number(key[1])]=Number(key[1])===0?clamp(Number(value),-89,89):wrap(Number(value));
 +  else {optics[key]=value;if(PHOTO_GRADE_KEYS.includes(key))look="Custom";}
@@ -21639,38 +21859,43 @@ index 0000000..a445598
 + }
 + cameraTab.append(pad);
 + const cameraTools=el("div",{class:"photo-inline"});
-+ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();queueSave();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{pose=copy(initial);changed();});
-+ const currentView=button("Use current view",()=>{pose={...copy(initial),fov:pose.fov,angles:[initial.angles[0],initial.angles[1],pose.angles[2]]};changed();},{title:"Use the observer view from when Photo Mode opened, retaining FOV, roll, lens and grade"});
++ const firstPersonButton=button("First-person lens",()=>{gif.setMotion(gif.motion==="first"?"fixed":"first");},{"aria-pressed":"false",title:"Use the recorded eye and weapon camera with image-space optics"});cameraTab.prepend(firstPersonButton);
++ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();queueSave();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{freezeAnimation({camera:true});pose=copy(initial);changed();});
++ const currentView=button("Use current view",()=>{freezeAnimation({camera:true});pose={...copy(initial),fov:pose.fov,angles:[initial.angles[0],initial.angles[1],pose.angles[2]]};changed();},{title:"Use the observer view from when Photo Mode opened, retaining FOV, roll, lens and grade"});
 + cameraTools.append(gridButton,horizon,currentView,resetCamera);cameraTab.append(cameraTools);
 + const dof=el("input",{id:"photo-dof",type:"checkbox"}),dofLabel=el("label",{class:"photo-check"},"Depth of field");dofLabel.prepend(dof);lensTab.append(dofLabel);controls.set("dof",dof);dof.onchange=()=>setVal("dof",dof.checked);
 + const shape=el("select",{id:"photo-shape","aria-label":"Bokeh shape"});for(const key of BOKEH_SHAPES)shape.append(el("option",{value:key},key));
 + const shapeLabel=el("label",{class:"photo-select"},"Bokeh shape");shapeLabel.append(shape);lensTab.append(shapeLabel);controls.set("shape",shape);
-+ shape.onchange=()=>{optics.dof=true;setVal("shape",shape.value);};
++ shape.onchange=()=>{freezeAnimation();optics.dof=true;setVal("shape",shape.value);};
 + range(lensTab,"focus","Focus distance",16,4096,1);
-+ const focusAction=button("Focus selected player",()=>{const d=focusPlaneDistance(pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}optics.dof=true;setVal("focus",Math.round(d));});
++ const focusAction=button("Focus selected player",()=>{freezeAnimation();const d=focusPlaneDistance(pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}optics.dof=true;setVal("focus",Math.round(d));});
 + lensTab.append(focusAction);
 + const pickButton=button("Pick map focus",()=>{pickFocus=!pickFocus;surface.dataset.photoFocusPick=String(pickFocus);pickButton.setAttribute("aria-pressed",String(pickFocus));notify(pickFocus?"Click a static world surface":"Focus selection canceled");},{"aria-pressed":"false"});lensTab.append(pickButton);range(lensTab,"aperture","Aperture strength",0,100);
-+ range(lensTab,"fisheye","Fisheye",0,100);range(lensTab,"chromatic","Chromatic aberration",0,100);
++ const fish=range(lensTab,"fisheye","Lens distortion",-100,100);fish.title="Pincushion −100 · neutral 0 · barrel/fisheye +100";const fishLabels=el("div",{class:"photo-distortion-labels"});fishLabels.append(el("small",{},"Reverse"),el("small",{},"0"),el("small",{},"Fisheye"));fish.parentElement.append(fishLabels);range(lensTab,"chromatic","Chromatic aberration",0,100);
 + // Only the grading tab owns looks. Selecting one never changes camera or lens.
 + const lookSelect=el("select",{id:"photo-look","aria-label":"Color look"});
 + for(const name of [...Object.keys(PHOTO_LOOKS),"Custom"])lookSelect.append(el("option",{value:name},name));
 + const lookRow=el("label",{class:"photo-select"},"Color look");lookRow.append(lookSelect);gradeTab.append(lookRow);
 + const lookStrengthRow=el("label",{class:"photo-slider"}),lookHeader=el("span",{},"Look intensity"),lookAmount=el("output"),lookStrength=el("input",{id:"photo-look-intensity",type:"range",min:0,max:100,step:1,"aria-label":"Look intensity"});
 + lookHeader.append(lookAmount);lookStrengthRow.append(lookHeader,lookStrength);gradeTab.append(lookStrengthRow);
-+ function applyLook(moving=false){Object.assign(optics,blendPhotoLook(look,intensity));bypass=false;changed({moving});}
++ function applyLook(moving=false){const chosen=look;freezeAnimation();look=chosen;Object.assign(optics,blendPhotoLook(look,intensity));bypass=false;changed({moving});}
 + lookSelect.onchange=()=>{look=lookSelect.value;if(look==="Custom"){updateControls();queueSave();return;}intensity=100;applyLook();};
 + lookStrength.oninput=()=>{intensity=Number(lookStrength.value);applyLook(true);};
 + lookStrength.onchange=()=>{intensity=Number(lookStrength.value);applyLook();};
 + range(gradeTab,"exposure","Exposure",-2,2,.01);range(gradeTab,"contrast","Contrast",50,150,.1);range(gradeTab,"saturation","Saturation",0,200,.1);
 + range(gradeTab,"warmth","Warmth",-100,100,.1);range(gradeTab,"tint","Tint",-100,100,.1);
 + range(gradeTab,"bloom","Bloom / halation",0,100);range(gradeTab,"vignette","Vignette",0,100);range(gradeTab,"grain","Film grain",0,100);
-+ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{optics={...PHOTO_DEFAULTS};look="Neutral";intensity=100;bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
++ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{freezeAnimation();optics={...PHOTO_DEFAULTS};look="Neutral";intensity=100;bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
 + const gif=createPhotoGif(gifTab,{getRange:getGifRange,getAspect:()=>{const c=surface.querySelector("#canvas3d");return c.clientWidth/Math.max(1,c.clientHeight);},
-+  getSpec:()=>active()&&exportRevision===null?{session,revision,pose:copy(pose),optics:{...optics},bypass,export:false,exportScale:1}:null,
-+  captureFrames:captureGifFrames,mixAudio:mixClipAudio,getFilename:getGifFilename,getTrackTarget:getGifTrackTarget,onRange:onGifRange,onNotice,onAvailability:()=>syncExportButton(),
-+  onBusy:busy=>{syncExportButton();if(busy){cancelInputs();clearTimeout(settleTimer);draft=false;}else if(active()){revision++;onChange();}}});
++  getSpec:()=>active()&&exportRevision===null?baseSpec():null,
++  captureFrames:captureGifFrames,mixAudio:mixClipAudio,getFilename:getGifFilename,getTrackTarget:getGifTrackTarget,getPath:()=>pathEditor.snapshot(),getPathPreview:()=>pathEditor.preview,getFirstPersonSlot,onMotionChange:mode=>{if(active()){if(mode==="path")pathEditor.setPreview(true);else if(mode==="first"){pathEditor.setPreview(pathEditor.times().length>0);}else if(pathEditor.preview){const current=effectiveSpec();pose=copy(current.pose);optics={...current.optics};pathEditor.edit();}changed();}},onRange:onGifRange,onNotice,onAvailability:()=>syncExportButton(),
++  onBusy:busy=>{syncExportButton();if(busy){if(pathPlaying){onStopPhoto?.();pathPlaying=false;}cancelInputs();clearTimeout(settleTimer);draft=false;pathEditor.sync();}else if(active()){revision++;pathEditor.sync();onChange();}}});
++ const pathEditor=createCameraPathEditor(pathTab,{timeline,rail,getRange:getGifRange,getSpec:()=>active()?effectiveSpec():null,isBusy:()=>gif.busy||!getGifRange()?.ready,isPlaying:()=>pathPlaying,onPause:()=>onStopPhoto?.(),
++  onSeek:t=>{onPathSeek(t);},onSelect:()=>{showSettings(true);selectTab("path");},onChange:()=>{if(active()){gif.invalidate();gif.refresh();changed();}},
++  onPreview:enabled=>{if(active()){if(enabled&&pathEditor.times().length&&gif.motion!=="path"&&gif.motion!=="first")gif.setMotion("path");changed();}},onPlay:(a,b)=>{if(gif.busy)return;onPlayPath(a,b);},onFit:onFitPath,
++  onClip:(a,b)=>{gif.usePath(a,b);selectTab("gif");},});
 + const resolution=el("select",{id:"photoResolution","aria-label":"PNG output size"});resolution.append(el("option",{value:1},"Viewport"),el("option",{value:2},"2× · max 4K"));const resolutionLabel=el("label",{class:"photo-select"},"PNG resolution");resolutionLabel.append(resolution);body.append(resolutionLabel);resolution.value=String(restored.resolution);resolution.onchange=queueSave;
-+ const help=el("details",{class:"photo-help"}),summary=el("summary",{},"Photo shortcuts");help.append(summary,el("p",{},"Drag: look · WASD: move · Q/E: down/up · Shift: boost · Wheel: FOV · , / .: tilt · R: level horizon · M: grid · [ / ]: exposure · V: before/after · G: Clip settings · Enter: PNG · Esc: exit · Shift+P: toggle Photo Mode. Physical keys work in any layout."));body.append(help);
++ const help=el("details",{class:"photo-help"}),summary=el("summary",{},"Photo shortcuts");help.append(summary,el("p",{},"Drag: look · WASD: move · Q/E: down/up · Shift: boost · Wheel: FOV · , / .: tilt · R: level horizon · M: grid · [ / ]: exposure · V: before/after · G: Clip settings · Shift+K: key current parameters · Enter: PNG · Esc: exit · Shift+P: toggle Photo Mode. Physical keys work in any layout."));body.append(help);
 + function enter(){
 +  if(active())return true;const seed=seedPhotoCamera(getCamera());if(!seed){onNotice("3D camera not available yet");return false;}
 +  session++;revision=0;lastDisplayed=-1;initial=copy(seed);const scope=getMap?.();
@@ -21678,10 +21903,10 @@ index 0000000..a445598
 +  // world-space pose in a different recording/map. The lens/grade survive.
 +  pose=savedPose&&scope!=null&&savedScope===scope?copy(savedPose):{...seed,fov:savedFov??seed.fov};
 +  save.disabled=false;draft=false;exportRevision=null;
-+  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(settingsVisible??(matchMedia("(max-width:700px) and (orientation:portrait)").matches||!matchMedia("(max-width:700px), (max-height:480px)").matches));gif.open();selectTab(selectedTab);updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
++  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(settingsVisible??(matchMedia("(max-width:700px) and (orientation:portrait)").matches||!matchMedia("(max-width:700px), (max-height:480px)").matches));pathEditor.open();gif.open();selectTab(selectedTab);updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
 + }
 + function close(redraw=true){
-+  if(!active())return;gif.close();persist();session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;delete panel.dataset.portraitInline;
++  if(!active())return;pathPlaying=false;gif.close();pathEditor.close();persist();session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;delete panel.dataset.portraitInline;
 +  const c=canvas.getContext("2d");c?.clearRect(0,0,canvas.width,canvas.height);canvas.width=canvas.height=1;
 +  delete viewer.dataset.photoMode;delete viewer.dataset.photoSamples;delete surface.dataset.photoFocusPick;pickFocus=false;pickButton.setAttribute("aria-pressed","false");focusBytes=focusWorld=null;toggle.setAttribute("aria-pressed","false");
 +  if(redraw){onClose();onChange();if(!toggle.hidden)toggle.focus({preventScroll:true});}
@@ -21690,17 +21915,17 @@ index 0000000..a445598
 + function syncAvailable(available){toggle.hidden=!available;toggle.disabled=!available;if(!available&&active())close(false);}
 + function cancelInputs(){held.clear();touchHeld.clear();drag=null;if(raf!==null)cancelAnimationFrame(raf);raf=null;lastTick=null;}
 + function wakeMovement(){if(raf===null)raf=requestAnimationFrame(moveTick);}
-+ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;const next=moveFreeCamera(pose,keys,dt);if(next!==pose){pose=next;changed({moving:true});}raf=requestAnimationFrame(moveTick);}
++ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;freezeAnimation({camera:true});const next=moveFreeCamera(pose,keys,dt);if(next!==pose){pose=next;changed({moving:true});}raf=requestAnimationFrame(moveTick);}
 + surface.addEventListener("pointerdown",e=>{if(!active()||e.target.id!=="canvas3d"||e.button!==0&&e.button!==2)return;
-+  if(pickFocus&&e.button===0){e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
++  if(pickFocus&&e.button===0){if(gif.motion==="first"){notify("Map focus is available in free/keyframed camera mode.");pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");return;}freezeAnimation();e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
 +    const bytes=getMap?.();if(!bytes)throw Error("No 3D map loaded");if(bytes!==focusBytes){focusWorld=createMeasurementWorld(bytes);focusBytes=bytes;}
 +    const r=e.target.getBoundingClientRect();let x=e.clientX-r.left,y=e.clientY-r.top;
 +    // Invert the displayed radial grading map before tracing a world surface.
-+    if(!bypass&&optics.fisheye){const a=2*x/r.width-1,b=2*y/r.height-1,k=optics.fisheye/100*.55,f=(1+k*(a*a+b*b))/(1+2*k);x=(a*f+1)*r.width/2;y=(b*f+1)*r.height/2;}
++    if(!bypass&&optics.fisheye){const uv=warpPhotoUv(x/r.width,y/r.height,optics.fisheye);x=uv[0]*r.width;y=uv[1]*r.height;}
 +    const ray=cameraRay(pose,x,y,r.width,r.height),hit=ray&&focusWorld.ray(pose.origin,ray),d=hit&&focusPlaneDistance(pose,hit.point);
 +    if(!d)throw Error("No static surface in front of camera");optics.dof=true;setVal("focus",Math.round(d));
 +   }catch(error){notify(error.message);}return;}
-+  drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
++  freezeAnimation({camera:true});drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
 + surface.addEventListener("pointermove",e=>{if(!active()||drag?.id!==e.pointerId)return;pose.angles[0]=clamp(pose.angles[0]+(e.clientY-drag.y)*.18,-89,89);pose.angles[1]=wrap(pose.angles[1]-(e.clientX-drag.x)*.18);drag.x=e.clientX;drag.y=e.clientY;changed({moving:true});});
 + for(const type of ["pointerup","pointercancel","lostpointercapture"])surface.addEventListener(type,e=>{if(drag?.id===e.pointerId)drag=null;});
 + surface.addEventListener("wheel",e=>{if(!active()||e.target.id!=="canvas3d")return;e.preventDefault();setVal("fov",pose.fov*Math.exp(Math.sign(e.deltaY)*.06),true);},{passive:false});
@@ -21714,12 +21939,13 @@ index 0000000..a445598
 +  const key=e.code;
 +  if(flyKeys.has(key)){e.preventDefault();held.add(key);wakeMovement();return true;}
 +  if(key==="Enter"&&e.target?.tagName==="BUTTON")return false;
++  if(key==="KeyK"&&e.shiftKey){e.preventDefault();if(!e.repeat){showSettings(true);selectTab("path");pathEditor.add();}return true;}
 +  const action={KeyG:()=>{showSettings(true);selectTab("gif");},KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();queueSave();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:()=>selectedTab==="gif"?void gif.run():requestExport()}[key];
 +  if(action){e.preventDefault();if(!e.repeat||["Comma","Period","BracketLeft","BracketRight"].includes(key))action();return true;}
 +  return false;
 + }
-+ function requestExport(){if(!active()||exportRevision!==null||gif.busy)return;clearTimeout(settleTimer);draft=false;exportRevision=++revision;save.disabled=true;notify("Rendering high-quality PNG…");onChange();}
-+ function renderSpec(){if(!active())return null;return {session,revision,pose:copy(pose),optics:{...optics,...(draft?{dof:false}:{})},bypass,export:exportRevision===revision,exportScale:Number(resolution.value)};}
++ function requestExport(){if(!active()||exportRevision!==null||gif.busy)return;if(pathPlaying){onStopPhoto?.();pathPlaying=false;}clearTimeout(settleTimer);draft=false;exportRevision=++revision;save.disabled=true;notify("Rendering high-quality PNG…");onChange();}
++ function renderSpec(t){if(!active())return null;const spec=effectiveSpec(t);return {...spec,firstPerson:gif.motion==="first",slot:getFirstPersonSlot(),optics:{...spec.optics,...(draft?{dof:false}:{})},realtime:pathPlaying,export:exportRevision===revision,exportScale:Number(resolution.value)};}
 + function accept(spec,result){const bitmap=result.bitmap;if(!bitmap)return;
 +  try{
 +   if(!active()||spec.session!==session||spec.revision<lastDisplayed)return;
@@ -21732,16 +21958,16 @@ index 0000000..a445598
 +   else if(exportRevision===null&&spec.revision===revision){syncExportButton();notify((draft?"Moving · sharp preview":result.photoSamples>1?result.photoSamples+" aperture samples · preview":"Sharp preview")+" · "+canvas.width+" × "+canvas.height);}
 +  }finally{bitmap.close();}
 + }
-+ function timeChanged(){if(!active())return;gif.cancel("Clip canceled · replay time changed");gif.invalidate();gif.refresh();revision++;if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
++ function timeChanged(next,continuous=false){if(!active())return;pathEditor.updateTime(next);if(continuous){return;}gif.cancel("Clip canceled · replay time changed");gif.invalidate();gif.refresh();revision++;updateControls();if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
 + function fail(error){if(!active())return;exportRevision=null;syncExportButton();canvas.hidden=true;notify("Photo effect unavailable · "+String(error?.message||error));onNotice("Photo capture unavailable; exit Photo Mode to resume");}
-+ return {get active(){return active();},get gifBusy(){return gif.busy;},refreshGif:()=>gif.refresh(),enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
++ return {get active(){return active();},get gifBusy(){return gif.busy;},get motionPreview(){return pathPlaying||gif.motion==="first"||pathEditor.preview;},get pathPlaying(){return pathPlaying;},refreshPath:()=>pathEditor.render(),startPath(){pathPlaying=true;gif.invalidate();pathEditor.sync();},stopPath(){pathPlaying=false;pathEditor.sync();},refreshGif:(playing=false)=>{pathEditor.updateTime(getGifRange()?.time);if(!playing){pathEditor.refresh();gif.refresh();updateControls();}},enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
 +}
 diff --git a/web/replay-photo-optics.js b/web/replay-photo-optics.js
 new file mode 100644
-index 0000000..8f016e6
+index 0000000..7293b9b
 --- /dev/null
 +++ b/web/replay-photo-optics.js
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,146 @@
 +// Photo-only geometric aperture integration. Parallel lens positions
 +// preserve the chosen focus plane, not an arbitrary screen-space mask.
 +// A wider source frustum supplies valid pixels at shifted image edges.
@@ -21765,7 +21991,7 @@ index 0000000..8f016e6
 +  'Dark Drama':{exposure:-0.48,contrast:126,saturation:86,warmth:-14,tint:0,vignette:56,grain:6},
 +  'Bleach':{exposure:0.24,contrast:136,saturation:28,warmth:4,tint:-2,vignette:10,grain:12},
 +});
-+const PHOTO_LIMITS={focus:[16,4096],aperture:[0,100],exposure:[-2,2],saturation:[0,200],contrast:[50,150],fisheye:[0,100],chromatic:[0,100],bloom:[0,100],vignette:[0,100],grain:[0,100],warmth:[-100,100],tint:[-100,100]};
++const PHOTO_LIMITS={focus:[16,4096],aperture:[0,100],exposure:[-2,2],saturation:[0,200],contrast:[50,150],fisheye:[-100,100],chromatic:[0,100],bloom:[0,100],vignette:[0,100],grain:[0,100],warmth:[-100,100],tint:[-100,100]};
 +export function blendPhotoLook(name,intensity=100){
 + const look=Object.hasOwn(PHOTO_LOOKS,name)?PHOTO_LOOKS[name]:neutralGrade;
 + const t=clamp(Number.isFinite(intensity)?intensity:100,0,100)/100;
@@ -21778,7 +22004,7 @@ index 0000000..8f016e6
 + if(BOKEH_SHAPES.includes(value.optics?.shape))optics.shape=value.optics.shape;
 + const intensity=Number.isFinite(value.intensity)?clamp(value.intensity,0,100):100;
 + const look=Object.hasOwn(PHOTO_LOOKS,value.look)&&PHOTO_GRADE_KEYS.every(k=>Math.abs(optics[k]-blendPhotoLook(value.look,intensity)[k])<1e-6)?value.look:'Custom';
-+ return {optics,look:raw?look:'Neutral',intensity,grid:!!value.grid,bypass:!!value.bypass,resolution:value.resolution===2?2:1,tab:['camera','lens','grade','gif'].includes(value.tab)?value.tab:'camera',fov:Number.isFinite(value.fov)?clamp(value.fov,20,160):null};
++ return {optics,look:raw?look:'Neutral',intensity,grid:!!value.grid,bypass:!!value.bypass,resolution:value.resolution===2?2:1,tab:['camera','path','lens','grade','gif'].includes(value.tab)?value.tab:'camera',fov:Number.isFinite(value.fov)?clamp(value.fov,20,160):null};
 +}
 +const frac=x=>x-Math.floor(x);
 +function vertices(n,r=1){return Array.from({length:n},(_,i)=>{const a=Math.PI/2+i*Math.PI*2/n;return [Math.cos(a)*r,-Math.sin(a)*r];});}
@@ -21810,12 +22036,23 @@ index 0000000..8f016e6
 + const {right,up}=cameraBasis(pose.angles);
 + return {overscan:realOverscan,samples:apertureSamples(optics.shape,count).map(([x,y])=>({pose:{...pose,fov:widenedFov,origin:pose.origin.map((o,i)=>o+radius*(x*right[i]-y*up[i]))},shift:[x*shiftRadius,y*shiftRadius]}))};
 +}
++// Signed radial barrel/pincushion distortion in normalized image space.
++ // Both rational polynomials are rotationally symmetric and monotonic; the
++ // normalization keeps every sample in bounds without diagonal seams,
++ // black corners, edge streaking or foldover at maximum strength.
++export function warpPhotoUv(x,y,strength){
++ const px=x*2-1,py=y*2-1,r2=px*px+py*py,a=Math.abs(strength)/100;
++ const k=strength>=0?.55*a:.45*a;
++ const scale=strength>=0?(1+k*r2)/(1+2*k):(1+k)/(1+k*r2);
++ return [.5+.5*px*scale,.5+.5*py*scale];
++}
 +const VERTEX=`#version 300 es
 +precision highp float;out vec2 uv;
 +void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
 +const FRAGMENT=`#version 300 es
 +precision highp float;in vec2 uv;out vec4 result;uniform sampler2D image;uniform vec2 size;uniform vec4 optics;uniform vec4 grade;uniform float grain;uniform vec2 balance;
-+vec2 warp(vec2 u){vec2 p=u*2.-1.;float k=optics.x*.55;return .5+.5*p*(1.+k*dot(p,p))/(1.+2.*k);}
++vec2 warp(vec2 u){vec2 p=u*2.-1.;float r2=dot(p,p);float k=abs(optics.x)*(optics.x>=0.?.55:.45);
++ float scale=optics.x>=0.?(1.+k*r2)/(1.+2.*k):(1.+k)/(1.+k*r2);return .5+.5*p*scale;}
 +vec3 sampleAt(vec2 p){return texture(image,clamp(p,vec2(.0001),vec2(.9999))).rgb;}
 +vec3 linearRGB(vec3 c){return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c));}
 +vec3 displayRGB(vec3 c){c=max(c,vec3(0.));return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));}
@@ -21854,7 +22091,11 @@ index 0000000..8f016e6
 + const settings=photo.bypass?PHOTO_DEFAULTS:photo.optics;
 + const viewWidth=width,viewHeight=height,scale=photo.export?Math.min(photo.exportScale||1,3840/width,2160/height):1;
 + width=Math.max(1,Math.round(width*scale));height=Math.max(1,Math.round(height*scale));
-+ const plan=photoLensPlan(photo.pose,settings,width,height,photo.export?48:12);
++ // The recorded in-eye pipeline owns the weapon model, recoil and scope.
++ // Positional aperture samples would force a free camera and reveal the body;
++ // retain the recorded view and apply only image-space optics in that mode.
++ const first=!!photo.firstPerson;
++ const plan=photoLensPlan(photo.pose,first?{...settings,dof:false}:settings,width,height,photo.export?48:photo.realtime?4:12);
 + const output=new OffscreenCanvas(width,height),ctx=output.getContext('2d',{alpha:false});
 + if(!ctx)throw Error('Photo capture unavailable');
 + const size={width,height},clean={...frame,replayViewportZoom:1,replayFirstPersonFov:null,replayXray:false,replayGazeBeams:false,replayFlash:false,replayMdlHitboxes:false,replayHistoricalPoses:false};
@@ -21862,14 +22103,14 @@ index 0000000..8f016e6
 + const check=()=>{if(canceled())throw Error('Photo render superseded');};
 + try{
 +  for(let i=0;i<plan.samples.length;i++){
-+   check();const {pose,shift}=plan.samples[i];result=draw({...clean,directorCamera:pose},slot,true,i===0?size:undefined);
++   check();const {pose,shift}=plan.samples[i];result=draw({...clean,directorCamera:first?null:pose},slot,!first,i===0?size:undefined);if(first&&!result.camera)throw Error("Recorded first-person camera is unavailable at this time.");
 +   const sample=await createImageBitmap(canvas);
 +   try{check();ctx.globalAlpha=1/(i+1);ctx.drawImage(sample,(1-plan.overscan)*width/2+shift[0],(1-plan.overscan)*height/2+shift[1],width*plan.overscan,height*plan.overscan);}finally{sample.close();}
 +  }
 +  check();const graded=applyEffects(output,settings);bitmap=await createImageBitmap(graded);check();
 + }catch(error){bitmap?.close();throw error;}
 + finally{
-+  if(plan.samples.length>1||scale!==1)result=draw({...clean,directorCamera:photo.pose},slot,true,{width:viewWidth,height:viewHeight});
++  if(plan.samples.length>1||scale!==1)result=draw({...clean,directorCamera:first?null:photo.pose},slot,!first,{width:viewWidth,height:viewHeight});
 + }
 + return {...result,bitmap,photoSamples:plan.samples.length};
 +}
@@ -24147,10 +24388,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..0326932
+index 0000000..1f961fc
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,724 @@
 +import {adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {preciseClock} from "./replay-time.js";
@@ -24601,7 +24842,7 @@ index 0000000..0326932
 +    this.update();
 +  }
 +  get active(){return this.end>this.start;}
-+  get maximum(){return Math.max(1,Math.min(256,(this.end-this.start)/5));}
++  get maximum(){const camera=this.content.dataset.cameraTracks==="true";return Math.max(1,Math.min(camera?4096:256,(this.end-this.start)/(camera ? .20 : 5)));}
 +  pointer(e){const r=this.viewport.getBoundingClientRect();return Math.max(0,Math.min(r.width,Number.isFinite(e.clientX)?e.clientX-r.left:r.width/2));}
 +  updateCursor(){
 +    const label=this.cursorTime;if(!label||!this.active||!this.rail){if(label)label.hidden=true;return;}
@@ -24710,11 +24951,16 @@ index 0000000..0326932
 +  zoomAt(scale,x){
 +    if(!this.active||!Number.isFinite(scale))return;
 +    const w=this.viewport.clientWidth;if(!w)return;
-+    const anchor=(this.viewport.scrollLeft+x)/(w*this.scale);
++    const hasGutter=this.content.dataset.cameraTracks==="true"&&this.rail;
++    const screenX=this.viewport.getBoundingClientRect().left+x;
++    const oldRail=hasGutter?this.rail.getBoundingClientRect():null;
++    const anchor=oldRail&&oldRail.width?Math.max(0,Math.min(1,(screenX-oldRail.left)/oldRail.width)):(this.viewport.scrollLeft+x)/(w*this.scale);
 +    this.scale=Math.max(1,Math.min(this.maximum,scale));
 +    if(this.scale<1.005)this.scale=1;
 +    this.update();
-+    this.viewport.scrollLeft=anchor*w*this.scale-x;this.updateCursor();
++    if(oldRail){const nextRail=this.rail.getBoundingClientRect();this.viewport.scrollLeft+=nextRail.left+anchor*nextRail.width-screenX;}
++    else this.viewport.scrollLeft=anchor*w*this.scale-x;
++    this.updateCursor();
 +  }
 +  wheel(e){
 +    if(!this.active)return;
@@ -25484,10 +25730,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..4c90eff
+index 0000000..bb117c3
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3398 @@
+@@ -0,0 +1,3437 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -28886,6 +29132,45 @@ index 0000000..4c90eff
 +@media(max-width:700px) and (orientation:portrait){
 + #viewer .photo-panel[data-portrait-inline="true"]{position:relative;inset:auto!important;margin:6px;max-width:none;width:calc(100% - 12px);max-height:min(65dvh,580px)!important;box-shadow:none;backdrop-filter:none}
 +}
++#viewer .photo-tabs{grid-template-columns:repeat(5,minmax(0,1fr))}
++#viewer .photo-tabs button{font-size:11px;padding-inline:3px}
++#viewer .photo-distortion-labels{display:flex;justify-content:space-between;color:#8da5b7;font-size:10px}
++#viewer .photo-key-actions{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:4px}
++#viewer .photo-key-actions button{white-space:normal;min-width:0}
++#viewer .photo-key-time{display:grid;gap:4px;color:#c5d2df}
++#viewer .photo-key-time input{min-width:0;width:100%;box-sizing:border-box;font-variant-numeric:tabular-nums;background:#0d1620;color:#e3edf6;border:1px solid #3b5064;padding:6px;border-radius:4px}
++#viewer #photoCameraLane{margin:4px 0 2px;position:relative;width:100%;box-sizing:border-box;--camera-playhead:0%;border-top:1px solid #3c5264;color:#a8c9da}
++#viewer #photoCameraLane[hidden],#viewer .photo-key-track-scroll[hidden]{display:none!important}
++#viewer .photo-key-row{height:25px;position:relative;border-bottom:1px solid #27394b;background:#141f2b;box-sizing:border-box;display:flex;align-items:center}
++#viewer .photo-key-header{height:28px;background:#1a2938}
++#viewer .photo-key-diamonds{position:absolute;inset:0;cursor:crosshair;touch-action:pan-x}
++#viewer .photo-key-diamonds::after{content:"";position:absolute;left:var(--camera-playhead);width:1px;height:100%;background:#c9e6f4a0;pointer-events:none;z-index:2}
++#viewer .photo-key-track-scroll{max-height:min(190px,29vh);overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;overscroll-behavior:contain}
++#viewer .photo-key-group{height:19px;box-sizing:border-box;border-bottom:1px solid #263a4d;background:#233443;color:#a7bacb;font-size:10px;padding:2px 6px;position:sticky;left:0;z-index:2}
++#viewer .photo-key-label{position:sticky;left:0;z-index:3;display:flex;gap:3px;align-items:center;max-width:145px;background:linear-gradient(90deg,#1d3040ee 83%,#1d304000);padding-right:9px;pointer-events:none}
++#viewer .photo-key-label button{pointer-events:auto;font-size:10px;padding:1px 5px;line-height:18px;height:21px;min-height:21px;white-space:nowrap;max-width:117px;overflow:hidden;text-overflow:ellipsis;border:0;background:#20384acc;color:#bbdbed;border-radius:3px}
++#viewer .photo-key-marker{position:absolute;top:50%;transform:translate(-50%,-50%);z-index:5;height:19px;width:19px;min-height:19px;min-width:19px;padding:0;border:0;border-radius:0;background:transparent;touch-action:none;cursor:grab}
++#viewer .photo-key-marker::after{content:"";position:absolute;inset:5px;transform:rotate(45deg);background:#69b8dc;border:1px solid #cae5f1;border-radius:1px;box-sizing:border-box}
++#viewer .photo-key-marker[data-selected="true"]::after{background:#ffcb83;border-color:#fff1ca}
++#viewer .photo-key-marker:focus-visible{outline:2px solid #fff}
++@media(pointer:coarse){#viewer .photo-key-row{height:35px}#viewer .photo-key-label button{height:29px;min-height:29px;line-height:24px}#viewer .photo-key-marker{height:31px;width:31px;min-height:31px;min-width:31px}#viewer .photo-key-marker::after{inset:10px}#viewer .photo-key-actions button{min-height:40px}}
++
++#viewer .photo-key-label{position:absolute;left:var(--camera-scroll,0px)}
++#viewer .photo-key-group{position:relative;padding-left:calc(var(--camera-scroll,0px) + 6px)}
++#viewer .photo-key-time[hidden],#viewer .photo-key-time :is(input,select)[hidden]{display:none!important}
++#viewer .photo-key-time select{width:100%;min-width:0;background:#1b2a38;color:#e1edf6;border:1px solid #3b5064;padding:5px;border-radius:4px}
++#viewer .photo-key-track-scroll .photo-key-diamonds{touch-action:pan-y}
++
++/* Reserve the same real label gutter for the event rail and each camera
++   channel. On phones the label and diamonds must never cover each other. */
++#viewer #timelineContent[data-camera-tracks="true"]{--camera-gutter:128px}
++#viewer #timelineContent[data-camera-tracks="true"] #timelineRail{width:calc(100% - var(--camera-gutter));margin-left:var(--camera-gutter)}
++#viewer #photoCameraLane .photo-key-diamonds{left:var(--camera-gutter)}
++#viewer #photoCameraLane .photo-key-label{width:var(--camera-gutter);max-width:var(--camera-gutter);box-sizing:border-box;z-index:6;background:#1d3040f5;padding-right:3px}
++#viewer #photoCameraLane .photo-key-label button:first-child{min-width:0;flex:1;max-width:none;text-align:left}
++#viewer #photoCameraLane .photo-key-label button:last-child:where(:not(:first-child)){flex:0 0 20px;text-align:center;padding:0}
++@media(max-width:700px){#viewer #timelineContent[data-camera-tracks="true"]{--camera-gutter:105px}#viewer #photoCameraLane .photo-key-label button{font-size:10px;padding-inline:3px}#viewer #photoCameraLane .photo-key-label button:last-child:where(:not(:first-child)){flex-basis:26px}}
++@media(max-width:700px) and (orientation:portrait){#viewer .photo-key-track-scroll{max-height:min(145px,19vh)}}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -35649,6 +35934,131 @@ index 0000000..3e778f0
 + assert.equal(p.width,3840);assert.equal(p.height,2160);assert.equal(p.frames.length,2700);assert.equal(p.seconds,45);assert.equal(p.bitrate,12000000);assert.equal(p.includeAudio,false);
 + const q=gifFramePlan({...base,format:"av1",aspect:9/16,size:1920,fps:24,audio:true});assert.equal(q.width,1080);assert.equal(q.height,1920);assert.equal(q.includeAudio,true);
 + assert.throws(()=>gifFramePlan({...base,format:"gif",fps:60}));assert.throws(()=>gifFramePlan({...base,format:"mp4",compression:0}));
++});
+diff --git a/web/test-photo-keyframes-browser.mjs b/web/test-photo-keyframes-browser.mjs
+new file mode 100644
+index 0000000..36a2fcd
+--- /dev/null
++++ b/web/test-photo-keyframes-browser.mjs
+@@ -0,0 +1,82 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++import {readFile} from "node:fs/promises";
++const b=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--disable-vulkan-surface"]});
++const files={"manifest.json":process.env.REPLAY_PHOTO_MANIFEST,"maps/de_dust2.bsp":process.env.REPLAY_PHOTO_BSP,"maps/de_dust2.wad":process.env.REPLAY_PHOTO_WAD};
++for(const [path,name] of [["models/player/gsg9/gsg9.mdl","gsg9.mdl"],["models/p_knife.mdl","p_knife.mdl"],["models/v_knife.mdl","v_knife.mdl"]])files[path]=process.env.REPLAY_GIF_MODELS+"/"+name;
++const cases=JSON.parse(process.env.REPLAY_KEY_CASES||'[["webgl2","worker",false],["webgpu","worker",false],["webgl2","main",true]]');
++try{
++ for(const [backend,thread,mobile] of cases){
++ const p=await b.newPage({viewport:mobile?{width:390,height:844}:{width:1400,height:900},hasTouch:mobile,acceptDownloads:true});
++ const errors=[];p.on("pageerror",e=>{errors.push(e.message);console.log("pageerror",e.message)});
++ await p.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",async route=>{const n=route.request().url().split("/stock-assets/v1/")[1];if(files[n])await route.fulfill({status:200,body:await readFile(files[n]),contentType:n.endsWith("json")?"application/json":"application/octet-stream"});else await route.fulfill({status:404});});
++ await p.goto(process.env.REPLAY_URL);await p.locator("#demo").setInputFiles(process.env.REPLAY_PHOTO_DEM);
++ await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:150000});
++ const set=async(id,v)=>p.locator(id).evaluate((e,v)=>{e.value=String(v);e.dispatchEvent(new Event("change",{bubbles:true}));},v);
++ await set("#gpuBackend",backend);await set("#renderThread",thread);await p.locator("#view3").click();
++ await p.waitForFunction(()=>!!document.querySelector("#view3d").dataset.cameraPose&&!document.querySelector("#photoToggle").disabled,null,{timeout:120000});
++ const base=Number(await p.locator("#seek").getAttribute("min")),at=async t=>{await set("#seek",base+t);await p.locator("#seek").evaluate(e=>e.dispatchEvent(new Event("input",{bubbles:true})));await p.waitForFunction(t=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-t)<.02,base+t,{timeout:120000});};
++ const getPose=()=>p.locator("#view3d").evaluate(v=>JSON.parse(v.dataset.cameraPose));
++ const hash=()=>p.locator("#photoCanvas").evaluate(e=>{const d=e.getContext("2d").getImageData(0,0,e.width,e.height).data;let h=2166136261;for(let i=0;i<d.length;i+=9)h=Math.imul(h^d[i],16777619);return h>>>0;});
++ await at(4);await p.locator("#photoToggle").click();await p.locator("#photoCanvas").waitFor({state:"visible",timeout:120000});
++ if(!(await p.locator("#photoSettings").isVisible()))await p.locator('#photoPanel button[aria-controls="photoSettings"]').click();
++ const first=await getPose();
++ await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",-80);
++ await p.locator("[data-photo-tab=path]").click();await p.locator("#photoKeyAdd").click();await p.locator("#photoKeyEase").selectOption("linear");
++ assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').count(),1);
++ await at(5);await p.locator("[data-photo-tab=camera]").click();await set("#photo-p0",first.origin[0]+70);await set("#photo-a1",first.angles[1]+35);await set("#photo-fov",80);
++ await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",80);
++ await p.locator("[data-photo-tab=path]").click();await p.locator("#photoKeyParameter").selectOption("all");await p.locator("#photoKeyAdd").click();
++ assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').count(),2);
++ await p.locator("#photoKeyExpand").click();assert.equal(await p.locator("#photoCameraLane .photo-key-track-scroll .photo-key-row").count(),21);
++ await at(4.5);
++ await p.waitForFunction(x=>Math.abs(JSON.parse(document.querySelector("#view3d").dataset.cameraPose).origin[0]-x)<.2,first.origin[0]+35,{timeout:120000});
++ // Key only lens distortion independently midway; transform retains interpolation.
++ await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",-30);await p.locator("[data-photo-tab=path]").click();await p.locator("#photoKeyParameter").selectOption("fisheye");await p.locator("#photoKeyAdd").click();
++ assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="fisheye"]').count(),3);
++ assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="p0"]').count(),2);
++ await p.locator("#photoKeyTime").fill("4.600");await p.locator("#photoKeyTime").dispatchEvent("change");
++ assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="fisheye"]').count(),3);
++ await p.locator("#photoKeyValue").fill("-45");await p.locator("#photoKeyValue").dispatchEvent("change");assert((await p.locator("#photoKeyInfo").textContent()).includes("-45"));
++ await p.locator("#photoKeyFit").click();await p.waitForFunction(()=>Number(document.querySelector("#timelineViewport").dataset.zoom)>10);
++ await p.screenshot({path:"/tmp/keys-expanded-"+backend+"-"+thread+".png"});
++ if(!mobile){
++  // Zoom in to separate close keys and then drag the aggregate diamond
++  // from 4.600 to 4.800 without modifying the adjacent key.
++  const mark=p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').nth(1);await mark.scrollIntoViewIfNeeded();
++  const box=await mark.boundingBox(), rr=await p.locator("#timelineRail").boundingBox(), duration=Number(await p.locator("#seek").getAttribute("max"))-base;
++  await p.mouse.move(box.x+box.width/2,box.y+box.height/2);await p.mouse.down();await p.mouse.move(box.x+box.width/2+rr.width*.15/duration,box.y+box.height/2,{steps:5});await p.mouse.up();
++  const moved=Number(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').nth(1).getAttribute("data-time"));assert(Math.abs(moved-(base+4.75))<.035);
++ }
++ await p.locator("#photoKeyExpand").click();await p.screenshot({path:"/tmp/keys-"+backend+"-"+thread+"-ui.png"});
++ // Play the authored camera range, keeping Photo Mode present.
++ await p.locator("#photoKeyPlay").click();
++ await p.waitForFunction(t=>Number(document.querySelector("#seek").value)>=t-.03,base+5,{timeout:60000});
++ assert(await p.locator("#photoPanel").isVisible());
++ // Export camera path to silent MP4; preview and downloaded bytes must match.
++ await p.locator("#photoKeyClip").click();assert.equal(await p.locator("#photoGifMotion").inputValue(),"path");
++ await p.locator("#photoClipFormat").selectOption("mp4");await p.locator("#photoClipAudio").uncheck();await p.locator("#photoGifFps").selectOption("10");await p.locator("#photoGifSize").selectOption("480");
++ await p.locator("#photoGifPreview").click();
++ await p.waitForFunction(()=>document.querySelector("#photoClipPreviewVideo").readyState>=2,null,{timeout:150000});
++ const bytes=await p.locator("#photoClipPreviewVideo").evaluate(async e=>Array.from(new Uint8Array(await(await fetch(e.src)).arrayBuffer())));
++ const download=p.waitForEvent("download",{timeout:30000});await p.locator("#photoGifExport").click();
++ const path="/tmp/keypath-"+backend+"-"+thread+".mp4";await(await download).saveAs(path);assert.deepEqual(await readFile(path),Buffer.from(bytes));
++ // Retain camera tracks across a Photo Mode close/reopen.
++ await p.locator('button[aria-label="Exit photo mode"]').click();assert(!await p.locator("#photoCameraLane").isVisible());await p.locator("#photoToggle").click();assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').count(),3);
++ // Recorded first-person, weapon model and both signed optics.
++ await p.locator("[data-photo-tab=camera]").click();await p.getByRole("button",{name:"First-person lens"}).click();
++ await p.waitForFunction(()=>JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"null")?.recorded===true,null,{timeout:120000});
++ await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",-100);
++ await p.waitForFunction(()=>document.querySelector("#photoCanvas").width>1&&JSON.parse(document.querySelector("#view3d").dataset.cameraPose||"null")?.recorded===true,null,{timeout:120000});
++ await p.waitForTimeout(500);const negative=await hash();await set("#photo-fisheye",100);await p.waitForFunction(h=>{const e=document.querySelector("#photoCanvas"),d=e.getContext("2d").getImageData(0,0,e.width,e.height).data;let n=2166136261;for(let i=0;i<d.length;i+=9)n=Math.imul(n^d[i],16777619);return (n>>>0)!==h;},negative,{timeout:120000});
++ await p.locator("[data-photo-tab=gif]").click();assert.equal(await p.locator("#photoGifMotion").inputValue(),"first");
++ await p.locator("#photoGifStart").fill("4.000");await p.locator("#photoGifStart").dispatchEvent("change");await p.locator("#photoGifEnd").fill("4.400");await p.locator("#photoGifEnd").dispatchEvent("change");
++ await p.locator("#photoGifPreview").click();await p.waitForFunction(()=>document.querySelector("#photoClipPreviewVideo").readyState>=2,null,{timeout:150000});
++ const dl=p.waitForEvent("download");await p.locator("#photoGifExport").click();await(await dl).saveAs("/tmp/keyfirst-"+backend+"-"+thread+".mp4");
++ if(!mobile&&backend==="webgl2"){
++  await p.reload();await p.locator("#demo").setInputFiles(process.env.REPLAY_PHOTO_DEM);await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:150000});await p.locator("#view3").click();await p.waitForFunction(()=>!!document.querySelector("#view3d").dataset.cameraPose,null,{timeout:120000});await p.locator("#photoToggle").click();
++  assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').count(),3);
++ }
++ assert.deepEqual(errors,[]);assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));console.log("PASS",backend,thread,mobile,path,"first-person and lens");await p.close();
++ }
++}finally{await b.close()}
+diff --git a/web/test-photo-keyframes.mjs b/web/test-photo-keyframes.mjs
+new file mode 100644
+index 0000000..82cbb49
+--- /dev/null
++++ b/web/test-photo-keyframes.mjs
+@@ -0,0 +1,31 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {CAMERA_TRACKS,putCameraKey,moveCameraKeys,sampleCameraPath,sampleCameraTrack,cameraPathTimes,easeCamera} from "./replay-photo-keyframes.js";
++import {PHOTO_DEFAULTS,normalizePhotoSettings,warpPhotoUv} from "./replay-photo-optics.js";
++const spec={pose:{origin:[0,0,0],angles:[0,170,0],fov:90},optics:{...PHOTO_DEFAULTS}};
++test("ease modes are monotonic, exact at endpoints and different inside",()=>{
++ const keys=["linear","ease-in","ease-out","ease-in-out"];
++ for(const k of keys){assert.equal(easeCamera(0,k),0);assert.equal(easeCamera(1,k),1);let a=0;for(let i=1;i<=100;i++){const b=easeCamera(i/100,k);assert(b>=a);a=b;}}
++ assert(easeCamera(.25,"ease-in")<.25);assert(easeCamera(.25,"ease-out")>.25);assert.equal(easeCamera(.5,"ease-in-out"),.5);
++});
++test("independent parameter keys, shortest angle, held discrete lens, exact endpoints",()=>{
++ const t={};putCameraKey(t,"p0",1,100,"linear");putCameraKey(t,"p0",3,300);putCameraKey(t,"a1",1,170);putCameraKey(t,"a1",3,-170);putCameraKey(t,"fov",2,60);putCameraKey(t,"fov",4,120,"ease-out");putCameraKey(t,"fisheye",1,-100);putCameraKey(t,"fisheye",3,100);putCameraKey(t,"shape",1,"Heart");putCameraKey(t,"shape",3,"Star");putCameraKey(t,"dof",1,false);putCameraKey(t,"dof",3,true);
++ const v=sampleCameraPath(spec,t,2);
++ assert.deepEqual(v.pose.origin,[200,0,0]);assert.equal(v.pose.angles[1],-180);assert.equal(v.pose.fov,60);assert.equal(v.optics.fisheye,0);assert.equal(v.optics.shape,"Heart");assert.equal(v.optics.dof,false);
++ assert.equal(sampleCameraPath(spec,t,3).optics.shape,"Star");assert.equal(sampleCameraPath(spec,t,9).pose.fov,120);assert.equal(sampleCameraPath(spec,t,0).pose.origin[0],100);
++ assert.deepEqual(sampleCameraPath(spec,t,2,{lensOnly:true}).pose,spec.pose);assert.equal(spec.optics.fisheye,0);assert.equal(CAMERA_TRACKS.length,21);
++});
++test("retiming aggregate keys preserves independent timing and rejects collisions",()=>{
++ const t={};for(const id of ["p0","fov"])putCameraKey(t,id,1,100);putCameraKey(t,"fov",3,80);putCameraKey(t,"p1",2,5);
++ assert.equal(moveCameraKeys(t,["p0","fov"],1,3),false);assert.equal(moveCameraKeys(t,["p0","fov"],1,1.5),true);
++ assert.deepEqual(cameraPathTimes(t),[1.5,2,3]);assert.equal(t.p1[0].time,2);assert.equal(t.fov[0].time,1.5);
++});
++test("signed distortion is centered, isotropic, bounded and monotonic without diagonal seams",()=>{
++ for(const strength of [-100,-50,0,50,100])for(let x=0;x<=20;x++)for(let y=0;y<=20;y++){
++  const p=[x/20,y/20],w=warpPhotoUv(...p,strength);
++  assert(w.every(v=>v>=-1e-8&&v<=1+1e-8));const radius=Math.hypot(p[0]-.5,p[1]-.5);if(radius>0){assert(Math.abs((p[0]-.5)*(w[1]-.5)-(p[1]-.5)*(w[0]-.5))<1e-8);}
++ }
++ for(const v of [-100,100]){let prev=0;for(let i=0;i<100;i++){const radius=i/200;const a=warpPhotoUv(.5+radius,.5,v)[0]-.5;const b=warpPhotoUv(.5+radius/Math.SQRT2,.5+radius/Math.SQRT2,v);assert(Math.abs(a-Math.hypot(b[0]-.5,b[1]-.5))<1e-8);assert(a>=prev);prev=a;}}
++ assert(warpPhotoUv(.75,.5,-100)[0]>.75);assert(warpPhotoUv(.75,.5,100)[0]<.75);
++ assert.deepEqual(warpPhotoUv(.5,.5,-100),[.5,.5]);assert.deepEqual(warpPhotoUv(.2,.8,0),[.2,.8]);assert.equal(normalizePhotoSettings({optics:{fisheye:-60}}).optics.fisheye,-60);
 +});
 diff --git a/web/test-photo-mode-browser.mjs b/web/test-photo-mode-browser.mjs
 new file mode 100644

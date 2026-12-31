@@ -1009,6 +1009,41 @@ Tests: `node --test web/test-photo-optics.mjs`; the browser integration test
 REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
 (the public Dust II movement example and matching stock resources).
 
+#### Camera animation
+
+Photo Mode adds a **Path** tab and a collapsible **Camera** track below the
+normal timeline. Scrub to a moment, compose a camera, then use Key all
+(Shift+K) or add a key for just one parameter. Expand Camera for 21 separately
+timed channels: X/Y/Z, pitch/yaw/roll, FOV; DOF, focus, aperture, aperture shape,
+signed fisheye, chromatic aberration; exposure, contrast, saturation, warmth,
+tint, bloom, vignette and grain. The Fit keys button zooms the main timeline to the authored interval. The Camera aggregate diamonds represent times
+at which one or more channels have keys. Drag an aggregate key to retime all
+keys at that time, or drag an individual diamond to retime just its channel.
+The Path inspector edits the selected key's time, value and outgoing easing
+(Linear, Ease in, Ease out, Ease in out, Hold). Discrete switches and shapes
+are held until the next key. Yaw/roll use the shortest angular path.
+
+Play camera previews the authored interval in Photo Mode, using fewer aperture
+samples for interactive playback while preserving all parameters. Use path for
+clip selects the interval and Camera keyframes source; MP4/WebM/GIF renders use
+the same time-based interpolation and full photo optics. Move or adjust the
+camera to edit the current composition without moving other keys; key the
+changed parameter to commit it. The bounded paths are stored locally per
+recording fingerprint, not uploaded with the demo, and survive exit/reopen.
+A selected player can instead be captured with **First-person (recorded)**,
+preserving the available viewmodel and replay FOV; animated lens/grade tracks
+apply when Preview animation is enabled. Positional aperture DOF is not used
+in first-person, as that would require replacing the recorded viewmodel camera.
+
+Lens distortion uses a signed radial slider: −100 pincushion, 0 neutral,
++100 barrel/fisheye. Both directions remain monotonic and inside the image;
+map focus picking uses the same coordinate map. The original source frames
+are not altered.
+
+Tests: `node --test web/test-photo-keyframes.mjs` and
+`web/test-photo-keyframes-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
+for renderer and mobile combinations).
+
 #### Clip export: MP4, WebM and GIF
 
 In Photo Mode open the **Clip** tab (G), select the start/end in playback-relative
