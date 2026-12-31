@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..d1e148c
+index 0000000..e068d6b
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,701 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10973,6 +10973,35 @@ index 0000000..d1e148c
 +(+32), while unequal or unknown landing heights show center travel only.
 +The Drewbie record contains eleven verified reports: block 248 LJ 251.913055
 +and block 250 DCJ 256.779266, with all eleven sampled estimates within 0.02 u.
++
++### Photo Mode
++
++Open a rendered 3D replay, then use the shutter icon beside the camera
++controls (Shift+P). Playback pauses and the lens camera starts at the displayed
++position, with its own position, pitch, yaw, roll, and FOV. Camera, Lens, and
++Grade controls are separate tabs; hide the panel without leaving the mode.
++WASD/QE and drag move the camera, wheel changes its FOV, M toggles a thirds grid,
++R levels the horizon, comma/period change roll, brackets change exposure, V
++compares without optics, and Enter exports PNG. Escape returns to the unchanged
++observer camera and recording time. Press Play to leave Photo Mode and resume.
++
++Depth of field uses the same scene rendered at deterministic parallel lens
++positions, with the focal plane aligned through overscan and compositing.
++Round, triangular, square, hexagonal, star and heart apertures are available.
++Focus distance is in GoldSrc units; pick a static map surface or focus the
++selected player. The renderer integrates twelve samples when settings settle,
++and forty-eight for PNG; while the camera is moving it displays a sharp draft.
++This is a finite-sample artistic optical approximation, not an original CS
++effect or a calibrated real camera. Fisheye, chromatic aberration, bloom,
++exposure, contrast, saturation, vignette and film grain are applied only in
++Photo Mode. PNG contains the scene without replay UI or composition guides;
++viewport or 2× resolution (up to 3840 × 2160) can be selected. Lens samples
++never run in ordinary replay playback.
++
++Tests: `node --test web/test-photo-optics.mjs`; the browser integration test
++`web/test-photo-mode-browser.mjs` accepts REPLAY_URL, CHROMIUM,
++REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
++(the public Dust II movement example and matching stock resources).
 diff --git a/web/UX-PRINCIPLES.md b/web/UX-PRINCIPLES.md
 new file mode 100644
 index 0000000..6d2e995
@@ -11107,10 +11136,11 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..33e5c37
+index 0000000..ccca38d
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2503 @@
+@@ -0,0 +1,2530 @@
++import {createPhotoMode} from "./replay-photo-mode.js";
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11178,8 +11208,9 @@ index 0000000..33e5c37
 +const $ = (id) => document.getElementById(id),
 +  canvas = $("canvas");
 +installReplayControls();
-+const viewportZoom=createViewportZoom($("view3d"),$("viewportZoom"),()=>schedule3d(),()=>mode3d&&!!frame&&!inspector.open&&$("shortcutHelp").hidden&&$("scoreboard").hidden&&$("chatHistory").hidden&&!replayContextMenu?.open);
-+const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||!$("chatHistory").hidden||!!replayContextMenu?.open);
++let photoMode=null;
++const viewportZoom=createViewportZoom($("view3d"),$("viewportZoom"),()=>schedule3d(),()=>mode3d&&!!frame&&!photoMode?.active&&!inspector.open&&$("shortcutHelp").hidden&&$("scoreboard").hidden&&$("chatHistory").hidden&&!replayContextMenu?.open);
++const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>photoMode?.active||inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||!$("chatHistory").hidden||!!replayContextMenu?.open);
 +const cameraModeLabels={"in-eye":"First-person",chase:"Chase camera",free:"Free camera"};
 +function cameraMode(){return freeCamera.active?"free":chase?"chase":"in-eye";}
 +function wantsPlayerTrail(){return playerTrailEnabled&&mode3d&&chase&&!freeCamera.active&&!directorView&&hudMode!=="clean";}
@@ -11216,6 +11247,7 @@ index 0000000..33e5c37
 +}
 +function setManualCamera(mode){
 +  if(!mode3d||!frame)return;
++  if(photoMode?.active)photoMode.close();
 +  if(mode==="chase"&&!canChase())mode="free";
 +  if(mode==="free"){
 +    if(freeCamera.active)return;
@@ -11522,6 +11554,7 @@ index 0000000..33e5c37
 +  else hdText("Open a checksum-matching map in 3D.","original");
 +};
 +function dispose3d() {
++  photoMode?.syncAvailable(false);
 +  cancelHD();cancelScheduledDraws();lastModelScanSnapshot=null;
 +  try {
 +    view3d?.free();
@@ -11585,6 +11618,7 @@ index 0000000..33e5c37
 +  $("hdTextures").value="original";updateHDControls();
 +}
 +function setMode3d(value) {
++  if(!value)photoMode?.syncAvailable(false);
 +  mapNavigator.cancel();
 +  if(!value){leaveFreeCamera();viewportZoom.finish();}$("freeCameraToggle").hidden=!value;
 +  mode3d = value;measurement?.sync();
@@ -11832,8 +11866,9 @@ index 0000000..33e5c37
 +  const instance = view3d,
 +    snapshot = frame,
 +    slot = selected,
++    photo=photoMode?.renderSpec(),
 +    recordedDirector=directorEnabled?directorView:null,
-+    freePose=freeCamera.pose(),
++    freePose=photo?.pose??freeCamera.pose(),
 +    third = chase||!!recordedDirector||!!freePose;
 +  const chosen = observedTarget(snapshot, slot, third);
 +  const size = resize3d();
@@ -11844,6 +11879,7 @@ index 0000000..33e5c37
 +  if (playing && requestedTime !== time) request();
 +  if ($("noFrame").hidden !== !!chosen) $("noFrame").hidden = !!chosen;
 +  if (!chosen) {
++    photoMode?.syncAvailable(false);
 +    // The old framebuffer must not be presented as the newly selected time.
 +    // The opaque no-frame cover remains until a recorded camera is available.
 +    delete $("view3d").dataset.cameraPose;
@@ -11867,7 +11903,7 @@ index 0000000..33e5c37
 +  for(const p of radarPlayers){const row=currentRows.find(r=>r.slot===p.slot);if(row&&p.hotkey==null)p.hotkey=row.hotkey;}
 +  const radarFrameOptions=radarOptions(snapshot);
 +  const reviewGeometry=replayLayout?.profile==="review"?(geometry?.state()||{}):{};
-+  const trailActive=wantsPlayerTrail()&&chosen.slot>0&&chosen.solid!==0&&chosen.health!==0;
++  const trailActive=!photo&&wantsPlayerTrail()&&chosen.slot>0&&chosen.solid!==0&&chosen.health!==0;
 +  const poseHistory=trailActive&&!reviewGeometry.history?trailPoseHistory(snapshot.poseHistory):snapshot.poseHistory;
 +  const radarFieldOfView=observedRadarFov(radarFovIndex,snapshot,chosen,third,hudState.fov[chosen.slot],size.cssWidth,size.cssHeight);
 +  const bomb=hudState.bomb, trailTeams={...hudState.teams},
@@ -11883,14 +11919,19 @@ index 0000000..33e5c37
 +  renderDirty = false;
 +  try {
 +    const beforeSubmit=mainStart!==null?performance.now():null;
-+    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:(!!reviewGeometry.history||trailActive)&&hudMode!=="clean"&&poseHistory?.slot===chosen.slot,poseHistory,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
-+      chosen.pov?slot:chosen.slot,
-+      third,
-+      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
-+    );
++    const renderFrame={ ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:(!!reviewGeometry.history||trailActive)&&hudMode!=="clean"&&poseHistory?.slot===chosen.slot,poseHistory,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector };
++    const renderSlot=chosen.pov?slot:chosen.slot;
++    let result;
++    if(photo){
++      try{result=await instance.renderPhoto(renderFrame,renderSlot,photo,size);}
++      catch(error){if(view3d===instance&&String(error?.message||error)!=="Photo render superseded")photoMode?.fail(error);return;}
++    }else result=await instance.render(renderFrame,renderSlot,third,submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size);
++    const {count,animation,camera,ms}=result;
 +    const afterSubmit=mainStart!==null?performance.now():null;
-+    if (view3d !== instance || !mode3d || document.hidden) {if(document.hidden&&view3d===instance)submittedSize=null;return;}
++    if (view3d !== instance || !mode3d || document.hidden) {result.bitmap?.close();if(document.hidden&&view3d===instance)submittedSize=null;return;}
++    if(photo){if(!photoMode.active||snapshot!==frame){result.bitmap?.close();renderDirty=true;return;}photoMode.accept(photo,result);}
++    else if(photoMode.active){renderDirty=true;return;}
++    else photoMode.syncAvailable(!!camera);
 +    submittedSize=size;
 +    $("view3d").dataset.renderedModels = String(count);
 +    $("view3d").dataset.replayFrameTime = String(snapshot.time);
@@ -11906,6 +11947,7 @@ index 0000000..33e5c37
 +    if(camera?.weaponDeploy&&animation){renderData.viewAnimationSource=camera.weaponDeploy.source;renderData.viewAnimationEventTime=String(camera.weaponDeploy.time);}
 +    if(planting.animation&&animation?.sequence===planting.animation.sequence&&!camera?.weaponDeploy){renderData.viewAnimationSource=planting.animation.source;renderData.viewAnimationEventTime=String(planting.animation.time);}
 +    $("view3d").dataset.cameraPose = JSON.stringify(camera);
++    if(!photo){
 +    const markers=[...(snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
 +    if (!$("radarBox").hidden)
 +      radar.draw($("radarCanvas"), radarPlayers, chosen.slot, true, {
@@ -11943,7 +11985,8 @@ index 0000000..33e5c37
 +    if($("aimHistoryStatus").textContent!==aimText)$("aimHistoryStatus").textContent=aimText;
 +    geometry?.refresh({camera,slot:chosen.slot,mode3d:true,clean:replayLayout?.profile!=="review"});
 +    aimTelemetry?.update(snapshot,camera,chosen.slot,{hltv:meta?.hltv,available:!third&&hudMode!=="clean"&&chosen.solid!==0&&chosen.health!==0});
-+    const cameraLabel=freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
++    }
++    const cameraLabel=photo?"Photo camera":freePose?"Free camera":(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
 +    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
 +    if(mainStart!==null){const now=performance.now();performancePanel?.drawn({main:beforeSubmit-mainStart+now-afterSubmit,render:ms,now,backend:instance.backend});}
 +  } catch (e) {
@@ -12463,6 +12506,7 @@ index 0000000..33e5c37
 +}
 +function seek(t, continuous = false, inspectorSeek = false) {
 +  if (!meta) return;
++  if(photoMode?.active&&Math.max(meta.start,Math.min(meta.end,t))!==time){photoMode.timeChanged();view3d?.cancelPhoto();}
 +  if(!continuous){resetRosterDamage();radar.resetFocus();}
 +  if(!continuous)cancelFrameStep();
 +  time = Math.max(meta.start, Math.min(meta.end, t));
@@ -12872,6 +12916,7 @@ index 0000000..33e5c37
 +}
 +function toggle() {
 +  if (!meta) return;
++  if(photoMode?.active)photoMode.close();
 +  if(document.hidden){hiddenPlayIntent=!hiddenPlayIntent;return;}
 +  cancelFrameStep();
 +  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
@@ -13277,7 +13322,7 @@ index 0000000..33e5c37
 +let fullscreenIdleTimer,fullscreenPointerHeld=false,fullscreenPointerOverControls=false;
 +const fullscreenActive=()=>document.fullscreenElement===$("viewer")||$("viewer").classList.contains("immersive");
 +function controlsBusy(){
-+  return !!replayContextMenu?.open||fullscreenPointerHeld||fullscreenPointerOverControls||
++  return !!photoMode?.active||!!replayContextMenu?.open||fullscreenPointerHeld||fullscreenPointerOverControls||
 +    !!fullscreenControls.querySelector(":focus-visible,#observerSettings[open]")||
 +    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden||chatHistory.open;
 +}
@@ -13412,7 +13457,7 @@ index 0000000..33e5c37
 +if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
 +if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
 +const shortcuts=[
-+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],["Shift+I / Shift+O","Set repeat A / B"],["Shift+L","Toggle A–B repeat"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Right click / Shift+F10","Fullscreen replay actions"],["Touch and hold","Fullscreen replay actions on touch screens"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
++ ["Shift+P","Enter / exit Photo Mode"],["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],["Shift+I / Shift+O","Set repeat A / B"],["Shift+L","Toggle A–B repeat"],[", / .","Step at selected speed (1× exact; hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Cycle first-person → chase → free camera"],["O","Free spectator camera"],["W A S D / Q E / Shift","Free camera: fly, descend / ascend, boost"],["Drag","Free camera: look around"],["Wheel / pinch","Observer zoom in 3D"],["Double-click","Reset 3D observer zoom"],["A","Toggle Auto Director (D also works outside free camera)"],["V","3D / 2D"],["F","Fullscreen"],["Right click / Shift+F10","Fullscreen replay actions"],["Touch and hold","Fullscreen replay actions on touch screens"],["Tab","Match scoreboard"],["Y","Recorded chat history"],["X","Player outlines"],["G","Grenade trails"],["Z","Sound ESP"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["I","POV analysis"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
 +];
 +const shortcutLayoutNote=document.createElement("small");shortcutLayoutNote.className="muted";shortcutLayoutNote.textContent="Shortcuts follow physical keys, regardless of keyboard language.";$("shortcutGrid").before(shortcutLayoutNote);
 +$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
@@ -13431,6 +13476,8 @@ index 0000000..33e5c37
 +function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
 +function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
 +document.addEventListener("keydown", (e) => {
++  if(!inspector.open&&$("shortcutHelp").hidden&&photoMode?.handleKey(e))return;
++  if(photoMode?.active&&e.code!=="KeyF"&&e.code!=="Space"&&!["ArrowLeft","ArrowRight"].includes(e.code))return;
 +  if(e.key==="Escape"&&jumpInspector?.open){e.preventDefault();jumpInspector.hide();return;}
 +  if(replayLayout?.handleKey(e))return;
 +  // Native keyboard scrolling/focus and select controls work in the history.
@@ -13495,7 +13542,7 @@ index 0000000..33e5c37
 +    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible)){choosePlayer(slot);playerNotice();}else shortcutNotice("Player unavailable");
 +  }
 +});
-+document.addEventListener("keyup",e=>{freeCamera.keyUp(e);releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
++document.addEventListener("keyup",e=>{photoMode?.keyUp(e);freeCamera.keyUp(e);releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
 +window.addEventListener("blur",()=>{releaseFrameStep();scoreboardHeld=false;showScoreboard();});
 +document.addEventListener("fullscreenchange",()=>{rotationFullscreen?.observeExit();fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
 +new ResizeObserver(()=>{if(!mode3d)draw();}).observe(canvas);
@@ -13601,9 +13648,18 @@ index 0000000..33e5c37
 +    sound:root=>{soundEvidence=createSoundEvidence(root,{getTime:()=>time,onSeek:t=>{stop();seek(t);}});}
 +  }
 +});
++photoMode=createPhotoMode({viewer:$("viewer"),surface:$("view3d"),toggle:$("photoToggle"),
++ getCamera:()=>{try{return JSON.parse($("view3d").dataset.cameraPose||"null");}catch{return null;}},
++ getMap:()=>mapBytes,
++ getTarget:()=>{const p=followTarget(frame,selected,true);return p?.origin?.map((v,i)=>i===2?v+16:v)??null;},
++ getFilename:()=>("replay-"+(meta?.map||"photo")+"-"+Math.max(0,time-(meta?.start??0)).toFixed(3).replace(".","-")+".png").replace(/[^a-zA-Z0-9._-]/g,"_"),
++ onOpen:()=>{stop();freeCamera.cancelInputs();viewportZoom.finish();replayLayout.close();jumpInspector?.hide();scoreboardHeld=scoreboardPinned=false;showScoreboard();chatHistory.close();measurement?.close();fullscreenControlsAwake();},
++ onClose:()=>{fullscreenControlsAwake();applyHudMode();},
++ onChange:()=>{view3d?.cancelPhoto();schedule3d();},onNotice:shortcutNotice
++});
 +replayContextMenu=createReplayContextMenu({
 + viewer:$("viewer"),fullscreenActive,ready:()=>!!meta,
-+ blocked:()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||chatHistory.open||!!$("viewer").querySelector("dialog[open]"),
++ blocked:()=>photoMode?.active||inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||chatHistory.open||!!$("viewer").querySelector("dialog[open]"),
 + onOpen:()=>{freeCamera.cancelInputs();cancelFrameStep();replayLayout.close();roundPreview.hide();fullscreenControlsAwake();},
 + onClose:fullscreenControlsAwake,
 + actions:{setCamera:setManualCamera,canChase,previousPlayer:()=>nextPlayer(-1),nextPlayer:()=>nextPlayer(1),
@@ -13743,10 +13799,10 @@ index 0000000..2aa430c
 +Choose the file locally in Observer settings. File content is never uploaded.
 diff --git a/web/index.html b/web/index.html
 new file mode 100644
-index 0000000..e0e6738
+index 0000000..8dcbd97
 --- /dev/null
 +++ b/web/index.html
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,451 @@
 +<!doctype html>
 +<html lang="en">
 +  <head>
@@ -13963,6 +14019,7 @@ index 0000000..e0e6738
 +              <button id="view3" disabled aria-pressed="false">3D</button>
 +            </div>
 +            <button id="chase" hidden aria-pressed="false">Cycle camera</button>
++            <button type="button" id="photoToggle" hidden disabled aria-pressed="false">Photo mode</button>
 +            <button type="button" id="freeCameraToggle" hidden aria-pressed="false">Free camera</button>
 +            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
 +            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
@@ -14199,7 +14256,7 @@ index 0000000..e0e6738
 +</html>
 diff --git a/web/package-release.mjs b/web/package-release.mjs
 new file mode 100644
-index 0000000..6418082
+index 0000000..45aa57d
 --- /dev/null
 +++ b/web/package-release.mjs
 @@ -0,0 +1,52 @@
@@ -14210,7 +14267,7 @@ index 0000000..6418082
 +
 +const runtime = [
 +  'app.js','style.css','worker.js','render-worker.js','view3d.js','replay-upload.js','replay-hd-textures.js',
-+  'replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
++  'replay-photo-mode.js','replay-photo-optics.js','replay-audio.js','replay-director.js','replay-examples.js','replay-hud.js',
 +  'replay-inspector.js','replay-overlays.js','replay-protocol-fields.js',
 +  'replay-radar.js','replay-aim-history.js','replay-hltv-recoil.js','replay-hltv-recoil-overlay.js','replay-vector-overview.js','replay-overview-details.js','replay-buy-zones.js','replay-sound-radar.js','replay-sound-esp.js','replay-resource-inspector.js','replay-snapshot-inspector.js','replay-recorded-settings.js','replay-player-actions.js','replay-pov-analysis.js','replay-demo-metadata.js',
 +  'replay-ui.js','replay-shortcuts.js','replay-fastcup-adr.js','replay-layout.js','replay-review-loop.js','replay-bookmarks.js','replay-sound-evidence.js','replay-aim-telemetry.js','replay-visibility-history.js','replay-context-menu.js','replay-review-geometry.js','replay-movement.js','replay-movement-fog.js','replay-jump-stats.js','replay-jump-inspector.js','replay-movement-techniques.js','replay-measurement.js','replay-performance.js','replay-wake-lock.js','replay-rotation-fullscreen.js','replay-review-moments.js','replay-review-export.js','replay-time.js','replay-free-camera.js','replay-viewport-zoom.js','replay-map-viewport.js','replay-messages.js','replay-weapon-icons.svg','pkg/cstrike_web.js','pkg/cstrike_web_bg.wasm',
@@ -14266,15 +14323,20 @@ index 0000000..3dbc1ca
 +}
 diff --git a/web/render-worker.js b/web/render-worker.js
 new file mode 100644
-index 0000000..53ec79d
+index 0000000..693fd8c
 --- /dev/null
 +++ b/web/render-worker.js
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +import { createRawRenderer, rendererFrame } from "./view3d.js";
-+let renderer;
++import {renderPhotoFrame} from "./replay-photo-optics.js";
++let renderer,canvas,photoEpoch=0;
++function draw(frame,slot,chase,size){
++  const start=performance.now();if(size)renderer.resize(size.width,size.height);
++  return {count:renderer.draw(JSON.stringify(rendererFrame(frame)),slot,chase),animation:JSON.parse(renderer.view_animation()),camera:JSON.parse(renderer.camera_pose()),ms:performance.now()-start};
++}
 +self.onmessage = async ({ data: m }) => {
-+  const reply = (result) => {
-+    if (m.id !== undefined) postMessage({ id: m.id, result });
++  const reply = (result,transfer=[]) => {
++    if (m.id !== undefined) postMessage({ id: m.id, result },transfer);
 +  };
 +  try {
 +    if (m.kind === "init") {
@@ -14287,19 +14349,15 @@ index 0000000..53ec79d
 +        m.preference,
 +        m.samples,
 +      );
-+      renderer = r.renderer;
++      renderer = r.renderer;canvas=m.canvas;
 +      reply({ backend: r.backend, samples: r.samples, adapter:r.adapter });
 +    } else if (!renderer) throw Error("Renderer unavailable");
 +    else if (m.kind === "render") {
-+      const start = performance.now();
-+      if (m.size) renderer.resize(m.size.width, m.size.height);
-+      const count = renderer.draw(JSON.stringify(rendererFrame(m.frame)), m.slot, m.chase);
-+      reply({
-+        count,
-+        animation: JSON.parse(renderer.view_animation()),
-+        camera: JSON.parse(renderer.camera_pose()),
-+        ms: performance.now() - start,
-+      });
++      reply(draw(m.frame,m.slot,m.chase,m.size));
++    } else if(m.kind==="photo"){
++      const epoch=++photoEpoch,result=await renderPhotoFrame(canvas,draw,m.frame,m.slot,m.photo,m.size.width,m.size.height,()=>epoch!==photoEpoch);
++      reply(result,[result.bitmap]);
++    } else if(m.kind==="cancelPhoto"){photoEpoch++;
 +    } else if (m.kind === "model") {
 +      renderer.add_model(m.name, m.bytes);
 +      reply(true);
@@ -19707,7 +19765,7 @@ index 0000000..42b39ed
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..53597e7
+index 0000000..fe28ef0
 --- /dev/null
 +++ b/web/replay-layout.js
 @@ -0,0 +1,222 @@
@@ -19879,7 +19937,7 @@ index 0000000..53597e7
 + const transport=element("div",{class:"cinema-transport"}),main=element("div",{class:"cinema-main-actions"}),view=element("div",{class:"cinema-view-actions"});
 + move(transport,get("prev"),get("play"),get("next"),get("time"),get("speed").closest("label"),audioQuick,get("reviewLoopPrompt"));
 + move(main,profiles,get("scoreboardToggle"));
-+ move(view,toolbar.querySelector(".view-switch"),get("chase"),get("directorAuto"),get("xrayToggle"),layers,settings,more,get("fullscreen"));
++ move(view,toolbar.querySelector(".view-switch"),get("chase"),get("photoToggle"),get("directorAuto"),get("xrayToggle"),layers,settings,more,get("fullscreen"));
 + toolbar.replaceChildren(transport,main,view);
 + // Mobile roster is a disclosure rather than permanently obscuring the
 + // replay. Desktop keeps existing full or compact roster preferences.
@@ -21016,6 +21074,276 @@ index 0000000..b69c9a1
 +  },
 +  reset(){draws=0;decoder=null;lastCpu=null;mode=null;sync();}
 + };
++}
+diff --git a/web/replay-photo-mode.js b/web/replay-photo-mode.js
+new file mode 100644
+index 0000000..8e9732a
+--- /dev/null
++++ b/web/replay-photo-mode.js
+@@ -0,0 +1,160 @@
++import {BOKEH_SHAPES,PHOTO_DEFAULTS,focusPlaneDistance} from "./replay-photo-optics.js";
++import {cameraRay,createMeasurementWorld} from "./replay-measurement.js";
++import {moveFreeCamera} from "./replay-free-camera.js";
++
++const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),wrap=v=>((v+180)%360+360)%360-180;
++const copy=p=>({...p,origin:[...p.origin],angles:[...p.angles]});
++const editable=e=>e.target?.matches?.("input,textarea,select")||e.target?.isContentEditable;
++const flyKeys=new Set(["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","ShiftLeft","ShiftRight"]);
++export function seedPhotoCamera(camera){
++ if(!camera?.origin?.every(Number.isFinite)||!camera?.angles?.every(Number.isFinite)||camera.origin.length!==3||camera.angles.length!==3)return null;
++ return {origin:[...camera.origin],angles:[clamp(wrap(camera.angles[0]),-89,89),wrap(camera.angles[1]),wrap(camera.angles[2])],fov:clamp(camera.projectionFov??camera.fov??90,20,160),source:"photoCamera"};
++}
++const el=(tag,attrs={},value="")=>{const e=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==="class")e.className=v;else e.setAttribute(k,v);}e.textContent=value;return e;};
++const button=(label,fn,attrs={})=>{const b=el("button",{type:"button",...attrs},label);b.onclick=fn;return b;};
++export function createPhotoMode({viewer,surface,toggle,getCamera,getMap,getTarget,getFilename,onOpen,onClose,onChange,onNotice}){
++ const canvas=el("canvas",{id:"photoCanvas","aria-label":"Photo preview",hidden:""});
++ const grid=el("div",{id:"photoGrid","aria-hidden":"true",hidden:""});
++ const panel=el("section",{id:"photoPanel",class:"photo-panel","aria-label":"Photo mode",hidden:""});
++ const head=el("header",{class:"photo-head"}),title=el("strong",{},"Photo Mode"),collapse=button("Settings",()=>showSettings(body.hidden),{"aria-controls":"photoSettings","aria-expanded":"true"}),save=button("PNG",()=>requestExport(),{"aria-label":"Export photo PNG",title:"Export PNG · Enter"}),exit=button("×",()=>close(),{"aria-label":"Exit photo mode",title:"Exit photo mode · Esc"});
++ save.id="photoExport";head.append(title,collapse,save,exit);
++ const body=el("div",{id:"photoSettings",class:"photo-settings"});
++ const tabbar=el("div",{class:"photo-tabs",role:"group","aria-label":"Photo settings"}),pages={};
++ function tab(id,label){const b=button(label,()=>selectTab(id),{"data-photo-tab":id,"aria-pressed":String(id==="camera")});tabbar.append(b);const page=el("div",{class:"photo-settings-page","data-photo-page":id});page.hidden=id!=="camera";pages[id]=page;return page;}
++ const cameraTab=tab("camera","Camera"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade");
++ function selectTab(id){for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));}
++ const status=el("small",{class:"photo-status",role:"status"},"Paused · free lens camera");
++ body.append(tabbar,cameraTab,lensTab,gradeTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
++ const controls=new Map(),outputs=new Map();
++ let pose=null,initial=null,optics={...PHOTO_DEFAULTS},session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=false,gridOn=false,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
++ const held=new Set(),touchHeld=new Map();
++ const active=()=>pose!==null;
++ const notify=text=>{status.textContent=text;};
++ function layoutPanel(){
++  if(!active())return;const c=surface.querySelector("#canvas3d")?.getBoundingClientRect(),s=surface.getBoundingClientRect(),v=viewer.getBoundingClientRect();if(!c||!c.height)return;
++  const score=viewer.querySelector(".scoreline")?.getBoundingClientRect(),transport=viewer.querySelector(".controls")?.getBoundingClientRect();
++  // Portrait fullscreen already has its transport under the 16:9 video.
++  // Use that otherwise empty lower region as a real inspector instead of
++  // covering the composition or shoving the transport down.
++  if(matchMedia("(max-width:700px) and (orientation:portrait)").matches&&transport&&transport.bottom>=c.bottom-2&&v.bottom-transport.bottom>180){
++   if(panel.parentElement!==viewer)viewer.append(panel);panel.dataset.portraitDock="true";
++   panel.style.top=(transport.bottom-v.top+6)+"px";panel.style.maxHeight=Math.max(44,v.bottom-transport.bottom-12)+"px";return;
++  }
++  if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
++  let top=c.top+6,bottom=c.bottom-6;if(score&&score.bottom>c.top&&score.bottom<c.bottom)top=Math.max(top,score.bottom+6);if(transport&&transport.top>top&&transport.top<c.bottom)bottom=Math.min(bottom,transport.top-6);
++  panel.style.top=(top-s.top)+"px";panel.style.maxHeight=Math.max(44,bottom-top)+"px";
++ }
++ const panelResize=new ResizeObserver(layoutPanel);for(const node of [surface,viewer,viewer.querySelector(".scoreline"),viewer.querySelector(".controls")])if(node)panelResize.observe(node);
++ document.addEventListener("fullscreenchange",layoutPanel);
++ function showSettings(show){body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
++ function updateControls(){
++  for(const [key,input] of controls){const value=key==="fov"?pose?.fov:key.startsWith("p")?pose?.origin[Number(key[1])]:key.startsWith("a")&&key.length===2?pose?.angles[Number(key[1])]:optics[key];
++   if(input.type==="checkbox")input.checked=!!value;else if(value!=null&&document.activeElement!==input)input.value=String(Number.isFinite(value)?+value.toFixed(2):value);
++   if(outputs.has(key))outputs.get(key).textContent=input.type==="range"?String(Number.isFinite(value)?+value.toFixed(2):value??"")+(key==="fov"?"°":key==="focus"?" u":key==="exposure"?" EV":"%"):"";
++  }
++  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
++ }
++ function changed({moving=false}={}){
++  if(!active())return;
++  revision++;if(exportRevision!==null){exportRevision=null;notify("Export canceled · settings changed");}
++  clearTimeout(settleTimer);draft=!!(moving&&optics.dof&&!bypass);
++  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
++  updateControls();onChange();
++ }
++ function setVal(key,value,move=false){if(!active())return;if(key==="fov")pose.fov=clamp(Number(value),20,160);
++  else if(key.startsWith("p")&&key.length===2)pose.origin[Number(key[1])]=clamp(Number(value),-32768,32768);
++  else if(key.startsWith("a")&&key.length===2)pose.angles[Number(key[1])]=Number(key[1])===0?clamp(Number(value),-89,89):wrap(Number(value));
++  else optics[key]=value;
++  changed({moving:move});
++ }
++ function range(parent,key,label,min,max,step=1){const row=el("label",{class:"photo-slider"}),header=el("span",{},label),value=el("output"),input=el("input",{type:"range",id:"photo-"+key,min,max,step,"aria-label":label});header.append(value);row.append(header,input);parent.append(row);controls.set(key,input);outputs.set(key,value);input.oninput=()=>setVal(key,Number(input.value),true);input.onchange=()=>setVal(key,Number(input.value));return input;}
++ function triple(parent,keys,labels,title,min,max){const field=el("fieldset",{class:"photo-triplet"}),legend=el("legend",{},title);field.append(legend);
++  keys.forEach((key,i)=>{const label=el("label",{},labels[i]),input=el("input",{type:"number",id:"photo-"+key,min,max,step:".1","aria-label":title+" "+labels[i]});controls.set(key,input);input.onchange=()=>{if(input.value!==""&&Number.isFinite(Number(input.value)))setVal(key,Number(input.value));else updateControls();};label.append(input);field.append(label);});parent.append(field);}
++ range(cameraTab,"fov","Field of view",20,160);
++ triple(cameraTab,["p0","p1","p2"],["X","Y","Z"],"Position · units",-32768,32768);
++ triple(cameraTab,["a0","a1","a2"],["Pitch","Yaw","Roll"],"Rotation · °",-180,180);
++ const pad=el("div",{class:"photo-move-pad",role:"group","aria-label":"Camera movement"});
++ for(const [code,label] of [["KeyQ","↓ Z"],["KeyW","↑"],["KeyE","↑ Z"],["KeyA","←"],["KeyS","↓"],["KeyD","→"]]){
++  const b=button(label,()=>{},{"data-photo-fly":code,"aria-label":"Move "+code.slice(3)});pad.append(b);
++  b.addEventListener("pointerdown",e=>{if(!active())return;e.preventDefault();touchHeld.set(e.pointerId,code);b.setPointerCapture?.(e.pointerId);wakeMovement();});
++  for(const event of ["pointerup","pointercancel","lostpointercapture"])b.addEventListener(event,e=>touchHeld.delete(e.pointerId));
++ }
++ cameraTab.append(pad);
++ const cameraTools=el("div",{class:"photo-inline"});
++ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{pose=copy(initial);changed();});
++ cameraTools.append(gridButton,horizon,resetCamera);cameraTab.append(cameraTools);
++ const dof=el("input",{id:"photo-dof",type:"checkbox"}),dofLabel=el("label",{class:"photo-check"},"Depth of field");dofLabel.prepend(dof);lensTab.append(dofLabel);controls.set("dof",dof);dof.onchange=()=>setVal("dof",dof.checked);
++ const shape=el("select",{id:"photo-shape","aria-label":"Bokeh shape"});for(const key of BOKEH_SHAPES)shape.append(el("option",{value:key},key));
++ const shapeLabel=el("label",{class:"photo-select"},"Bokeh shape");shapeLabel.append(shape);lensTab.append(shapeLabel);controls.set("shape",shape);
++ shape.onchange=()=>{optics.dof=true;setVal("shape",shape.value);};
++ range(lensTab,"focus","Focus distance",16,4096,1);
++ const focusAction=button("Focus selected player",()=>{const d=focusPlaneDistance(pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}optics.dof=true;setVal("focus",Math.round(d));});
++ lensTab.append(focusAction);
++ const pickButton=button("Pick map focus",()=>{pickFocus=!pickFocus;surface.dataset.photoFocusPick=String(pickFocus);pickButton.setAttribute("aria-pressed",String(pickFocus));notify(pickFocus?"Click a static world surface":"Focus selection canceled");},{"aria-pressed":"false"});lensTab.append(pickButton);range(lensTab,"aperture","Aperture strength",0,100);
++ range(lensTab,"fisheye","Fisheye",0,100);range(lensTab,"chromatic","Chromatic aberration",0,100);
++ range(gradeTab,"exposure","Exposure",-2,2,.1);range(gradeTab,"contrast","Contrast",50,150);range(gradeTab,"saturation","Saturation",0,150);
++ range(gradeTab,"bloom","Bloom / halation",0,100);range(gradeTab,"vignette","Vignette",0,100);range(gradeTab,"grain","Film grain",0,100);
++ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{optics={...PHOTO_DEFAULTS};bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
++ const resolution=el("select",{id:"photoResolution","aria-label":"PNG output size"});resolution.append(el("option",{value:1},"Viewport"),el("option",{value:2},"2× · max 4K"));const resolutionLabel=el("label",{class:"photo-select"},"PNG resolution");resolutionLabel.append(resolution);body.append(resolutionLabel);
++ const help=el("details",{class:"photo-help"}),summary=el("summary",{},"Photo shortcuts");help.append(summary,el("p",{},"Drag: look · WASD: move · Q/E: down/up · Shift: boost · Wheel: FOV · , / .: tilt · R: level horizon · M: grid · [ / ]: exposure · V: before/after · Enter: PNG · Esc: exit · Shift+P: toggle Photo Mode. Physical keys work in any layout."));body.append(help);
++ function enter(){
++  if(active())return true;const seed=seedPhotoCamera(getCamera());if(!seed){onNotice("3D camera not available yet");return false;}
++  session++;revision=0;lastDisplayed=-1;pose=seed;initial=copy(seed);save.disabled=false;resolution.value="1";optics={...PHOTO_DEFAULTS};bypass=false;draft=false;gridOn=false;exportRevision=null;
++  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(!matchMedia("(max-width:700px), (max-height:480px)").matches);selectTab("camera");updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
++ }
++ function close(redraw=true){
++  if(!active())return;session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
++  const c=canvas.getContext("2d");c?.clearRect(0,0,canvas.width,canvas.height);canvas.width=canvas.height=1;
++  delete viewer.dataset.photoMode;delete viewer.dataset.photoSamples;delete surface.dataset.photoFocusPick;pickFocus=false;pickButton.setAttribute("aria-pressed","false");focusBytes=focusWorld=null;toggle.setAttribute("aria-pressed","false");
++  if(redraw){onClose();onChange();if(!toggle.hidden)toggle.focus({preventScroll:true});}
++ }
++ toggle.onclick=()=>active()?close():enter();
++ function syncAvailable(available){toggle.hidden=!available;toggle.disabled=!available;if(!available&&active())close(false);}
++ function cancelInputs(){held.clear();touchHeld.clear();drag=null;if(raf!==null)cancelAnimationFrame(raf);raf=null;lastTick=null;}
++ function wakeMovement(){if(raf===null)raf=requestAnimationFrame(moveTick);}
++ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;const next=moveFreeCamera(pose,keys,dt);if(next!==pose){pose=next;changed({moving:true});}raf=requestAnimationFrame(moveTick);}
++ surface.addEventListener("pointerdown",e=>{if(!active()||e.target.id!=="canvas3d"||e.button!==0&&e.button!==2)return;
++  if(pickFocus&&e.button===0){e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
++    const bytes=getMap?.();if(!bytes)throw Error("No 3D map loaded");if(bytes!==focusBytes){focusWorld=createMeasurementWorld(bytes);focusBytes=bytes;}
++    const r=e.target.getBoundingClientRect();let x=e.clientX-r.left,y=e.clientY-r.top;
++    // Invert the displayed radial grading map before tracing a world surface.
++    if(!bypass&&optics.fisheye){const a=2*x/r.width-1,b=2*y/r.height-1,k=optics.fisheye/100*.55,f=(1+k*(a*a+b*b))/(1+2*k);x=(a*f+1)*r.width/2;y=(b*f+1)*r.height/2;}
++    const ray=cameraRay(pose,x,y,r.width,r.height),hit=ray&&focusWorld.ray(pose.origin,ray),d=hit&&focusPlaneDistance(pose,hit.point);
++    if(!d)throw Error("No static surface in front of camera");optics.dof=true;setVal("focus",Math.round(d));
++   }catch(error){notify(error.message);}return;}
++  drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
++ surface.addEventListener("pointermove",e=>{if(!active()||drag?.id!==e.pointerId)return;pose.angles[0]=clamp(pose.angles[0]+(e.clientY-drag.y)*.18,-89,89);pose.angles[1]=wrap(pose.angles[1]-(e.clientX-drag.x)*.18);drag.x=e.clientX;drag.y=e.clientY;changed({moving:true});});
++ for(const type of ["pointerup","pointercancel","lostpointercapture"])surface.addEventListener(type,e=>{if(drag?.id===e.pointerId)drag=null;});
++ surface.addEventListener("wheel",e=>{if(!active()||e.target.id!=="canvas3d")return;e.preventDefault();setVal("fov",pose.fov*Math.exp(Math.sign(e.deltaY)*.06),true);},{passive:false});
++ surface.addEventListener("contextmenu",e=>{if(active()&&e.target.id==="canvas3d")e.preventDefault();});
++ window.addEventListener("blur",cancelInputs);document.addEventListener("visibilitychange",()=>{if(document.hidden)cancelInputs();});
++ function handleKey(e){
++  if(e.code==="KeyP"&&e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.isComposing&&!editable(e)){if(toggle.disabled)return false;e.preventDefault();if(!e.repeat){if(active())close();else enter();}return true;}
++  if(!active())return false;
++  if(e.key==="Escape"){e.preventDefault();close();return true;}
++  if(editable(e)||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return false;
++  const key=e.code;
++  if(flyKeys.has(key)){e.preventDefault();held.add(key);wakeMovement();return true;}
++  if(key==="Enter"&&e.target?.tagName==="BUTTON")return false;
++  const action={KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:requestExport}[key];
++  if(action){e.preventDefault();if(!e.repeat||["Comma","Period","BracketLeft","BracketRight"].includes(key))action();return true;}
++  return false;
++ }
++ function requestExport(){if(!active()||exportRevision!==null)return;clearTimeout(settleTimer);draft=false;exportRevision=++revision;save.disabled=true;notify("Rendering high-quality PNG…");onChange();}
++ function renderSpec(){if(!active())return null;return {session,revision,pose:copy(pose),optics:{...optics,...(draft?{dof:false}:{})},bypass,export:exportRevision===revision,exportScale:Number(resolution.value)};}
++ function accept(spec,result){const bitmap=result.bitmap;if(!bitmap)return;
++  try{
++   if(!active()||spec.session!==session||spec.revision<lastDisplayed)return;
++   lastDisplayed=spec.revision;canvas.width=bitmap.width;canvas.height=bitmap.height;canvas.getContext("2d",{alpha:false}).drawImage(bitmap,0,0);canvas.hidden=false;layoutPanel();viewer.dataset.photoSamples=String(result.photoSamples);
++   if(spec.export&&exportRevision===spec.revision){const exportSession=session,exportVersion=spec.revision,filename=getFilename();canvas.toBlob(blob=>{
++    if(!active()||session!==exportSession||exportRevision!==exportVersion)return;
++    exportRevision=null;save.disabled=false;
++    if(!blob){notify("PNG export failed");return;}const a=el("a",{href:URL.createObjectURL(blob),download:filename});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);notify("PNG saved · "+canvas.width+" × "+canvas.height);
++   },"image/png");}
++   else if(exportRevision===null&&spec.revision===revision){save.disabled=false;notify((draft?"Moving · sharp preview":result.photoSamples>1?result.photoSamples+" aperture samples · preview":"Sharp preview")+" · "+canvas.width+" × "+canvas.height);}
++  }finally{bitmap.close();}
++ }
++ function timeChanged(){if(!active())return;revision++;if(exportRevision!==null){exportRevision=null;save.disabled=false;notify("Export canceled · replay time changed");}}
++ function fail(error){if(!active())return;exportRevision=null;save.disabled=false;canvas.hidden=true;notify("Photo effect unavailable · "+String(error?.message||error));onNotice("Photo capture unavailable; exit Photo Mode to resume");}
++ return {get active(){return active();},enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
++}
+diff --git a/web/replay-photo-optics.js b/web/replay-photo-optics.js
+new file mode 100644
+index 0000000..6533022
+--- /dev/null
++++ b/web/replay-photo-optics.js
+@@ -0,0 +1,98 @@
++// Photo-only geometric aperture integration. Parallel lens positions
++// preserve the chosen focus plane, not an arbitrary screen-space mask.
++// A wider source frustum supplies valid pixels at shifted image edges.
++const DEG=Math.PI/180;
++const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
++export const BOKEH_SHAPES=['Round','Triangle','Square','Hexagon','Star','Heart'];
++export const PHOTO_DEFAULTS={dof:false,focus:256,aperture:35,shape:'Round',exposure:0,saturation:100,contrast:100,fisheye:0,chromatic:0,bloom:0,vignette:0,grain:0};
++const frac=x=>x-Math.floor(x);
++function vertices(n,r=1){return Array.from({length:n},(_,i)=>{const a=Math.PI/2+i*Math.PI*2/n;return [Math.cos(a)*r,-Math.sin(a)*r];});}
++const star=Array.from({length:10},(_,i)=>{const a=Math.PI/2+i*Math.PI/5,r=i%2?.43:1;return [Math.cos(a)*r,-Math.sin(a)*r];});
++const heart=Array.from({length:64},(_,i)=>{const t=i/64*Math.PI*2;return [Math.sin(t)**3,-(13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t))/17];});
++const polygons={Triangle:vertices(3),Hexagon:vertices(6),Star:star,Heart:heart};
++function inside(x,y,poly){let yes=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[i],b=poly[j];if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])yes=!yes;}return yes;}
++export function insideAperture(shape,x,y){if(shape==='Square')return Math.abs(x)<=1&&Math.abs(y)<=1;if(polygons[shape])return inside(x,y,polygons[shape]);return x*x+y*y<=1;}
++export function apertureSamples(shape,count){
++ // Low-discrepancy R2 sampling with rejection preserves the mask's area.
++ const samples=[];for(let i=0;samples.length<count&&i<4096;i++){
++  const x=2*frac(.5+(i+1)*.7548776662466927)-1,y=2*frac(.5+(i+1)*.5698402909980532)-1;
++  if(insideAperture(shape,x,y))samples.push([x,y]);
++ }
++ return samples;
++}
++export function cameraBasis(angles){const [p,y,r]=angles.map(a=>a*DEG),sp=Math.sin(p),cp=Math.cos(p),sy=Math.sin(y),cy=Math.cos(y),sr=Math.sin(r),cr=Math.cos(r);return {forward:[cp*cy,cp*sy,-sp],right:[-sr*sp*cy+cr*sy,-sr*sp*sy-cr*cy,-sr*cp],up:[cr*sp*cy+sr*sy,cr*sp*sy-sr*cy,cr*cp]};}
++export function focusPlaneDistance(pose,origin){if(!pose||!origin)return null;const f=cameraBasis(pose.angles).forward,d=origin.reduce((s,v,i)=>s+(v-pose.origin[i])*f[i],0);return d>0?clamp(d,16,4096):null;}
++export function photoLensPlan(pose,optics,w,h,count){
++ const aperture=optics.dof?clamp(Number(optics.aperture)||0,0,100):0;
++ if(!aperture)return {overscan:1,samples:[{pose,shift:[0,0]}]};
++ const focus=clamp(Number(optics.focus)||256,16,4096),aspect=w/h;
++ const baseTan=Math.tan(pose.fov*DEG/2),wideTan=baseTan*(aspect>1.5?aspect*.75:1),focal=w/(2*wideTan);
++ // Bound both the camera's world-space aperture and projected radius.
++ const radius=Math.min(24*aperture/100,focus*Math.min(w,h)*.07/focal),shiftRadius=focal*radius/focus;
++ const overscan=Math.min(1.3,1+2*(shiftRadius+2)/Math.min(w,h));
++ const widenedFov=Math.min(179,2*Math.atan(baseTan*overscan)/DEG);
++ const realOverscan=Math.tan(widenedFov*DEG/2)/baseTan;
++ const {right,up}=cameraBasis(pose.angles);
++ return {overscan:realOverscan,samples:apertureSamples(optics.shape,count).map(([x,y])=>({pose:{...pose,fov:widenedFov,origin:pose.origin.map((o,i)=>o+radius*(x*right[i]-y*up[i]))},shift:[x*shiftRadius,y*shiftRadius]}))};
++}
++const VERTEX=`#version 300 es
++precision highp float;out vec2 uv;
++void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
++const FRAGMENT=`#version 300 es
++precision highp float;in vec2 uv;out vec4 result;uniform sampler2D image;uniform vec2 size;uniform vec4 optics;uniform vec4 grade;uniform float grain;
++vec2 warp(vec2 u){vec2 p=u*2.-1.;float k=optics.x*.55;return .5+.5*p*(1.+k*dot(p,p))/(1.+2.*k);}
++vec3 sampleAt(vec2 p){return texture(image,clamp(p,vec2(.0001),vec2(.9999))).rgb;}
++void main(){vec2 p=warp(uv),v=p-.5;vec2 shift=v*optics.y*.035;
++ vec3 c=vec3(sampleAt(p+shift).r,sampleAt(p).g,sampleAt(p-shift).b);
++ if(optics.z>0.){vec3 glow=vec3(0.);for(int i=0;i<8;i++){float a=float(i)*.78539816;vec2 d=vec2(cos(a),sin(a))*size.y*.012/size;vec3 s=sampleAt(p+d);glow+=max(s-vec3(.62),vec3(0.));}c+=glow*optics.z*.45;}
++ c*=exp2(grade.x);float lum=dot(c,vec3(.2126,.7152,.0722));c=mix(vec3(lum),c,grade.y);c=(c-.5)*grade.z+.5;
++ c*=1.-optics.w*.85*smoothstep(.15,.72,length(uv-.5));float noise=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5;c+=noise*grain*.10;
++ result=vec4(clamp(c,0.,1.),1.);}`;
++let grading=null;
++function gradeSurface(width,height){
++ if(grading){if(grading.canvas.width!==width)grading.canvas.width=width;if(grading.canvas.height!==height)grading.canvas.height=height;return grading;}
++ const canvas=new OffscreenCanvas(width,height),gl=canvas.getContext('webgl2',{alpha:false,preserveDrawingBuffer:true,antialias:false});
++ if(!gl)throw Error('Photo grading needs WebGL 2');
++ const compile=(type,code)=>{const s=gl.createShader(type);gl.shaderSource(s,code);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;};
++ const v=compile(gl.VERTEX_SHADER,VERTEX),f=compile(gl.FRAGMENT_SHADER,FRAGMENT),program=gl.createProgram();gl.attachShader(program,v);gl.attachShader(program,f);gl.linkProgram(program);
++ if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
++ const texture=gl.createTexture();gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
++ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
++ const vao=gl.createVertexArray();gl.bindVertexArray(vao);gl.deleteShader(v);gl.deleteShader(f);
++ return grading={canvas,gl,program,texture,vao};
++}
++function applyEffects(source,optics){
++ if(!optics.fisheye&&!optics.chromatic&&!optics.bloom&&!optics.vignette&&!optics.grain&&!optics.exposure&&optics.saturation===100&&optics.contrast===100)return source;
++ const {canvas,gl,program,texture,vao}=gradeSurface(source.width,source.height);
++ gl.useProgram(program);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,source);
++ gl.uniform1i(gl.getUniformLocation(program,'image'),0);gl.uniform2f(gl.getUniformLocation(program,'size'),source.width,source.height);
++ gl.uniform4f(gl.getUniformLocation(program,'optics'),optics.fisheye/100,optics.chromatic/100,optics.bloom/100,optics.vignette/100);
++ gl.uniform4f(gl.getUniformLocation(program,'grade'),optics.exposure,optics.saturation/100,optics.contrast/100,0);gl.uniform1f(gl.getUniformLocation(program,'grain'),optics.grain/100);
++ gl.bindVertexArray(vao);gl.viewport(0,0,source.width,source.height);gl.drawArrays(gl.TRIANGLES,0,3);
++ return canvas;
++}
++// Render one recorded instant at a bounded number of lens positions. A
++// high-quality PNG uses 48 samples, the interactive preview uses 12.
++export async function renderPhotoFrame(canvas,draw,frame,slot,photo,width,height,canceled=()=>false){
++ const settings=photo.bypass?PHOTO_DEFAULTS:photo.optics;
++ const viewWidth=width,viewHeight=height,scale=photo.export?Math.min(photo.exportScale||1,3840/width,2160/height):1;
++ width=Math.max(1,Math.round(width*scale));height=Math.max(1,Math.round(height*scale));
++ const plan=photoLensPlan(photo.pose,settings,width,height,photo.export?48:12);
++ const output=new OffscreenCanvas(width,height),ctx=output.getContext('2d',{alpha:false});
++ if(!ctx)throw Error('Photo capture unavailable');
++ const size={width,height},clean={...frame,replayViewportZoom:1,replayFirstPersonFov:null,replayXray:false,replayGazeBeams:false,replayFlash:false,replayMdlHitboxes:false,replayHistoricalPoses:false};
++ let result,bitmap;
++ const check=()=>{if(canceled())throw Error('Photo render superseded');};
++ try{
++  for(let i=0;i<plan.samples.length;i++){
++   check();const {pose,shift}=plan.samples[i];result=draw({...clean,directorCamera:pose},slot,true,i===0?size:undefined);
++   const sample=await createImageBitmap(canvas);
++   try{check();ctx.globalAlpha=1/(i+1);ctx.drawImage(sample,(1-plan.overscan)*width/2+shift[0],(1-plan.overscan)*height/2+shift[1],width*plan.overscan,height*plan.overscan);}finally{sample.close();}
++  }
++  check();const graded=applyEffects(output,settings);bitmap=await createImageBitmap(graded);check();
++ }catch(error){bitmap?.close();throw error;}
++ finally{
++  if(plan.samples.length>1||scale!==1)result=draw({...clean,directorCamera:photo.pose},slot,true,{width:viewWidth,height:viewHeight});
++ }
++ return {...result,bitmap,photoSamples:plan.samples.length};
 +}
 diff --git a/web/replay-player-actions.js b/web/replay-player-actions.js
 new file mode 100644
@@ -23237,10 +23565,10 @@ index 0000000..9502343
 +}
 diff --git a/web/replay-ui.js b/web/replay-ui.js
 new file mode 100644
-index 0000000..b03c62a
+index 0000000..0326932
 --- /dev/null
 +++ b/web/replay-ui.js
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,719 @@
 +import {adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {shortcutKey} from "./replay-shortcuts.js";
 +import {preciseClock} from "./replay-time.js";
@@ -23260,6 +23588,7 @@ index 0000000..b03c62a
 +  nextRound: '<path d="M21 5v14M3 7l7 5-7 5m7-10 7 5-7 5"/>',
 +  overview: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 7h3v5h7v5h-7v-2H7z" fill="currentColor" stroke="none"/><circle cx="17" cy="7" r="1"/>',
 +  cube: '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/>',
++  photo: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
 +  camera: '<rect x="3" y="6" width="14" height="12" rx="2"/><path d="m17 10 4-2v8l-4-2"/>',
 +  xray: '<path d="M2 12c3.5-5 7-7 10-7s6.5 2 10 7c-3.5 5-7 7-10 7s-6.5-2-10-7zM12 9a3 3 0 1 1 0 6 3 3 0 1 1 0-6zm-8 9 16-12"/>',
 +  target: '<circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/>',
@@ -23365,6 +23694,7 @@ index 0000000..b03c62a
 +    prevRound: ["previousRound", "Previous round", "["],
 +    nextRound: ["nextRound", "Next round", "]"],
 +    chase: ["camera", "Cycle camera", "C"],
++    photoToggle: ["photo", "Photo mode", "Shift+P"],
 +    freeCameraToggle: ["cube", "Free spectator camera", "O"],
 +    xrayToggle: ["xray", "X-Ray", "X"],
 +    localResourcesToggle: ["map", "Local map resources"],
@@ -24572,10 +24902,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..2333269
+index 0000000..2c90d2a
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3307 @@
+@@ -0,0 +1,3355 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -27883,6 +28213,54 @@ index 0000000..2333269
 +#firstPersonFovSetting output{font-variant-numeric:tabular-nums;color:#dcecff;}
 +#firstPersonFovReset{min-height:27px;font-size:11px;}
 +@media (pointer:coarse){#mapViewportControls button{min-width:32px;min-height:32px;}#mapViewportControls label{min-height:32px;} #firstPersonFovSetting input{min-height:32px;}}
++
++/* Photo Mode is an independent, paused camera. One shutter icon in Cinema;
++   all lens/grade settings live in the optional inspector, not the transport. */
++#viewer #photoToggle[hidden],#viewer :is(#photoCanvas,#photoGrid,#photoPanel)[hidden],#viewer .photo-settings[hidden],#viewer .photo-settings-page[hidden]{display:none!important}
++#viewer[data-photo-mode="true"] :is(#hudAim,#hudUnderlay,#radarBox,#classicTarget,#flashEstimate,#viewportZoom,#freeCameraHint,#freeCameraPad,#mapMeasure,#feed,#recordedChat,#recordedHudText,#directorIndicator,.spectator-deck,.review-analysis-dock,.review-telemetry-tray,#reviewStrip,.jump-inspector){display:none!important}
++#viewer[data-photo-mode="true"] #canvas3d{cursor:grab;touch-action:none}
++#viewer[data-photo-mode="true"] #canvas3d:active{cursor:grabbing}
++#viewer #photoCanvas{position:absolute;inset:0;z-index:5;pointer-events:none}
++#viewer #photoGrid{position:absolute;inset:0;z-index:6;pointer-events:none;background:linear-gradient(to right,transparent calc(33.333% - .5px),#ffffff66 calc(33.333% - .5px),#ffffff66 calc(33.333% + .5px),transparent calc(33.333% + .5px),transparent calc(66.666% - .5px),#ffffff66 calc(66.666% - .5px),#ffffff66 calc(66.666% + .5px),transparent calc(66.666% + .5px)),linear-gradient(to bottom,transparent calc(33.333% - .5px),#ffffff66 calc(33.333% - .5px),#ffffff66 calc(33.333% + .5px),transparent calc(33.333% + .5px),transparent calc(66.666% - .5px),#ffffff66 calc(66.666% - .5px),#ffffff66 calc(66.666% + .5px),transparent calc(66.666% + .5px))}
++#viewer .photo-panel{position:absolute;top:8px;right:8px;width:min(310px,calc(100% - 16px));max-height:calc(100% - 16px);z-index:16;display:flex;flex-direction:column;overflow:hidden;background:#141d29ee;border:1px solid #33475b;border-radius:8px;box-shadow:0 6px 24px #0007;color:#e3edf6;backdrop-filter:blur(8px);font-size:12px}
++#viewer:is(:fullscreen,.immersive) .photo-panel{top:calc(var(--hud-score,52px) + 8px);max-height:calc(100% - var(--hud-score,52px) - var(--hud-controls,70px) - 16px)}
++#viewer .photo-head{display:flex;align-items:center;gap:5px;padding:7px;flex-shrink:0;border-bottom:1px solid #33475b;background:#141d29}
++#viewer .photo-head strong{flex:1;font-size:13px;letter-spacing:.02em;white-space:nowrap}
++#viewer .photo-head button{font-size:11px;min-height:31px;padding:4px 8px}
++#viewer .photo-head #photoExport{color:#b3f2d5;border-color:#42765f;background:#234637}
++#viewer .photo-settings{display:grid;gap:7px;padding:8px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
++#viewer .photo-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
++#viewer .photo-tabs button{font-size:12px;min-height:30px}
++#viewer .photo-tabs button[aria-pressed="true"],#viewer .photo-inline button[aria-pressed="true"]{background:#28435b;border-color:#557994;color:#eef8ff}
++#viewer .photo-settings-page{display:grid;gap:9px}
++#viewer .photo-slider{display:grid;gap:4px;white-space:normal;min-width:0}
++#viewer .photo-slider>span{display:flex;justify-content:space-between;font-size:12px;color:#c5d2df}
++#viewer .photo-slider>span output{color:#9edcbf;font-variant-numeric:tabular-nums}
++#viewer .photo-slider input{width:100%;margin:0;accent-color:#74c9a6;height:17px}
++#viewer .photo-triplet{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:0;padding:0;gap:5px;margin:0}
++#viewer .photo-triplet legend{color:#a7bacb;font-size:11px;margin-bottom:4px}
++#viewer .photo-triplet label{display:grid;gap:3px;color:#b9cbda;font-size:11px;min-width:0}
++#viewer .photo-triplet input{width:100%;box-sizing:border-box;min-width:0;font-size:11px;padding:4px;border:1px solid #3b5064;background:#0d1620;color:#e1edf6;border-radius:4px}
++#viewer .photo-check,#viewer .photo-select{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#cbd9e5}
++#viewer .photo-check{flex-direction:row-reverse;justify-content:flex-end}
++#viewer .photo-select select{background:#1b2a38;color:#e1edf6;border:1px solid #3b5064;border-radius:4px;padding:5px;max-width:60%}
++#viewer .photo-inline{display:flex;gap:4px;flex-wrap:wrap}
++#viewer .photo-inline button,#viewer .photo-settings-page>button{font-size:11px;min-height:30px}
++#viewer .photo-move-pad{display:none;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
++#viewer .photo-move-pad button{touch-action:none;min-height:38px}
++#viewer .photo-status{color:#a1bbca;font-size:11px;line-height:1.35}
++#viewer .photo-help summary{cursor:pointer;color:#a9c2d6}
++#viewer .photo-help p{font-size:11px;line-height:1.55;color:#a7bacb;margin:5px 0}
++@media(pointer:coarse){#viewer .photo-move-pad{display:grid}#viewer .photo-panel .photo-head button{min-height:36px}}
++@media(max-width:700px) and (orientation:portrait){#viewer .photo-panel{top:4px;right:4px;width:min(310px,calc(100% - 8px));max-height:calc(100% - 8px)}#viewer .photo-head{padding:4px;gap:4px}#viewer .photo-settings{padding:6px;gap:5px}#viewer .photo-head button{min-height:32px}}
++@media(orientation:landscape) and (max-width:1000px) and (max-height:480px){#viewer .photo-panel{width:min(270px,calc(100% - 12px))}#viewer .photo-head button{min-height:28px}}
++#viewer[data-photo-mode="true"] #view3d[data-photo-focus-pick="true"] #canvas3d{cursor:crosshair}
++/* A portrait immersive field can use aspect-ratio/padding rather than a
++   resolved parent height; JS measures the actual canvas and control bounds. */
++#viewer .photo-panel{min-height:44px}
++#viewer[data-photo-mode="true"] .cinema-main-actions,#viewer[data-photo-mode="true"] :is(#chase,#directorAuto,#xrayToggle,#layersToggle,#observerSettings,#mobileMore){display:none!important}
++@media(max-width:700px) and (orientation:portrait){#viewer[data-photo-mode="true"] .cinema-view-actions{grid-column:1/-1;justify-content:center}}
++#viewer .photo-panel[data-portrait-dock="true"]{width:calc(100% - 12px);right:6px;max-width:none;backdrop-filter:none}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -34413,6 +34791,102 @@ index 0000000..c3bf2f2
 +assert.equal(summarizeFrameTimes(times,10).slowest1,60);
 +assert.equal(summarizeFrameTimes(times,10).late,2);
 +console.log("PASS bounded frame interval math, slowest 1%, late threshold, no fabricated samples");
+diff --git a/web/test-photo-mode-browser.mjs b/web/test-photo-mode-browser.mjs
+new file mode 100644
+index 0000000..30a7f11
+--- /dev/null
++++ b/web/test-photo-mode-browser.mjs
+@@ -0,0 +1,57 @@
++import {chromium} from 'playwright';
++import assert from 'node:assert/strict';
++import {readFile} from 'node:fs/promises';
++const b=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--enable-unsafe-webgpu','--enable-features=Vulkan','--use-vulkan=swiftshader','--disable-vulkan-surface']});
++const inputs={'manifest.json':process.env.REPLAY_PHOTO_MANIFEST,'maps/de_dust2.bsp':process.env.REPLAY_PHOTO_BSP,'maps/de_dust2.wad':process.env.REPLAY_PHOTO_WAD};
++assert(process.env.REPLAY_URL&&process.env.REPLAY_PHOTO_DEM&&Object.values(inputs).every(Boolean),'Set REPLAY_URL, REPLAY_PHOTO_DEM/BSP/WAD/MANIFEST');
++let errors=[];
++try{
++ for(const [backend,thread,mobile] of JSON.parse(process.env.REPLAY_PHOTO_CASES||'[["webgl2","worker",false],["webgpu","worker",false],["webgl2","main",true]]')){
++  const p=await b.newPage({viewport:mobile?{width:390,height:844}:{width:1000,height:700},deviceScaleFactor:1,hasTouch:mobile,acceptDownloads:true});
++  p.on('pageerror',e=>{errors.push(e.message);console.log('pageerror',e.message)});
++  await p.route('https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**',async route=>{
++   const n=route.request().url().split('/stock-assets/v1/')[1];if(inputs[n])await route.fulfill({status:200,body:await readFile(inputs[n]),contentType:n.endsWith('json')?'application/json':'application/octet-stream'});else await route.fulfill({status:404});
++  });
++  await p.goto(process.env.REPLAY_URL);
++  await p.locator('#demo').setInputFiles(process.env.REPLAY_PHOTO_DEM);
++  await p.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:150000});
++  await p.locator('#gpuBackend').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},backend);
++  await p.locator('#renderThread').evaluate((e,v)=>{e.value=v;e.dispatchEvent(new Event('change',{bubbles:true}));},thread);
++  await p.locator('#view3').click();
++  await p.waitForFunction(()=>{const v=document.querySelector('#view3d');return !!v.dataset.cameraPose&&!document.querySelector('#photoToggle').disabled},null,{timeout:120000});
++  console.log('ready',backend,thread,await p.locator('#view3d').evaluate(v=>({backend:v.dataset.backend,thread:v.dataset.thread,camera:JSON.parse(v.dataset.cameraPose).origin})));
++  const replayTime=await p.locator('#seek').inputValue(),camBefore=await p.locator('#view3d').evaluate(v=>JSON.parse(v.dataset.cameraPose));
++  await p.locator('#photoToggle').click();
++  await p.locator('#photoCanvas').waitFor({state:'visible',timeout:120000});
++  const hash=()=>p.locator('#photoCanvas').evaluate(async c=>{const data=c.getContext('2d').getImageData(0,0,c.width,c.height).data;let nz=0;for(let i=0;i<data.length;i+=4)if(data[i]+data[i+1]+data[i+2]>0)nz++;const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',data));return {hash:[...bytes].map(b=>b.toString(16).padStart(2,'0')).join(''),nz,width:c.width,height:c.height};});
++  const before=await hash();assert(before.nz>before.width*before.height*.1,JSON.stringify(before));assert.equal(await p.locator('#seek').inputValue(),replayTime);
++  if(mobile)await p.locator('#photoPanel button[aria-controls="photoSettings"]').click();
++  assert(await p.locator('#photoSettings').isVisible());
++  await p.locator('#photo-fov').evaluate(e=>{e.value='65';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).projectionFov===65,null,{timeout:120000});
++  assert.notEqual((await hash()).hash,before.hash);
++  await p.locator('[data-photo-tab=lens]').click();await p.locator('#photo-focus').evaluate(e=>{e.value='96';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  await p.locator('#photo-aperture').evaluate(e=>{e.value='65';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  if(!mobile){await p.locator('button[aria-label="Exit photo mode"]').evaluate(e=>e.blur());await p.locator('#canvas3d').focus();await p.keyboard.press('m');assert(await p.locator('#photoGrid').isVisible());await p.keyboard.press('m');}
++  await p.locator('#photo-shape').selectOption('Star');await p.waitForFunction(()=>document.querySelector('#viewer').dataset.photoSamples==='12'&&document.querySelector('.photo-status').textContent.includes('aperture'),null,{timeout:120000});
++  const star=await hash();assert(star.nz>star.width*star.height*.1);
++  await p.locator('#photo-shape').selectOption('Heart');await p.waitForTimeout(100);
++  await p.waitForFunction(async prev=>{const c=document.querySelector('#photoCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;const h=[...new Uint8Array(await crypto.subtle.digest('SHA-256',d))].map(x=>x.toString(16).padStart(2,'0')).join('');return h!==prev;},star.hash,{timeout:120000});
++  const heart=await hash();assert.notEqual(heart.hash,star.hash);
++  await p.locator('#photo-chromatic').evaluate(e=>{e.value='80';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  await p.waitForFunction(async prev=>{const c=document.querySelector('#photoCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return [...new Uint8Array(await crypto.subtle.digest('SHA-256',d))].map(x=>x.toString(16).padStart(2,'0')).join('')!==prev;},heart.hash,{timeout:120000});
++  await p.locator('[data-photo-tab=grade]').click();await p.locator('button[title="Toggle all optics · V"]').click();
++  await p.waitForFunction(()=>document.querySelector('#viewer').dataset.photoSamples==='1',null,{timeout:120000});
++  if(mobile){await p.locator('button[title="Toggle all optics · V"]').click();await p.waitForFunction(()=>document.querySelector('#viewer').dataset.photoSamples==='12',null,{timeout:120000});await p.locator('#photoResolution').selectOption('2');}
++  const download=p.waitForEvent('download',{timeout:120000});
++  await p.locator('#photoExport').click();const file=await download;await file.saveAs('/tmp/replay-photo-'+backend+'-'+thread+'.png');
++  const bytes=await readFile('/tmp/replay-photo-'+backend+'-'+thread+'.png');if(mobile){assert.equal(bytes.readUInt32BE(16),before.width*2);assert.equal(bytes.readUInt32BE(20),before.height*2);assert.equal(await p.locator('#viewer').getAttribute('data-photo-samples'),'48');}assert.equal(bytes.subarray(1,4).toString(),'PNG');assert(bytes.length>1000);
++  await p.screenshot({path:'/tmp/replay-photo-'+backend+'-'+thread+'-ui.png'});assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'overflow');
++  await p.locator('button[aria-label="Exit photo mode"]').click();await p.waitForFunction(()=>!document.querySelector('#viewer').dataset.photoMode);
++  assert.equal(await p.locator('#seek').inputValue(),replayTime);
++  await p.waitForFunction(before=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose);return c.origin.every((v,i)=>Math.abs(v-before.origin[i])<.001)&&c.projectionFov===before.projectionFov},camBefore,{timeout:120000});
++  console.log('PASS',backend,thread,mobile,{before,star:star.hash,heart:heart.hash,PNG:bytes.length});
++  await p.close();
++ }
++ assert.deepEqual(errors,[]);
++}finally{await b.close()}
+diff --git a/web/test-photo-optics.mjs b/web/test-photo-optics.mjs
+new file mode 100644
+index 0000000..9d63c10
+--- /dev/null
++++ b/web/test-photo-optics.mjs
+@@ -0,0 +1,27 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {apertureSamples,insideAperture,photoLensPlan,focusPlaneDistance,cameraBasis,PHOTO_DEFAULTS,BOKEH_SHAPES} from './replay-photo-optics.js';
++import {seedPhotoCamera} from './replay-photo-mode.js';
++test('all six apertures are deterministic, bounded and distinct',()=>{
++ const shapes=BOKEH_SHAPES.map(s=>apertureSamples(s,48));
++ assert.equal(new Set(shapes.map(JSON.stringify)).size,6);
++ for(let i=0;i<shapes.length;i++){assert.equal(shapes[i].length,48);assert.deepEqual(shapes[i],apertureSamples(BOKEH_SHAPES[i],48));for(const p of shapes[i])assert(insideAperture(BOKEH_SHAPES[i],...p));}
++ assert(insideAperture('Heart',-.5,-.4));assert(insideAperture('Heart',.5,-.4));assert(!insideAperture('Heart',0,-.8));assert(!insideAperture('Star',.8,.7));
++});
++test('parallel lens samples align the focus plane for wide, portrait and rolled cameras',()=>{
++ for(const [w,h] of [[1920,1080],[390,844],[800,600]])for(const pose of [{origin:[30,20,10],angles:[0,0,0],fov:90},{origin:[100,200,30],angles:[-20,132,34],fov:50}]){
++  const focus=200,plan=photoLensPlan(pose,{...PHOTO_DEFAULTS,dof:true,focus,aperture:100,shape:'Star'},w,h,48);
++  const {forward,right,up}=cameraBasis(pose.angles),target=pose.origin.map((o,i)=>o+focus*forward[i]+15*right[i]+7*up[i]);
++  const project=(p,fov)=>{const a=w/h,tan=Math.tan(fov*Math.PI/360)*(a>1.5?a*.75:1),f=w/(2*tan);const d=target.map((v,i)=>v-p.origin[i]),dot=b=>d.reduce((s,v,i)=>s+v*b[i],0),z=dot(forward);return [w/2+f*dot(right)/z,h/2-f*dot(up)/z];};
++  const expect=project(pose,pose.fov);
++  for(const sample of plan.samples){const p=project(sample.pose,sample.pose.fov).map((v,i)=>v*plan.overscan+(1-plan.overscan)*[w,h][i]/2+sample.shift[i]);assert(Math.hypot(p[0]-expect[0],p[1]-expect[1])<1e-8);}
++  assert(Math.abs(focusPlaneDistance(pose,target)-focus)<1e-8);
++  assert(plan.overscan>1);
++ }
++});
++test('disabled DOF keeps exact pose; photo seed keeps displayed projection and original immutable',()=>{
++ const original={origin:[1,2,3],angles:[12,40,8],fov:90,projectionFov:30};
++ const p=seedPhotoCamera(original);assert.equal(p.fov,30);assert.equal(p.angles[2],8);
++ p.origin[0]=10;assert.equal(original.origin[0],1);
++ const result=photoLensPlan(p,PHOTO_DEFAULTS,400,300,48);assert.equal(result.overscan,1);assert.deepEqual(result.samples,[{pose:p,shift:[0,0]}]);
++});
 diff --git a/web/test-pickup-audio.mjs b/web/test-pickup-audio.mjs
 new file mode 100644
 index 0000000..5d663dd
@@ -40747,10 +41221,11 @@ index 0000000..43ee852
 +    for name in a.maps:test_pack(a.assets,a.root,name)
 diff --git a/web/view3d.js b/web/view3d.js
 new file mode 100644
-index 0000000..fc791da
+index 0000000..83f9481
 --- /dev/null
 +++ b/web/view3d.js
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,495 @@
++import {renderPhotoFrame} from "./replay-photo-optics.js";
 +import {applyHDTextures} from "./replay-hd-textures.js";
 +const root =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
@@ -41011,6 +41486,8 @@ index 0000000..fc791da
 +      render(frame, slot, chase, size) {
 +        return call("render", { frame, slot, chase, size });
 +      },
++      renderPhoto(frame,slot,photo,size){return call("photo",{frame,slot,photo,size},[],120000);},
++      cancelPhoto(){if(!closed)thread.postMessage({kind:"cancelPhoto"});},
 +      settings(settings) {
 +        if (!closed) thread.postMessage({ kind: "settings", settings });
 +      },
@@ -41097,20 +41574,19 @@ index 0000000..fc791da
 +      preference,
 +      samples,
 +    );
++    let photoEpoch=0;
++    const draw=(frame,slot,chase,size)=>{
++      const start=performance.now();
++      if(size)renderer.resize(size.width,size.height);
++      return {count:renderer.draw(JSON.stringify(rendererFrame(frame)),slot,chase),animation:JSON.parse(renderer.view_animation()),camera:JSON.parse(renderer.camera_pose()),ms:performance.now()-start};
++    };
 +    transport = {
 +      backend,adapter,
 +      samples: actualSamples,
 +      thread: "main",
-+      render(frame, slot, chase, size) {
-+        const start = performance.now();
-+        if (size) renderer.resize(size.width, size.height);
-+        return {
-+          count: renderer.draw(JSON.stringify(rendererFrame(frame)), slot, chase),
-+          animation: JSON.parse(renderer.view_animation()),
-+          camera: JSON.parse(renderer.camera_pose()),
-+          ms: performance.now() - start,
-+        };
-+      },
++      render:draw,
++      renderPhoto(frame,slot,photo,size){const epoch=++photoEpoch;return renderPhotoFrame(canvas,draw,frame,slot,photo,size.width,size.height,()=>epoch!==photoEpoch);},
++      cancelPhoto(){photoEpoch++;},
 +      settings(s) {
 +        if (s.gamma !== undefined) renderer.set_gamma(s.gamma, s.brightness);
 +        if (s.right !== undefined) renderer.set_right_hand(s.right);
@@ -41140,6 +41616,8 @@ index 0000000..fc791da
 +    render(frame, slot, chase, size) {
 +      return transport.render(frame, slot, chase, size);
 +    },
++    renderPhoto(frame,slot,photo,size){return transport.renderPhoto(frame,slot,photo,size);},
++    cancelPhoto(){transport.cancelPhoto();},
 +    gamma(g, b) {
 +      transport.settings({ gamma: g, brightness: b });
 +    },
