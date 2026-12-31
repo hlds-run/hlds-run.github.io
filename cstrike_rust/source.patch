@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..961375f
+index 0000000..b33ce83
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,744 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -11016,11 +11016,16 @@ index 0000000..961375f
 +In Photo Mode, open the **GIF** tab (G). Seek the replay and use Set start /
 +Set end, enter playback-relative seconds directly, or reuse an existing A–B
 +selection. The selected interval is highlighted on the main timeline. Choose
-+10/15/20/24/30 FPS, 480/640/960-pixel long edge (the viewport aspect is preserved),
++10/15/20/24/30 FPS, 480/640/960/1280/1600/1920-pixel long edge (the viewport aspect is preserved),
 +¼×/½×/1×/2× animation speed and whether to loop forever. Fixed uses the authored
 +photo pose; Follow player translates it with the selected player's recorded
 +position, preserving viewing angle and lens, holding the last known camera
-+position if a player is missing. Both modes use the current photo optics and
++position if a player is missing. Follow player angle additionally orbits around
++the player's recorded yaw, preserving pitch, roll, relative offset and FOV.
++Camera bounce adjusts angular spring inertia from locked (0%) to a softer,
++slightly overshooting response. Use Anchor current view before changing the
++playhead to keep the original player-relative composition; without an explicit
++anchor, the current playhead and selected player are used. All modes use the current photo optics and
 +color grade, including 12-sample depth of field. No UI, audio or guides are
 +embedded in GIF. GIF itself is limited to 256 colors per frame.
 +
@@ -11028,7 +11033,11 @@ index 0000000..961375f
 +and encodes frames on a dedicated worker with gifenc 1.0.3 (MIT; vendored code
 +and license included). The decoder and renderer process one frame at a time;
 +export does not advance the replay clock or change the authored photo camera.
-+GIFs are bounded to 12 output seconds, 240 frames and 64 MiB. Progress and cancel
++GIFs are bounded to 30 output seconds, 900 frames and 256 MiB. Preview GIF
++renders the exact animation at the chosen dimensions and FPS, with an enlarged
++preview and replay control. Download GIF saves
++the already encoded bytes without rendering again; changing range, camera,
++effects or export settings invalidates the preview. Progress and cancel
 +are available in the inspector and header; changing the scene or hiding the tab
 +cancels safely. FPS, size, speed, motion and loop preferences are saved locally.
 +
@@ -11170,10 +11179,11 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..0a298b5
+index 0000000..dd9204f
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2599 @@
+@@ -0,0 +1,2602 @@
++import {createGifCameraTrack} from "./replay-photo-gif.js";
 +import {createPhotoMode} from "./replay-photo-mode.js";
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
@@ -11283,6 +11293,7 @@ index 0000000..0a298b5
 +  // uploads, then decode independently of the visible replay playhead.
 +  while(drawing3d===instance||modelLoading){check();await new Promise(r=>setTimeout(r,20));}
 +  const size={width:plan.width,height:plan.height};let captureSpec=spec;
++  const cameraTrack=plan.track?createGifCameraTrack(spec,plan.track,plan.rotate,plan.bounce):null;
 +  // A translation-only track preserves lens angle and photo composition
 +  // relative to the selected player's position when export was requested.
 +  // Missing network/PVS samples hold the last known camera position.
@@ -11292,7 +11303,7 @@ index 0000000..0a298b5
 +   check();
 +   if(plan.track){
 +    const actor=snapshot.players?.find(p=>p.slot===plan.track.slot);
-+    if(actor?.origin?.length===3&&actor.origin.every(Number.isFinite))captureSpec={...spec,pose:{...spec.pose,origin:spec.pose.origin.map((v,k)=>v+actor.origin[k]-plan.track.origin[k])}};
++    captureSpec=cameraTrack(actor,1/plan.fps);
 +   }
 +   const renderFrame={...snapshot,matchMapCrc,replayEstimatedDecals,replayGazeTeams:timeline.at(snapshot.time).teams,replayBob,replayPunch,directorCamera:captureSpec.pose};
 +   const result=await instance.renderPhoto(renderFrame,0,captureSpec,size);
@@ -12659,6 +12670,7 @@ index 0000000..0a298b5
 +function choosePlayer(slot) {
 +  leaveFreeCamera();setDirectorEnabled(false);
 +  selected = slot;
++  photoMode?.refreshGif();
 +  updateAudioListener();
 +  updateHUD();
 +  draw();
@@ -13752,7 +13764,7 @@ index 0000000..0a298b5
 + getCamera:()=>{try{return JSON.parse($("view3d").dataset.cameraPose||"null");}catch{return null;}},
 + getMap:()=>mapBytes,
 + getGifRange:photoGifRange,onGifRange:showPhotoGifRange,captureGifFrames:capturePhotoGifFrames,
-+ getGifTrackTarget:()=>{const p=followTarget(frame,selected,true);return p?.slot>0&&p.origin?.length===3&&p.origin.every(Number.isFinite)?{slot:p.slot,origin:[...p.origin]}:null;},
++ getGifTrackTarget:()=>{const p=followTarget(frame,selected,true);return p?.slot>0&&p.origin?.length===3&&p.origin.every(Number.isFinite)?{slot:p.slot,origin:[...p.origin],yaw:p.angles?.[1]}:null;},
 + getGifFilename:t=>("replay-"+(meta?.map||"photo")+"-"+Math.max(0,t-(meta?.start??0)).toFixed(3).replace(".","-")+".gif").replace(/[^a-zA-Z0-9._-]/g,"_"),
 + getTarget:()=>{const p=followTarget(frame,selected,true);return p?.origin?.map((v,i)=>i===2?v+16:v)??null;},
 + getFilename:()=>("replay-"+(meta?.map||"photo")+"-"+Math.max(0,time-(meta?.start??0)).toFixed(3).replace(".","-")+".png").replace(/[^a-zA-Z0-9._-]/g,"_"),
@@ -21180,28 +21192,28 @@ index 0000000..b69c9a1
 +}
 diff --git a/web/replay-photo-gif-worker.js b/web/replay-photo-gif-worker.js
 new file mode 100644
-index 0000000..7426667
+index 0000000..d1ecf15
 --- /dev/null
 +++ b/web/replay-photo-gif-worker.js
 @@ -0,0 +1,27 @@
 +// gifenc 1.0.3 (MIT), vendored with license in vendor/.
 +import {GIFEncoder,quantize,applyPalette} from "./vendor/gifenc.js";
 +let gif=null,canvas=null,ctx=null,repeat=0,frames=0;
-+const MAX_BYTES=64*1024*1024;
++const MAX_BYTES=256*1024*1024;
 +self.onmessage=({data:m})=>{
 + try{
 +  if(m.kind==="init"){
-+   if(!Number.isInteger(m.width)||!Number.isInteger(m.height)||m.width<1||m.height<1||Math.max(m.width,m.height)>960)throw Error("Invalid GIF size");
++   if(!Number.isInteger(m.width)||!Number.isInteger(m.height)||m.width<1||m.height<1||Math.max(m.width,m.height)>1920)throw Error("Invalid GIF size");
 +   gif=GIFEncoder();canvas=new OffscreenCanvas(m.width,m.height);ctx=canvas.getContext("2d",{alpha:false,willReadFrequently:true});repeat=m.loop?0:-1;frames=0;
 +   if(!ctx)throw Error("GIF canvas unavailable");
 +   postMessage({id:m.id});
 +  }else if(m.kind==="frame"){
 +   const bitmap=m.bitmap;
-+   try{if(!ctx||frames>=240||bitmap.width!==canvas.width||bitmap.height!==canvas.height)throw Error("Invalid GIF frame");
++   try{if(!ctx||frames>=900||bitmap.width!==canvas.width||bitmap.height!==canvas.height)throw Error("Invalid GIF frame");
 +    ctx.drawImage(bitmap,0,0);const rgba=ctx.getImageData(0,0,canvas.width,canvas.height).data;
 +    const palette=quantize(rgba,256),index=applyPalette(rgba,palette);
 +    gif.writeFrame(index,canvas.width,canvas.height,{palette,delay:m.delay,repeat,dispose:1});frames++;
-+    if(gif.bytesView().byteLength>MAX_BYTES)throw Error("GIF exceeds 64 MiB. Choose a smaller size or range.");
++    if(gif.bytesView().byteLength>MAX_BYTES)throw Error("GIF exceeds 256 MiB. Choose a smaller size or range.");
 +    postMessage({id:m.id,bytes:gif.bytesView().byteLength});
 +   }finally{bitmap.close();}
 +  }else if(m.kind==="finish"){
@@ -21213,12 +21225,12 @@ index 0000000..7426667
 +};
 diff --git a/web/replay-photo-gif.js b/web/replay-photo-gif.js
 new file mode 100644
-index 0000000..9c6eca7
+index 0000000..a5849b1
 --- /dev/null
 +++ b/web/replay-photo-gif.js
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,157 @@
 +import {preciseClock} from "./replay-time.js";
-+const FPS=[10,15,20,24,30],SIZES=[480,640,960],SPEEDS=[.25,.5,1,2],MAX_FRAMES=240,MAX_SECONDS=12;
++const FPS=[10,15,20,24,30],SIZES=[480,640,960,1280,1600,1920],SPEEDS=[.25,.5,1,2],MAX_FRAMES=900,MAX_SECONDS=30;
 +const KEY="cstrike.replay.photo.gif.v1";
 +const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 +export function gifFramePlan({start,end,min,max,fps,size,speed,aspect,loop}){
@@ -21226,12 +21238,36 @@ index 0000000..9c6eca7
 + start=Math.max(start,min);end=Math.min(end,max);
 + const duration=(end-start)/speed,count=Math.ceil(duration*fps-1e-7);
 + if(count<2)throw Error("Select at least two output frames.");
-+ if(duration>MAX_SECONDS+1e-6||count>MAX_FRAMES)throw Error("Maximum 12 seconds or 240 output frames. Shorten the range or reduce FPS.");
++ if(duration>MAX_SECONDS+1e-6||count>MAX_FRAMES)throw Error("Maximum 30 seconds or 900 output frames. Shorten the range or reduce FPS.");
 + const width=Math.max(1,Math.round(aspect>=1?size:size*aspect)),height=Math.max(1,Math.round(aspect>=1?size/aspect:size));
 + // GIF stores centiseconds. Alternate 6/7cs etc. instead of rounding
 + // every individual frame to the same delay (which drifts at 15/24/30fps).
 + const frames=Array.from({length:count},(_,i)=>({time:Math.min(end,start+i*speed/fps),delay:10*(Math.round((i+1)*100/fps)-Math.round(i*100/fps))}));
 + return {start,end,width,height,fps,speed,loop:!!loop,frames,seconds:frames.reduce((n,f)=>n+f.delay,0)/1000};
++}
++const wrapAngle=a=>((a+180)%360+360)%360-180;
++export function createGifCameraTrack(spec,anchor,rotate=false,bounce=0){
++ const base=spec.pose,offset=base.origin.map((v,k)=>v-anchor.origin[k]),yaw=anchor.yaw;
++ let target=0,angle=0,velocity=0,lastYaw=yaw,lastOrigin=[...anchor.origin],first=true;
++ const strength=clamp(Number(bounce)||0,0,100)/100;
++ return (actor,dt)=>{
++  if(actor?.origin?.length===3&&actor.origin.every(Number.isFinite))lastOrigin=[...actor.origin];
++  if(rotate&&Number.isFinite(actor?.angles?.[1])){
++   target+=wrapAngle(actor.angles[1]-lastYaw);lastYaw=actor.angles[1];
++  }
++  if(!rotate){angle=0;}
++  else if(first||strength===0){angle=target;velocity=0;}
++  else {
++   // Underdamped angular spring, integrated at fixed steps irrespective of
++   // export throughput. No discontinuity when angles cross ±180°.
++   const omega=18-9*strength,zeta=1-.48*strength;
++   const steps=Math.max(1,Math.ceil(dt*240)),step=dt/steps;
++   for(let j=0;j<steps;j++){velocity+=(omega*omega*(target-angle)-2*zeta*omega*velocity)*step;angle+=velocity*step;}
++  }
++  first=false;
++  const r=angle*Math.PI/180,c=Math.cos(r),sn=Math.sin(r);
++  return {...spec,pose:{...base,origin:[lastOrigin[0]+c*offset[0]-sn*offset[1],lastOrigin[1]+sn*offset[0]+c*offset[1],lastOrigin[2]+offset[2]],angles:[base.angles[0],wrapAngle(base.angles[1]+angle),base.angles[2]]}};
++ };
 +}
 +function createEncoder(plan,signal){
 + const worker=new Worker(new URL("./replay-photo-gif-worker.js",import.meta.url),{type:"module"});
@@ -21257,51 +21293,74 @@ index 0000000..9c6eca7
 +const button=(id,label,fn)=>{const b=el("button",{id,type:"button"},label);b.onclick=fn;return b;};
 +export function createPhotoGif(root,{getRange,getAspect,getSpec,getTrackTarget,captureFrames,getFilename,onRange,onNotice,onBusy,onAvailability}){
 + let prefs={};try{prefs=JSON.parse(localStorage.getItem(KEY)||"{}")||{};}catch{}
-+ let start=null,end=null,scope=null,active=false,selected=false,job=null;
++ let start=null,end=null,scope=null,active=false,selected=false,job=null,preview=null,anchor=null;
 + const fields=[];
 + const hint=el("small",{class:"photo-gif-hint"},"Scrub the replay, then set the beginning and end. All lens and color settings apply. The selected range is marked on the timeline.");
 + root.append(hint);
 + const timeRow=(id,label,action)=>{
 +  const wrap=el("div",{class:"photo-gif-time"}),own=el("label",{for:id},label),input=el("input",{id,type:"number",min:0,step:".001","aria-label":label+" (seconds)"});
-+  const mark=button(id+"-mark","Set "+label.toLowerCase(),()=>{const r=getRange();if(r){action(r.time);refresh();}});
++  const mark=button(id+"-mark","Set "+label.toLowerCase(),()=>{const r=getRange();if(r){action(r.time);invalidate();refresh();}});
 +  own.append(input);wrap.append(own,mark);root.append(wrap);fields.push(input,mark);
-+  input.onchange=()=>{const r=getRange();if(r&&input.value!==""&&Number.isFinite(Number(input.value)))action(clamp(r.min+Number(input.value),r.min,r.max));input.blur();refresh();};
++  input.onchange=()=>{const r=getRange();if(r&&input.value!==""&&Number.isFinite(Number(input.value)))action(clamp(r.min+Number(input.value),r.min,r.max));input.blur();invalidate();refresh();};
 +  return input;
 + };
 + const inTime=timeRow("photoGifStart","Start",v=>start=v),outTime=timeRow("photoGifEnd","End",v=>end=v);
-+ const useLoop=button("photoGifUseAB","Use A–B selection",()=>{const r=getRange();if(r?.loop){start=r.loop.a;end=r.loop.b;refresh();}});fields.push(useLoop);root.append(useLoop);
++ const useLoop=button("photoGifUseAB","Use A–B selection",()=>{const r=getRange();if(r?.loop){start=r.loop.a;end=r.loop.b;invalidate();refresh();}});fields.push(useLoop);root.append(useLoop);
 + function select(id,label,values,labels,value){
 +  const row=el("label",{class:"photo-select"},label),input=el("select",{id,"aria-label":label});
-+  values.forEach((v,i)=>input.append(el("option",{value:v},labels[i])));input.value=String(values.includes(value)?value:values[0]);row.append(input);root.append(row);fields.push(input);input.onchange=()=>{persist();refresh();};return input;
++  values.forEach((v,i)=>input.append(el("option",{value:v},labels[i])));input.value=String(values.includes(value)?value:values[0]);row.append(input);root.append(row);fields.push(input);input.onchange=()=>{invalidate();persist();refresh();};return input;
 + }
 + const fps=select("photoGifFps","Frame rate",FPS,FPS.map(v=>v+" FPS"),FPS.includes(prefs.fps)?prefs.fps:15);
 + const size=select("photoGifSize","Long edge",SIZES,SIZES.map(v=>v+" px"),SIZES.includes(prefs.size)?prefs.size:640);
 + const speed=select("photoGifSpeed","Animation speed",SPEEDS,["¼×","½×","1×","2×"],SPEEDS.includes(prefs.speed)?prefs.speed:1);
-+ const motion=select("photoGifMotion","Camera motion",["fixed","follow"],["Fixed","Follow player"],prefs.motion==="follow"?"follow":"fixed");
-+ motion.title="Fixed camera or translate with the selected player; holds the last known position if a player is missing from the recorded view.";
-+ const repeat=el("input",{id:"photoGifLoop",type:"checkbox"}),repeatRow=el("label",{class:"photo-check"},"Loop forever");repeatRow.prepend(repeat);repeat.checked=prefs.loop!==false;repeat.onchange=()=>{persist();refresh();};root.append(repeatRow);fields.push(repeat);
-+ const detail=el("small",{id:"photoGifDetail",class:"photo-gif-hint",role:"status"}),progress=el("progress",{id:"photoGifProgress",max:1,value:0,hidden:""}),status=el("small",{id:"photoGifStatus",class:"photo-gif-hint",role:"status"}),exportButton=button("photoGifExport","Export GIF",()=>void run()),cancelButton=button("photoGifCancel","Cancel",()=>cancel("GIF export canceled"));
-+ cancelButton.hidden=true;root.append(detail,exportButton,progress,cancelButton,status);
-+ function persist(){try{localStorage.setItem(KEY,JSON.stringify({fps:Number(fps.value),size:Number(size.value),speed:Number(speed.value),loop:repeat.checked,motion:motion.value}));}catch{}}
++ const motion=select("photoGifMotion","Camera motion",["fixed","follow","angle"],["Fixed","Follow player","Follow player angle"],prefs.motion);
++ motion.title="Follow player angle orbits with the recorded player yaw, retaining the relative composition.";
++ const bounceRow=el("label",{class:"photo-slider"}),bounceHeader=el("span",{},"Camera bounce"),bounceValue=el("output"),bounce=el("input",{id:"photoGifBounce",type:"range",min:0,max:100,step:5,"aria-label":"Camera bounce"});
++ bounceHeader.append(bounceValue);bounceRow.append(bounceHeader,bounce);root.append(bounceRow);bounce.value=String(clamp(Number(prefs.bounce)||0,0,100));fields.push(bounce);
++ bounce.oninput=()=>{invalidate();persist();refresh();};
++ const anchorRow=el("div",{class:"photo-gif-anchor"}),anchorButton=button("photoGifAnchor","Anchor current view",()=>{const r=getRange(),target=getTrackTarget();if(r&&target){anchor={...target,time:r.time};invalidate();refresh();}}),anchorHint=el("small",{class:"photo-gif-hint"});
++ anchorRow.append(anchorButton,anchorHint);root.append(anchorRow);fields.push(anchorButton);
++ const repeat=el("input",{id:"photoGifLoop",type:"checkbox"}),repeatRow=el("label",{class:"photo-check"},"Loop forever");repeatRow.prepend(repeat);repeat.checked=prefs.loop!==false;repeat.onchange=()=>{invalidate();persist();refresh();};root.append(repeatRow);fields.push(repeat);
++ const detail=el("small",{id:"photoGifDetail",class:"photo-gif-hint",role:"status"}),progress=el("progress",{id:"photoGifProgress",max:1,value:0,hidden:""}),status=el("small",{id:"photoGifStatus",class:"photo-gif-hint",role:"status"}),exportButton=button("photoGifExport","Export GIF",()=>void run()),previewButton=button("photoGifPreview","Preview GIF",()=>void run(true)),cancelButton=button("photoGifCancel","Cancel",()=>cancel("GIF export canceled"));
++ const actions=el("div",{class:"photo-inline"});actions.append(previewButton,exportButton);
++ const previewBox=el("div",{class:"photo-gif-preview",hidden:""}),previewImage=el("img",{id:"photoGifPreviewImage",alt:"Rendered GIF preview"}),previewMeta=el("small",{class:"photo-gif-hint"});
++ const expanded=el("dialog",{id:"photoGifExpanded","aria-label":"GIF preview"}),largeImage=el("img",{alt:"Rendered GIF preview at larger size"}),largeActions=el("div",{class:"photo-inline"});
++ function replayImage(){if(!preview)return;URL.revokeObjectURL(preview.url);preview.url=URL.createObjectURL(preview.blob);previewImage.src=preview.url;if(expanded.open)largeImage.src=preview.url;}
++ const replay=button("photoGifReplay","Replay",replayImage),enlarge=button("photoGifEnlarge","Enlarge",()=>{if(preview){largeImage.src=preview.url;expanded.showModal();}});
++ largeActions.append(button("photoGifLargeReplay","Replay",replayImage),button("photoGifLargeSave","Download GIF",download),button("photoGifLargeClose","Close",()=>expanded.close()));
++ expanded.append(largeImage,largeActions);expanded.addEventListener("keydown",e=>e.stopPropagation());expanded.addEventListener("close",()=>largeImage.removeAttribute("src"));
++ const previewActions=el("div",{class:"photo-inline"});previewActions.append(replay,enlarge);previewBox.append(previewImage,previewMeta,previewActions);
++ cancelButton.hidden=true;root.append(detail,actions,progress,cancelButton,status,previewBox,expanded);
++ function invalidate(){if(!preview)return;if(expanded.open)expanded.close();largeImage.removeAttribute("src");URL.revokeObjectURL(preview.url);preview=null;previewImage.removeAttribute("src");previewBox.hidden=true;exportButton.textContent="Export GIF";status.textContent="Preview needs an update";}
++ function download(){if(!preview)return;el("a",{href:preview.url,download:preview.filename}).click();status.textContent=preview.label.replace("GIF ready","GIF saved");onNotice("GIF exported");}
++ function persist(){try{localStorage.setItem(KEY,JSON.stringify({fps:Number(fps.value),size:Number(size.value),speed:Number(speed.value),loop:repeat.checked,motion:motion.value,bounce:Number(bounce.value)}));}catch{}}
 + function plan(){
 +  const r=getRange();if(!r?.ready)throw Error("Wait until the demo has finished decoding.");
 +  const p=gifFramePlan({start,end,min:r.min,max:r.max,fps:Number(fps.value),size:Number(size.value),speed:Number(speed.value),aspect:getAspect(),loop:repeat.checked});
-+  const target=motion.value==="follow"?getTrackTarget():null;if(motion.value==="follow"&&!target)throw Error("Select a player with a recorded position to follow.");return {...p,track:target};
++  const target=motion.value!=="fixed"?(anchor||getTrackTarget()):null;
++  if(motion.value!=="fixed"&&!target)throw Error("Select a player with a recorded position to follow.");
++  if(motion.value==="angle"&&!Number.isFinite(target?.yaw))throw Error("The selected player has no recorded angle.");
++  return {...p,track:target,rotate:motion.value==="angle",bounce:Number(bounce.value)};
 + }
++ function signature(p){const {frames,...options}=p;return JSON.stringify(options);}
 + function refresh(){
 +  if(!active)return;const r=getRange();if(!r)return;
-+  if(scope!==r.scope||start===null||end===null){scope=r.scope;start=clamp(r.time,r.min,Math.max(r.min,r.max-3));end=Math.min(r.max,start+3);}
++  if(scope!==r.scope||start===null||end===null){scope=r.scope;anchor=null;invalidate();start=clamp(r.time,r.min,Math.max(r.min,r.max-3));end=Math.min(r.max,start+3);}
 +  start=clamp(start,r.min,r.max);end=clamp(end,r.min,r.max);
 +  for(const [input,value] of [[inTime,start],[outTime,end]]){input.max=String(r.max-r.min);if(document.activeElement!==input||job)input.value=(value-r.min).toFixed(3);}
 +  for(const input of fields)input.disabled=!!job;
 +  useLoop.disabled=!!job||!r.loop;
-+  try{const p=plan();detail.textContent=preciseClock(start-r.min)+" – "+preciseClock(end-r.min)+" · "+p.width+" × "+p.height+" · "+p.frames.length+" frames · "+p.seconds.toFixed(2)+" s";exportButton.disabled=!!job;onAvailability(!job);}
-+  catch(error){detail.textContent=error.message;exportButton.disabled=true;onAvailability(false);}
++  bounceRow.hidden=motion.value!=="angle";bounceValue.textContent=bounce.value==="0"?"Locked":bounce.value+"%";
++  anchorRow.hidden=motion.value==="fixed";anchorButton.disabled=!!job||!getTrackTarget();
++  anchorHint.textContent=anchor?"Anchored at "+preciseClock(anchor.time-r.min)+" · player "+anchor.slot:"Uses the current playhead and selected player. Anchor before scrubbing.";
++  previewButton.disabled=!!job;
++  try{const p=plan();if(preview&&preview.key!==signature(p))invalidate();detail.textContent=preciseClock(start-r.min)+" – "+preciseClock(end-r.min)+" · "+p.width+" × "+p.height+" · "+p.frames.length+" frames · "+p.seconds.toFixed(2)+" s · max "+Math.min(MAX_SECONDS,MAX_FRAMES/p.fps)+" s output";exportButton.disabled=!!job;onAvailability(!job);}
++  catch(error){detail.textContent=error.message;exportButton.disabled=true;previewButton.disabled=true;onAvailability(false);}
 +  onRange(selected&&end>start?{start,end,min:r.min,max:r.max}:null);
 + }
 + function cancel(reason="GIF export canceled"){if(!job)return;job.reason=reason;job.controller.abort();status.textContent=reason+"…";}
-+ async function run(){
-+  if(job||!active)return;let p,spec;
++ async function run(previewOnly=false){
++  if(job||!active)return;if(preview&&!previewOnly){download();return;}invalidate();let p,spec;
 +  try{p=plan();spec=getSpec();if(!spec)throw Error("Photo camera not ready.");}catch(error){status.textContent=error.message;return;}
 +  const current={controller:new AbortController(),reason:"GIF export canceled"};job=current;const signal=current.controller.signal;
 +  let encoder;
@@ -21315,18 +21374,21 @@ index 0000000..9c6eca7
 +   });
 +   const result=await encoder.finish();
 +   if(signal.aborted||!active||job!==current)throw Error(current.reason);
-+   const url=URL.createObjectURL(new Blob([result.bytes],{type:"image/gif"})),a=el("a",{href:url,download:getFilename(p.start)});
-+   a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
-+   status.textContent="GIF saved · "+p.width+" × "+p.height+" · "+result.frames+" frames · "+(result.bytes.byteLength/1048576).toFixed(1)+" MiB";
-+   onNotice("GIF exported");
++   const blob=new Blob([result.bytes],{type:"image/gif"}),url=URL.createObjectURL(blob);
++   const label="GIF ready · "+p.width+" × "+p.height+" · "+result.frames+" frames · "+(result.bytes.byteLength/1048576).toFixed(1)+" MiB";
++   preview={url,blob,key:signature(p),filename:getFilename(p.start),label};
++   previewImage.src=url;previewBox.hidden=false;previewMeta.textContent=label;exportButton.textContent="Download GIF";
++   status.textContent=label;onNotice("GIF preview ready");
++   if(!previewOnly)download();else previewBox.scrollIntoView({block:"nearest"});
++
 +  }catch(error){status.textContent=signal.aborted?current.reason:"GIF export failed · "+String(error.message||error);}
 +  finally{encoder?.close();if(job===current){job=null;cancelButton.hidden=true;progress.hidden=true;onBusy(false);if(active)refresh();}}
 + }
-+ return {get busy(){return !!job;},get canExport(){return !exportButton.disabled;},run,open(){active=true;refresh();},close(){active=false;selected=false;onRange(null);cancel();},select(v){selected=v;if(active)refresh();},refresh,cancel};
++ return {get busy(){return !!job;},get canExport(){return !exportButton.disabled;},run,open(){active=true;refresh();},close(){active=false;selected=false;onRange(null);cancel();invalidate();},select(v){selected=v;if(active)refresh();},refresh,cancel,invalidate, get hasPreview(){return !!preview;}};
 +}
 diff --git a/web/replay-photo-mode.js b/web/replay-photo-mode.js
 new file mode 100644
-index 0000000..11a356a
+index 0000000..cd67919
 --- /dev/null
 +++ b/web/replay-photo-mode.js
 @@ -0,0 +1,199 @@
@@ -21392,8 +21454,8 @@ index 0000000..11a356a
 + document.addEventListener("fullscreenchange",layoutPanel);
 + function syncExportButton(){
 +  const isGif=selectedTab==="gif",busy=gif.busy;
-+  save.textContent=busy?"Cancel":isGif?"GIF":"PNG";save.setAttribute("aria-label",busy?"Cancel GIF export":isGif?"Export animation GIF":"Export photo PNG");
-+  save.title=busy?"Cancel GIF export":isGif?"Export GIF animation":"Export PNG · Enter";
++  save.textContent=busy?"Cancel":isGif?gif.hasPreview?"Save GIF":"GIF":"PNG";save.setAttribute("aria-label",busy?"Cancel GIF export":isGif?"Export animation GIF":"Export photo PNG");
++  save.title=busy?"Cancel GIF export":isGif?gif.hasPreview?"Download rendered GIF":"Export GIF animation":"Export PNG · Enter";
 +  save.disabled=busy?false:isGif?!gif.canExport:exportRevision!==null;
 + }
 + function showSettings(show){settingsVisible=show;body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
@@ -21406,7 +21468,7 @@ index 0000000..11a356a
 +  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
 + }
 + function changed({moving=false}={}){
-+  if(!active())return;gif.cancel("GIF canceled · photo settings changed");
++  if(!active())return;gif.cancel("GIF canceled · photo settings changed");gif.invalidate();
 +  revision++;if(exportRevision!==null){exportRevision=null;notify("Export canceled · settings changed");}
 +  clearTimeout(settleTimer);draft=!!(moving&&optics.dof&&!bypass);
 +  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
@@ -21525,7 +21587,7 @@ index 0000000..11a356a
 +   else if(exportRevision===null&&spec.revision===revision){syncExportButton();notify((draft?"Moving · sharp preview":result.photoSamples>1?result.photoSamples+" aperture samples · preview":"Sharp preview")+" · "+canvas.width+" × "+canvas.height);}
 +  }finally{bitmap.close();}
 + }
-+ function timeChanged(){if(!active())return;gif.cancel("GIF canceled · replay time changed");gif.refresh();revision++;if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
++ function timeChanged(){if(!active())return;gif.cancel("GIF canceled · replay time changed");gif.invalidate();gif.refresh();revision++;if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
 + function fail(error){if(!active())return;exportRevision=null;syncExportButton();canvas.hidden=true;notify("Photo effect unavailable · "+String(error?.message||error));onNotice("Photo capture unavailable; exit Photo Mode to resume");}
 + return {get active(){return active();},get gifBusy(){return gif.busy;},refreshGif:()=>gif.refresh(),enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
 +}
@@ -25223,10 +25285,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..3c41f9e
+index 0000000..ca1961f
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3368 @@
+@@ -0,0 +1,3379 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -28595,6 +28657,17 @@ index 0000000..3c41f9e
 +#viewer #photoGifProgress{width:100%;height:8px;accent-color:#74c9a6}
 +#viewer :is(#photoGifProgress,#photoGifCancel,#photoGifRange,.photo-select)[hidden]{display:none!important}
 +#viewer #photoGifRange{position:absolute;height:6px;bottom:0;z-index:5;pointer-events:none;border:1px solid #b5f6df;border-top:0;border-radius:0 0 2px 2px;background:#74c9a68c;box-sizing:border-box}
++
++#viewer .photo-gif-preview{display:grid;gap:6px;min-width:0}
++#viewer .photo-gif-preview img{display:block;width:100%;height:auto;max-height:240px;object-fit:contain;background:#0d1620;border-radius:4px}
++#viewer .photo-gif-anchor{display:grid;gap:4px}
++#viewer :is(.photo-gif-preview,.photo-gif-anchor,.photo-slider)[hidden]{display:none!important}
++#viewer #photoGifPreview{background:#1d3448;border-color:#42708d;color:#c5e7ff}
++
++#viewer #photoGifExpanded{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:max-content;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);padding:10px;border:1px solid #3b5064;border-radius:8px;background:#141d29;color:#e3edf6;overflow:auto}
++#viewer #photoGifExpanded::backdrop{background:#000b}
++#viewer #photoGifExpanded img{display:block;max-width:calc(100vw - 46px);max-height:calc(100dvh - 100px);object-fit:contain}
++#viewer #photoGifExpanded .photo-inline{justify-content:flex-end;margin-top:8px}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -35127,10 +35200,10 @@ index 0000000..c3bf2f2
 +console.log("PASS bounded frame interval math, slowest 1%, late threshold, no fabricated samples");
 diff --git a/web/test-photo-gif-browser.mjs b/web/test-photo-gif-browser.mjs
 new file mode 100644
-index 0000000..ea6de4e
+index 0000000..77b97e2
 --- /dev/null
 +++ b/web/test-photo-gif-browser.mjs
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,82 @@
 +import {chromium} from 'playwright';
 +import assert from 'node:assert/strict';
 +import {readFile} from 'node:fs/promises';
@@ -35178,16 +35251,22 @@ index 0000000..ea6de4e
 +  await p.locator('[data-photo-tab=gif]').click();
 +  await p.locator('#photoGifStart-mark').click();
 +  await setTime(base+4.6);await p.locator('#photoGifEnd-mark').click();
-+  await p.locator('#photoGifSize').selectOption('480');await p.locator('#photoGifFps').selectOption('10');
-+  await p.locator('#photoGifMotion').selectOption(fixed?'fixed':'follow');
++  const size=process.env.REPLAY_GIF_SIZE||'480';await p.locator('#photoGifSize').selectOption(size);await p.locator('#photoGifFps').selectOption('10');
++  await p.locator('#photoGifMotion').selectOption(fixed?'fixed':'angle');
++  if(!fixed){await p.locator('#photoGifBounce').evaluate(e=>{e.value='65';e.dispatchEvent(new Event('input',{bubbles:true}));});await p.locator('#photoGifAnchor').click();}
 +  assert(await p.locator('#photoGifRange').isVisible());
 +  if(mobile)await p.locator('#photoGifLoop').uncheck();
 +  const before=await p.locator('#seek').inputValue(),beforePose=await p.locator('#view3d').evaluate(v=>JSON.parse(v.dataset.cameraPose));
 +  await p.screenshot({path:'/tmp/replay-gif-'+backend+'-'+thread+'-ui.png'});
-+  const download=p.waitForEvent('download',{timeout:150000});await p.locator('#photoExport').click();
++  await p.locator('#photoGifPreview').click();
++  await p.waitForFunction(()=>document.querySelector('#photoGifPreviewImage').complete&&document.querySelector('#photoGifPreviewImage').naturalWidth>0,null,{timeout:150000});
++  const previewBytes=await p.locator('#photoGifPreviewImage').evaluate(async e=>Array.from(new Uint8Array(await (await fetch(e.src)).arrayBuffer())));
++  await p.locator('#photoGifEnlarge').click();assert(await p.locator('#photoGifExpanded').isVisible());
++  await p.keyboard.press('Escape');assert(!await p.locator('#photoGifExpanded').isVisible());assert(await p.locator('#photoPanel').isVisible());
++  const download=p.waitForEvent('download',{timeout:150000});await p.locator('#photoGifExport').click();
 +  const file=await download,path='/tmp/replay-gif-'+backend+'-'+thread+(fixed?'-fixed':'')+'.gif';await file.saveAs(path);
-+  const bytes=await readFile(path);assert.equal(bytes.subarray(0,6).toString(),'GIF89a');assert.equal(bytes[bytes.length-1],0x3b);
-+  assert.equal(Math.max(bytes.readUInt16LE(6),bytes.readUInt16LE(8)),480);
++  const bytes=await readFile(path);assert.deepEqual(bytes,Buffer.from(previewBytes));assert.equal(bytes.subarray(0,6).toString(),'GIF89a');assert.equal(bytes[bytes.length-1],0x3b);
++  assert.equal(Math.max(bytes.readUInt16LE(6),bytes.readUInt16LE(8)),Number(size));
 +  assert.equal(bytes.includes(Buffer.from('NETSCAPE2.0')),!mobile);
 +  assert.equal(await p.locator('#seek').inputValue(),before);
 +  await p.waitForFunction(p=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose);return c.origin.every((v,i)=>Math.abs(v-p.origin[i])<.01)&&c.projectionFov===p.projectionFov},beforePose,{timeout:120000});
@@ -35195,7 +35274,7 @@ index 0000000..ea6de4e
 +  await p.locator('#photoGifStatus').waitFor({state:'visible'});assert((await p.locator('#photoGifStatus').textContent()).includes('6 frames'));
 +  if(!mobile){
 +   // Cancel an active longer export, verify no second download and usable controls.
-+   await set('#photoGifEnd',6);
++   await set('#photoGifEnd',6);assert(!await p.locator('#photoGifPreviewImage').isVisible());
 +   let count=0;p.on('download',()=>count++);
 +   await p.locator('#photoExport').click();await p.locator('#photoGifCancel').waitFor({state:'visible'});
 +   await p.locator('#photoGifCancel').click();await p.waitForFunction(()=>document.querySelector('#photoGifCancel').hidden,null,{timeout:120000});
@@ -35209,13 +35288,13 @@ index 0000000..ea6de4e
 +}finally{await b.close()}
 diff --git a/web/test-photo-gif.mjs b/web/test-photo-gif.mjs
 new file mode 100644
-index 0000000..ea15f9a
+index 0000000..d27e39a
 --- /dev/null
 +++ b/web/test-photo-gif.mjs
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,44 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
-+import {gifFramePlan} from './replay-photo-gif.js';
++import {gifFramePlan,createGifCameraTrack} from './replay-photo-gif.js';
 +const base={start:5,end:6,min:0,max:50,fps:15,size:640,speed:1,aspect:16/9,loop:true};
 +test('GIF plan has deterministic timing and preserves viewport aspect',()=>{
 + for (const fps of [10,15,20,24,30]){
@@ -35226,10 +35305,36 @@ index 0000000..ea15f9a
 + const half=gifFramePlan({...base,speed:.5,aspect:9/16,loop:false});assert.equal(half.frames.length,30);assert.equal(half.seconds,2);assert.equal(half.width,360);assert.equal(half.height,640);assert.equal(half.loop,false);
 +});
 +test('GIF rejects malformed or oversized work before allocating frames',()=>{
-+ for(const bad of [{start:-1},{end:51},{end:5},{end:5.001},{fps:0},{size:4000},{aspect:NaN},{speed:0},{end:18},{fps:30,end:15},{speed:.25,end:9}]){
++ for(const bad of [{start:-1},{end:51},{end:5},{end:5.001},{fps:0},{size:4000},{aspect:NaN},{speed:0},{end:36},{fps:30,end:35.1},{speed:.25,end:13}]){
 +  assert.throws(()=>gifFramePlan({...base,...bad}));
 + }
-+ assert.equal(gifFramePlan({...base,end:17,fps:20}).frames.length,240);
++ assert.equal(gifFramePlan({...base,end:35,fps:30,size:1920}).frames.length,900);
++ const hd=gifFramePlan({...base,size:1920});assert.equal(hd.width,1920);assert.equal(hd.height,1080);
++});
++
++const spec={pose:{origin:[-10,0,20],angles:[12,10,3],fov:75},optics:{}};
++const anchor={origin:[0,0,0],yaw:0};
++test('angle follow rotates offset and camera while preserving pitch, roll, FOV',()=>{
++ const track=createGifCameraTrack(spec,anchor,true,0);
++ const result=track({origin:[100,100,10],angles:[0,90,0]},.1).pose;
++ assert(Math.abs(result.origin[0]-100)<1e-8);assert(Math.abs(result.origin[1]-90)<1e-8);
++ assert.deepEqual(result.angles,[12,100,3]);assert.equal(result.origin[2],30);assert.equal(result.fov,75);
++ const held=track(null,.1).pose;assert.deepEqual(held,result);
++ const translated=createGifCameraTrack(spec,anchor,false,0)({origin:[100,100,10],angles:[0,90,0]},.1).pose;
++ assert.deepEqual(translated.origin,[90,100,30]);assert.deepEqual(translated.angles,spec.pose.angles);
++});
++test('spring uses short angular path and settles deterministically',()=>{
++ function sequence(){
++  const rig=createGifCameraTrack(spec,{...anchor,yaw:179},true,75);
++  rig({origin:[0,0,0],angles:[0,179,0]},1/30);
++  const a=rig({origin:[0,0,0],angles:[0,-179,0]},1/30).pose.angles[1];
++  assert(a>10&&a<12);
++  const b=rig({origin:[0,0,0],angles:[0,-90,0]},1/30).pose.angles[1];
++  assert(b>10&&b<101);
++  let u;for(let i=0;i<90;i++)u=rig({origin:[0,0,0],angles:[0,-90,0]},1/30).pose.angles[1];
++  assert(Math.abs(u-101)<.001);return [a,b,u];
++ }
++ assert.deepEqual(sequence(),sequence());
 +});
 diff --git a/web/test-photo-mode-browser.mjs b/web/test-photo-mode-browser.mjs
 new file mode 100644
