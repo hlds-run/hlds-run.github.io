@@ -1023,6 +1023,15 @@ The Path inspector edits the selected key's time, value and outgoing easing
 (Linear, Ease in, Ease out, Ease in out, Hold). Discrete switches and shapes
 are held until the next key. Yaw/roll use the shortest angular path.
 
+**Auto Key** is enabled by default when opening Path or expanding the Camera
+lane (and when reopening a recording with authored keys). The red Auto button
+beside Camera and the Path checkbox share the same state; an explicit choice
+is remembered. Scrub, then edit Camera, Lens, or Grade settings, drag the view,
+move with WASD/touch, or change FOV with the wheel. Only changed parameters
+receive a key at the playhead; repeated edits replace that key and retain its
+outgoing easing. Playback/scrubbing never writes keys. Disable Auto Key for
+unrecorded photo composition; manual key controls still work.
+
 Play camera previews the authored interval in Photo Mode, using fewer aperture
 samples for interactive playback while preserving all parameters. Use path for
 clip selects the interval and Camera keyframes source; MP4/WebM/GIF renders use
@@ -1041,7 +1050,7 @@ map focus picking uses the same coordinate map. The original source frames
 are not altered.
 
 Tests: `node --test web/test-photo-keyframes.mjs` and
-`web/test-photo-keyframes-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
+`web/test-photo-keyframes-browser.mjs` and `web/test-photo-autokey-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
 for renderer and mobile combinations).
 
 #### Clip export: MP4, WebM and GIF

@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..3dc09dd
+index 0000000..97f908a
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,787 @@
+@@ -0,0 +1,796 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -11025,6 +11025,15 @@ index 0000000..3dc09dd
 +(Linear, Ease in, Ease out, Ease in out, Hold). Discrete switches and shapes
 +are held until the next key. Yaw/roll use the shortest angular path.
 +
++**Auto Key** is enabled by default when opening Path or expanding the Camera
++lane (and when reopening a recording with authored keys). The red Auto button
++beside Camera and the Path checkbox share the same state; an explicit choice
++is remembered. Scrub, then edit Camera, Lens, or Grade settings, drag the view,
++move with WASD/touch, or change FOV with the wheel. Only changed parameters
++receive a key at the playhead; repeated edits replace that key and retain its
++outgoing easing. Playback/scrubbing never writes keys. Disable Auto Key for
++unrecorded photo composition; manual key controls still work.
++
 +Play camera previews the authored interval in Photo Mode, using fewer aperture
 +samples for interactive playback while preserving all parameters. Use path for
 +clip selects the interval and Camera keyframes source; MP4/WebM/GIF renders use
@@ -11043,7 +11052,7 @@ index 0000000..3dc09dd
 +are not altered.
 +
 +Tests: `node --test web/test-photo-keyframes.mjs` and
-+`web/test-photo-keyframes-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
++`web/test-photo-keyframes-browser.mjs` and `web/test-photo-autokey-browser.mjs` (same Dust II fixtures; REPLAY_KEY_CASES
 +for renderer and mobile combinations).
 +
 +#### Clip export: MP4, WebM and GIF
@@ -21592,10 +21601,10 @@ index 0000000..3e4941f
 +}
 diff --git a/web/replay-photo-keyframes.js b/web/replay-photo-keyframes.js
 new file mode 100644
-index 0000000..26d6edc
+index 0000000..b3a6e02
 --- /dev/null
 +++ b/web/replay-photo-keyframes.js
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,173 @@
 +import {preciseClock} from "./replay-time.js";
 +const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 +const wrap=v=>((v+180)%360+360)%360-180;
@@ -21638,6 +21647,19 @@ index 0000000..26d6edc
 + const keys=tracks[id]||=[];const i=keys.findIndex(k=>Math.abs(k.time-time)<.0005);
 + if(i>=0)keys[i]={time,value,easing:d.kind==="discrete"?"hold":easing};else if(keys.length>=MAX_KEYS)return false;else keys.push({time,value,easing:d.kind==="discrete"?"hold":easing});keys.sort((a,b)=>a.time-b.time);return true;
 +}
++// Record only explicitly changed channels. Existing keys retain outgoing
++// easing, and repeat slider/drag events at the playhead replace one key.
++export function autoCameraKeys(tracks,before,after,time){
++ const edits=CAMERA_TRACKS.flatMap(d=>{
++  const a=validValue(d.id,d.read(before)),b=validValue(d.id,d.read(after));
++  if(a===undefined||b===undefined||(typeof b==="number"?Math.abs(d.kind==="angle"?wrap(b-a):b-a)<1e-7:a===b))return [];
++  const existing=tracks[d.id]?.find(k=>Math.abs(k.time-time)<.0005);
++  return [{id:d.id,time:existing?.time??time,value:b,easing:existing?.easing??"linear",existing:!!existing}];
++ });
++ if(!Number.isFinite(time)||edits.some(e=>!e.existing&&(tracks[e.id]?.length||0)>=MAX_KEYS))return null;
++ for(const e of edits)putCameraKey(tracks,e.id,e.time,e.value,e.easing);
++ return edits;
++}
 +export function moveCameraKeys(tracks,ids,from,to){
 + if(!Number.isFinite(to))return false;
 + const changes=ids.flatMap(id=>{const key=tracks[id]?.find(k=>k.time===from);return key?[[id,key]]:[];});
@@ -21647,10 +21669,13 @@ index 0000000..26d6edc
 +const el=(tag,attrs={},text="")=>{const node=document.createElement(tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);node.textContent=text;return node;};
 +const btn=(id,label,fn)=>{const b=el("button",{id,type:"button"},label);b.onclick=fn;return b;};
 +export function createCameraPathEditor(root,{timeline,rail,getRange,getSpec,onSeek,onSelect,onChange,onPreview,onPlay,onPause,onFit,onClip,isBusy,isPlaying}){
-+ let tracks={},scope=null,recording=null,active=false,expanded=false,preview=false,selection=null,lastTime=null,drag=null;
++ let tracks={},scope=null,recording=null,active=false,expanded=false,preview=false,selection=null,lastTime=null,drag=null,autoKey=false,autoChoice=null,saveTimer=null;
++ try{const saved=localStorage.getItem("cstrike.replay.photo.autokey");if(saved!==null)autoChoice=saved==="true";}catch{}
 + const toolbar=el("div",{class:"photo-inline photo-key-actions"}),add=btn("photoKeyAdd","＋ Key all",()=>addKeys()),prev=btn("photoKeyPrev","‹ Key",()=>adjacent(-1)),next=btn("photoKeyNext","Key ›",()=>adjacent(1));
 + toolbar.append(add,prev,next);
-+ const help=el("small",{class:"photo-gif-hint"},"Scrub, compose, then add a key. Expand Camera below the main timeline to key parameters independently.");
++ const help=el("small",{class:"photo-gif-hint"},"Scrub and change any camera, lens or grade setting. Auto Key records the changed channels at the playhead.");
++ const autoInput=el("input",{type:"checkbox",id:"photoAutoKey"}),autoRow=el("label",{class:"photo-check"},"Auto Key");autoRow.prepend(autoInput);
++ autoInput.onchange=()=>setAuto(autoInput.checked,true);
 + const selectedParam=el("select",{id:"photoKeyParameter","aria-label":"Keyframe parameter"});selectedParam.append(el("option",{value:"all"},"All parameters"));for(const d of CAMERA_TRACKS)selectedParam.append(el("option",{value:d.id},d.group+" · "+d.label));
 + const paramRow=el("label",{class:"photo-select"},"Parameter");paramRow.append(selectedParam);
 + const easing=el("select",{id:"photoKeyEase","aria-label":"Keyframe easing"});for(const [k,v] of Object.entries(EASINGS))easing.append(el("option",{value:k},v));
@@ -21666,11 +21691,12 @@ index 0000000..26d6edc
 + const clip=btn("photoKeyClip","Use path for clip",()=>{const times=cameraPathTimes(tracks);if(times.length>=2){setPreview(true);onClip(times[0],times.at(-1));}});
 + const fit=btn("photoKeyFit","Fit keys",()=>{const times=cameraPathTimes(tracks);if(times.length)onFit(times[0],times.at(-1));});
 + const transport=el("div",{class:"photo-inline"});transport.append(play,clip,fit);
-+ root.append(help,toolbar,paramRow,easeRow,timeRow,valueRow,selectionInfo,edit,previewRow,transport);
++ root.append(autoRow,help,toolbar,paramRow,easeRow,timeRow,valueRow,selectionInfo,edit,previewRow,transport);
 + const lane=el("section",{id:"photoCameraLane","aria-label":"Camera animation timeline",hidden:""});
 + const header=el("div",{class:"photo-key-row photo-key-header",role:"group","aria-label":"Camera keyframes"});
-+ const expand=btn("photoKeyExpand","▸ Camera",()=>{expanded=!expanded;render();});expand.setAttribute("aria-expanded","false");
-+ const headerLabel=el("div",{class:"photo-key-label"});headerLabel.append(expand);
++ const expand=btn("photoKeyExpand","▸ Camera",()=>{expanded=!expanded;if(expanded)armAuto();render();});expand.setAttribute("aria-expanded","false");
++ const headerLabel=el("div",{class:"photo-key-label"});const autoToggle=btn("photoAutoKeyToggle","Auto",()=>setAuto(!autoKey,true));autoToggle.title="Auto Key · record changed parameters at the playhead";autoToggle.setAttribute("aria-label","Toggle Auto Key");
++ headerLabel.append(expand,autoToggle);
 + const summary=el("div",{class:"photo-key-diamonds","data-track":"all"});header.append(summary,headerLabel);
 + const detail=el("div",{class:"photo-key-track-scroll",hidden:""});lane.append(header,detail);timeline.append(lane);
 + const trackRows=new Map();
@@ -21688,7 +21714,24 @@ index 0000000..26d6edc
 + function timeAt(e){const r=getRange(),rect=rail.getBoundingClientRect();return r&&rect.width?Math.round((r.min+(r.max-r.min)*clamp((e.clientX-rect.left)/rect.width,0,1))*1000)/1000:null;}
 + function timePct(time){const r=getRange();return r&&r.max>r.min?clamp((time-r.min)/(r.max-r.min)*100,0,100):0;}
 + function selectedKeys(){if(!selection)return [];return idsFor(selection.id).flatMap(id=>(tracks[id]||[]).filter(k=>k.time===selection.time));}
-+ function changed(){saveTracks(recording,tracks);onChange();render();}
++ function flushSave(){clearTimeout(saveTimer);saveTimer=null;saveTracks(recording,tracks);}
++ function changed(){flushSave();onChange();render();}
++ function setAuto(value,explicit=false){autoKey=!!value;if(explicit){autoChoice=autoKey;try{localStorage.setItem("cstrike.replay.photo.autokey",String(autoKey));}catch{}}if(explicit&&autoKey&&cameraPathTimes(tracks).length)setPreview(true);sync();}
++ function armAuto(){if(autoChoice===null)setAuto(true);if(autoKey&&cameraPathTimes(tracks).length)setPreview(true);}
++ function recordAuto(before,after){
++  const r=getRange();if(!active||!autoKey||!r?.ready||isBusy())return false;
++  const t=clamp(Math.round(r.time*1000)/1000,r.min,r.max);
++  const edits=autoCameraKeys(tracks,before,after,t);if(edits===null){selectionInfo.textContent="Maximum "+MAX_KEYS+" keys per parameter.";return false;}
++  if(!edits.length)return true;
++  clearTimeout(saveTimer);saveTimer=setTimeout(()=>{flushSave();if(active&&!drag)render();},180);
++  // A repeated drag or slider update replaces the same key without rebuilding
++  // all 21 rows on every animation frame.
++  const newTime=edits.some(e=>!e.existing),next={id:edits.length===1?edits[0].id:"all",time:edits[0].time};
++  const selectionChanged=selection?.id!==next.id||selection?.time!==next.time;
++  selection=next;selectedParam.value=next.id;
++  setPreview(true);if(newTime||selectionChanged)render();else sync();
++  return true;
++ }
 + function selectKey(id,time,seek=true){selection={id,time};selectedParam.value=id;setPreview(true);if(seek)onSeek(time);onSelect?.();render();}
 + function addKeys(id=selectedParam.value){const r=getRange(),spec=getSpec();if(!active||!r||!spec||isBusy())return;const t=clamp(Math.round(r.time*1000)/1000,r.min,r.max);if(idsFor(id).some(key=>(tracks[key]?.length||0)>=MAX_KEYS&&!tracks[key].some(k=>Math.abs(k.time-t)<.0005))){selectionInfo.textContent="Maximum "+MAX_KEYS+" keys per parameter.";return;}for(const key of idsFor(id))putCameraKey(tracks,key,t,defs.get(key).read(spec),easing.value);selection={id,time:t};selectedParam.value=id;setPreview(true);changed();}
 + function updateSelected(){if(!selection||isBusy())return;const spec=getSpec();if(!spec)return;for(const id of idsFor(selection.id)){const k=tracks[id]?.find(k=>k.time===selection.time);if(k)putCameraKey(tracks,id,k.time,defs.get(id).read(spec),k.easing);}setPreview(true);changed();}
@@ -21711,6 +21754,7 @@ index 0000000..26d6edc
 +  add.textContent=selectedParam.value==="all"?"＋ Key all":"＋ Key "+defs.get(selectedParam.value).label;
 +  for(const b of [add,prev,next,update,remove,clip,play])b.disabled=busy;
 +  update.disabled=remove.disabled=busy||!keys.length;prev.disabled=next.disabled=busy||!times.length;play.disabled=clip.disabled=busy||times.length<2;fit.disabled=busy||!times.length;play.textContent=isPlaying()?"Pause camera":"Play camera";
++  autoInput.checked=autoKey;autoInput.disabled=autoToggle.disabled=busy;autoToggle.setAttribute("aria-pressed",String(autoKey));
 +  selectedParam.disabled=easing.disabled=previewInput.disabled=busy;timeInput.disabled=busy||!keys.length;
 +  if(selection&&r&&document.activeElement!==timeInput)timeInput.value=(selection.time-r.min).toFixed(3);
 +  if(!selection)timeInput.value="";
@@ -21731,15 +21775,15 @@ index 0000000..26d6edc
 + function editValue(value){if(!selection||selection.id==="all"||isBusy())return;const key=tracks[selection.id]?.find(k=>k.time===selection.time);if(!key)return;const v=validValue(selection.id,value);if(v===undefined){sync();return;}key.value=v;setPreview(true);changed();}
 + keyValue.onchange=()=>{if(keyValue.value!=="")editValue(Number(keyValue.value));};keyChoice.onchange=()=>editValue(selection?.id==="dof"?keyChoice.value==="true":keyChoice.value);
 + previewInput.onchange=()=>{setPreview(previewInput.checked);sync();};
-+ function syncRecording(){const r=getRange();if(!r?.ready||!r.recording||r.recording===recording)return false;recording=r.recording;if(!cameraPathTimes(tracks).length)tracks=readSaved(recording,r.min,r.max);else saveTracks(recording,tracks);return true;}
-+ return {open(){const r=getRange();if(scope!==r?.scope){scope=r?.scope;recording=null;tracks={};selection=null;preview=false;}active=true;syncRecording();timeline.dataset.cameraTracks="true";lane.hidden=false;render();},close(){saveTracks(recording,tracks);active=false;lane.hidden=true;delete timeline.dataset.cameraTracks;},get preview(){return preview;},setPreview,edit(){if(preview){preview=false;previewInput.checked=false;sync();}},get tracks(){return tracks;},snapshot(){return structuredClone(tracks);},times:()=>cameraPathTimes(tracks),add:addKeys,render,refresh(){if(active){if(syncRecording())render();else sync();}},updateTime,sync};
++ function syncRecording(){const r=getRange();if(!r?.ready||!r.recording||r.recording===recording)return false;recording=r.recording;if(!cameraPathTimes(tracks).length)tracks=readSaved(recording,r.min,r.max);else saveTracks(recording,tracks);if(autoChoice!==false&&cameraPathTimes(tracks).length)armAuto();return true;}
++ return {open(){const r=getRange();if(scope!==r?.scope){scope=r?.scope;recording=null;tracks={};selection=null;preview=false;autoKey=autoChoice??false;}active=true;syncRecording();timeline.dataset.cameraTracks="true";lane.hidden=false;render();},close(){flushSave();active=false;lane.hidden=true;delete timeline.dataset.cameraTracks;},get preview(){return preview;},get autoKey(){return autoKey;},armAuto,recordAuto,flushSave,setPreview,edit(){if(preview){preview=false;previewInput.checked=false;sync();}},get tracks(){return tracks;},snapshot(){return structuredClone(tracks);},times:()=>cameraPathTimes(tracks),add:addKeys,render,refresh(){if(active){if(syncRecording())render();else sync();}},updateTime,sync};
 +}
 diff --git a/web/replay-photo-mode.js b/web/replay-photo-mode.js
 new file mode 100644
-index 0000000..2fc6537
+index 0000000..e939bea
 --- /dev/null
 +++ b/web/replay-photo-mode.js
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,237 @@
 +import {createCameraPathEditor,sampleCameraPath} from "./replay-photo-keyframes.js";
 +import {createPhotoGif} from "./replay-photo-gif.js";
 +import {BOKEH_SHAPES,PHOTO_DEFAULTS,PHOTO_LOOKS,PHOTO_GRADE_KEYS,blendPhotoLook,normalizePhotoSettings,focusPlaneDistance,warpPhotoUv} from "./replay-photo-optics.js";
@@ -21767,7 +21811,7 @@ index 0000000..2fc6537
 + const tabbar=el("div",{class:"photo-tabs",role:"group","aria-label":"Photo settings"}),pages={};
 + function tab(id,label){const b=button(label,()=>selectTab(id),{"data-photo-tab":id,"aria-pressed":String(id==="camera")});tabbar.append(b);const page=el("div",{class:"photo-settings-page","data-photo-page":id});page.hidden=id!=="camera";pages[id]=page;return page;}
 + const cameraTab=tab("camera","Camera"),pathTab=tab("path","Path"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade"),gifTab=tab("gif","Clip");
-+ function selectTab(id){selectedTab=id;for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));gif.select(id==="gif");resolutionLabel.hidden=id==="gif";syncExportButton();queueSave();}
++ function selectTab(id){if(id==="path")pathEditor.armAuto();selectedTab=id;for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));gif.select(id==="gif");resolutionLabel.hidden=id==="gif";syncExportButton();queueSave();}
 + const status=el("small",{class:"photo-status",role:"status"},"Paused · free lens camera");
 + body.append(tabbar,cameraTab,pathTab,lensTab,gradeTab,gifTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
 + const controls=new Map(),outputs=new Map();
@@ -21785,13 +21829,28 @@ index 0000000..2fc6537
 +  if(pathPlaying){pathPlaying=false;onStopPhoto?.();}
 + }
 +
++ // User edits, not playback or programmatic UI synchronization, enter
++ // this transaction. Sample the current pose before the mutation so only
++ // the channels actually changed by this gesture get keys.
++ function editParameters(mutate,{camera=false,moving=false}={}){
++  if(!active()||gif.busy)return;
++  const before=effectiveSpec(),auto=pathEditor.autoKey&&getGifRange()?.ready;
++  if(auto){
++   if(pathPlaying){pathPlaying=false;onStopPhoto?.();}
++   if(camera&&gif.motion==="first")gif.setMotion("fixed");
++   pose=copy(before.pose);optics={...before.optics};
++  }else freezeAnimation({camera});
++  const result=mutate();if(result===false)return;
++  if(auto&&!pathEditor.recordAuto(before,baseSpec())){pose=copy(before.pose);optics={...before.optics};notify("Could not add key · track limit reached");}
++  changed({moving});
++ }
 + function persist(){
 +  clearTimeout(saveTimer);saveTimer=null;
 +  if(active()){savedPose=copy(pose);savedScope=getMap?.();savedFov=pose.fov;}
 +  try{localStorage.setItem(STORAGE_KEY,JSON.stringify({optics,look,intensity,grid:gridOn,bypass,resolution:Number(resolution.value),tab:selectedTab,fov:savedFov}));}catch{}
 + }
 + function queueSave(){clearTimeout(saveTimer);saveTimer=setTimeout(persist,250);}
-+ window.addEventListener("pagehide",()=>{if(active())persist();});
++ window.addEventListener("pagehide",()=>{if(active()){pathEditor.flushSave();persist();}});
 + const notify=text=>{status.textContent=text;};
 + function layoutPanel(){
 +  if(!active())return;const c=surface.querySelector("#canvas3d")?.getBoundingClientRect(),s=surface.getBoundingClientRect(),v=viewer.getBoundingClientRect();if(!c||!c.height)return;
@@ -21829,7 +21888,7 @@ index 0000000..2fc6537
 +   if(input.type==="checkbox")input.checked=!!value;else if(value!=null&&document.activeElement!==input)input.value=String(Number.isFinite(value)?+value.toFixed(2):value);
 +   if(outputs.has(key))outputs.get(key).textContent=input.type==="range"?String(Number.isFinite(value)?+value.toFixed(2):value??"")+(key==="fov"?"°":key==="focus"?" u":key==="exposure"?" EV":"%"):"";
 +  }
-+  lookSelect.value=pathEditor.preview?"Custom":look;lookStrength.value=String(intensity);lookAmount.textContent=intensity+"%";lookStrengthRow.hidden=pathEditor.preview||look==="Custom";firstPersonButton.setAttribute("aria-pressed",String(gif.motion==="first"));
++  lookSelect.value=look;lookStrength.value=String(intensity);lookAmount.textContent=intensity+"%";lookStrengthRow.hidden=look==="Custom";firstPersonButton.setAttribute("aria-pressed",String(gif.motion==="first"));
 +  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
 + }
 + function changed({moving=false}={}){
@@ -21839,11 +21898,11 @@ index 0000000..2fc6537
 +  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
 +  updateControls();queueSave();onChange();
 + }
-+ function setVal(key,value,move=false){if(!active())return;freezeAnimation({camera:key==="fov"||/^[pa][0-2]$/.test(key)});if(key==="fov")pose.fov=clamp(Number(value),20,160);
++ function setVal(key,value,move=false){editParameters(()=>{if(key==="fov")pose.fov=clamp(Number(value),20,160);
 +  else if(key.startsWith("p")&&key.length===2)pose.origin[Number(key[1])]=clamp(Number(value),-32768,32768);
 +  else if(key.startsWith("a")&&key.length===2)pose.angles[Number(key[1])]=Number(key[1])===0?clamp(Number(value),-89,89):wrap(Number(value));
 +  else {optics[key]=value;if(PHOTO_GRADE_KEYS.includes(key))look="Custom";}
-+  changed({moving:move});
++  },{camera:key==="fov"||/^[pa][0-2]$/.test(key),moving:move});
 + }
 + function range(parent,key,label,min,max,step=1){const row=el("label",{class:"photo-slider"}),header=el("span",{},label),value=el("output"),input=el("input",{type:"range",id:"photo-"+key,min,max,step,"aria-label":label});header.append(value);row.append(header,input);parent.append(row);controls.set(key,input);outputs.set(key,value);input.oninput=()=>setVal(key,Number(input.value),true);input.onchange=()=>setVal(key,Number(input.value));return input;}
 + function triple(parent,keys,labels,title,min,max){const field=el("fieldset",{class:"photo-triplet"}),legend=el("legend",{},title);field.append(legend);
@@ -21860,15 +21919,15 @@ index 0000000..2fc6537
 + cameraTab.append(pad);
 + const cameraTools=el("div",{class:"photo-inline"});
 + const firstPersonButton=button("First-person lens",()=>{gif.setMotion(gif.motion==="first"?"fixed":"first");},{"aria-pressed":"false",title:"Use the recorded eye and weapon camera with image-space optics"});cameraTab.prepend(firstPersonButton);
-+ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();queueSave();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{freezeAnimation({camera:true});pose=copy(initial);changed();});
-+ const currentView=button("Use current view",()=>{freezeAnimation({camera:true});pose={...copy(initial),fov:pose.fov,angles:[initial.angles[0],initial.angles[1],pose.angles[2]]};changed();},{title:"Use the observer view from when Photo Mode opened, retaining FOV, roll, lens and grade"});
++ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();queueSave();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>editParameters(()=>{pose=copy(initial);},{camera:true}));
++ const currentView=button("Use current view",()=>editParameters(()=>{pose={...copy(initial),fov:pose.fov,angles:[initial.angles[0],initial.angles[1],pose.angles[2]]};},{camera:true}),{title:"Use the observer view from when Photo Mode opened, retaining FOV, roll, lens and grade"});
 + cameraTools.append(gridButton,horizon,currentView,resetCamera);cameraTab.append(cameraTools);
 + const dof=el("input",{id:"photo-dof",type:"checkbox"}),dofLabel=el("label",{class:"photo-check"},"Depth of field");dofLabel.prepend(dof);lensTab.append(dofLabel);controls.set("dof",dof);dof.onchange=()=>setVal("dof",dof.checked);
 + const shape=el("select",{id:"photo-shape","aria-label":"Bokeh shape"});for(const key of BOKEH_SHAPES)shape.append(el("option",{value:key},key));
 + const shapeLabel=el("label",{class:"photo-select"},"Bokeh shape");shapeLabel.append(shape);lensTab.append(shapeLabel);controls.set("shape",shape);
-+ shape.onchange=()=>{freezeAnimation();optics.dof=true;setVal("shape",shape.value);};
++ shape.onchange=()=>{const value=shape.value;editParameters(()=>{optics.dof=true;optics.shape=value;});};
 + range(lensTab,"focus","Focus distance",16,4096,1);
-+ const focusAction=button("Focus selected player",()=>{freezeAnimation();const d=focusPlaneDistance(pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}optics.dof=true;setVal("focus",Math.round(d));});
++ const focusAction=button("Focus selected player",()=>{const d=focusPlaneDistance(effectiveSpec().pose,getTarget());if(d==null){notify("No selected player ahead of the lens");return;}editParameters(()=>{optics.dof=true;optics.focus=clamp(Math.round(d),16,4096);});});
 + lensTab.append(focusAction);
 + const pickButton=button("Pick map focus",()=>{pickFocus=!pickFocus;surface.dataset.photoFocusPick=String(pickFocus);pickButton.setAttribute("aria-pressed",String(pickFocus));notify(pickFocus?"Click a static world surface":"Focus selection canceled");},{"aria-pressed":"false"});lensTab.append(pickButton);range(lensTab,"aperture","Aperture strength",0,100);
 + const fish=range(lensTab,"fisheye","Lens distortion",-100,100);fish.title="Pincushion −100 · neutral 0 · barrel/fisheye +100";const fishLabels=el("div",{class:"photo-distortion-labels"});fishLabels.append(el("small",{},"Reverse"),el("small",{},"0"),el("small",{},"Fisheye"));fish.parentElement.append(fishLabels);range(lensTab,"chromatic","Chromatic aberration",0,100);
@@ -21878,14 +21937,14 @@ index 0000000..2fc6537
 + const lookRow=el("label",{class:"photo-select"},"Color look");lookRow.append(lookSelect);gradeTab.append(lookRow);
 + const lookStrengthRow=el("label",{class:"photo-slider"}),lookHeader=el("span",{},"Look intensity"),lookAmount=el("output"),lookStrength=el("input",{id:"photo-look-intensity",type:"range",min:0,max:100,step:1,"aria-label":"Look intensity"});
 + lookHeader.append(lookAmount);lookStrengthRow.append(lookHeader,lookStrength);gradeTab.append(lookStrengthRow);
-+ function applyLook(moving=false){const chosen=look;freezeAnimation();look=chosen;Object.assign(optics,blendPhotoLook(look,intensity));bypass=false;changed({moving});}
++ function applyLook(moving=false){const chosen=look;editParameters(()=>{look=chosen;Object.assign(optics,blendPhotoLook(look,intensity));bypass=false;},{moving});}
 + lookSelect.onchange=()=>{look=lookSelect.value;if(look==="Custom"){updateControls();queueSave();return;}intensity=100;applyLook();};
 + lookStrength.oninput=()=>{intensity=Number(lookStrength.value);applyLook(true);};
 + lookStrength.onchange=()=>{intensity=Number(lookStrength.value);applyLook();};
 + range(gradeTab,"exposure","Exposure",-2,2,.01);range(gradeTab,"contrast","Contrast",50,150,.1);range(gradeTab,"saturation","Saturation",0,200,.1);
 + range(gradeTab,"warmth","Warmth",-100,100,.1);range(gradeTab,"tint","Tint",-100,100,.1);
 + range(gradeTab,"bloom","Bloom / halation",0,100);range(gradeTab,"vignette","Vignette",0,100);range(gradeTab,"grain","Film grain",0,100);
-+ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{freezeAnimation();optics={...PHOTO_DEFAULTS};look="Neutral";intensity=100;bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
++ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>editParameters(()=>{optics={...PHOTO_DEFAULTS};look="Neutral";intensity=100;bypass=false;}));gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
 + const gif=createPhotoGif(gifTab,{getRange:getGifRange,getAspect:()=>{const c=surface.querySelector("#canvas3d");return c.clientWidth/Math.max(1,c.clientHeight);},
 +  getSpec:()=>active()&&exportRevision===null?baseSpec():null,
 +  captureFrames:captureGifFrames,mixAudio:mixClipAudio,getFilename:getGifFilename,getTrackTarget:getGifTrackTarget,getPath:()=>pathEditor.snapshot(),getPathPreview:()=>pathEditor.preview,getFirstPersonSlot,onMotionChange:mode=>{if(active()){if(mode==="path")pathEditor.setPreview(true);else if(mode==="first"){pathEditor.setPreview(pathEditor.times().length>0);}else if(pathEditor.preview){const current=effectiveSpec();pose=copy(current.pose);optics={...current.optics};pathEditor.edit();}changed();}},onRange:onGifRange,onNotice,onAvailability:()=>syncExportButton(),
@@ -21915,20 +21974,20 @@ index 0000000..2fc6537
 + function syncAvailable(available){toggle.hidden=!available;toggle.disabled=!available;if(!available&&active())close(false);}
 + function cancelInputs(){held.clear();touchHeld.clear();drag=null;if(raf!==null)cancelAnimationFrame(raf);raf=null;lastTick=null;}
 + function wakeMovement(){if(raf===null)raf=requestAnimationFrame(moveTick);}
-+ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;freezeAnimation({camera:true});const next=moveFreeCamera(pose,keys,dt);if(next!==pose){pose=next;changed({moving:true});}raf=requestAnimationFrame(moveTick);}
++ function moveTick(now){raf=null;if(!active())return;const keys=new Set([...held,...touchHeld.values()]);if(![...keys].some(k=>!k.startsWith("Shift"))){lastTick=null;return;}const dt=lastTick==null?1/60:(now-lastTick)/1000;lastTick=now;editParameters(()=>{const next=moveFreeCamera(pose,keys,dt);if(next===pose)return false;pose=next;},{camera:true,moving:true});raf=requestAnimationFrame(moveTick);}
 + surface.addEventListener("pointerdown",e=>{if(!active()||e.target.id!=="canvas3d"||e.button!==0&&e.button!==2)return;
-+  if(pickFocus&&e.button===0){if(gif.motion==="first"){notify("Map focus is available in free/keyframed camera mode.");pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");return;}freezeAnimation();e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
++  if(pickFocus&&e.button===0){if(gif.motion==="first"){notify("Map focus is available in free/keyframed camera mode.");pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");return;}e.preventDefault();pickFocus=false;delete surface.dataset.photoFocusPick;pickButton.setAttribute("aria-pressed","false");try{
 +    const bytes=getMap?.();if(!bytes)throw Error("No 3D map loaded");if(bytes!==focusBytes){focusWorld=createMeasurementWorld(bytes);focusBytes=bytes;}
-+    const r=e.target.getBoundingClientRect();let x=e.clientX-r.left,y=e.clientY-r.top;
++    const r=e.target.getBoundingClientRect(),current=effectiveSpec();let x=e.clientX-r.left,y=e.clientY-r.top;
 +    // Invert the displayed radial grading map before tracing a world surface.
-+    if(!bypass&&optics.fisheye){const uv=warpPhotoUv(x/r.width,y/r.height,optics.fisheye);x=uv[0]*r.width;y=uv[1]*r.height;}
-+    const ray=cameraRay(pose,x,y,r.width,r.height),hit=ray&&focusWorld.ray(pose.origin,ray),d=hit&&focusPlaneDistance(pose,hit.point);
-+    if(!d)throw Error("No static surface in front of camera");optics.dof=true;setVal("focus",Math.round(d));
++    if(!bypass&&current.optics.fisheye){const uv=warpPhotoUv(x/r.width,y/r.height,current.optics.fisheye);x=uv[0]*r.width;y=uv[1]*r.height;}
++    const ray=cameraRay(current.pose,x,y,r.width,r.height),hit=ray&&focusWorld.ray(current.pose.origin,ray),d=hit&&focusPlaneDistance(current.pose,hit.point);
++    if(!d)throw Error("No static surface in front of camera");editParameters(()=>{optics.dof=true;optics.focus=clamp(Math.round(d),16,4096);});
 +   }catch(error){notify(error.message);}return;}
-+  freezeAnimation({camera:true});drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
-+ surface.addEventListener("pointermove",e=>{if(!active()||drag?.id!==e.pointerId)return;pose.angles[0]=clamp(pose.angles[0]+(e.clientY-drag.y)*.18,-89,89);pose.angles[1]=wrap(pose.angles[1]-(e.clientX-drag.x)*.18);drag.x=e.clientX;drag.y=e.clientY;changed({moving:true});});
++  drag={id:e.pointerId,x:e.clientX,y:e.clientY};e.target.setPointerCapture?.(e.pointerId);e.preventDefault();});
++ surface.addEventListener("pointermove",e=>{if(!active()||drag?.id!==e.pointerId)return;editParameters(()=>{pose.angles[0]=clamp(pose.angles[0]+(e.clientY-drag.y)*.18,-89,89);pose.angles[1]=wrap(pose.angles[1]-(e.clientX-drag.x)*.18);},{camera:true,moving:true});drag.x=e.clientX;drag.y=e.clientY;});
 + for(const type of ["pointerup","pointercancel","lostpointercapture"])surface.addEventListener(type,e=>{if(drag?.id===e.pointerId)drag=null;});
-+ surface.addEventListener("wheel",e=>{if(!active()||e.target.id!=="canvas3d")return;e.preventDefault();setVal("fov",pose.fov*Math.exp(Math.sign(e.deltaY)*.06),true);},{passive:false});
++ surface.addEventListener("wheel",e=>{if(!active()||e.target.id!=="canvas3d")return;e.preventDefault();setVal("fov",effectiveSpec().pose.fov*Math.exp(Math.sign(e.deltaY)*.06),true);},{passive:false});
 + surface.addEventListener("contextmenu",e=>{if(active()&&e.target.id==="canvas3d")e.preventDefault();});
 + window.addEventListener("blur",cancelInputs);document.addEventListener("visibilitychange",()=>{if(document.hidden){cancelInputs();gif.cancel("Clip canceled · tab hidden");}});
 + function handleKey(e){
@@ -21940,7 +21999,7 @@ index 0000000..2fc6537
 +  if(flyKeys.has(key)){e.preventDefault();held.add(key);wakeMovement();return true;}
 +  if(key==="Enter"&&e.target?.tagName==="BUTTON")return false;
 +  if(key==="KeyK"&&e.shiftKey){e.preventDefault();if(!e.repeat){showSettings(true);selectTab("path");pathEditor.add();}return true;}
-+  const action={KeyG:()=>{showSettings(true);selectTab("gif");},KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();queueSave();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:()=>selectedTab==="gif"?void gif.run():requestExport()}[key];
++  const action={KeyG:()=>{showSettings(true);selectTab("gif");},KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();queueSave();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",effectiveSpec().pose.angles[2]-1),Period:()=>setVal("a2",effectiveSpec().pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(effectiveSpec().optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(effectiveSpec().optics.exposure+.1,-2,2)),Enter:()=>selectedTab==="gif"?void gif.run():requestExport()}[key];
 +  if(action){e.preventDefault();if(!e.repeat||["Comma","Period","BracketLeft","BracketRight"].includes(key))action();return true;}
 +  return false;
 + }
@@ -21958,7 +22017,7 @@ index 0000000..2fc6537
 +   else if(exportRevision===null&&spec.revision===revision){syncExportButton();notify((draft?"Moving · sharp preview":result.photoSamples>1?result.photoSamples+" aperture samples · preview":"Sharp preview")+" · "+canvas.width+" × "+canvas.height);}
 +  }finally{bitmap.close();}
 + }
-+ function timeChanged(next,continuous=false){if(!active())return;pathEditor.updateTime(next);if(continuous){return;}gif.cancel("Clip canceled · replay time changed");gif.invalidate();gif.refresh();revision++;updateControls();if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
++ function timeChanged(next,continuous=false){if(!active())return;pathEditor.updateTime(next);if(pathEditor.preview)look="Custom";if(continuous){return;}gif.cancel("Clip canceled · replay time changed");gif.invalidate();gif.refresh();revision++;updateControls();if(exportRevision!==null){exportRevision=null;syncExportButton();notify("Export canceled · replay time changed");}}
 + function fail(error){if(!active())return;exportRevision=null;syncExportButton();canvas.hidden=true;notify("Photo effect unavailable · "+String(error?.message||error));onNotice("Photo capture unavailable; exit Photo Mode to resume");}
 + return {get active(){return active();},get gifBusy(){return gif.busy;},get motionPreview(){return pathPlaying||gif.motion==="first"||pathEditor.preview;},get pathPlaying(){return pathPlaying;},refreshPath:()=>pathEditor.render(),startPath(){pathPlaying=true;gif.invalidate();pathEditor.sync();},stopPath(){pathPlaying=false;pathEditor.sync();},refreshGif:(playing=false)=>{pathEditor.updateTime(getGifRange()?.time);if(!playing){pathEditor.refresh();gif.refresh();updateControls();}},enter,close,syncAvailable,renderSpec,accept,fail,timeChanged,handleKey,keyUp:e=>held.delete(e.code),cancelInputs};
 +}
@@ -25730,10 +25789,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..bb117c3
+index 0000000..47ab7b4
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3437 @@
+@@ -0,0 +1,3439 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -29171,6 +29230,8 @@ index 0000000..bb117c3
 +#viewer #photoCameraLane .photo-key-label button:last-child:where(:not(:first-child)){flex:0 0 20px;text-align:center;padding:0}
 +@media(max-width:700px){#viewer #timelineContent[data-camera-tracks="true"]{--camera-gutter:105px}#viewer #photoCameraLane .photo-key-label button{font-size:10px;padding-inline:3px}#viewer #photoCameraLane .photo-key-label button:last-child:where(:not(:first-child)){flex-basis:26px}}
 +@media(max-width:700px) and (orientation:portrait){#viewer .photo-key-track-scroll{max-height:min(145px,19vh)}}
++#viewer #photoCameraLane #photoAutoKeyToggle{flex:0 0 34px;font-size:10px;font-weight:600}
++#viewer #photoCameraLane #photoAutoKeyToggle[aria-pressed="true"]{color:#ffd3d3;background:#713d48;box-shadow:inset 0 0 0 1px #e58b93}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -35701,6 +35762,88 @@ index 0000000..c3bf2f2
 +assert.equal(summarizeFrameTimes(times,10).slowest1,60);
 +assert.equal(summarizeFrameTimes(times,10).late,2);
 +console.log("PASS bounded frame interval math, slowest 1%, late threshold, no fabricated samples");
+diff --git a/web/test-photo-autokey-browser.mjs b/web/test-photo-autokey-browser.mjs
+new file mode 100644
+index 0000000..bcf6bd5
+--- /dev/null
++++ b/web/test-photo-autokey-browser.mjs
+@@ -0,0 +1,76 @@
++import {chromium} from "playwright";
++import assert from "node:assert/strict";
++import {readFile} from "node:fs/promises";
++const b=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--disable-dev-shm-usage","--enable-unsafe-swiftshader","--use-angle=swiftshader","--enable-unsafe-webgpu","--enable-features=Vulkan","--use-vulkan=swiftshader","--disable-vulkan-surface"]});
++const files={"manifest.json":process.env.REPLAY_PHOTO_MANIFEST,"maps/de_dust2.bsp":process.env.REPLAY_PHOTO_BSP,"maps/de_dust2.wad":process.env.REPLAY_PHOTO_WAD};
++for(const [path,name] of [["models/player/gsg9/gsg9.mdl","gsg9.mdl"],["models/p_knife.mdl","p_knife.mdl"],["models/v_knife.mdl","v_knife.mdl"]])files[path]=process.env.REPLAY_GIF_MODELS+"/"+name;
++const cases=JSON.parse(process.env.REPLAY_KEY_CASES||'[["webgl2","worker",false],["webgpu","worker",false],["webgl2","main",true]]');
++try{
++ for(const [backend,thread,mobile] of cases){
++ const p=await b.newPage({viewport:mobile?{width:390,height:844}:{width:1400,height:900},hasTouch:mobile,acceptDownloads:true});
++ const errors=[];p.on("pageerror",e=>{errors.push(e.message);console.log("pageerror",e.message)});
++ await p.route("https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**",async route=>{const n=route.request().url().split("/stock-assets/v1/")[1];if(files[n])await route.fulfill({status:200,body:await readFile(files[n]),contentType:n.endsWith("json")?"application/json":"application/octet-stream"});else await route.fulfill({status:404});});
++ await p.goto(process.env.REPLAY_URL);await p.locator("#demo").setInputFiles(process.env.REPLAY_PHOTO_DEM);
++ await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:150000});
++ const set=async(id,v)=>p.locator(id).evaluate((e,v)=>{e.value=String(v);e.dispatchEvent(new Event("change",{bubbles:true}));},v);
++ await set("#gpuBackend",backend);await set("#renderThread",thread);await p.locator("#view3").click();
++ await p.waitForFunction(()=>!!document.querySelector("#view3d").dataset.cameraPose&&!document.querySelector("#photoToggle").disabled,null,{timeout:120000});
++ const base=Number(await p.locator("#seek").getAttribute("min")),at=async t=>{await set("#seek",base+t);await p.locator("#seek").evaluate(e=>e.dispatchEvent(new Event("input",{bubbles:true})));await p.waitForFunction(t=>Math.abs(Number(document.querySelector("#view3d").dataset.replayFrameTime)-t)<.02,base+t,{timeout:120000});};
++ const getPose=()=>p.locator("#view3d").evaluate(v=>JSON.parse(v.dataset.cameraPose));
++ const hash=()=>p.locator("#photoCanvas").evaluate(e=>{const d=e.getContext("2d").getImageData(0,0,e.width,e.height).data;let h=2166136261;for(let i=0;i<d.length;i+=9)h=Math.imul(h^d[i],16777619);return h>>>0;});
++ await at(4);await p.locator("#photoToggle").click();await p.locator("#photoCanvas").waitFor({state:"visible",timeout:120000});
++ if(!(await p.locator("#photoSettings").isVisible()))await p.locator('#photoPanel button[aria-controls="photoSettings"]').click();
++ const first=await getPose();
++ await p.locator("[data-photo-tab=path]").click();assert(await p.locator("#photoAutoKey").isChecked());
++ await p.locator("#photoKeyExpand").click();
++ const keys=id=>p.locator('#photoCameraLane .photo-key-marker[data-track="'+id+'"]');
++ assert.equal(await keys("all").count(),0);
++ await p.locator("[data-photo-tab=camera]").click();
++ await set("#photo-p0",first.origin[0]+30);
++ await set("#photo-a1",first.angles[1]+15);
++ await set("#photo-fov",80);
++ assert.equal(await keys("p0").count(),1);assert.equal(await keys("a1").count(),1);assert.equal(await keys("fov").count(),1);assert.equal(await keys("p1").count(),0);assert.equal(await keys("all").count(),1);
++ await p.locator("[data-photo-tab=path]").click();
++ await p.locator("#photoKeyEase").selectOption("ease-in-out");
++ await at(5);await p.locator("[data-photo-tab=camera]").click();
++ await set("#photo-p0",first.origin[0]+90);await set("#photo-fov",100);
++ await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",60);
++ assert.equal(await keys("p0").count(),2);assert.equal(await keys("fov").count(),2);assert.equal(await keys("a1").count(),1);assert.equal(await keys("fisheye").count(),1);
++ await at(4.5);
++ await p.waitForFunction(x=>Math.abs(JSON.parse(document.querySelector("#view3d").dataset.cameraPose).origin[0]-x)<.2,first.origin[0]+60,{timeout:120000});
++ assert.equal(await keys("all").count(),2,"scrubbing must not create keys");
++ // Real pointer drag changes angles, keyboard movement changes position; multiple
++ // input events at the same time still create just one key per changed channel.
++ await p.locator("[data-photo-tab=camera]").click();
++ if(!mobile){
++  const box=await p.locator("#canvas3d").boundingBox(),x=box.x+box.width*.35,y=box.y+box.height*.45;
++  await p.mouse.move(x,y);await p.mouse.down();await p.mouse.move(x+60,y+20,{steps:10});await p.mouse.up();
++  assert.equal(await keys("a0").count(),1);assert.equal(await keys("a1").count(),2);
++  await p.keyboard.down("w");await p.waitForTimeout(120);await p.keyboard.up("w");
++  assert.equal(await keys("p0").count(),3);assert.equal(await keys("p1").count(),1);
++ }else{
++  await set("#photo-a0",15);assert.equal(await keys("a0").count(),1);
++ }
++ await p.locator("[data-photo-tab=lens]").click();await p.locator("#photo-shape").selectOption("Star");assert.equal(await keys("shape").count(),1);assert.equal(await keys("dof").count(),1);
++ await p.locator("[data-photo-tab=grade]").click();await p.locator("#photo-look").selectOption("Golden");assert(await p.locator("#photo-look-intensity").isVisible());await set("#photo-look-intensity",50);
++ assert.equal(await keys("warmth").count(),1);
++ await p.locator("[data-photo-tab=path]").click();await p.locator("#photoAutoKey").uncheck();assert.equal(await p.locator("#photoAutoKeyToggle").getAttribute("aria-pressed"),"false");
++ await at(6);await p.locator("[data-photo-tab=camera]").click();await set("#photo-fov",95);
++ assert.equal(await keys("fov").count(),2);
++ await p.locator("[data-photo-tab=path]").click();assert(!(await p.locator("#photoAutoKey").isChecked()));
++ await p.locator("#photoAutoKey").check();
++ await p.locator("[data-photo-tab=camera]").click();await set("#photo-fov",110);
++ assert.equal(await keys("fov").count(),3);
++ await p.locator("[data-photo-tab=path]").click();
++ await p.screenshot({path:"/tmp/auto-keys-"+backend+"-"+thread+".png"});
++ const count=await keys("all").count();
++ await p.locator('button[aria-label="Exit photo mode"]').click();await p.locator("#photoToggle").click();
++ assert.equal(await keys("all").count(),count);assert(await p.locator("#photoAutoKey").isChecked());
++ if(!mobile&&backend==="webgl2"){
++  await p.reload();await p.locator("#demo").setInputFiles(process.env.REPLAY_PHOTO_DEM);await p.waitForFunction(()=>!document.querySelector("#view3").disabled,null,{timeout:150000});await p.locator("#view3").click();await p.waitForFunction(()=>!!document.querySelector("#view3d").dataset.cameraPose,null,{timeout:120000});await p.locator("#photoToggle").click();
++  assert.equal(await keys("all").count(),count);assert(await p.locator("#photoAutoKey").isChecked());assert(await p.locator("#photoKeyPreview").isChecked());
++ }
++ assert.deepEqual(errors,[]);assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
++ console.log("PASS auto key",backend,thread,mobile,count);await p.close();
++ }
++}finally{await b.close()}
 diff --git a/web/test-photo-clip-browser.mjs b/web/test-photo-clip-browser.mjs
 new file mode 100644
 index 0000000..5d90104
@@ -35937,7 +36080,7 @@ index 0000000..3e778f0
 +});
 diff --git a/web/test-photo-keyframes-browser.mjs b/web/test-photo-keyframes-browser.mjs
 new file mode 100644
-index 0000000..36a2fcd
+index 0000000..06fb1a6
 --- /dev/null
 +++ b/web/test-photo-keyframes-browser.mjs
 @@ -0,0 +1,82 @@
@@ -35965,7 +36108,7 @@ index 0000000..36a2fcd
 + if(!(await p.locator("#photoSettings").isVisible()))await p.locator('#photoPanel button[aria-controls="photoSettings"]').click();
 + const first=await getPose();
 + await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",-80);
-+ await p.locator("[data-photo-tab=path]").click();await p.locator("#photoKeyAdd").click();await p.locator("#photoKeyEase").selectOption("linear");
++ await p.locator("[data-photo-tab=path]").click();await p.locator("#photoAutoKey").uncheck();await p.locator("#photoKeyAdd").click();await p.locator("#photoKeyEase").selectOption("linear");
 + assert.equal(await p.locator('#photoCameraLane .photo-key-marker[data-track="all"]').count(),1);
 + await at(5);await p.locator("[data-photo-tab=camera]").click();await set("#photo-p0",first.origin[0]+70);await set("#photo-a1",first.angles[1]+35);await set("#photo-fov",80);
 + await p.locator("[data-photo-tab=lens]").click();await set("#photo-fisheye",80);
@@ -36025,13 +36168,13 @@ index 0000000..36a2fcd
 +}finally{await b.close()}
 diff --git a/web/test-photo-keyframes.mjs b/web/test-photo-keyframes.mjs
 new file mode 100644
-index 0000000..82cbb49
+index 0000000..5d6131b
 --- /dev/null
 +++ b/web/test-photo-keyframes.mjs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,46 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
-+import {CAMERA_TRACKS,putCameraKey,moveCameraKeys,sampleCameraPath,sampleCameraTrack,cameraPathTimes,easeCamera} from "./replay-photo-keyframes.js";
++import {CAMERA_TRACKS,autoCameraKeys,putCameraKey,moveCameraKeys,sampleCameraPath,sampleCameraTrack,cameraPathTimes,easeCamera} from "./replay-photo-keyframes.js";
 +import {PHOTO_DEFAULTS,normalizePhotoSettings,warpPhotoUv} from "./replay-photo-optics.js";
 +const spec={pose:{origin:[0,0,0],angles:[0,170,0],fov:90},optics:{...PHOTO_DEFAULTS}};
 +test("ease modes are monotonic, exact at endpoints and different inside",()=>{
@@ -36059,6 +36202,21 @@ index 0000000..82cbb49
 + for(const v of [-100,100]){let prev=0;for(let i=0;i<100;i++){const radius=i/200;const a=warpPhotoUv(.5+radius,.5,v)[0]-.5;const b=warpPhotoUv(.5+radius/Math.SQRT2,.5+radius/Math.SQRT2,v);assert(Math.abs(a-Math.hypot(b[0]-.5,b[1]-.5))<1e-8);assert(a>=prev);prev=a;}}
 + assert(warpPhotoUv(.75,.5,-100)[0]>.75);assert(warpPhotoUv(.75,.5,100)[0]<.75);
 + assert.deepEqual(warpPhotoUv(.5,.5,-100),[.5,.5]);assert.deepEqual(warpPhotoUv(.2,.8,0),[.2,.8]);assert.equal(normalizePhotoSettings({optics:{fisheye:-60}}).optics.fisheye,-60);
++});
++
++test("auto key records changed channels only and preserves existing key easing",()=>{
++ const tracks={},next=structuredClone(spec);next.pose.origin[0]=50;next.optics.fisheye=-60;
++ assert.deepEqual(autoCameraKeys(tracks,spec,next,1).map(e=>e.id),["p0","fisheye"]);
++ assert.deepEqual(autoCameraKeys(tracks,next,next,1),[]);
++ tracks.p0[0].easing="ease-in-out";const later=structuredClone(next);later.pose.origin[0]=80;later.pose.angles[1]=-160;
++ autoCameraKeys(tracks,next,later,1.0001);
++ assert.equal(tracks.p0.length,1);assert.equal(tracks.p0[0].easing,"ease-in-out");assert.equal(tracks.p0[0].value,80);
++ assert.equal(tracks.a1[0].value,-160);assert.equal(tracks.fisheye.length,1);
++ const end=structuredClone(later);end.pose.origin[0]=100;autoCameraKeys(tracks,later,end,3);
++ assert.equal(sampleCameraPath(spec,tracks,2).pose.origin[0],90);
++ for(let i=0;i<126;i++)putCameraKey(tracks,"p0",10+i,i);
++ const reject=structuredClone(end);reject.pose.origin[0]=110;reject.optics.fisheye=30;
++ assert.equal(autoCameraKeys(tracks,end,reject,200),null);assert.equal(tracks.fisheye.length,1);
 +});
 diff --git a/web/test-photo-mode-browser.mjs b/web/test-photo-mode-browser.mjs
 new file mode 100644
