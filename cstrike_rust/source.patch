@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..79ea084
+index 0000000..d1e148c
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,672 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10917,11 +10917,19 @@ index 0000000..79ea084
 +is insufficient, including after the final shot; do not treat it as raw
 +mouse input or a cheat-detection verdict.
 +
++### Player trajectory trail
++
++Layers → Players → Player trail (Chase) shows up to three seconds of stored
++actor positions in third-person Chase. It is off by default, independent of
++ghost poses and hidden in Clean. The trail is recorded history, not prediction.
++
 +### Jump Inspector navigation
 +
-+The expanded POV-only inspector follows the committed replay clock and selects
-+the closest stored sample during playback, frame-step keys and timeline seeks,
-+including A–B repeats. Slider/graph selection seeks the player. The desktop
++The expanded POV-only inspector follows the replay clock, automatically selecting
++the complete jump containing the playhead. Click or drag directly on the graph
++to seek stored samples; hover previews the readout without seeking. Explicit graph
++and A–B navigation preserves the selected preparation interval. Frame-step keys
++remain synchronized. The desktop
 +panel is docked by default; drag the header to float it, or move it within
 +fullscreen above the transport. The dock icon restores the default position.
 +The content scrolls independently of the fixed header and Prev/Next/Loop footer.
@@ -11099,10 +11107,10 @@ index 0000000..6d2e995
 +viewport becomes idle, not from a permanent timer. Clean hides the panel.
 diff --git a/web/app.js b/web/app.js
 new file mode 100644
-index 0000000..7de05db
+index 0000000..33e5c37
 --- /dev/null
 +++ b/web/app.js
-@@ -0,0 +1,2495 @@
+@@ -0,0 +1,2503 @@
 +import {FastcupAdrIndex,adrText,adrTitle} from "./replay-fastcup-adr.js";
 +import {attachReplayPerformance} from "./replay-performance.js";
 +import {attachRotationFullscreen} from "./replay-rotation-fullscreen.js";
@@ -11114,7 +11122,7 @@ index 0000000..7de05db
 +import {createMapMeasurement} from "./replay-measurement.js";
 +import {createTechniqueTimeline,movementTechniqueMap} from "./replay-movement-techniques.js";
 +import {createMovementTelemetry} from "./replay-movement.js";
-+import {POSE_HISTORY_MS,attachReviewGeometryControls,drawReviewGeometry} from "./replay-review-geometry.js";
++import {POSE_HISTORY_MS,PLAYER_TRAIL_MS,attachReviewGeometryControls,drawReviewGeometry,trailPoseHistory} from "./replay-review-geometry.js";
 +import {createReplayContextMenu} from "./replay-context-menu.js";
 +import {createAimTelemetry,AIM_TELEMETRY_MS} from "./replay-aim-telemetry.js";
 +import {createVisibilityHistory} from "./replay-visibility-history.js";
@@ -11174,6 +11182,8 @@ index 0000000..7de05db
 +const freeCamera=createFreeCamera($("view3d"),$("freeCameraPad"),()=>{updateAudioListener();schedule3d();},()=>inspector.open||!$("shortcutHelp").hidden||!$("scoreboard").hidden||!$("chatHistory").hidden||!!replayContextMenu?.open);
 +const cameraModeLabels={"in-eye":"First-person",chase:"Chase camera",free:"Free camera"};
 +function cameraMode(){return freeCamera.active?"free":chase?"chase":"in-eye";}
++function wantsPlayerTrail(){return playerTrailEnabled&&mode3d&&chase&&!freeCamera.active&&!directorView&&hudMode!=="clean";}
++function wantsPoseHistory(){return wantsPlayerTrail()||mode3d&&replayLayout?.profile==="review"&&!!geometry?.state().history&&hudMode!=="clean";}
 +function canChase(){
 +  const target=followTarget(frame,selected,true);
 +  return !!target&&Array.isArray(target.origin)&&target.origin.length===3&&target.origin.every(Number.isFinite)&&Array.isArray(target.angles)&&target.angles.length===3&&target.angles.every(Number.isFinite);
@@ -11217,7 +11227,7 @@ index 0000000..7de05db
 +  }else{
 +    leaveFreeCamera();setDirectorEnabled(false);chase=mode==="chase";
 +  }
-+  syncCameraControl();updateHUD();updateAudioListener();draw();
++  syncCameraControl();reviewDataRetry="";if(meta&&wantsPlayerTrail()){urgentFrame=true;request();}updateHUD();updateAudioListener();draw();
 +  shortcutNotice(cameraModeLabels[cameraMode()]);
 +}
 +function cycleCamera(){setManualCamera(nextCameraMode());}
@@ -11293,7 +11303,7 @@ index 0000000..7de05db
 +});
 +const assetRoot =
 +  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
-+let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
++let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true, playerTrailEnabled=false;
 +let exampleFetch=null, examplePlan=null, exampleSky=null;
 +let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false,directorTouched=false;
 +const playerActions=createPlayerActions(),povAnalysis=createPovAnalysis(),demoMetadata=createDemoMetadata();
@@ -11578,7 +11588,7 @@ index 0000000..7de05db
 +  mapNavigator.cancel();
 +  if(!value){leaveFreeCamera();viewportZoom.finish();}$("freeCameraToggle").hidden=!value;
 +  mode3d = value;measurement?.sync();
-+  if(!value){aimTelemetry?.clear();geometry?.refresh({mode3d:false});}else if(meta&&replayLayout?.profile==="review"&&(geometry?.state().history||aimTelemetry?.enabled)){urgentFrame=true;request();}
++  if(!value){aimTelemetry?.clear();geometry?.refresh({mode3d:false});}else if(meta&&(wantsPoseHistory()||replayLayout?.profile==="review"&&aimTelemetry?.enabled)){urgentFrame=true;request();}
 +  renderSize = null;
 +  $("view3d").hidden = !value;
 +  $("canvas").hidden = value;
@@ -11846,6 +11856,7 @@ index 0000000..7de05db
 +    for(const canvas of [$("hudAim"),$("hudUnderlay")])for(const key of ["hltvRecoilEstimateSource","hltvRecoilEstimatePoint","hltvRecoilEstimateOffset"])delete canvas.dataset[key];
 +    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true, scopeStyle, null, false, null, $("hudUnderlay"));
 +    for(const key of ["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","soundEspCount","soundEspMarkers"])delete $("hudAim").dataset[key];
++    for(const canvas of [$("hudAim"),$("hudUnderlay")])for(const key of ["playerTrailSegments","playerTrailSource"])delete canvas.dataset[key];
 +    delete $("hudUnderlay").dataset.soundEspCount;delete $("hudUnderlay").dataset.soundEspMarkers;
 +    return;
 +  }
@@ -11856,6 +11867,8 @@ index 0000000..7de05db
 +  for(const p of radarPlayers){const row=currentRows.find(r=>r.slot===p.slot);if(row&&p.hotkey==null)p.hotkey=row.hotkey;}
 +  const radarFrameOptions=radarOptions(snapshot);
 +  const reviewGeometry=replayLayout?.profile==="review"?(geometry?.state()||{}):{};
++  const trailActive=wantsPlayerTrail()&&chosen.slot>0&&chosen.solid!==0&&chosen.health!==0;
++  const poseHistory=trailActive&&!reviewGeometry.history?trailPoseHistory(snapshot.poseHistory):snapshot.poseHistory;
 +  const radarFieldOfView=observedRadarFov(radarFovIndex,snapshot,chosen,third,hudState.fov[chosen.slot],size.cssWidth,size.cssHeight);
 +  const bomb=hudState.bomb, trailTeams={...hudState.teams},
 +    actionProgress=third?null:progressAt(hudState,chosen.slot,snapshot.time);
@@ -11871,7 +11884,7 @@ index 0000000..7de05db
 +  try {
 +    const beforeSubmit=mainStart!==null?performance.now():null;
 +    const { count, animation, camera, ms } = await instance.render(
-+      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:!!reviewGeometry.history&&hudMode!=="clean"&&snapshot.poseHistory?.slot===chosen.slot,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
++      { ...snapshot, players:planting.players, pov:planting.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayXrayDamage:xrayDamagePulses(hudState,planting.players,snapshot.time,radarFrameOptions.roundCutoff),replayGazeBeams:replayGazeBeams&&hudMode!=="clean",replayGazeTeams:trailTeams,replayBob,replayFlash,replayPunch,replayEstimatedDecals,replayViewportZoom:viewportZoom.factor(),replayFirstPersonFov:customFirstPersonFov,replayMdlHitboxes:!!reviewGeometry.hitboxes&&hudMode!=="clean",replayHistoricalPoses:(!!reviewGeometry.history||trailActive)&&hudMode!=="clean"&&poseHistory?.slot===chosen.slot,poseHistory,poseRoundCutoff:radarFrameOptions.roundCutoff,directorCamera:freePose||recordedDirector },
 +      chosen.pov?slot:chosen.slot,
 +      third,
 +      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
@@ -11900,7 +11913,7 @@ index 0000000..7de05db
 +        angles: chosen.angles,fov:radarFieldOfView,
 +      },markers,snapshot.entities||[],snapshot.time,radarFrameOptions);
 +    const hud=$("hudAim"),underlay=$("hudUnderlay");
-+    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks","soundEspCount","soundEspMarkers","hltvRecoilEstimateSource","hltvRecoilEstimatePoint","hltvRecoilEstimateOffset","reviewPathSegments","reviewGhostPoses","reviewHitboxActors","reviewGeometrySource"];
++    const overlayKeys=["progress","flashAlpha","flashSource","xrayActors","grenadeTrailSegments","aimHistorySource","aimHistorySegments","aimHistoryPoints","aimHistorySampled","aimHistoryStoredCount","aimHistoryHead","aimHistoryFrameMarks","soundEspCount","soundEspMarkers","hltvRecoilEstimateSource","hltvRecoilEstimatePoint","hltvRecoilEstimateOffset","reviewPathSegments","reviewGhostPoses","reviewHitboxActors","reviewGeometrySource","playerTrailSegments","playerTrailSource"];
 +    const recoilKey=`${snapshot.time}:${chosen.slot}`;
 +    if(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv&&!third&&hudMode!=="clean"&&chosen.slot>0&&snapshot.hltvRecoilEstimate?.slot!==chosen.slot&&!playing&&!pending&&hltvRecoilRetry!==recoilKey){hltvRecoilRetry=recoilKey;urgentFrame=true;request();}
 +    const aimKey=`${snapshot.time}:${chosen.slot}:${aimTelemetry?.enabled?AIM_TELEMETRY_MS:aimHistoryMs}`;
@@ -11912,7 +11925,7 @@ index 0000000..7de05db
 +      $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
 +      if(hudMode!=="clean"){
 +        drawGrenadeTrails(underlay,camera,trailTeams,grenadeTrailsEnabled);
-+        drawReviewGeometry(underlay,camera,{...reviewGeometry,slot:chosen.slot});
++        drawReviewGeometry(underlay,camera,{...reviewGeometry,trail:trailActive,slot:chosen.slot,team:hudState.teams[chosen.slot]});
 +        measurement?.draw(camera);
 +        drawXray(underlay,camera,snapshot.players||[],xrayEnabled&&xrayNamesEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
 +        if(soundEspEnabled&&!third&&camera?.firstPersonPlayer>0&&chosen.solid!==0&&chosen.health!==0)drawSoundEsp(underlay,camera,soundEspIndex?.at(snapshot.time,radarFrameOptions.roundCutoff)||[],safeArea);
@@ -12351,7 +12364,7 @@ index 0000000..7de05db
 +    }
 +    if (m.request >= drawnReq) {
 +      drawnReq = m.request;
-+      const changed = !frame || frame.time !== m.frame.time || ((aimHistoryEnabled||aimTelemetry?.enabled)&&m.frame.aimHistory!==undefined)||(hltvRecoilEstimateEnabled&&m.frame.hltvRecoilEstimate!==undefined)||(geometry?.state().history&&m.frame.poseHistory!==undefined)||(movement?.wantsHistory&&m.frame.movementHistory!==undefined)||(jumpInspector?.wantsHistory&&m.frame.jumpStats!==undefined);
++      const changed = !frame || frame.time !== m.frame.time || ((aimHistoryEnabled||aimTelemetry?.enabled)&&m.frame.aimHistory!==undefined)||(hltvRecoilEstimateEnabled&&m.frame.hltvRecoilEstimate!==undefined)||(wantsPoseHistory()&&m.frame.poseHistory!==undefined)||(movement?.wantsHistory&&m.frame.movementHistory!==undefined)||(jumpInspector?.wantsHistory&&m.frame.jumpStats!==undefined);
 +      frame = changed ? m.frame : frame;
 +      if(examplePlan&&!examplePlan.positionValidated&&frame){
 +        examplePlan.positionValidated=true;
@@ -12430,8 +12443,7 @@ index 0000000..7de05db
 +}
 +function aimHistoryRequest(){
 + const followed=observedTarget(frame,selected,chase),observed=followed?.slot||(!freeCamera.active&&!directorView?selected:0)||0;
-+ const reviewOn=replayLayout?.profile==="review";
-+ const extra={...(reviewOn&&mode3d&&geometry?.state().history&&observed>0?{poseHistoryMs:POSE_HISTORY_MS,poseHistorySlot:observed}:{}),...(movement?.wantsHistory&&observed>0?{movementSlot:observed}:{}),...(jumpInspector?.wantsHistory&&observed===meta?.localSlot?{jumpSlot:observed,jumpResets:radarRoundStarts}:{})};
++ const extra={...(wantsPoseHistory()&&observed>0?{poseHistoryMs:wantsPlayerTrail()?PLAYER_TRAIL_MS:POSE_HISTORY_MS,poseHistorySlot:observed}:{}),...(movement?.wantsHistory&&observed>0?{movementSlot:observed}:{}),...(jumpInspector?.wantsHistory&&observed===meta?.localSlot?{jumpSlot:observed,jumpResets:radarRoundStarts}:{})};
 + if(chase||directorView||freeCamera.active)return extra;
 + const target=observedTarget(frame,selected,false),slot=target?.slot||selected||0;
 + return {...extra,...((aimHistoryEnabled||mode3d&&aimTelemetry?.enabled)?{aimHistoryMs:aimTelemetry?.enabled?AIM_TELEMETRY_MS:aimHistoryMs,aimHistorySlot:slot,aimHistoryPov:meta?.hltv===false&&(!selected||selected===meta.localSlot)}:{}),...(hltvRecoilEstimateEnabled&&!replayPunch&&meta?.hltv?{hltvRecoilSlot:slot}:{})};
@@ -12449,7 +12461,7 @@ index 0000000..7de05db
 +  requestedTime = time;lastRequestedAt=now;
 +  worker.postMessage({ kind: "frame", time, request: ++req,measure:performancePanel?.enabled===true,...aimHistoryRequest() });
 +}
-+function seek(t, continuous = false) {
++function seek(t, continuous = false, inspectorSeek = false) {
 +  if (!meta) return;
 +  if(!continuous){resetRosterDamage();radar.resetFocus();}
 +  if(!continuous)cancelFrameStep();
@@ -12460,10 +12472,10 @@ index 0000000..7de05db
 +    audio.stop(time);
 +    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
 +  }
-+  updateReplayClock(continuous);
++  updateReplayClock(continuous, !continuous&&!inspectorSeek,inspectorSeek);
 +  request();
 +}
-+function updateReplayClock(continuous=false){
++function updateReplayClock(continuous=false,externalJumpSeek=false,inspectorSeek=false){
 +  const now=performance.now();
 +  if(continuous&&now-lastClockUpdate<1000/60-.8)return;
 +  lastClockUpdate=now;
@@ -12471,6 +12483,7 @@ index 0000000..7de05db
 +  showRecordedMessages();
 +  if(Number($("seek").value)!==time)$("seek").value = time;
 +  timelineZoom.playhead(time,continuous);
++  jumpInspector?.follow(time,externalJumpSeek,inspectorSeek);
 +  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start), precise=preciseClock(time-meta.start)+" / "+preciseClock(meta.end-meta.start);
 +  if($("seek").getAttribute("aria-valuetext")!==precise)$("seek").setAttribute("aria-valuetext",precise);
 +  if($("time").textContent!==label)$("time").textContent=label;
@@ -12690,13 +12703,13 @@ index 0000000..7de05db
 +  syncCameraControl();
 +  const followed = observedTarget(frame, selected, chase);
 +  movement?.update(meta,frame,followed);
-+  jumpInspector?.update(meta,frame,followed,radarRoundStarts);
++  jumpInspector?.update(meta,frame,followed,radarRoundStarts,time);
 +  if(jumpInspector?.wantsHistory&&followed?.slot>0&&frame.jumpStats?.slot!==followed.slot&&!playing&&!pending){const key=frame.time+":"+followed.slot;if(key!==jumpRetry){jumpRetry=key;urgentFrame=true;request();}}
 +  if(movement?.wantsHistory&&followed?.slot>0&&frame.movementHistory?.slot!==followed.slot&&!playing&&!pending){
 +    const key=`movement:${frame.time}:${followed.slot}`;if(key!==movementRetry){movementRetry=key;urgentFrame=true;request();}
 +  }
 +  visibilityHistory?.update();
-+  if(replayLayout?.profile==="review"&&followed?.slot>0&&mode3d&&geometry?.state().history&&frame.poseHistory?.slot!==followed.slot&&!playing&&!pending){
++  if(followed?.slot>0&&wantsPoseHistory()&&frame.poseHistory?.slot!==followed.slot&&!playing&&!pending){
 +    const key=`pose:${frame.time}:${followed.slot}`;if(key!==reviewDataRetry){reviewDataRetry=key;urgentFrame=true;request();}
 +  }
 +  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
@@ -12885,14 +12898,16 @@ index 0000000..7de05db
 +function tick(t) {
 +  playbackTick=null;
 +  if (!document.hidden && playing && meta && !audioWarming) {
-+    const dt = Math.min(0.25, (t - last) / 1000);
++    // The first RAF timestamp can precede performance.now() from Play.
++    // Never rewind outside a selected jump loop on that first tick.
++    const dt = Math.max(0, Math.min(0.25, (t - last) / 1000));
 +    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
 +    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
 +    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
 +    const boundary=directorRate?director.nextScale(time):Infinity;
 +    if(reviewLoop.wraps(time,target)){
 +      // A discontinuity must reset effect/audio state just like a manual seek.
-+      seek(reviewLoop.a);last=t;ensurePlaybackTick();return;
++      seek(reviewLoop.a,false,true);last=t;ensurePlaybackTick();return;
 +    }
 +    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001,reviewLoop.enabled?reviewLoop.b:Infinity),rate,time);
 +    seek(target, true);
@@ -13426,8 +13441,8 @@ index 0000000..7de05db
 +    }
 +    return;
 +  }
-+  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed","jumpFrameSlider"].includes(e.target?.id);
-+  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&["seek","speed","jumpFrameSlider"].includes(e.target?.id);
++  const frameFromControl=!e.shiftKey&&["Comma","Period"].includes(e.code)&&["seek","speed","jumpGraph"].includes(e.target?.id);
++  const loopFromTimeline=e.shiftKey&&["KeyI","KeyO","KeyL"].includes(e.code)&&["seek","speed","jumpGraph"].includes(e.target?.id);
 +  if(inspector.open||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e)&&!frameFromControl&&!loopFromTimeline)return;
 +  const key=shortcutKey(e);
 +  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
@@ -13538,7 +13553,7 @@ index 0000000..7de05db
 +  hudMode=state.hud;$("hudMode").value=hudMode;
 +  aimHistoryRetry="";hltvRecoilRetry="";syncAimReviewControls();applyHudMode();
 +  measurement?.sync();aimTelemetry?.setActive(next==="review");movement?.refreshLayout();jumpInspector?.refresh();jumpRetry=movementRetry=reviewDataRetry="";
-+  if(meta&&(aimHistoryEnabled||aimTelemetry?.enabled||hltvRecoilEstimateEnabled||next==="review"&&(geometry?.state().history||movement?.wantsHistory||jumpInspector?.wantsHistory))){urgentFrame=true;request();}
++  if(meta&&(aimHistoryEnabled||aimTelemetry?.enabled||hltvRecoilEstimateEnabled||wantsPlayerTrail()||next==="review"&&(geometry?.state().history||movement?.wantsHistory||jumpInspector?.wantsHistory))){urgentFrame=true;request();}
 +  performancePanel?.sync();draw();if(meta)shortcutNotice(next[0].toUpperCase()+next.slice(1)+" profile");
 +}
 +replayLayout=installReplayLayout({
@@ -13548,6 +13563,7 @@ index 0000000..7de05db
 +    return {playing, fpsLimit, demoBytes:demoInputBytes, width,height,scale:cssWidth&&width?width/cssWidth:null,backend:mode3d&&view3d?view3d.backend.toUpperCase()+" · "+view3d.thread+" · "+view3d.samples+"× MSAA":"Canvas 2D · main",adapter:mode3d?view3d?.adapter:null,time:meta?preciseClock(time-meta.start)+" / "+(Number.isFinite(frame?.sampleTime)?frame.sampleTime.toFixed(3)+" s stored":"—"):null,frames:meta?.frames};
 +  });wakeLock=createReplayWakeLock(root);rotationFullscreen=attachRotationFullscreen(root,{active:()=>fullscreenActive()||!!document.fullscreenElement||fullscreenPending,enter:enterRotationFullscreen,exit:exitRotationFullscreen});},
 +  onNameLabels:value=>{xrayNamesEnabled=value;draw();},
++  onPlayerTrail:value=>{playerTrailEnabled=value;reviewDataRetry="";if(meta&&wantsPlayerTrail()){urgentFrame=true;request();}draw();},
 +  onKeyLabels:value=>{$("viewer").classList.toggle("hide-player-keys",!value);},
 +  onKillfeed:value=>{$("viewer").classList.toggle("hide-killfeed",!value);},
 +  onChoosePlayer:slot=>{if(slot)choosePlayer(slot);else $("reset").click();},
@@ -13575,9 +13591,9 @@ index 0000000..7de05db
 +      onChange:()=>{jumpRetry="";if(meta&&jumpInspector.wantsHistory){urgentFrame=true;request();}updateHUD();},
 +      onOpen:()=>{stop();replayLayout.close();fullscreenControlsAwake();},
 +      onMovement:()=>replayLayout.openTab("review","movement"),
-+      request:m=>{stop();worker?.postMessage(m);},
-+      onSeek:t=>{stop();seek(t);},
-+      onLoop:(a,b)=>{if(!meta)return;stop();reviewLoop.clear();reviewLoop.setEdge("a",a);reviewLoop.setEdge("b",b);if(reviewLoop.valid){reviewLoop.toggle();seek(a);reviewLoopUi.refresh();shortcutNotice("Jump A–B repeat enabled");}}
++      request:m=>{if(!m.follow)stop();worker?.postMessage(m);},
++      onSeek:t=>{stop();seek(t,false,true);},
++      onLoop:(a,b)=>{if(!meta)return;stop();reviewLoop.clear();reviewLoop.setEdge("a",a);reviewLoop.setEdge("b",b);if(reviewLoop.valid){reviewLoop.toggle();seek(a,false,true);reviewLoopUi.refresh();shortcutNotice("Jump A–B repeat enabled");}}
 +    });},
 +    movement:root=>{movement=createMovementTelemetry(root,{onChange:()=>{movementRetry="";if(meta&&movement.wantsHistory){urgentFrame=true;request();}updateHUD();draw();}});},
 +    measure:root=>{measurement=createMapMeasurement(root,{surface:$("view3d"),panel:$("mapMeasure"),canvas:$("hudUnderlay"),getCamera:()=>{try{return JSON.parse($("view3d").dataset.cameraPose||"null");}catch{return null;}},available:()=>mode3d&&freeCamera.active&&!!frame&&replayLayout?.profile==="review"&&hudMode!=="clean",onChange:()=>schedule3d(),onOpen:()=>{freeCamera.cancelInputs();replayLayout.close();fullscreenControlsAwake();}});measurement.sync();},
@@ -19153,10 +19169,10 @@ index 0000000..e149d07
 +}
 diff --git a/web/replay-jump-inspector.js b/web/replay-jump-inspector.js
 new file mode 100644
-index 0000000..8651940
+index 0000000..1c3dd97
 --- /dev/null
 +++ b/web/replay-jump-inspector.js
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,326 @@
 +import {displayText} from "./replay-messages.js";
 +import {preciseClock} from "./replay-time.js";
 +import {parseJumpHudReports,resolveJumpDistance} from "./replay-jump-stats.js";
@@ -19179,8 +19195,8 @@ index 0000000..8651940
 +function metric(root,label,value,quality){
 + const box=make("div","jump-metric"),name=make("small","",label),val=make("b","",value);if(quality)val.dataset.quality=quality;box.append(name,val);root.append(box);return box;
 +}
-+function graphFor(j,onSeek){
-+ const chart=svg("svg",{viewBox:"0 0 640 262",role:"img","aria-label":"Stored speed, A/D, view yaw, gain, Duck, Jump and ground contact. Preparation before takeoff is shaded."});
++function graphFor(j,onSeek,onHover){
++ const chart=svg("svg",{viewBox:"0 0 640 262",id:"jumpGraph",role:"slider",tabindex:0,"aria-valuemin":0,"aria-valuemax":j.trace.length-1,"aria-valuenow":0,"aria-label":"Inspect stored jump samples. Drag the graph to seek. Arrow keys move one sample."});
 + const points=j.trace,first=points[0].time,span=j.end-first,left=86,right=632,width=right-left;
 + const x=t=>left+width*Math.max(0,Math.min(1,(t-first)/span)),min=Math.max(0,Math.floor(Math.min(...points.map(p=>p.speed))/25)*25-10),max=Math.max(min+25,Math.ceil(Math.max(...points.map(p=>p.speed))/25)*25);
 + const y=v=>90-(v-min)/(max-min)*64;
@@ -19228,9 +19244,18 @@ index 0000000..8651940
 + add("line",{x1:takeoff,x2:takeoff,y1:15,y2:231,stroke:"#e8b66d","stroke-width":1.2,"stroke-dasharray":"3 3","data-takeoff":"true"});
 + const cursor=add("line",{x1:left,x2:left,y1:15,y2:231,stroke:"#c3a9ff","stroke-width":1.6});
 + const dot=add("circle",{cx:left,cy:y(points[0].speed),r:3,fill:"#c3a9ff"});
++ const hoverLine=add("line",{x1:left,x2:left,y1:15,y2:231,stroke:"#c3a9ff","stroke-width":1,"stroke-dasharray":"3 3",opacity:0,"pointer-events":"none"});
++ const hover=i=>{hoverLine.setAttribute("opacity",i===null?0:.55);if(i!==null){hoverLine.setAttribute("x1",x(points[i].time));hoverLine.setAttribute("x2",x(points[i].time));}onHover(i);};
 + for(const [t,anchor] of [...(takeoff-left>45?[[first,"start"]]:[]),[j.start,takeoff-left>45?"middle":"start"],[j.end,"end"]])add("text",{x:x(t),y:248,"text-anchor":anchor,class:"jump-svg-label"},Math.round((t-j.start)*1000)+" ms");
-+ const pick=i=>{const p=points[i];cursor.setAttribute("x1",x(p.time));cursor.setAttribute("x2",x(p.time));dot.setAttribute("cx",x(p.time));dot.setAttribute("cy",y(p.speed));};
-+ chart.addEventListener("pointerdown",e=>{const matrix=chart.getScreenCTM();if(!matrix)return;const at=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse()).x;if(at<left||at>right)return;const t=first+span*(at-left)/width;let i=0;for(let k=1;k<points.length;k++)if(Math.abs(points[k].time-t)<Math.abs(points[i].time-t))i=k;onSeek(i);});
++ let selected=0,dragId=null;
++ const pick=i=>{const p=points[i];selected=i;chart.setAttribute("aria-valuenow",i);chart.setAttribute("aria-valuetext",Math.round((p.time-j.start)*1000)+" ms · "+fmt(p.speed)+" u/s");chart.dataset.sampleTime=String(p.time);cursor.setAttribute("x1",x(p.time));cursor.setAttribute("x2",x(p.time));dot.setAttribute("cx",x(p.time));dot.setAttribute("cy",y(p.speed));};
++ const indexAt=(e,clamp=false)=>{const matrix=chart.getScreenCTM();if(!matrix)return null;const at=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse());if(!clamp&&(at.x<left||at.x>right||at.y<15||at.y>231))return null;const t=first+span*Math.max(0,Math.min(1,(at.x-left)/width));let lo=0,hi=points.length-1;while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].time<t)lo=mid+1;else hi=mid;}return lo>0&&Math.abs(points[lo-1].time-t)<=Math.abs(points[lo].time-t)?lo-1:lo;};
++ chart.addEventListener("pointerdown",e=>{if(e.button!==0||dragId!==null)return;const i=indexAt(e);if(i===null)return;e.preventDefault();chart.focus({preventScroll:true});dragId=e.pointerId;chart.setPointerCapture(e.pointerId);hover(null);onSeek(i);});
++ chart.addEventListener("pointermove",e=>{if(dragId===e.pointerId){const i=indexAt(e,true);if(i!==null&&i!==selected)onSeek(i);}else if(dragId===null&&e.pointerType!=="touch")hover(indexAt(e));});
++ const endDrag=e=>{if(dragId!==e.pointerId)return;dragId=null;hover(null);};
++ for(const event of ["pointerup","pointercancel","lostpointercapture"])chart.addEventListener(event,endDrag);
++ chart.addEventListener("pointerleave",()=>{if(dragId===null)hover(null);});
++ chart.addEventListener("keydown",e=>{const step={ArrowLeft:-1,ArrowDown:-1,ArrowRight:1,ArrowUp:1}[e.key];if(step===undefined&&e.key!=="Home"&&e.key!=="End")return;e.preventDefault();e.stopPropagation();hover(null);onSeek(e.key==="Home"?0:e.key==="End"?points.length-1:Math.max(0,Math.min(points.length-1,selected+step)));});
 + return {chart,pick};
 +}
 +export function createJumpInspector(root,{dock,viewer,onChange=()=>{},onOpen=()=>{},request,onSeek,onLoop,onMovement=()=>{}}){
@@ -19253,14 +19278,14 @@ index 0000000..8651940
 + const message=make("p","jump-status");message.setAttribute("role","status");
 + const summary=make("div","jump-summary"),plot=make("div","jump-chart"),selection=make("div","jump-selection"),list=make("div","jump-table-scroll");
 + const recorded=make("details","jump-recorded-hud");recorded.hidden=true;
-+ const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current)onLoop(current.prepStart,current.end);});
++ const nav=make("div","jump-nav"),prev=button("jumpPrev","← Prev jump",()=>search(-1)),next=button("jumpNext","Next jump →",()=>search(1)),loop=button("jumpLoop","Loop A–B",()=>{if(current){pinned=true;onLoop(current.prepStart,current.end);}});
 + loop.title="Repeat preparation and flight";nav.append(prev,next,loop);
 + const caveat=make("small","jump-caveat","POV only. KZ distance uses a matching recorded JumpStats HUD when available, otherwise equal-height center displacement + 32-unit hull (estimate). Different-height or unknown landings show center travel. Block is only shown from a paired recorded HUD. Gain Sync = positive speed intervals; Input Match = A/D action and command-yaw direction agreement. FOG counts stored samples, not engine ticks (0–1 perfect, 2 normal, 3+ bad). Preparation shows up to 1 s of contiguous recorded samples before takeoff. Duck / Jump are recorded actions; On Ground is recorded contact. Air stats exclude preparation and landing.");
 + const panelBody=make("div","jump-inspector-body");
 + panelBody.append(message,summary,plot,selection,list,recorded,caveat);
 + detail.append(head,panelBody,nav);viewer.append(detail);
-+ let context=null,enabled=false,current=null,latest=null,pending=0,serial=0,focusTime=null,searchAnchor=null,searchDirection=0,lastCompactKey="",receipts=[],jumpReports=[],graph=null,range=null,sampleLabel=null;
-+ let selectedSample=-1,lastPlayhead=null,seekPending=null;
++ let context=null,enabled=false,current=null,latest=null,pending=0,serial=0,focusTime=null,searchAnchor=null,searchDirection=0,lastCompactKey="",receipts=[],jumpReports=[],graph=null,sampleLabel=null;
++ let selectedSample=-1,lastPlayhead=null,hoverSample=null,pinned=false,following=false,followGap=null,followTime=null,outside=false;
 + const controlsBar=viewer.querySelector(".controls"),scoreBar=viewer.querySelector(".scoreline");
 + const fullscreen=()=>document.fullscreenElement===viewer||viewer.classList.contains("immersive");
 + const desktop=()=>matchMedia("(min-width:701px) and (min-height:481px)").matches;
@@ -19343,7 +19368,7 @@ index 0000000..8651940
 + const permitted=()=>context?.meta?.hltv===false&&context.slot===context.meta.localSlot;
 + const review=()=>viewer.dataset.profile==="review"&&viewer.dataset.hudMode!=="clean";
 + const setStatus=s=>{if(status.textContent!==s)status.textContent=s;};
-+ function hide(){detail.hidden=true;pending=0;serial++;current=null;focusTime=null;searchAnchor=null;searchDirection=0;lastCompactKey="";selectedSample=-1;lastPlayhead=null;seekPending=null;drag=null;delete detail.dataset.dragging;drawCompact();}
++ function hide(){detail.hidden=true;pending=0;serial++;current=null;focusTime=null;searchAnchor=null;searchDirection=0;lastCompactKey="";selectedSample=-1;lastPlayhead=null;hoverSample=null;pinned=false;following=false;followGap=null;followTime=null;outside=false;drag=null;delete detail.dataset.dragging;drawCompact();}
 + function reset(){hide();position=null;delete detail.dataset.floating;receipts=[];jumpReports=[];context=null;latest=null;compact.hidden=true;setStatus("Open a POV recording to analyze jumps.");openButton.disabled=true;}
 + function controls(){
 +  const unavailable=!permitted();openButton.disabled=unavailable;check.disabled=unavailable;fallback.hidden=!context?.meta||!unavailable;
@@ -19367,7 +19392,7 @@ index 0000000..8651940
 +  compact.replaceChildren(top,hero,stats,strip,foot);
 + }
 + function showDetails(j){
-+  current=j;panelBody.scrollTop=0;list.scrollTop=0;summary.replaceChildren();plot.replaceChildren();selection.replaceChildren();list.replaceChildren();recorded.replaceChildren();recorded.hidden=true;recorded.open=false;graph=range=sampleLabel=null;selectedSample=-1;lastPlayhead=null;seekPending=null;loop.disabled=!j;
++  current=j;outside=false;if(j){detail.dataset.jumpStart=String(j.start);detail.dataset.jumpEnd=String(j.end);}else{delete detail.dataset.jumpStart;delete detail.dataset.jumpEnd;}panelBody.scrollTop=0;list.scrollTop=0;summary.replaceChildren();plot.replaceChildren();selection.replaceChildren();list.replaceChildren();recorded.replaceChildren();recorded.hidden=true;recorded.open=false;graph=sampleLabel=null;selectedSample=-1;lastPlayhead=null;hoverSample=null;loop.disabled=!j;
 +  if(!j)return;
 +  const d=resolveJumpDistance(j,jumpReports);
 +  title.textContent=d.label+" · "+preciseClock(j.start-context.meta.start);
@@ -19378,9 +19403,8 @@ index 0000000..8651940
 +  const stat=make("small","jump-coverage",(d.source!=="travel"?"Center travel "+fmt(j.centerDistance,2)+" u · ":"")+j.airSamples+" stored air samples · A+D "+j.overlapMs+" ms · no A/D "+j.deadAirMs+" ms · center height "+fmt(j.height)+" u · "+(finite(j.landingLevelDelta)?"landing level ΔZ "+signed(j.landingLevelDelta):"center landing ΔZ "+signed(j.landingHeight))+" u"+(j.unknown?" · "+j.unknown+" input intervals unknown":""));
 +  if(d.block!==null){const block=make("strong","jump-block-summary","Block · HUD "+d.block);block.title="Recorded block gap from the paired JumpStats HUD";stat.prepend(block," · ");}
 +  summary.append(stat);
-+  graph=graphFor(j,i=>select(i,true));plot.append(graph.chart);
-+  range=make("input");range.type="range";range.min=0;range.max=j.trace.length-1;range.step=1;range.id="jumpFrameSlider";range.setAttribute("aria-label","Inspect stored jump sample");range.addEventListener("input",()=>select(Number(range.value),true));
-+  sampleLabel=make("small","jump-sample");selection.append(range,sampleLabel);
++  graph=graphFor(j,i=>select(i,true),i=>{hoverSample=i;renderSample();});plot.append(graph.chart);
++  sampleLabel=make("small","jump-sample");selection.append(sampleLabel);
 +  const table=make("table","jump-table"),thead=make("thead"),tr=make("tr");for(const h of ["Strafe","Gain","Loss","Net","Sync","Match","Air"])tr.append(make("th","",h));thead.append(tr);table.append(thead);const body=make("tbody");
 +  let n=0;for(const g of j.groups){const row=make("tr");const cell=make("td"),b=button("","",()=>{const i=j.trace.findIndex(p=>p.time===g.seekTime);if(i>=0)select(i,true);});b.removeAttribute("id");if(g.key==="both"){const aa=make("span","","A"),dd=make("span","","D");aa.style.color=colors.A;dd.style.color=colors.D;b.append(aa,"+",dd);}
 +   else{b.textContent=(g.key==="A"||g.key==="D"?String(++n).padStart(2,"0")+" ":"")+labels[g.key];b.style.color=colors[g.key];}
@@ -19398,32 +19422,44 @@ index 0000000..8651940
 +  // The graph uses real recorded samples, never invented interpolation.
 +  syncPlayhead(context.time);schedulePanelLayout();
 + }
++ function renderSample(){
++  const p=current?.trace[hoverSample??selectedSample];if(!p||!sampleLabel)return;
++  const ms=Math.round((p.time-current.start)*1000),state=(v,label)=>v===null?label+" ?":v?label:"";
++  sampleLabel.textContent=(ms>=0?"+":"")+ms+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · "+[state(p.duck,"Duck"),state(p.jump,"Jump"),p.ground?"Ground":"Air"].filter(Boolean).join(" / ")+" · yaw "+signed(p.yawDelta)+"°"+(outside&&hoverSample===null?" · Outside jump":"");
++ }
 + function select(i,seek){
-+  if(!current||!current.trace[i]||!range)return;const p=current.trace[i];
-+  if(selectedSample!==i){selectedSample=i;range.value=i;graph.pick(i);
-+   range.dataset.sampleTime=String(p.time);detail.dataset.sampleTime=String(p.time);
-+   const ms=Math.round((p.time-current.start)*1000);
-+   const state=(v,label)=>v===null?label+" ?":v?label:"";
-+   sampleLabel.textContent=(ms>=0?"+":"")+ms+" ms · "+fmt(p.speed)+" u/s · Δ "+signed(p.delta)+" · "+labels[p.key]+" · "+[state(p.duck,"Duck"),state(p.jump,"Jump"),p.ground?"Ground":"Air"].filter(Boolean).join(" / ")+" · yaw "+signed(p.yawDelta)+"°";
-+  }
-+  if(seek){seekPending={from:context.time,to:p.time};onSeek(p.time);focusTime=p.time;}
++  if(!current||!current.trace[i]||!graph)return;const p=current.trace[i];
++  if(selectedSample!==i){selectedSample=i;graph.pick(i);detail.dataset.sampleTime=String(p.time);renderSample();}
++  if(seek){pinned=true;hoverSample=null;renderSample();focusTime=p.time;onSeek(p.time);}
 + }
 + function syncPlayhead(t){
-+  if(detail.hidden||!current||!finite(t)||!range)return;
-+  // Do not jump the slider back to the old snapshot while an explicit
-+  // slider/graph seek is still being decoded. All subsequent committed
-+  // replay frames (including B/U and A–B repeat) drive the same selection.
-+  if(seekPending&&Math.abs(t-seekPending.from)<.000001&&Math.abs(t-seekPending.to)>.000001)return;
-+  seekPending=null;if(t===lastPlayhead)return;lastPlayhead=t;
-+  const points=current.trace;
-+  let lo=0,hi=points.length-1;
++  if(detail.hidden||!current||!finite(t)||!graph||t===lastPlayhead)return;
++  lastPlayhead=t;
++  const points=current.trace;let lo=0,hi=points.length-1;
 +  while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].time<t)lo=mid+1;else hi=mid;}
-+  const i=lo>0&&Math.abs(points[lo-1].time-t)<=Math.abs(points[lo].time-t)?lo-1:lo;
-+  select(i,false);
++  select(lo>0&&Math.abs(points[lo-1].time-t)<=Math.abs(points[lo].time-t)?lo-1:lo,false);
++ }
++ function setOutside(value){if(outside!==value){outside=value;renderSample();}if(value&&!current)message.textContent="No complete jump at playhead.";}
++ function inFlight(j,t){return !!j&&j.start<=t&&t<=j.end;}
++ function follow(t,external=false,lock=false){
++  if(!permitted()||!review()||detail.hidden||!finite(t))return;
++  context.time=t;
++  if(lock&&current&&current.prepStart-.000001<=t&&t<=current.end+.000001)pinned=true;
++  if(external){pinned=false;if(pending&&!following){pending=0;serial++;prev.disabled=next.disabled=false;loop.disabled=!current;}searchAnchor=null;searchDirection=0;}
++  if(pending&&!following)return;
++  if(pinned&&current&&current.prepStart-.000001<=t&&t<=current.end+.000001||inFlight(current,t)){
++   setOutside(false);syncPlayhead(t);if(!pending)message.textContent="";return;
++  }
++  pinned=false;
++  if(pending)return;
++  if(followGap&&followGap.from<t&&t<followGap.to){if(current&&current.prepStart-.000001<=t&&t<=current.end+.000001)syncPlayhead(t);setOutside(true);return;}
++  if(followTime===t)return;
++  following=true;followTime=t;pending=++serial;
++  request({kind:"jumpSearch",request:pending,slot:context.slot,time:t,direction:0,follow:true,start:context.meta.start,end:context.meta.end,resets:context.resets});
 + }
 + function search(direction=0,t=null){
 +  if(!permitted()||!review())return;
-+  const ref=t??(direction?(searchDirection===direction&&finite(searchAnchor)?searchAnchor:current?.start??focusTime??context.time):context.time);const id=++serial;pending=id;focusTime=ref;searchDirection=direction;searchAnchor=null;
++  following=false;followGap=null;followTime=null;const ref=t??(direction?(searchDirection===direction&&finite(searchAnchor)?searchAnchor:current?.start??focusTime??context.time):context.time);const id=++serial;pending=id;focusTime=ref;searchDirection=direction;searchAnchor=null;
 +  message.textContent="Reading stored jump samples…";prev.disabled=next.disabled=loop.disabled=true;
 +  request({kind:"jumpSearch",request:id,slot:context.slot,time:ref,direction,start:context.meta.start,end:context.meta.end,resets:context.resets});
 + }
@@ -19432,9 +19468,16 @@ index 0000000..8651940
 +
 + }
 + function receive(m){
-+  if(m.request!==pending||detail.hidden||!review()||!permitted())return;pending=0;prev.disabled=next.disabled=false;
++  if(m.request!==pending||detail.hidden||!review()||!permitted())return;
++  pending=0;prev.disabled=next.disabled=false;
++  if(following){following=false;const t=context.time;
++   if(pinned&&current&&current.prepStart-.000001<=t&&t<=current.end+.000001||inFlight(current,t)){setOutside(false);syncPlayhead(t);return;}
++   if(inFlight(m.jump,t)){followGap=null;message.textContent="";showDetails(m.jump);return;}
++   if(!m.jump&&finite(m.from)&&finite(m.to)){followGap={from:m.from,to:m.to};if(t===followTime||m.from<t&&t<m.to){if(current&&current.prepStart-.000001<=t&&t<=current.end+.000001)syncPlayhead(t);setOutside(true);return;}}
++   if(t!==followTime)follow(t);else if(m.error)message.textContent=m.error;else setOutside(true);return;
++  }
 +  if(!m.jump){if(searchDirection)searchAnchor=Math.min(context.meta.end,Math.max(context.meta.start,focusTime+searchDirection*20));message.textContent=m.error||"No complete jump in this 20 s window. Continue with Prev / Next.";if(!current)title.textContent="Jump Inspector";loop.disabled=!current;return;}
-+  message.textContent="";searchAnchor=null;const old=current;showDetails(m.jump);
++  message.textContent="";searchAnchor=null;const old=current;pinned=true;showDetails(m.jump);
 +  // Prev/next moves to the start of the recorded lead-in. Opening inspection
 +  // alone leaves the current replay clock unchanged.
 +  if(searchDirection&&(!old||old.start!==m.jump.start)){onSeek(m.jump.prepStart);select(0,false);}
@@ -19442,15 +19485,15 @@ index 0000000..8651940
 + check.addEventListener("change",()=>{enabled=check.checked;lastCompactKey="";drawCompact();onChange();});
 + const observer=new MutationObserver(()=>{if(!review())hide();drawCompact();});observer.observe(viewer,{attributes:true,attributeFilter:["data-profile","data-hud-mode"]});
 + controls();
-+ return {update(meta,frame,chosen,resets=[]){
++ return {update(meta,frame,chosen,resets=[],clock=frame?.time){
 +  if(!meta){reset();return;}
 +  const slot=chosen?.slot||0;
 +  if(context&&(context.slot!==slot||context.meta!==meta&&context.meta.map!==meta.map)){hide();latest=null;lastCompactKey="";}
-+  context={meta,slot,time:frame?.time??frame?.sampleTime??meta.start,resets};controls();
-+  syncPlayhead(context.time);
++  context={meta,slot,time:clock??frame?.sampleTime??meta.start,resets};controls();
++  follow(context.time);
 +  latest=frame?.jumpStats?.slot===slot?frame.jumpStats.jump:null;
 +  drawCompact();
-+ },receive,reset,setRecordedMessages(rows){
++ },follow,receive,reset,setRecordedMessages(rows){
 +  jumpReports=parseJumpHudReports(rows);
 +  receipts=(rows||[]).filter(e=>e.kind==="hud"&&finite(e.time)&&/distance\s*:/i.test(e.format||"")&&/prestrafe\s*:/i.test(e.format||"")&&/sync\s*:/i.test(e.format||""))
 +    .map(e=>({time:e.time,text:displayText(e)})).filter(e=>e.text);
@@ -19458,10 +19501,10 @@ index 0000000..8651940
 +}
 diff --git a/web/replay-jump-stats.js b/web/replay-jump-stats.js
 new file mode 100644
-index 0000000..a5b9460
+index 0000000..42b39ed
 --- /dev/null
 +++ b/web/replay-jump-stats.js
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,200 @@
 +// Offline analysis of original, contiguous stored movement samples.
 +// The DEM clock and original commands are evidence; no simulated input,
 +// FPS-based interpolation, or inference of engine-frame ground contact.
@@ -19629,7 +19672,7 @@ index 0000000..a5b9460
 +}
 +export class JumpWindowIndex{
 + constructor(){this.clear();}
-+ clear(){this.cache=null;}
++ clear(){this.cache=null;this.followCache=null;}
 + at(decoder,slot,time,cutoff,end,resets){
 +  const bucket=Math.floor(time/2)*2,begin=Math.max(cutoff,bucket-16),limit=Math.min(end,bucket+2);
 +  const c=this.cache;
@@ -19638,6 +19681,18 @@ index 0000000..a5b9460
 +  }
 +  const jump=this.cache.jumps.filter(j=>j.end<=time&&j.end>=time-6).at(-1)??null;
 +  return {slot,jump};
++ }
++ // During playback or scrubbing, only resolve the actual airborne interval.
++ // Cache a small two-second window; margins cover a full flight plus lead-in.
++ // A miss reports the contiguous gap, so the UI need not query every frame.
++ follow(decoder,{slot,time,start,end,resets=[]}){
++  const bucket=Math.floor(time/2)*2,from=Math.max(start,bucket),to=Math.min(end,bucket+2),c=this.followCache;
++  if(!c||c.slot!==slot||c.from!==from||c.to!==to||c.start!==start||c.end!==end){
++   this.followCache={slot,from,to,start,end,jumps:collectJumps(readMovementRange(decoder,slot,Math.max(start,from-16),Math.min(end,to+3.01)),resets)};
++  }
++  const jumps=this.followCache.jumps,jump=jumps.find(j=>j.start<=time&&time<=j.end)??null;
++  if(jump)return {jump,from:jump.start,to:jump.end};
++  return {jump:null,from:Math.max(from,jumps.filter(j=>j.end<time).at(-1)?.end??from),to:Math.min(to,jumps.find(j=>j.start>time)?.start??to)};
 + }
 + search(decoder,{slot,time,direction,start,end,resets}){
 +  // Explicit navigation searches 20 seconds in either direction. A later
@@ -19652,10 +19707,10 @@ index 0000000..a5b9460
 +}
 diff --git a/web/replay-layout.js b/web/replay-layout.js
 new file mode 100644
-index 0000000..3b2976f
+index 0000000..53597e7
 --- /dev/null
 +++ b/web/replay-layout.js
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,222 @@
 +import {setControl} from "./replay-ui.js";
 +
 +const get=id=>document.getElementById(id);
@@ -19685,7 +19740,7 @@ index 0000000..3b2976f
 +// A single source of truth for every existing control: move, never clone.
 +// Defaults and playback state stay in app.js, this module owns disclosure,
 +// responsive placement and which profile's quick tools are on screen.
-+export function installReplayLayout({onProfile,onNameLabels,onKeyLabels,onKillfeed,onChoosePlayer,onReviewLoop,onDisplay=()=>{},reviewTools={}}){
++export function installReplayLayout({onProfile,onNameLabels,onKeyLabels,onKillfeed,onChoosePlayer,onReviewLoop,onDisplay=()=>{},onPlayerTrail=()=>{},reviewTools={}}){
 + const viewer=get("viewer"),toolbar=get("replayToolbar"),controls=viewer.querySelector(".controls");
 + const settings=get("observerSettings"),panel=settings.querySelector(".settings-popover"),summary=settings.querySelector("summary");
 + const oldAdvanced=panel.querySelector(".observer-advanced");
@@ -19737,6 +19792,9 @@ index 0000000..3b2976f
 + const names=checkbox(players,"xrayNameToggle","X-ray player names",true,onNameLabels);
 + const keys=checkbox(players,"playerKeysToggle","Roster key labels",true,onKeyLabels);
 + move(players,labelOf("rosterMode"));
++ const playerTrail=checkbox(players,"playerTrailToggle","Player trail (Chase)",false,onPlayerTrail);
++ playerTrail.title="Up to 3 seconds of sampled recorded positions; shown through walls in Chase camera.";
++
 + const map=group(pageMap.layers,"Map & grenades",true);
 + move(map,labelOf("radarSize"));row(map,"trailsToggle","Grenade trails");
 + move(map,labelOf("radarSoundRange"));
@@ -22263,25 +22321,31 @@ index 0000000..30a2b87
 +export const reviewFile=(meta,suffix)=>safeFile(meta?.map)+"-review-"+suffix;
 diff --git a/web/replay-review-geometry.js b/web/replay-review-geometry.js
 new file mode 100644
-index 0000000..c5450b2
+index 0000000..11aa5f1
 --- /dev/null
 +++ b/web/replay-review-geometry.js
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,81 @@
 +// Offline-only review aids: stored positions and the loaded MDL's displayed
 +// bone pose. No inference about server-side hit registration or live input.
 +export const POSE_HISTORY_MS=1500;
++export const PLAYER_TRAIL_MS=3000;
++// Path-only requests do not need to reconstruct or transfer ghost bones to
++// the renderer. Preserve the recorded origin, timestamp and source.
++export function trailPoseHistory(history){
++ return history?{...history,rows:(history.rows||[]).map(({pose,...row})=>row)}:history;
++}
 +const point=p=>Array.isArray(p)&&p.length===2&&p.every(x=>Number.isFinite(x)&&x>=-.001&&x<=1.001);
 +export function validReviewEdge(e){return Array.isArray(e)&&e.length===2&&e.every(point);}
-+export function visibleReviewGeometry(camera,{history=false,hitboxes=false,slot=null}={}){
++export function visibleReviewGeometry(camera,{history=false,trail=false,hitboxes=false,slot=null}={}){
 + const raw=camera?.reviewHistory;
-+ const h=history&&slot>0&&raw?.slot===slot?raw:null;
++ const h=(history||trail)&&slot>0&&raw?.slot===slot?raw:null;
 + const current=hitboxes?camera?.reviewHitboxes||[]:[];
 + return {history:h,hitboxes:Array.isArray(current)?current.slice(0,32):[]};
 +}
 +export function drawReviewGeometry(canvas,camera,options={}){
 + const {history,hitboxes}=visibleReviewGeometry(camera,options);
 + delete canvas.dataset.reviewPathSegments;delete canvas.dataset.reviewGhostPoses;delete canvas.dataset.reviewHitboxActors;
-+ delete canvas.dataset.reviewGeometrySource;
++ delete canvas.dataset.reviewGeometrySource;delete canvas.dataset.playerTrailSegments;delete canvas.dataset.playerTrailSource;
 + if(!history&&!hitboxes.length)return;
 + const ctx=canvas.getContext('2d');if(!ctx)return;
 + const w=canvas.width,h=canvas.height,scale=Math.max(1,w/Math.max(1,canvas.clientWidth||w));
@@ -22297,17 +22361,20 @@ index 0000000..c5450b2
 + if(history){
 +  for(const entry of (history.path||[]).slice(0,31)){
 +   if(!Number.isFinite(entry.age)||entry.age<0||entry.age>3.1)continue;
-+   ctx.strokeStyle='#b8c2fa';ctx.globalAlpha=Math.max(.15,.80-entry.age*.36);ctx.lineWidth=1.5*scale;
++   if(!options.trail&&entry.age>1.55)continue;
++   ctx.strokeStyle=options.trail?(options.team==="CT"?"#78b7e5":options.team==="TERRORIST"?"#e3b24d":"#b8c2fa"):"#b8c2fa";
++   ctx.globalAlpha=options.trail?Math.max(.06,.9*(1-entry.age/3.1)):Math.max(.15,.80-entry.age*.36);ctx.lineWidth=(options.trail?1.8:1.5)*scale;
 +   ctx.beginPath();if(edge(entry.edge)){ctx.stroke();pathCount++;}
 +  }
 +  ctx.setLineDash([2.5*scale,2.5*scale]);ctx.lineWidth=scale;
-+  for(const actor of (history.ghosts||[]).slice(0,4)){
-+   if(!Number.isFinite(actor.age)||actor.age<0||actor.age>3.1)continue;
++  for(const actor of (options.history?history.ghosts||[]:[]).slice(0,4)){
++   if(!Number.isFinite(actor.age)||actor.age<0||actor.age>1.55)continue;
 +   ctx.globalAlpha=Math.max(.12,.47-actor.age*.19);if(boxes(actor,true))ghostCount++;
 +  }
 +  ctx.setLineDash([]);
-+  canvas.dataset.reviewPathSegments=String(pathCount);canvas.dataset.reviewGhostPoses=String(ghostCount);
-+  canvas.dataset.reviewGeometrySource=history.source||'unavailable';
++  if(options.history){canvas.dataset.reviewPathSegments=String(pathCount);canvas.dataset.reviewGhostPoses=String(ghostCount);
++   canvas.dataset.reviewGeometrySource=history.source||'unavailable';}
++  if(options.trail){canvas.dataset.playerTrailSegments=String(pathCount);canvas.dataset.playerTrailSource=history.source||'unavailable';}
 + }
 + ctx.lineWidth=scale;ctx.globalAlpha=.73;
 + for(const actor of hitboxes)if(boxes(actor,false))actorCount++;
@@ -24505,7 +24572,7 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..91aedc8
+index 0000000..2333269
 --- /dev/null
 +++ b/web/style.css
 @@ -0,0 +1,3307 @@
@@ -27578,10 +27645,10 @@ index 0000000..91aedc8
 +#viewer .jump-summary .jump-metric b{font-size:16px}
 +#viewer .jump-coverage{grid-column:1/-1;color:#aabed0;font-size:11px;line-height:1.35}
 +#viewer .jump-chart{min-width:0}
-+#viewer .jump-chart svg{display:block;width:100%;height:auto;max-height:230px;cursor:crosshair;touch-action:pan-y}
++#viewer .jump-chart svg{display:block;width:100%;height:auto;max-height:230px;cursor:crosshair;touch-action:none;user-select:none}
++#viewer .jump-chart svg:focus-visible{outline:2px solid #c3a9ff;outline-offset:2px;border-radius:4px}
 +#viewer .jump-svg-label{fill:#9eb0c3;font-size:10px;font-family:system-ui}
 +#viewer .jump-selection{display:grid;gap:4px}
-+#viewer .jump-selection input{width:100%;margin:0;accent-color:#c3a9ff}
 +#viewer .jump-sample{font-size:11px;color:#c9b0f3;line-height:1.3}
 +#viewer .jump-table-scroll{max-height:190px;overflow:auto;overscroll-behavior:contain}
 +#viewer .jump-table{width:100%;border-collapse:collapse;min-width:470px;font:12px/1.3 system-ui;font-variant-numeric:tabular-nums}
@@ -31730,9 +31797,50 @@ index 0000000..78c6ee7
 + }
 + assert.deepEqual(errors,[]);
 +}finally{await browser.close()}
+diff --git a/web/test-jump-follow-browser.mjs b/web/test-jump-follow-browser.mjs
+new file mode 100644
+index 0000000..e59355d
+--- /dev/null
++++ b/web/test-jump-follow-browser.mjs
+@@ -0,0 +1,35 @@
++import {chromium} from 'playwright';
++import assert from 'node:assert/strict';
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--no-sandbox','--disable-dev-shm-usage']});
++try{
++ const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
++ page.on('pageerror',e=>errors.push(e.message));
++ await page.route('https://raw.githubusercontent.com/hlds-run/goldsrc-builds/**',r=>r.fulfill({status:404}));
++ await page.goto(process.env.REPLAY_URL);
++ await page.locator('#demo').setInputFiles(process.env.REPLAY_GOLDBHOP);
++ await page.waitForFunction(()=>!document.querySelector('#protocolToggle').disabled,null,{timeout:120000});
++ const seek=t=>page.locator('#seek').evaluate((e,t)=>{e.value=t;e.dispatchEvent(new Event('input',{bubbles:true}));},t);
++ const time=async()=>+await page.locator('#seek').inputValue();
++ await seek(2289.5);await page.locator('#profile-review').click();
++ await page.locator('#observerSettings>summary').click();await page.locator('#control-tab-review').click();
++ const group=page.locator('details[data-review-group=jumps]');if(!await group.evaluate(e=>e.open))await group.locator('summary').click();
++ await page.locator('#jumpInspectorOpen').click();const detail=page.locator('#jumpInspector'),graph=page.locator('#jumpGraph');await graph.waitFor();
++ const selected=async()=>+await detail.getAttribute('data-jump-start');
++ const waitJump=t=>page.waitForFunction(t=>{const e=document.querySelector('#jumpInspector');return +e.dataset.jumpStart<=t&&t<=+e.dataset.jumpEnd},t);
++ await waitJump(2289.5);assert.equal(await page.locator('#jumpFrameSlider').count(),0);
++ const start=await selected();
++ const pt=async(x,y)=>graph.evaluate((g,[x,y])=>{const p=new DOMPoint(x,y).matrixTransform(g.getScreenCTM());return {x:p.x,y:p.y}},[x,y]);
++ await graph.scrollIntoViewIfNeeded();const a=await pt(100,60),b=await pt(610,60),before=await time();
++ await page.mouse.move(a.x,a.y);const hover=await detail.locator('.jump-sample').textContent();assert.match(hover,/^-\d+ ms · .* u\/s · Δ /);assert.equal(await time(),before);
++ await page.mouse.down();const first=await time();assert(first<before);await page.mouse.move(b.x,b.y,{steps:10});await page.mouse.up();assert(await time()>first+.8);assert.equal(await selected(),start);
++ await graph.focus();await page.keyboard.press('Home');const home=await time();await page.keyboard.press('Period');await page.waitForFunction(t=>+document.querySelector('#seek').value>t,home);await page.keyboard.press('Comma');await page.waitForFunction(t=>Math.abs(+document.querySelector('#seek').value-t)<.03,home);
++ await page.locator('#jumpLoop').click();await page.waitForFunction(t=>Math.abs(+document.querySelector('#seek').value-t)<.03,home);assert.equal(await selected(),start);
++ // The main timeline selects the actual jump, not the nearest lead-in of another.
++ for(const t of [2293.3,2295.9,2289.5]){await seek(t);await waitJump(t);assert(Math.abs(+await detail.getAttribute('data-sample-time')-t)<.03);}
++ await seek(2291.6);await seek(2297.6);await seek(2292.7);await waitJump(2292.7);assert(Math.abs(+await detail.getAttribute('data-sample-time')-2292.7)<.03);
++ await page.locator('#jumpLoop').click();const loopJump=await selected();await page.evaluate(()=>{window.jumpTrace=[];new MutationObserver(()=>{const g=document.querySelector('#jumpGraph');if(g)window.jumpTrace.push([+g.getAttribute('aria-valuenow'),+document.querySelector('#jumpInspector').dataset.jumpStart,+document.querySelector('#seek').value]);}).observe(document.querySelector('#jumpInspector'),{attributes:true,attributeFilter:['data-sample-time']});});await page.locator('#play').click();try{await page.waitForFunction(()=>window.jumpTrace.some((a,i,l)=>i>0&&l[i-1][0]>a[0]+20)&&window.jumpTrace.some(a=>a[0]>20),null,{timeout:15000});}catch(e){console.log('Loop debug',await page.evaluate(()=>({trace:window.jumpTrace.slice(-20),status:document.querySelector('#reviewLoopStatus').textContent,play:document.querySelector('#play').outerHTML,seek:document.querySelector('#seek').value})));throw e;}assert.equal(await selected(),loopJump);assert(await page.evaluate(t=>window.jumpTrace.every(a=>a[1]===t),loopJump));await page.locator('#play').click();
++ await page.screenshot({path:'/tmp/jump-follow-desktop.png'});
++ await page.locator('#fullscreen').click();await page.waitForFunction(()=>!!document.fullscreenElement||document.querySelector('#viewer').classList.contains('immersive'));await seek(2294.4);await waitJump(2294.4);await page.locator('#fullscreen').click();
++ await page.setViewportSize({width:390,height:844});await graph.scrollIntoViewIfNeeded();const c=await pt(180,135),d=await pt(520,135);await page.mouse.move(c.x,c.y);await page.mouse.down();const mobileFirst=await time();await page.mouse.move(d.x,d.y,{steps:6});await page.mouse.up();assert(await time()>mobileFirst);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.screenshot({path:'/tmp/jump-follow-mobile.png'});
++ assert.deepEqual(errors,[]);console.log('PASS real Goldbhop WR: hover readout, drag, exact frame step, repeat, auto-select on rapid timeline seeks, fullscreen and mobile viewport');
++}finally{await browser.close();}
 diff --git a/web/test-jump-inspector-browser.mjs b/web/test-jump-inspector-browser.mjs
 new file mode 100644
-index 0000000..36ac64f
+index 0000000..729aefe
 --- /dev/null
 +++ b/web/test-jump-inspector-browser.mjs
 @@ -0,0 +1,109 @@
@@ -31765,7 +31873,7 @@ index 0000000..36ac64f
 + assert.match(await compact.innerText(),/214\.5/);assert.match(await compact.innerText(),/89%/);
 + await page.screenshot({path:"/tmp/jump-compact-actual.png"});
 + await page.locator("#jumpCompactDetails").click();
-+ const detail=page.locator("#jumpInspector");await page.locator("#jumpFrameSlider").waitFor();
++ const detail=page.locator("#jumpInspector");await page.locator("#jumpGraph").waitFor();
 + const desk=await detail.boundingBox(),video=await page.locator(".field").boundingBox();assert(desk&&video&&video.height>240&&video.width>500&&desk.x>=video.x+video.width-2,JSON.stringify({desk,video}));
 + assert.match(await detail.innerText(),/69\.1/);assert.match(await detail.innerText(),/85%/);assert.match(await detail.innerText(),/80 stored air samples/);
 + assert.equal(await detail.locator("tbody tr").count()>4,true);
@@ -31777,22 +31885,22 @@ index 0000000..36ac64f
 +
 + const recordedHUD=detail.locator(".jump-recorded-hud");assert(await recordedHUD.isVisible());await recordedHUD.locator("summary").click();assert.match(await recordedHUD.innerText(),/Up StandUp Bhop Distance: 182\.828979/);await recordedHUD.locator("summary").click();
 + const seekBefore=Number(await page.locator("#seek").inputValue());
-+ await page.locator("#jumpFrameSlider").evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
++ await page.locator("#jumpGraph").focus();await page.keyboard.press("Home");
 + const clock=Number(await page.locator("#seek").inputValue());assert(Math.abs(clock-709.88054)<.04,clock);
 + assert(clock<seekBefore);
-+ const slider=page.locator("#jumpFrameSlider"),sample=()=>slider.evaluate(e=>({i:+e.value,time:+e.dataset.sampleTime}));
-+ await page.waitForFunction(t=>Math.abs(+document.querySelector("#jumpFrameSlider").dataset.sampleTime-t)<.03,clock);
++ const slider=page.locator("#jumpGraph"),sample=()=>slider.evaluate(e=>({i:+e.getAttribute("aria-valuenow"),time:+e.dataset.sampleTime}));
++ await page.waitForFunction(t=>Math.abs(+document.querySelector("#jumpGraph").dataset.sampleTime-t)<.03,clock);
 + // Physical Б/Ю keys must work even when the inspector's slider owns focus.
 + await page.locator("#speed").evaluate(e=>{e.value="1";e.dispatchEvent(new Event("change",{bubbles:true}));});
 + await slider.focus();await page.keyboard.press("Period");
-+ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>0);const stepped=await sample();
++ await page.waitForFunction(()=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")>0);const stepped=await sample();
 + assert(stepped.time>clock);
-+ await page.keyboard.press("Comma");await page.waitForFunction(i=>+document.querySelector("#jumpFrameSlider").value<i,stepped.i);
-+ await seek(clock+.30);await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>15);
++ await page.keyboard.press("Comma");await page.waitForFunction(i=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")<i,stepped.i);
++ await slider.focus();for(let i=0;i<30;i++)await page.keyboard.press("ArrowRight");await page.waitForFunction(()=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")>15);
 + const middle=await sample();assert(Math.abs(middle.time-(clock+.30))<.03);
 + await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/1\.79\d s/);
-+ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value===0);
-+ await page.evaluate(()=>{window.jumpTrace=[];new MutationObserver(()=>{const e=document.querySelector("#jumpFrameSlider");if(e)window.jumpTrace.push(+e.value)}).observe(document.querySelector("#jumpInspector"),{attributes:true,attributeFilter:["data-sample-time"]});});
++ await page.waitForFunction(()=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")===0);
++ await page.evaluate(()=>{window.jumpTrace=[];new MutationObserver(()=>{const e=document.querySelector("#jumpGraph");if(e)window.jumpTrace.push(+e.getAttribute("aria-valuenow"))}).observe(document.querySelector("#jumpInspector"),{attributes:true,attributeFilter:["data-sample-time"]});});
 + await page.locator("#play").click();
 + await page.waitForFunction(()=>{const a=window.jumpTrace;return a.some((v,i)=>i>0&&a[i-1]>v+10)&&a.some(v=>v>20);},null,{timeout:10000});
 + await page.locator("#play").click();
@@ -31835,7 +31943,7 @@ index 0000000..36ac64f
 +  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"page overflow "+w);
 +  console.log("compact bounds",w,h,rect);
 + }
-+ await page.setViewportSize({width:390,height:844});await page.locator("#jumpCompactDetails").click();await page.locator("#jumpFrameSlider").waitFor();
++ await page.setViewportSize({width:390,height:844});await page.locator("#jumpCompactDetails").click();await page.locator("#jumpGraph").waitFor();
 + const mob=await detail.boundingBox(),mv=await page.locator(".field").boundingBox();assert(mob&&mv&&mob.y>=mv.y+mv.height-1,JSON.stringify({mob,mv}));
 + await page.screenshot({path:"/tmp/jump-inspector-mobile.png"});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
 + await page.locator("#jumpInspectorClose").click();await page.setViewportSize({width:1440,height:900});
@@ -31847,10 +31955,10 @@ index 0000000..36ac64f
 +}finally{await browser.close();}
 diff --git a/web/test-jump-stats.mjs b/web/test-jump-stats.mjs
 new file mode 100644
-index 0000000..7ecd52e
+index 0000000..dc556d2
 --- /dev/null
 +++ b/web/test-jump-stats.mjs
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,41 @@
 +import assert from "node:assert/strict";
 +import {collectJumps,readMovementRange,JumpWindowIndex} from "./replay-jump-stats.js";
 +const row=(time,ground,vx,vy,vz,buttons=0,yaw=0,origin=[time*200,0,ground?0:30],extra={})=>({time,sample:{source:"recordedRefdef",identity:1,ground,velocity:[vx,vy,vz],water:0,buttons,commandAngles:[0,yaw,0],origin,...extra}});
@@ -31886,6 +31994,12 @@ index 0000000..7ecd52e
 +assert.equal(idx.at(demo,1,.20,0,.20,[]).jump.end,.20);const before=calls;idx.at(demo,1,.19,0,.20,[]);assert.equal(calls,before,"same stored window cached");
 +assert.equal(idx.search(demo,{slot:1,time:.10,direction:0,start:0,end:.20,resets:[]}).jump.start,.03);assert.equal(idx.search(demo,{slot:1,time:.03,direction:1,start:0,end:.20,resets:[]}).jump,null);
 +console.log("PASS exact gains/losses, yaw wrap and input match; FOG, discontinuity, no future landing, bounded native histories, navigation");
++
++const followOpts={slot:1,start:0,end:.20,resets:[]};
++assert.equal(idx.follow(demo,{...followOpts,time:.1}).jump.start,.03);
++assert.equal(idx.follow(demo,{...followOpts,time:.015}).jump,null,"lead-in is not an active jump");
++assert.equal(idx.follow(demo,{...followOpts,time:.015}).to,.03);
++const followCalls=calls;idx.follow(demo,{...followOpts,time:.12});assert.equal(calls,followCalls,"follow reuses a stored bin");
 diff --git a/web/test-knife-browser.mjs b/web/test-knife-browser.mjs
 new file mode 100644
 index 0000000..f889d03
@@ -31974,7 +32088,7 @@ index 0000000..8b724c0
 +console.log("PASS knife cues distinguish unique hits, preserve direct events and do not claim a button for shared sounds");
 diff --git a/web/test-kz-distance-browser.mjs b/web/test-kz-distance-browser.mjs
 new file mode 100644
-index 0000000..eea61a5
+index 0000000..c2c85c1
 --- /dev/null
 +++ b/web/test-kz-distance-browser.mjs
 @@ -0,0 +1,47 @@
@@ -32005,14 +32119,14 @@ index 0000000..eea61a5
 + assert(ducks.filter(p=>p.start<510.2011).length>=2,JSON.stringify(ducks));assert(jumps.length>=2);assert(ground.length>=3);
 + assert(await chart.locator("[data-phase=preparation]").count()===1);
 + assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
-+ const slider=page.locator("#jumpFrameSlider");
-+ await slider.evaluate(e=>{e.value=0;e.dispatchEvent(new Event("input",{bubbles:true}));});
++ const slider=page.locator("#jumpGraph");
++ await slider.focus();await page.keyboard.press("Home");
 + const clock=+await page.locator("#seek").inputValue();assert(Math.abs(clock-509.21)<.03,clock);
 + assert.match(await detail.locator(".jump-sample").textContent(),/^-9\d\d ms/);
 + await page.waitForTimeout(300);
 + await slider.focus();await page.keyboard.press("Period");
-+ await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value>0);
-+ await page.keyboard.press("Comma");await page.waitForFunction(()=>+document.querySelector("#jumpFrameSlider").value===0);
++ await page.waitForFunction(()=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")>0);
++ await page.keyboard.press("Comma");await page.waitForFunction(()=>+document.querySelector("#jumpGraph").getAttribute("aria-valuenow")===0);
 + await page.locator("#jumpLoop").click();assert.match(await page.locator("#reviewLoopStatus").textContent(),/1\.7\d+ s/);
 + await page.waitForTimeout(300);
 + await page.setViewportSize({width:1440,height:900});await detail.locator(".jump-inspector-body").evaluate(e=>e.scrollTop=0);await page.waitForTimeout(100);await page.screenshot({path:"/tmp/kz-dcj-inspector.png"});
@@ -34635,6 +34749,67 @@ index 0000000..75b7d1a
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2,solid:0,velocity:[250,0,0],angles:[0,0,0],hull:1}).source,"unavailable");
 +assert.equal(playerActionState({hltv:true},{time:2},{slot:2}).source,"unavailable");
 +console.log("PASS exact recorded actions and labeled HLTV motion/pose only; no fragile input attribution or fabricated jump/attack");
+diff --git a/web/test-player-trail-browser.mjs b/web/test-player-trail-browser.mjs
+new file mode 100644
+index 0000000..7304181
+--- /dev/null
++++ b/web/test-player-trail-browser.mjs
+@@ -0,0 +1,55 @@
++import {chromium} from "playwright";
++import fs from "node:fs/promises";
++import assert from "node:assert/strict";
++import {execFile} from "node:child_process";
++import {promisify} from "node:util";
++import path from "node:path";
++const run=promisify(execFile),root="https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/",cache=process.env.REPLAY_ASSETS;
++const manifest=JSON.parse(await fs.readFile(cache+"/manifest.json")),pending=new Map();
++async function asset(key){
++ if(!manifest.files[key]||! /^(models\/|gfx\/env\/|sprites\/|wads\/|maps\/)/.test(key))return null;
++ const dest=path.join(cache,key);try{return await fs.readFile(dest);}catch{}
++ if(!pending.has(key))pending.set(key,(async()=>{try{await fs.mkdir(path.dirname(dest),{recursive:true});await run("curl",["-fsSL","--max-time","40","--retry","1",root+key,"-o",dest]);const b=await fs.readFile(dest);assert.equal(b.length,manifest.files[key].bytes);return b;}catch{return null;}})());
++ return pending.get(key);
++}
++const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:["--no-sandbox","--enable-unsafe-swiftshader","--use-angle=swiftshader","--disable-dev-shm-usage","--disable-webgpu"]});
++const errors=[];
++try {
++ const p=await browser.newPage({viewport:{width:1440,height:900}});p.on("pageerror",e=>{errors.push(e.message);console.log("PAGE ERROR",e.message)});
++ await p.route(root+"**",async r=>{const key=r.request().url().slice(root.length),body=key==="manifest.json"?await fs.readFile(cache+"/manifest.json"):await asset(key);return r.fulfill(body?{body,headers:{"Access-Control-Allow-Origin":"*"},contentType:key==="manifest.json"?"application/json":"application/octet-stream"}:{status:404})});
++ await p.goto(process.env.REPLAY_URL);
++ await p.waitForSelector("#profileSwitch");
++ await p.locator("#demo").setInputFiles(process.env.REPLAY_DEM);
++ await p.waitForFunction(()=>!document.querySelector("#protocolToggle").disabled&&!document.querySelector("#view3").disabled,null,{timeout:150000});
++ const seek=async t=>p.locator("#seek").evaluate((e,t)=>{e.step="any";e.value=t;e.dispatchEvent(new Event("input",{bubbles:true}));},t);
++ await seek(91.51322479248046);
++ await p.locator(".player[data-slot='5']:not([disabled])").click();
++ await p.locator("#gpuBackend").evaluate(e=>{e.value="webgl2";e.dispatchEvent(new Event("change",{bubbles:true}));});
++ await p.locator("#view3").click();
++ await p.waitForFunction(()=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-91.51322479248046)<.04,null,{timeout:120000});
++ const pose=()=>p.locator('#view3d').getAttribute('data-camera-pose').then(JSON.parse);
++ assert.equal((await pose()).reviewHistory,null);
++ await p.locator('#layersToggle').click();
++ const checkbox=p.locator('#playerTrailToggle');
++ assert(await checkbox.isVisible());assert(!(await checkbox.isChecked()));
++ await checkbox.check();await p.locator('#controlPanelClose').click();
++ // First person: checkbox preference exists, but do not render trajectory.
++ await p.locator('#viewer[data-camera-mode="in-eye"]').waitFor();assert.equal((await pose()).reviewHistory,null);
++ await p.locator('#chase').click();
++ await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.reviewHistory?.storedSamples>3&&c.reviewHistory?.path.length>0&&+document.querySelector('#hudAim').dataset.playerTrailSegments>0;},null,{timeout:120000});
++ const c=await pose();assert.equal(c.reviewHistory.slot,5);assert.equal(c.reviewHistory.source,'recordedEntityOrigin');assert.equal(c.reviewHistory.ghosts.length,0);
++ assert(c.reviewHistory.path.every(v=>v.age>=0&&v.age<=3.1&&v.edge.flat().every(v=>Number.isFinite(v)&&v>=-.001&&v<=1.001)));
++ assert.equal(await p.locator('#hudAim').getAttribute('data-review-ghost-poses'),null);
++ console.log('trail evidence',c.reviewHistory.storedSamples,c.reviewHistory.path.length);
++ // Seek resets from the actual recording rather than appending previous
++ // positions from the user's playback path.
++ const later=93;await seek(later);await p.waitForFunction(t=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-t)<.04,later);
++ const before=await pose();assert.equal(before.reviewHistory?.slot,5);
++ await seek(91.51322479248046);await p.waitForFunction(()=>Math.abs(+document.querySelector("#view3d").dataset.replayFrameTime-91.51322479248046)<.04);
++ assert.deepEqual((await pose()).reviewHistory.path,c.reviewHistory.path);
++ await p.locator('#profile-clean').click();await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.reviewHistory===null&&!document.querySelector('#hudAim').hasAttribute('data-player-trail-segments');});
++ await p.locator('#profile-match').click();await p.waitForFunction(()=>+document.querySelector('#hudAim').dataset.playerTrailSegments>0);
++ await p.locator('#layersToggle').click();assert(await checkbox.isChecked());await checkbox.uncheck();await p.locator('#controlPanelClose').click();
++ await p.waitForFunction(()=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose||'{}');return c.reviewHistory===null&&!document.querySelector('#hudAim').hasAttribute('data-player-trail-segments');});
++ assert.deepEqual(errors,[]);console.log('PASS actual 3D player-only trail, default-off, Chase-only, rewind, Clean and toggle');
++} finally {await browser.close();}
 diff --git a/web/test-pose-history-recording.mjs b/web/test-pose-history-recording.mjs
 new file mode 100644
 index 0000000..bbc39ee
@@ -37124,12 +37299,12 @@ index 0000000..52a58d3
 +} finally {await browser.close();}
 diff --git a/web/test-review-geometry.mjs b/web/test-review-geometry.mjs
 new file mode 100644
-index 0000000..ca22cca
+index 0000000..9c13c06
 --- /dev/null
 +++ b/web/test-review-geometry.mjs
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,19 @@
 +import assert from 'node:assert/strict';
-+import {drawReviewGeometry,validReviewEdge,visibleReviewGeometry} from './replay-review-geometry.js';
++import {drawReviewGeometry,validReviewEdge,visibleReviewGeometry,trailPoseHistory} from './replay-review-geometry.js';
 +const e=[[0.2,0.3],[0.8,0.9]];assert(validReviewEdge(e));assert(!validReviewEdge([[NaN,0],[1,1]]));assert(!validReviewEdge([[0,-2],[1,1]]));
 +const actor={source:'loadedMdlClientPose',boxes:[{group:1,edges:[e]}]};
 +const camera={reviewHistory:{slot:3,source:'recordedEntityOrigin',path:[{edge:e,age:.5}],ghosts:[{...actor,age:.4}]},reviewHitboxes:[actor]};
@@ -37139,6 +37314,14 @@ index 0000000..ca22cca
 +drawReviewGeometry(canvas,camera,{history:true,hitboxes:true,slot:3});assert.equal(c.count,3);assert.equal(canvas.dataset.reviewPathSegments,'1');assert.equal(canvas.dataset.reviewGhostPoses,'1');assert.equal(canvas.dataset.reviewHitboxActors,'1');
 +drawReviewGeometry(canvas,camera,{});assert.equal(c.count,3);assert.equal(Object.keys(canvas.dataset).length,0);
 +console.log('PASS geometry overlay validation, selected-slot guard, clear and draw');
++
++const input={slot:3,source:'recordedEntityOrigin',rows:[{time:1,origin:[1,2,3],pose:{sequence:42}}]};
++const only=trailPoseHistory(input);assert.deepEqual(only.rows,[{time:1,origin:[1,2,3]}]);assert(input.rows[0].pose);
++camera.reviewHistory.path.push({edge:e,age:2.9});
++drawReviewGeometry(canvas,camera,{trail:true,slot:3,team:'CT'});assert.equal(c.count,5);assert.equal(canvas.dataset.playerTrailSegments,'2');assert.equal(canvas.dataset.playerTrailSource,'recordedEntityOrigin');assert.equal(canvas.dataset.reviewGhostPoses,undefined);
++drawReviewGeometry(canvas,camera,{trail:true,history:true,slot:3,team:'CT'});assert.equal(c.count,8);assert.equal(canvas.dataset.playerTrailSegments,'2');assert.equal(canvas.dataset.reviewGhostPoses,'1');
++drawReviewGeometry(canvas,camera,{trail:true,slot:4});assert.equal(c.count,8);assert.equal(canvas.dataset.playerTrailSegments,undefined);
++console.log('PASS independent trajectory trail, ghost suppression, source and slot gating');
 diff --git a/web/test-review-loop-browser.mjs b/web/test-review-loop-browser.mjs
 new file mode 100644
 index 0000000..b939a19
@@ -41061,7 +41244,7 @@ index 0000000..fc791da
 +}
 diff --git a/web/worker.js b/web/worker.js
 new file mode 100644
-index 0000000..5f0b7d4
+index 0000000..029a815
 --- /dev/null
 +++ b/web/worker.js
 @@ -0,0 +1,236 @@
@@ -41222,7 +41405,7 @@ index 0000000..5f0b7d4
 +      const start=Math.max(m.start,jumpStart??m.start),end=Math.min(m.end,jumpEnd??m.end);
 +      if(!(end>start)||m.slot<=0){self.postMessage({kind:"jumpSearch",request:m.request,jump:null});return;}
 +      decoder.frame(Math.min(end,Math.max(start,m.time)));
-+      const result=jumpWindows.search(decoder,{...m,start,end});
++      const result=m.follow?jumpWindows.follow(decoder,{...m,start,end}):jumpWindows.search(decoder,{...m,start,end});
 +      self.postMessage({kind:"jumpSearch",request:m.request,...result});return;
 +    }
 +    if(m.kind==="visibilityHistory"&&decoder){self.postMessage({kind:"visibilityHistory",request:m.request,rows:collectVisibilitySamples(decoder,{...m,time:Math.min(m.time,previewEnd??Infinity)})});return;}

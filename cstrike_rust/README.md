@@ -888,15 +888,22 @@ continuous actor and no conflicting recorded boundaries. It does not
 replace the camera, crosshair, recorded trail or events. The estimate
 vanishes when evidence is insufficient, including after the last shot.
 
+### Player trajectory trail
+Layers → Players → Player trail (Chase) shows up to three seconds of stored
+actor positions in third-person Chase. Off by default, independent of ghost
+poses and hidden in Clean. The trail is recorded history, not prediction.
+
 ### Jump Inspector
 Review → Jump Inspector adds an optional compact post-landing card and a
 responsive, expandable graph of original POV jump samples. Inspect speed,
 prestrafe, gains/losses, gain sync, A/D and command-yaw alignment, FOG,
 overlap/dead air, and per-strafe intervals. Click stored frames or strafe rows
 to seek, navigate nearby completed jumps, or loop their A–B segment. The graph
-cursor, sample details and slider follow committed playback frames, physical
-comma/period step keys (Б/Ю), timeline seeks and loop wraps without triggering
-a new seek. The expanded panel docks by default, can be moved by its header
+cursor and sample readout follow playback frames, physical comma/period step
+keys (Б/Ю), timeline seeks and loop wraps without triggering a new seek. Drag
+any graph lane to seek, hover to preview the readout, and scrub the main timeline
+to automatically inspect the complete jump containing the playhead. Explicit
+graph and A–B navigation preserves the selected preparation interval. The expanded panel docks by default, can be moved by its header
 (in both desktop and fullscreen), stays within the viewer above the transport,
 and keeps Prev/Next/Loop anchored in a non-scrolling footer. KZ distance
 uses the matched original JumpStats HUD when corroborated by landing time
