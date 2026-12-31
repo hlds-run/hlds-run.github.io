@@ -976,7 +976,10 @@ are labeled. The tool is hidden outside Review/Free camera.
 
 Open a rendered 3D replay, then use the shutter icon beside the camera
 controls (Shift+P). Playback pauses and the lens camera starts at the displayed
-position, with its own position, pitch, yaw, roll, and FOV. Camera, Lens, and
+position, with its own position, pitch, yaw, roll, and FOV. Reopening Photo Mode
+within the same loaded map restores the last photo pose, even after seeking or
+resuming replay. Use Current View adopts the observer position and direction
+without changing the lens or color grade. Camera, Lens, and
 Grade controls are separate tabs; hide the panel without leaving the mode.
 WASD/QE and drag move the camera, wheel changes its FOV, M toggles a thirds grid,
 R levels the horizon, comma/period change roll, brackets change exposure, V
@@ -991,8 +994,13 @@ selected player. The renderer integrates twelve samples when settings settle,
 and forty-eight for PNG; while the camera is moving it displays a sharp draft.
 This is a finite-sample artistic optical approximation, not an original CS
 effect or a calibrated real camera. Fisheye, chromatic aberration, bloom,
-exposure, contrast, saturation, vignette and film grain are applied only in
-Photo Mode. PNG contains the scene without replay UI or composition guides;
+exposure, contrast, saturation, warmth, tint, vignette and film grain are applied
+only in Photo Mode. Grade contains the eleven color looks from GoldSrc Asset Studio
+with an intensity slider; changing a look leaves the lens settings untouched.
+Manual color edits switch the look to Custom. The lens, grade, FOV, grid,
+selected tab and PNG resolution are saved locally in the browser, including
+after a reload. Photo position and rotation are remembered for the currently
+loaded map, not reused in a new recording. PNG contains the scene without replay UI or composition guides;
 viewport or 2× resolution (up to 3840 × 2160) can be selected. Lens samples
 never run in ordinary replay playback.
 

@@ -10297,10 +10297,10 @@ index cc2f8e0..71febac 100644
 +
 diff --git a/web/README.md b/web/README.md
 new file mode 100644
-index 0000000..e068d6b
+index 0000000..404aadc
 --- /dev/null
 +++ b/web/README.md
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,709 @@
 +# GoldSrc Replay Lab (experimental)
 +
 +An independent browser adapter for [moondev10/cstrike_rust](https://github.com/moondev10/cstrike_rust),
@@ -10978,7 +10978,10 @@ index 0000000..e068d6b
 +
 +Open a rendered 3D replay, then use the shutter icon beside the camera
 +controls (Shift+P). Playback pauses and the lens camera starts at the displayed
-+position, with its own position, pitch, yaw, roll, and FOV. Camera, Lens, and
++position, with its own position, pitch, yaw, roll, and FOV. Reopening Photo Mode
++within the same loaded map restores the last photo pose, even after seeking or
++resuming replay. Use Current View adopts the observer position and direction
++without changing the lens or color grade. Camera, Lens, and
 +Grade controls are separate tabs; hide the panel without leaving the mode.
 +WASD/QE and drag move the camera, wheel changes its FOV, M toggles a thirds grid,
 +R levels the horizon, comma/period change roll, brackets change exposure, V
@@ -10993,8 +10996,13 @@ index 0000000..e068d6b
 +and forty-eight for PNG; while the camera is moving it displays a sharp draft.
 +This is a finite-sample artistic optical approximation, not an original CS
 +effect or a calibrated real camera. Fisheye, chromatic aberration, bloom,
-+exposure, contrast, saturation, vignette and film grain are applied only in
-+Photo Mode. PNG contains the scene without replay UI or composition guides;
++exposure, contrast, saturation, warmth, tint, vignette and film grain are applied
++only in Photo Mode. Grade contains the eleven color looks from GoldSrc Asset Studio
++with an intensity slider; changing a look leaves the lens settings untouched.
++Manual color edits switch the look to Custom. The lens, grade, FOV, grid,
++selected tab and PNG resolution are saved locally in the browser, including
++after a reload. Photo position and rotation are remembered for the currently
++loaded map, not reused in a new recording. PNG contains the scene without replay UI or composition guides;
 +viewport or 2× resolution (up to 3840 × 2160) can be selected. Lens samples
 +never run in ordinary replay playback.
 +
@@ -21077,15 +21085,16 @@ index 0000000..b69c9a1
 +}
 diff --git a/web/replay-photo-mode.js b/web/replay-photo-mode.js
 new file mode 100644
-index 0000000..8e9732a
+index 0000000..dab2e43
 --- /dev/null
 +++ b/web/replay-photo-mode.js
-@@ -0,0 +1,160 @@
-+import {BOKEH_SHAPES,PHOTO_DEFAULTS,focusPlaneDistance} from "./replay-photo-optics.js";
+@@ -0,0 +1,188 @@
++import {BOKEH_SHAPES,PHOTO_DEFAULTS,PHOTO_LOOKS,PHOTO_GRADE_KEYS,blendPhotoLook,normalizePhotoSettings,focusPlaneDistance} from "./replay-photo-optics.js";
 +import {cameraRay,createMeasurementWorld} from "./replay-measurement.js";
 +import {moveFreeCamera} from "./replay-free-camera.js";
 +
 +const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),wrap=v=>((v+180)%360+360)%360-180;
++const STORAGE_KEY="cstrike.replay.photo.v1";
 +const copy=p=>({...p,origin:[...p.origin],angles:[...p.angles]});
 +const editable=e=>e.target?.matches?.("input,textarea,select")||e.target?.isContentEditable;
 +const flyKeys=new Set(["KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE","ShiftLeft","ShiftRight"]);
@@ -21105,13 +21114,23 @@ index 0000000..8e9732a
 + const tabbar=el("div",{class:"photo-tabs",role:"group","aria-label":"Photo settings"}),pages={};
 + function tab(id,label){const b=button(label,()=>selectTab(id),{"data-photo-tab":id,"aria-pressed":String(id==="camera")});tabbar.append(b);const page=el("div",{class:"photo-settings-page","data-photo-page":id});page.hidden=id!=="camera";pages[id]=page;return page;}
 + const cameraTab=tab("camera","Camera"),lensTab=tab("lens","Lens"),gradeTab=tab("grade","Grade");
-+ function selectTab(id){for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));}
++ function selectTab(id){selectedTab=id;for(const [key,p] of Object.entries(pages))p.hidden=key!==id;for(const b of tabbar.children)b.setAttribute("aria-pressed",String(b.dataset.photoTab===id));queueSave();}
 + const status=el("small",{class:"photo-status",role:"status"},"Paused · free lens camera");
 + body.append(tabbar,cameraTab,lensTab,gradeTab,status);panel.append(head,body);surface.append(canvas,grid,panel);
 + const controls=new Map(),outputs=new Map();
-+ let pose=null,initial=null,optics={...PHOTO_DEFAULTS},session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=false,gridOn=false,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
++ let stored=null;try{stored=JSON.parse(localStorage.getItem(STORAGE_KEY)||"null");}catch{}
++ const restored=normalizePhotoSettings(stored);
++ let savedPose=null,savedScope=null,savedFov=restored.fov,selectedTab=restored.tab,settingsVisible=null,look=restored.look,intensity=restored.intensity,saveTimer=null;
++ let pose=null,initial=null,optics=restored.optics,session=0,revision=0,lastDisplayed=-1,exportRevision=null,settleTimer=null,draft=false,bypass=restored.bypass,gridOn=restored.grid,drag=null,raf=null,lastTick=null,pickFocus=false,focusBytes=null,focusWorld=null;
 + const held=new Set(),touchHeld=new Map();
 + const active=()=>pose!==null;
++ function persist(){
++  clearTimeout(saveTimer);saveTimer=null;
++  if(active()){savedPose=copy(pose);savedScope=getMap?.();savedFov=pose.fov;}
++  try{localStorage.setItem(STORAGE_KEY,JSON.stringify({optics,look,intensity,grid:gridOn,bypass,resolution:Number(resolution.value),tab:selectedTab,fov:savedFov}));}catch{}
++ }
++ function queueSave(){clearTimeout(saveTimer);saveTimer=setTimeout(persist,250);}
++ window.addEventListener("pagehide",()=>{if(active())persist();});
 + const notify=text=>{status.textContent=text;};
 + function layoutPanel(){
 +  if(!active())return;const c=surface.querySelector("#canvas3d")?.getBoundingClientRect(),s=surface.getBoundingClientRect(),v=viewer.getBoundingClientRect();if(!c||!c.height)return;
@@ -21129,12 +21148,13 @@ index 0000000..8e9732a
 + }
 + const panelResize=new ResizeObserver(layoutPanel);for(const node of [surface,viewer,viewer.querySelector(".scoreline"),viewer.querySelector(".controls")])if(node)panelResize.observe(node);
 + document.addEventListener("fullscreenchange",layoutPanel);
-+ function showSettings(show){body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
++ function showSettings(show){settingsVisible=show;body.hidden=!show;collapse.setAttribute("aria-expanded",String(show));collapse.textContent=show?"Hide":"Settings";layoutPanel();}
 + function updateControls(){
 +  for(const [key,input] of controls){const value=key==="fov"?pose?.fov:key.startsWith("p")?pose?.origin[Number(key[1])]:key.startsWith("a")&&key.length===2?pose?.angles[Number(key[1])]:optics[key];
 +   if(input.type==="checkbox")input.checked=!!value;else if(value!=null&&document.activeElement!==input)input.value=String(Number.isFinite(value)?+value.toFixed(2):value);
 +   if(outputs.has(key))outputs.get(key).textContent=input.type==="range"?String(Number.isFinite(value)?+value.toFixed(2):value??"")+(key==="fov"?"°":key==="focus"?" u":key==="exposure"?" EV":"%"):"";
 +  }
++  lookSelect.value=look;lookStrength.value=String(intensity);lookAmount.textContent=intensity+"%";lookStrengthRow.hidden=look==="Custom";
 +  grid.hidden=!active()||!gridOn;compare.setAttribute("aria-pressed",String(bypass));gridButton.setAttribute("aria-pressed",String(gridOn));
 + }
 + function changed({moving=false}={}){
@@ -21142,12 +21162,12 @@ index 0000000..8e9732a
 +  revision++;if(exportRevision!==null){exportRevision=null;notify("Export canceled · settings changed");}
 +  clearTimeout(settleTimer);draft=!!(moving&&optics.dof&&!bypass);
 +  if(draft)settleTimer=setTimeout(()=>{if(active()){draft=false;revision++;onChange();}},170);
-+  updateControls();onChange();
++  updateControls();queueSave();onChange();
 + }
 + function setVal(key,value,move=false){if(!active())return;if(key==="fov")pose.fov=clamp(Number(value),20,160);
 +  else if(key.startsWith("p")&&key.length===2)pose.origin[Number(key[1])]=clamp(Number(value),-32768,32768);
 +  else if(key.startsWith("a")&&key.length===2)pose.angles[Number(key[1])]=Number(key[1])===0?clamp(Number(value),-89,89):wrap(Number(value));
-+  else optics[key]=value;
++  else {optics[key]=value;if(PHOTO_GRADE_KEYS.includes(key))look="Custom";}
 +  changed({moving:move});
 + }
 + function range(parent,key,label,min,max,step=1){const row=el("label",{class:"photo-slider"}),header=el("span",{},label),value=el("output"),input=el("input",{type:"range",id:"photo-"+key,min,max,step,"aria-label":label});header.append(value);row.append(header,input);parent.append(row);controls.set(key,input);outputs.set(key,value);input.oninput=()=>setVal(key,Number(input.value),true);input.onchange=()=>setVal(key,Number(input.value));return input;}
@@ -21164,8 +21184,9 @@ index 0000000..8e9732a
 + }
 + cameraTab.append(pad);
 + const cameraTools=el("div",{class:"photo-inline"});
-+ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{pose=copy(initial);changed();});
-+ cameraTools.append(gridButton,horizon,resetCamera);cameraTab.append(cameraTools);
++ const gridButton=button("Grid",()=>{gridOn=!gridOn;updateControls();queueSave();},{"aria-pressed":"false",title:"Composition grid · M"}),horizon=button("Level",()=>setVal("a2",0),{title:"Reset horizon · R"}),resetCamera=button("Reset camera",()=>{pose=copy(initial);changed();});
++ const currentView=button("Use current view",()=>{pose={...copy(initial),fov:pose.fov,angles:[initial.angles[0],initial.angles[1],pose.angles[2]]};changed();},{title:"Use the observer view from when Photo Mode opened, retaining FOV, roll, lens and grade"});
++ cameraTools.append(gridButton,horizon,currentView,resetCamera);cameraTab.append(cameraTools);
 + const dof=el("input",{id:"photo-dof",type:"checkbox"}),dofLabel=el("label",{class:"photo-check"},"Depth of field");dofLabel.prepend(dof);lensTab.append(dofLabel);controls.set("dof",dof);dof.onchange=()=>setVal("dof",dof.checked);
 + const shape=el("select",{id:"photo-shape","aria-label":"Bokeh shape"});for(const key of BOKEH_SHAPES)shape.append(el("option",{value:key},key));
 + const shapeLabel=el("label",{class:"photo-select"},"Bokeh shape");shapeLabel.append(shape);lensTab.append(shapeLabel);controls.set("shape",shape);
@@ -21175,18 +21196,33 @@ index 0000000..8e9732a
 + lensTab.append(focusAction);
 + const pickButton=button("Pick map focus",()=>{pickFocus=!pickFocus;surface.dataset.photoFocusPick=String(pickFocus);pickButton.setAttribute("aria-pressed",String(pickFocus));notify(pickFocus?"Click a static world surface":"Focus selection canceled");},{"aria-pressed":"false"});lensTab.append(pickButton);range(lensTab,"aperture","Aperture strength",0,100);
 + range(lensTab,"fisheye","Fisheye",0,100);range(lensTab,"chromatic","Chromatic aberration",0,100);
-+ range(gradeTab,"exposure","Exposure",-2,2,.1);range(gradeTab,"contrast","Contrast",50,150);range(gradeTab,"saturation","Saturation",0,150);
++ // Only the grading tab owns looks. Selecting one never changes camera or lens.
++ const lookSelect=el("select",{id:"photo-look","aria-label":"Color look"});
++ for(const name of [...Object.keys(PHOTO_LOOKS),"Custom"])lookSelect.append(el("option",{value:name},name));
++ const lookRow=el("label",{class:"photo-select"},"Color look");lookRow.append(lookSelect);gradeTab.append(lookRow);
++ const lookStrengthRow=el("label",{class:"photo-slider"}),lookHeader=el("span",{},"Look intensity"),lookAmount=el("output"),lookStrength=el("input",{id:"photo-look-intensity",type:"range",min:0,max:100,step:1,"aria-label":"Look intensity"});
++ lookHeader.append(lookAmount);lookStrengthRow.append(lookHeader,lookStrength);gradeTab.append(lookStrengthRow);
++ function applyLook(moving=false){Object.assign(optics,blendPhotoLook(look,intensity));bypass=false;changed({moving});}
++ lookSelect.onchange=()=>{look=lookSelect.value;if(look==="Custom"){updateControls();queueSave();return;}intensity=100;applyLook();};
++ lookStrength.oninput=()=>{intensity=Number(lookStrength.value);applyLook(true);};
++ lookStrength.onchange=()=>{intensity=Number(lookStrength.value);applyLook();};
++ range(gradeTab,"exposure","Exposure",-2,2,.01);range(gradeTab,"contrast","Contrast",50,150,.1);range(gradeTab,"saturation","Saturation",0,200,.1);
++ range(gradeTab,"warmth","Warmth",-100,100,.1);range(gradeTab,"tint","Tint",-100,100,.1);
 + range(gradeTab,"bloom","Bloom / halation",0,100);range(gradeTab,"vignette","Vignette",0,100);range(gradeTab,"grain","Film grain",0,100);
-+ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{optics={...PHOTO_DEFAULTS};bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
-+ const resolution=el("select",{id:"photoResolution","aria-label":"PNG output size"});resolution.append(el("option",{value:1},"Viewport"),el("option",{value:2},"2× · max 4K"));const resolutionLabel=el("label",{class:"photo-select"},"PNG resolution");resolutionLabel.append(resolution);body.append(resolutionLabel);
++ const gradeTools=el("div",{class:"photo-inline"}),compare=button("Before / after",()=>{bypass=!bypass;changed();},{"aria-pressed":"false",title:"Toggle all optics · V"}),resetOptics=button("Reset optics",()=>{optics={...PHOTO_DEFAULTS};look="Neutral";intensity=100;bypass=false;changed();});gradeTools.append(compare,resetOptics);gradeTab.append(gradeTools);
++ const resolution=el("select",{id:"photoResolution","aria-label":"PNG output size"});resolution.append(el("option",{value:1},"Viewport"),el("option",{value:2},"2× · max 4K"));const resolutionLabel=el("label",{class:"photo-select"},"PNG resolution");resolutionLabel.append(resolution);body.append(resolutionLabel);resolution.value=String(restored.resolution);resolution.onchange=queueSave;
 + const help=el("details",{class:"photo-help"}),summary=el("summary",{},"Photo shortcuts");help.append(summary,el("p",{},"Drag: look · WASD: move · Q/E: down/up · Shift: boost · Wheel: FOV · , / .: tilt · R: level horizon · M: grid · [ / ]: exposure · V: before/after · Enter: PNG · Esc: exit · Shift+P: toggle Photo Mode. Physical keys work in any layout."));body.append(help);
 + function enter(){
 +  if(active())return true;const seed=seedPhotoCamera(getCamera());if(!seed){onNotice("3D camera not available yet");return false;}
-+  session++;revision=0;lastDisplayed=-1;pose=seed;initial=copy(seed);save.disabled=false;resolution.value="1";optics={...PHOTO_DEFAULTS};bypass=false;draft=false;gridOn=false;exportRevision=null;
-+  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(!matchMedia("(max-width:700px), (max-height:480px)").matches);selectTab("camera");updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
++  session++;revision=0;lastDisplayed=-1;initial=copy(seed);const scope=getMap?.();
++  // Keep the photo camera separate from the observer, but never reuse a
++  // world-space pose in a different recording/map. The lens/grade survive.
++  pose=savedPose&&scope!=null&&savedScope===scope?copy(savedPose):{...seed,fov:savedFov??seed.fov};
++  save.disabled=false;draft=false;exportRevision=null;
++  viewer.dataset.photoMode="true";toggle.setAttribute("aria-pressed","true");panel.hidden=false;canvas.hidden=true;showSettings(settingsVisible??!matchMedia("(max-width:700px), (max-height:480px)").matches);selectTab(selectedTab);updateControls();notify("Paused · free lens camera");onOpen();onChange();surface.querySelector("#canvas3d")?.setAttribute("tabindex","-1");surface.querySelector("#canvas3d")?.focus({preventScroll:true});return true;
 + }
 + function close(redraw=true){
-+  if(!active())return;session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
++  if(!active())return;persist();session++;pose=null;initial=null;clearTimeout(settleTimer);cancelInputs();exportRevision=null;canvas.hidden=panel.hidden=grid.hidden=true;if(panel.parentElement!==surface)surface.append(panel);delete panel.dataset.portraitDock;
 +  const c=canvas.getContext("2d");c?.clearRect(0,0,canvas.width,canvas.height);canvas.width=canvas.height=1;
 +  delete viewer.dataset.photoMode;delete viewer.dataset.photoSamples;delete surface.dataset.photoFocusPick;pickFocus=false;pickButton.setAttribute("aria-pressed","false");focusBytes=focusWorld=null;toggle.setAttribute("aria-pressed","false");
 +  if(redraw){onClose();onChange();if(!toggle.hidden)toggle.focus({preventScroll:true});}
@@ -21219,7 +21255,7 @@ index 0000000..8e9732a
 +  const key=e.code;
 +  if(flyKeys.has(key)){e.preventDefault();held.add(key);wakeMovement();return true;}
 +  if(key==="Enter"&&e.target?.tagName==="BUTTON")return false;
-+  const action={KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:requestExport}[key];
++  const action={KeyV:()=>{bypass=!bypass;changed();},KeyM:()=>{gridOn=!gridOn;updateControls();queueSave();},KeyR:()=>setVal("a2",0),Comma:()=>setVal("a2",pose.angles[2]-1),Period:()=>setVal("a2",pose.angles[2]+1),BracketLeft:()=>setVal("exposure",clamp(optics.exposure-.1,-2,2)),BracketRight:()=>setVal("exposure",clamp(optics.exposure+.1,-2,2)),Enter:requestExport}[key];
 +  if(action){e.preventDefault();if(!e.repeat||["Comma","Period","BracketLeft","BracketRight"].includes(key))action();return true;}
 +  return false;
 + }
@@ -21243,17 +21279,48 @@ index 0000000..8e9732a
 +}
 diff --git a/web/replay-photo-optics.js b/web/replay-photo-optics.js
 new file mode 100644
-index 0000000..6533022
+index 0000000..0abd71a
 --- /dev/null
 +++ b/web/replay-photo-optics.js
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,131 @@
 +// Photo-only geometric aperture integration. Parallel lens positions
 +// preserve the chosen focus plane, not an arbitrary screen-space mask.
 +// A wider source frustum supplies valid pixels at shifted image edges.
 +const DEG=Math.PI/180;
 +const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 +export const BOKEH_SHAPES=['Round','Triangle','Square','Hexagon','Star','Heart'];
-+export const PHOTO_DEFAULTS={dof:false,focus:256,aperture:35,shape:'Round',exposure:0,saturation:100,contrast:100,fisheye:0,chromatic:0,bloom:0,vignette:0,grain:0};
++export const PHOTO_DEFAULTS={dof:false,focus:256,aperture:35,shape:'Round',exposure:0,saturation:100,contrast:100,fisheye:0,chromatic:0,bloom:0,vignette:0,grain:0,warmth:0,tint:0};
++// Color recipes shared in name and coefficients with GoldSrc Asset Studio.
++export const PHOTO_GRADE_KEYS=['exposure','contrast','saturation','warmth','tint','vignette','grain'];
++const neutralGrade=Object.fromEntries(PHOTO_GRADE_KEYS.map(k=>[k,PHOTO_DEFAULTS[k]]));
++export const PHOTO_LOOKS=Object.freeze({
++  Neutral:neutralGrade,
++  'Cinematic':{exposure:0,contrast:118,saturation:82,warmth:-12,tint:4,vignette:32,grain:8},
++  'Golden':{exposure:0.12,contrast:108,saturation:112,warmth:25,tint:0,vignette:18,grain:0},
++  'Noir':{exposure:0,contrast:124,saturation:0,warmth:0,tint:0,vignette:45,grain:12},
++  'Vintage':{exposure:0.04,contrast:84,saturation:72,warmth:18,tint:8,vignette:30,grain:15},
++  'Cool Steel':{exposure:-0.12,contrast:116,saturation:64,warmth:-35,tint:-4,vignette:23,grain:3},
++  'Sepia':{exposure:0.08,contrast:94,saturation:0,warmth:50,tint:10,vignette:30,grain:10},
++  'Soft Matte':{exposure:0.18,contrast:74,saturation:83,warmth:8,tint:5,vignette:10,grain:5},
++  'Vivid':{exposure:0.06,contrast:116,saturation:138,warmth:4,tint:0,vignette:8,grain:0},
++  'Dark Drama':{exposure:-0.48,contrast:126,saturation:86,warmth:-14,tint:0,vignette:56,grain:6},
++  'Bleach':{exposure:0.24,contrast:136,saturation:28,warmth:4,tint:-2,vignette:10,grain:12},
++});
++const PHOTO_LIMITS={focus:[16,4096],aperture:[0,100],exposure:[-2,2],saturation:[0,200],contrast:[50,150],fisheye:[0,100],chromatic:[0,100],bloom:[0,100],vignette:[0,100],grain:[0,100],warmth:[-100,100],tint:[-100,100]};
++export function blendPhotoLook(name,intensity=100){
++ const look=Object.hasOwn(PHOTO_LOOKS,name)?PHOTO_LOOKS[name]:neutralGrade;
++ const t=clamp(Number.isFinite(intensity)?intensity:100,0,100)/100;
++ return Object.fromEntries(PHOTO_GRADE_KEYS.map(k=>[k,Math.round((neutralGrade[k]+(look[k]-neutralGrade[k])*t)*10000)/10000]));
++}
++export function normalizePhotoSettings(raw){
++ const value=raw&&typeof raw==='object'?raw:{},optics={...PHOTO_DEFAULTS};
++ for(const [k,[min,max]] of Object.entries(PHOTO_LIMITS))if(typeof value.optics?.[k]==='number'&&Number.isFinite(value.optics[k]))optics[k]=clamp(value.optics[k],min,max);
++ if(typeof value.optics?.dof==='boolean')optics.dof=value.optics.dof;
++ if(BOKEH_SHAPES.includes(value.optics?.shape))optics.shape=value.optics.shape;
++ const intensity=Number.isFinite(value.intensity)?clamp(value.intensity,0,100):100;
++ const look=Object.hasOwn(PHOTO_LOOKS,value.look)&&PHOTO_GRADE_KEYS.every(k=>Math.abs(optics[k]-blendPhotoLook(value.look,intensity)[k])<1e-6)?value.look:'Custom';
++ return {optics,look:raw?look:'Neutral',intensity,grid:!!value.grid,bypass:!!value.bypass,resolution:value.resolution===2?2:1,tab:['camera','lens','grade'].includes(value.tab)?value.tab:'camera',fov:Number.isFinite(value.fov)?clamp(value.fov,20,160):null};
++}
 +const frac=x=>x-Math.floor(x);
 +function vertices(n,r=1){return Array.from({length:n},(_,i)=>{const a=Math.PI/2+i*Math.PI*2/n;return [Math.cos(a)*r,-Math.sin(a)*r];});}
 +const star=Array.from({length:10},(_,i)=>{const a=Math.PI/2+i*Math.PI/5,r=i%2?.43:1;return [Math.cos(a)*r,-Math.sin(a)*r];});
@@ -21288,14 +21355,16 @@ index 0000000..6533022
 +precision highp float;out vec2 uv;
 +void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
 +const FRAGMENT=`#version 300 es
-+precision highp float;in vec2 uv;out vec4 result;uniform sampler2D image;uniform vec2 size;uniform vec4 optics;uniform vec4 grade;uniform float grain;
++precision highp float;in vec2 uv;out vec4 result;uniform sampler2D image;uniform vec2 size;uniform vec4 optics;uniform vec4 grade;uniform float grain;uniform vec2 balance;
 +vec2 warp(vec2 u){vec2 p=u*2.-1.;float k=optics.x*.55;return .5+.5*p*(1.+k*dot(p,p))/(1.+2.*k);}
 +vec3 sampleAt(vec2 p){return texture(image,clamp(p,vec2(.0001),vec2(.9999))).rgb;}
++vec3 linearRGB(vec3 c){return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c));}
++vec3 displayRGB(vec3 c){c=max(c,vec3(0.));return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));}
 +void main(){vec2 p=warp(uv),v=p-.5;vec2 shift=v*optics.y*.035;
 + vec3 c=vec3(sampleAt(p+shift).r,sampleAt(p).g,sampleAt(p-shift).b);
 + if(optics.z>0.){vec3 glow=vec3(0.);for(int i=0;i<8;i++){float a=float(i)*.78539816;vec2 d=vec2(cos(a),sin(a))*size.y*.012/size;vec3 s=sampleAt(p+d);glow+=max(s-vec3(.62),vec3(0.));}c+=glow*optics.z*.45;}
-+ c*=exp2(grade.x);float lum=dot(c,vec3(.2126,.7152,.0722));c=mix(vec3(lum),c,grade.y);c=(c-.5)*grade.z+.5;
-+ c*=1.-optics.w*.85*smoothstep(.15,.72,length(uv-.5));float noise=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5;c+=noise*grain*.10;
++ if(grade.x!=0.)c=displayRGB(linearRGB(c)*exp2(grade.x));c=(c-.5)*grade.z+.5;float lum=dot(c,vec3(.2126,.7152,.0722));c=mix(vec3(lum),c,grade.y);c+=vec3(balance.x*.18+balance.y*.07,-balance.y*.12,-balance.x*.18+balance.y*.07);
++ c*=1.-optics.w*smoothstep(.35,1.35,length((uv-.5)*2.));float noise=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5;c+=noise*grain*.16;
 + result=vec4(clamp(c,0.,1.),1.);}`;
 +let grading=null;
 +function gradeSurface(width,height){
@@ -21311,12 +21380,12 @@ index 0000000..6533022
 + return grading={canvas,gl,program,texture,vao};
 +}
 +function applyEffects(source,optics){
-+ if(!optics.fisheye&&!optics.chromatic&&!optics.bloom&&!optics.vignette&&!optics.grain&&!optics.exposure&&optics.saturation===100&&optics.contrast===100)return source;
++ if(!optics.fisheye&&!optics.chromatic&&!optics.bloom&&!optics.vignette&&!optics.grain&&!optics.exposure&&!optics.warmth&&!optics.tint&&optics.saturation===100&&optics.contrast===100)return source;
 + const {canvas,gl,program,texture,vao}=gradeSurface(source.width,source.height);
 + gl.useProgram(program);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,source);
 + gl.uniform1i(gl.getUniformLocation(program,'image'),0);gl.uniform2f(gl.getUniformLocation(program,'size'),source.width,source.height);
 + gl.uniform4f(gl.getUniformLocation(program,'optics'),optics.fisheye/100,optics.chromatic/100,optics.bloom/100,optics.vignette/100);
-+ gl.uniform4f(gl.getUniformLocation(program,'grade'),optics.exposure,optics.saturation/100,optics.contrast/100,0);gl.uniform1f(gl.getUniformLocation(program,'grain'),optics.grain/100);
++ gl.uniform4f(gl.getUniformLocation(program,'grade'),optics.exposure,optics.saturation/100,optics.contrast/100,0);gl.uniform1f(gl.getUniformLocation(program,'grain'),optics.grain/100);gl.uniform2f(gl.getUniformLocation(program,'balance'),(optics.warmth||0)/100,(optics.tint||0)/100);
 + gl.bindVertexArray(vao);gl.viewport(0,0,source.width,source.height);gl.drawArrays(gl.TRIANGLES,0,3);
 + return canvas;
 +}
@@ -24902,10 +24971,10 @@ index 0000000..c4b729f
 +await fs.writeFile(new URL("parts.json",root), JSON.stringify(names)+"\n");
 diff --git a/web/style.css b/web/style.css
 new file mode 100644
-index 0000000..2c90d2a
+index 0000000..bd24e1d
 --- /dev/null
 +++ b/web/style.css
-@@ -0,0 +1,3355 @@
+@@ -0,0 +1,3357 @@
 +:root {
 +  font:
 +    15px system-ui,
@@ -28261,6 +28330,8 @@ index 0000000..2c90d2a
 +#viewer[data-photo-mode="true"] .cinema-main-actions,#viewer[data-photo-mode="true"] :is(#chase,#directorAuto,#xrayToggle,#layersToggle,#observerSettings,#mobileMore){display:none!important}
 +@media(max-width:700px) and (orientation:portrait){#viewer[data-photo-mode="true"] .cinema-view-actions{grid-column:1/-1;justify-content:center}}
 +#viewer .photo-panel[data-portrait-dock="true"]{width:calc(100% - 12px);right:6px;max-width:none;backdrop-filter:none}
++/* A custom grade has no factory-look intensity to adjust. */
++#viewer .photo-slider[hidden]{display:none!important}
 diff --git a/web/test-adaptive-radar-browser.mjs b/web/test-adaptive-radar-browser.mjs
 new file mode 100644
 index 0000000..1fbd286
@@ -34793,10 +34864,10 @@ index 0000000..c3bf2f2
 +console.log("PASS bounded frame interval math, slowest 1%, late threshold, no fabricated samples");
 diff --git a/web/test-photo-mode-browser.mjs b/web/test-photo-mode-browser.mjs
 new file mode 100644
-index 0000000..30a7f11
+index 0000000..32735a6
 --- /dev/null
 +++ b/web/test-photo-mode-browser.mjs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,108 @@
 +import {chromium} from 'playwright';
 +import assert from 'node:assert/strict';
 +import {readFile} from 'node:fs/promises';
@@ -34829,6 +34900,9 @@ index 0000000..30a7f11
 +  await p.locator('#photo-fov').evaluate(e=>{e.value='65';e.dispatchEvent(new Event('change',{bubbles:true}));});
 +  await p.waitForFunction(()=>JSON.parse(document.querySelector('#view3d').dataset.cameraPose).projectionFov===65,null,{timeout:120000});
 +  assert.notEqual((await hash()).hash,before.hash);
++  await p.locator('#photo-a2').evaluate(e=>{e.value='7';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  await p.locator('#photo-p0').evaluate(e=>{e.value=String(Number(e.value)+8);e.dispatchEvent(new Event('change',{bubbles:true}));});
++  const retainedX=await p.locator('#photo-p0').inputValue();
 +  await p.locator('[data-photo-tab=lens]').click();await p.locator('#photo-focus').evaluate(e=>{e.value='96';e.dispatchEvent(new Event('change',{bubbles:true}));});
 +  await p.locator('#photo-aperture').evaluate(e=>{e.value='65';e.dispatchEvent(new Event('change',{bubbles:true}));});
 +  if(!mobile){await p.locator('button[aria-label="Exit photo mode"]').evaluate(e=>e.blur());await p.locator('#canvas3d').focus();await p.keyboard.press('m');assert(await p.locator('#photoGrid').isVisible());await p.keyboard.press('m');}
@@ -34849,6 +34923,54 @@ index 0000000..30a7f11
 +  await p.locator('button[aria-label="Exit photo mode"]').click();await p.waitForFunction(()=>!document.querySelector('#viewer').dataset.photoMode);
 +  assert.equal(await p.locator('#seek').inputValue(),replayTime);
 +  await p.waitForFunction(before=>{const c=JSON.parse(document.querySelector('#view3d').dataset.cameraPose);return c.origin.every((v,i)=>Math.abs(v-before.origin[i])<.001)&&c.projectionFov===before.projectionFov},camBefore,{timeout:120000});
++  // Reopen after scrubbing the main timeline: restore camera and the entire
++  // grade/lens state independently of the observer camera.
++  await p.locator('#seek').evaluate(e=>{e.value=String(Number(e.value)+1);e.dispatchEvent(new Event('input',{bubbles:true}));});
++  await p.waitForTimeout(300);
++  await p.locator('#photoToggle').click();
++  await p.locator('#photoCanvas').waitFor({state:'visible',timeout:120000});
++  assert.equal(await p.locator('#photo-fov').inputValue(),'65');
++  assert.equal(await p.locator('#photo-a2').inputValue(),'7');
++  assert.equal(await p.locator('#photo-p0').inputValue(),retainedX);
++  assert.equal(await p.locator('#photo-shape').inputValue(),'Heart');
++  assert.equal(await p.locator('#photo-chromatic').inputValue(),'80');
++  assert.equal(await p.locator('#photo-focus').inputValue(),'96');
++  assert.equal(await p.locator('#photo-aperture').inputValue(),'65');
++  assert.equal(await p.locator('#photoResolution').inputValue(),mobile?'2':'1');
++  await p.locator('[data-photo-tab=grade]').click();
++  const old=await hash();
++  await p.locator('#photo-look').selectOption('Golden');
++  await p.locator('#photo-look-intensity').evaluate(e=>{e.value='50';e.dispatchEvent(new Event('change',{bubbles:true}));});
++  await p.waitForFunction(async prev=>{const c=document.querySelector('#photoCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;return [...new Uint8Array(await crypto.subtle.digest('SHA-256',d))].map(x=>x.toString(16).padStart(2,'0')).join('')!==prev;},old.hash,{timeout:120000});
++  assert.equal(await p.locator('#photo-warmth').inputValue(),'12.5');
++  assert.equal(await p.locator('#photo-contrast').inputValue(),'104');
++  assert.equal(await p.locator('#photo-shape').inputValue(),'Heart');
++  await p.locator('button[aria-label="Exit photo mode"]').click();
++  const stored=await p.evaluate(()=>JSON.parse(localStorage.getItem('cstrike.replay.photo.v1')));
++  assert.equal(stored.look,'Golden');assert.equal(stored.intensity,50);assert.equal(stored.optics.warmth,12.5);assert.equal(stored.optics.shape,'Heart');assert.equal(stored.fov,65);
++  await p.locator('#photoToggle').click();
++  await p.locator('#photoCanvas').waitFor({state:'visible',timeout:120000});
++  assert.equal(await p.locator('#photo-look').inputValue(),'Golden');
++  assert.equal(await p.locator('#photo-look-intensity').inputValue(),'50');
++  assert.equal(await p.locator('#photo-warmth').inputValue(),'12.5');
++  await p.locator('button[aria-label="Exit photo mode"]').click();
++  if(backend==="webgl2"&&thread==="worker"){
++   await p.reload();
++   await p.locator('#demo').setInputFiles(process.env.REPLAY_PHOTO_DEM);
++   await p.waitForFunction(()=>!document.querySelector('#view3').disabled,null,{timeout:150000});
++   await p.locator('#view3').click();
++   await p.waitForFunction(()=>!!document.querySelector('#view3d').dataset.cameraPose&&!document.querySelector('#photoToggle').disabled,null,{timeout:120000});
++   await p.locator('#photoToggle').click();
++   await p.locator('#photoCanvas').waitFor({state:'visible',timeout:120000});
++   assert.equal(await p.locator('#photo-look').inputValue(),'Golden');
++   assert.equal(await p.locator('#photo-look-intensity').inputValue(),'50');
++   assert.equal(await p.locator('#photo-shape').inputValue(),'Heart');
++   assert.equal(await p.locator('#photo-fov').inputValue(),'65');
++   await p.locator('#photo-warmth').evaluate(e=>{e.value='40';e.dispatchEvent(new Event('change',{bubbles:true}));});
++   assert.equal(await p.locator('#photo-look').inputValue(),'Custom');
++   assert(!await p.locator('#photo-look-intensity').isVisible());
++   await p.locator('button[aria-label="Exit photo mode"]').click();
++  }
 +  console.log('PASS',backend,thread,mobile,{before,star:star.hash,heart:heart.hash,PNG:bytes.length});
 +  await p.close();
 + }
@@ -34856,10 +34978,10 @@ index 0000000..30a7f11
 +}finally{await b.close()}
 diff --git a/web/test-photo-optics.mjs b/web/test-photo-optics.mjs
 new file mode 100644
-index 0000000..9d63c10
+index 0000000..da11689
 --- /dev/null
 +++ b/web/test-photo-optics.mjs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,43 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import {apertureSamples,insideAperture,photoLensPlan,focusPlaneDistance,cameraBasis,PHOTO_DEFAULTS,BOKEH_SHAPES} from './replay-photo-optics.js';
@@ -34886,6 +35008,22 @@ index 0000000..9d63c10
 + const p=seedPhotoCamera(original);assert.equal(p.fov,30);assert.equal(p.angles[2],8);
 + p.origin[0]=10;assert.equal(original.origin[0],1);
 + const result=photoLensPlan(p,PHOTO_DEFAULTS,400,300,48);assert.equal(result.overscan,1);assert.deepEqual(result.samples,[{pose:p,shift:[0,0]}]);
++});
++
++test('all Studio color looks blend to exactly neutral without changing optics',async()=>{
++ const {PHOTO_LOOKS,PHOTO_GRADE_KEYS,blendPhotoLook,normalizePhotoSettings}=await import('./replay-photo-optics.js');
++ assert.equal(Object.keys(PHOTO_LOOKS).length,11);
++ for(const name of Object.keys(PHOTO_LOOKS)){
++  assert.deepEqual(blendPhotoLook(name,0),PHOTO_LOOKS.Neutral);
++  assert.deepEqual(blendPhotoLook(name,100),PHOTO_LOOKS[name]);
++  const optics={...PHOTO_DEFAULTS,dof:true,shape:'Star',focus:81,...blendPhotoLook(name,37)};
++  const state=normalizePhotoSettings({optics,look:name,intensity:37,fov:65,resolution:2,grid:true,tab:'grade'});
++  assert.equal(state.look,name);assert.deepEqual(state.optics,optics);assert.equal(state.fov,65);assert.equal(state.resolution,2);assert.equal(state.grid,true);assert.equal(state.tab,'grade');
++  assert.equal(normalizePhotoSettings({optics:{...optics,exposure:2},look:name,intensity:37}).look,'Custom');
++ }
++ assert.deepEqual(blendPhotoLook('Golden',50),{exposure:.06,contrast:104,saturation:106,warmth:12.5,tint:0,vignette:9,grain:0});
++ assert.equal(normalizePhotoSettings({optics:{shape:'Fake',focus:-1,warmth:Infinity,tint:101,dof:'true'},look:'toString',intensity:101,fov:360}).look,'Custom');
++ const defaults=normalizePhotoSettings(null);assert.equal(defaults.look,'Neutral');assert.deepEqual(defaults.optics,PHOTO_DEFAULTS);
 +});
 diff --git a/web/test-pickup-audio.mjs b/web/test-pickup-audio.mjs
 new file mode 100644
