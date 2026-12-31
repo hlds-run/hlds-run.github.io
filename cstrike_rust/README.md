@@ -1009,37 +1009,45 @@ Tests: `node --test web/test-photo-optics.mjs`; the browser integration test
 REPLAY_PHOTO_DEM, REPLAY_PHOTO_BSP, REPLAY_PHOTO_WAD, and REPLAY_PHOTO_MANIFEST
 (the public Dust II movement example and matching stock resources).
 
-#### Animated GIF export
+#### Clip export: MP4, WebM and GIF
 
-In Photo Mode, open the **GIF** tab (G). Seek the replay and use Set start /
-Set end, enter playback-relative seconds directly, or reuse an existing A–B
-selection. The selected interval is highlighted on the main timeline. Choose
-10/15/20/24/30 FPS, 480/640/960/1280/1600/1920-pixel long edge (the viewport aspect is preserved),
-¼×/½×/1×/2× animation speed and whether to loop forever. Fixed uses the authored
-photo pose; Follow player translates it with the selected player's recorded
-position, preserving viewing angle and lens, holding the last known camera
-position if a player is missing. Follow player angle additionally orbits around
-the player's recorded yaw, preserving pitch, roll, relative offset and FOV.
-Camera bounce adjusts angular spring inertia from locked (0%) to a softer,
-slightly overshooting response. Use Anchor current view before changing the
-playhead to keep the original player-relative composition; without an explicit
-anchor, the current playhead and selected player are used. All modes use the current photo optics and
-color grade, including 12-sample depth of field. No UI, audio or guides are
-embedded in GIF. GIF itself is limited to 256 colors per frame.
+In Photo Mode open the **Clip** tab (G), select the start/end in playback-relative
+seconds or reuse an A–B selection. The interval stays marked on the main timeline.
+The **Telegram animation** preset produces a silent H.264 MP4; **Share video**
+uses H.264 + AAC; **Compact video** uses WebM VP9 + Opus; **AV1 efficient** uses
+WebM AV1 + Opus. Classic GIF is retained for image-only applications. These
+are video files, not forced looping animations: the receiving application
+controls replay behavior; looping the in-app preview is independent.
+Video codec support is probed on the current browser and device; if a codec is
+not available, choose another or use GIF.
 
-Export samples recording time independently of the visible replay playhead
-and encodes frames on a dedicated worker with gifenc 1.0.3 (MIT; vendored code
-and license included). The decoder and renderer process one frame at a time;
-export does not advance the replay clock or change the authored photo camera.
-GIFs are bounded to 30 output seconds, 900 frames and 256 MiB. Preview GIF
-renders the exact animation at the chosen dimensions and FPS, with an enlarged
-preview and replay control. Download GIF saves
-the already encoded bytes without rendering again; changing range, camera,
-effects or export settings invalidates the preview. Progress and cancel
-are available in the inspector and header; changing the scene or hiding the tab
-cancels safely. FPS, size, speed, motion and loop preferences are saved locally.
+Choose 10–60 FPS (GIF up to 30), long edge 480–3840 pixels (GIF up to 1920),
+viewport/wide/vertical/square/classic aspect ratio, compression 1–50 Mbps
+(variable target bitrate), optional 48 kHz stereo game audio at 96–256 kbps,
+and ¼×/½×/1×/2× speed. Presets are editable. Video outputs are limited to
+60 seconds, 3600 frames and 256 MiB; GIF to 30 seconds, 900 frames and 256 MiB.
+The output estimate is a target, not a guaranteed file size. 4K and AV1 may
+be slow on mobile devices. Unavailable encoders report a specific error.
 
-Tests: `node --test web/test-photo-gif.mjs`; browser regression
-`web/test-photo-gif-browser.mjs` uses the same Dust II fixture variables as
-Photo Mode, with optional REPLAY_GIF_MODELS (gsg9.mdl, p_knife.mdl, v_knife.mdl)
-and REPLAY_GIF_FIXED=1 for the fixed-camera model-motion check.
+Fixed camera preserves the authored pose; Follow player translates it with the
+selected recorded actor; Follow player angle additionally orbits around the
+recorded yaw, with adjustable spring inertia (Camera bounce). Anchor current view
+before scrubbing to retain the composition. Lens and grade apply to all formats,
+including 12-sample depth of field. No UI, guides, device microphone or separate
+music tracks are embedded. Game audio is an offline stereo mix of recorded
+sound events and available stock/local HD effects, spatialized from the clip
+camera. Radio/announcement preferences apply; recorded pitch and speed change
+together. Missing samples cannot be recovered and are reported.
+
+Preview renders the exact file; enlarge it, replay/listen, or download without
+re-rendering. Changing range, camera, effects or output settings invalidates it.
+The decoder and renderer process one frame at a time; export does not modify
+the replay clock. Progress and cancel stay in the inspector and header.
+A separate worker encodes and muxes video using Mediabunny 1.66.8 (MPL-2.0),
+native WebCodecs and, if required, its AAC encoder extension. GIF uses gifenc
+1.0.3 (MIT). Vendored license notices and source links are included. Clip
+settings persist locally; portrait mobile uses a dock below the viewport.
+
+Tests: `node --test web/test-photo-gif.mjs`, `web/test-photo-gif-browser.mjs`,
+`web/test-photo-clip-browser.mjs` (same Dust II fixtures; REPLAY_CLIP_SOUND_ROOT
+for recorded stock effect files, REPLAY_CLIP_CASES for backend/codec cases).
