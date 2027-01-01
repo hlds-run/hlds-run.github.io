@@ -1,5 +1,5 @@
-# Replay Lab has moved
+# Replay Lab moved
 
-The project now lives in its own public repository: [hlds-run/cstrike_rust](https://github.com/hlds-run/cstrike_rust).
+[Open Replay Lab](https://hlds-run.github.io/replay-lab/) · [Source repository](https://github.com/hlds-run/replay-lab)
 
-The viewer is still available at [hlds-run.github.io/cstrike_rust/](https://hlds-run.github.io/cstrike_rust/). Existing demo URLs and published release assets are preserved. The original source and commit history remain available in this repository's history.
+The legacy URL forwards to the canonical project once it is available and preserves demo query parameters and fragments. Existing immutable releases, examples and HD resources remain here for cached tabs. This directory is a compatibility snapshot only; all future development and publishing takes place in the standalone repository.

@@ -1,0 +1,1873 @@
+import {createPlayerActions} from "./replay-player-actions.js";
+import {updateRecordedSettings} from "./replay-recorded-settings.js";
+import {installReplayControls,setControl,renderPlayerDetails,renderFollowDetails,appendKillWeapon,weaponGlyph,replayHeaderMode,roundOutcomeGlyph,roundOutcomeTitle,TimelineZoom} from "./replay-ui.js";
+import {DirectorTimeline} from "./replay-director.js";
+import {examples,fetchPinned,fetchExampleDemo,mergeExampleWads,readExampleLink,examplePositionUrl} from "./replay-examples.js";
+import { ProtocolInspector } from "./replay-inspector.js";
+import { ReplayAudio } from "./replay-audio.js";
+import { ReplayRadar, radarActors } from "./replay-radar.js";
+import {MAX_DEM_BYTES,DEM_INACTIVITY_MS,DEM_LIMIT_LABEL,readableMiB} from "./replay-upload.js";
+import {drawActionProgress,drawFlash,drawXray,drawGrenadeTrails,xrayAimFocusEnabled} from "./replay-overlays.js";
+import {
+  HudTimeline,
+  bombPlantMarkers,
+  replayTimelineSegments,
+  eventIndex,
+  latestEvent,
+  drawClassicAim,
+  assignObserverKeys,
+  progressAt,
+  equipmentAt,
+  loadScopeSprite,
+  localVisualAt,
+  localNightVisionLight,
+  localPredictionPose,
+  recordedCameraPlayer,
+  resolveHltvFollow,
+  knifeCueIndex,
+  knifeViewEvent,
+} from "./replay-hud.js";
+const $ = (id) => document.getElementById(id),
+  canvas = $("canvas");
+installReplayControls();
+const timelineZoom = new TimelineZoom($("timelineViewport"),$("timelineContent"),$("timelineZoomInfo"),$("timelineZoomLabel"),$("timelineZoomReset"));
+const radar = new ReplayRadar();
+// Match the compact layout and touch-first devices, independent of pixel density.
+const compactRadarLayout = matchMedia("(max-width: 700px), (max-width: 1000px) and (max-height: 480px), (pointer: coarse)");
+const inspector = new ProtocolInspector((message)=>worker?.postMessage(message),(at)=>{stop();seek(at);},()=>time);
+const audio = new ReplayAudio((s) => {
+  const toggle = $("soundToggle"),
+    label = $("soundStatus");
+  setControl(toggle, s.enabled ? "sound" : "mute", s.enabled ? "Sound on" : "Sound off", "M");
+  toggle.setAttribute("aria-pressed", String(s.enabled));
+  const rate=s.outputSampleRate?Math.round(s.outputSampleRate/100)/10+" kHz output":"";
+  const sourceRates=[...new Set((s.sourceFormats||[]).map(f=>Math.round(f.rate/100)/10))].join(" / ");
+  label.textContent = s.events
+    ? (s.effectiveAvailable??s.available).toLocaleString()+" scheduled effects · "+s.loaded+" loaded"+
+      (s.failed?" · "+s.failed+" missing":"")+(sourceRates?" · original "+sourceRates+" kHz":"")+(rate?" · "+rate:"")
+    : "No recorded effects";
+  label.title=(s.sourceFormats||[]).map(f=>f.count+" samples: "+f.rate+" Hz, "+f.bits+" bit, "+f.channels+" channel(s)").join("\n");
+  label.dataset.profile=s.profile||"enhanced";label.dataset.outputRate=String(s.outputSampleRate||0);
+  label.dataset.events = String(s.events);
+  label.dataset.available = String(s.available);
+  label.dataset.started = String(s.started);
+  label.dataset.active = String(s.active);
+});
+const assetRoot =
+  "https://raw.githubusercontent.com/hlds-run/goldsrc-builds/web-assets-v1/stock-assets/v1/";
+let keySlots=new Map(), currentRows=[], scoreboardAllRows=[], scoreboardHeld=false, scoreboardPinned=false, scoreboardSignature="", scoreboardTab="match", scoreboardState=null, xrayEnabled=false, grenadeTrailsEnabled=true;
+let exampleFetch=null, examplePlan=null, exampleSky=null;
+let director=new DirectorTimeline(),directorEnabled=false,directorRate=false,directorView=null,lastDirectorScale=1,manualChase=false,directorTouched=false;
+const playerActions=createPlayerActions();
+let recordedSettingsEvidence=null;
+let worker,
+  generation = 0,
+  meta,
+  events = [],
+  effectAssets = [],
+  sprayInventory = {count:0,hashes:[]},
+  sprayArchiveBytes = null,
+  manualSprays = new Map(),
+  sprayRosterSignature = "",
+
+  timeline = new HudTimeline(),
+  clientIndex = new Map(),
+  localPredictionIndex = new Map(),
+  knifeIndex = new Map(),
+  rosterSignature = "",
+  feedSignature = "",
+  playerSignature = "",
+  hudMode = "broadcast",
+  scopeStyle = "vector",
+  replayBob = true,
+  replayFlash = true,
+  replayPunch = true,
+  replayEstimatedDecals = true,
+  radarSize = "auto",
+  rosterMode = "full",
+  fpsLimit = 0,
+  lastRenderedAt = 0,
+  frame,
+  polys = [],
+  manualMap = false,
+  selected = 0,
+  time = 0,
+  playing = false,
+  audioWarming=false,
+  audioWarmGeneration=0,
+  previewActive = false,
+  previewBuffering = false,
+  speed = 1,
+  pending = false,
+  req = 0,
+  drawnReq = 0,
+  requestedTime = NaN,
+  urgentFrame = false,
+  playbackTick = null,
+  last = 0,
+  timer;
+// Intentional taps are distinct; held-key repeats are generated only when
+// the previous stored snapshot has actually been presented.
+let stepKey=null,stepDirection=0,stepAfter=0,stepRaf=null,stepEpoch=0;
+const stepTaps=[];
+function releaseFrameStep(key=null){
+  if(key!==null&&key!==stepKey)return;
+  stepKey=null;stepDirection=0;
+}
+function cancelFrameStep(){
+  releaseFrameStep();stepTaps.length=0;stepEpoch++;
+  if(stepRaf!==null){cancelAnimationFrame(stepRaf);stepRaf=null;}
+}
+function pumpFrameStep(now){
+  stepRaf=null;
+  if(!meta||playing||(!stepTaps.length&&!stepDirection))return;
+  // Never enqueue OS autorepeats, parallel decodes or unpresented snapshots.
+  if(!pending&&!drawing3d&&(!mode3d||!drawScheduled)){
+    const direction=stepTaps.shift()||(now>=stepAfter?stepDirection:0);
+    if(direction){
+      pending=true;
+      urgentFrame=false;
+      worker.postMessage({kind:"step",time,direction,request:++req,epoch:stepEpoch,start:meta.start,end:meta.end});
+    }
+  }
+  scheduleFrameStep();
+}
+function scheduleFrameStep(){
+  if(stepRaf===null&&(stepTaps.length||stepDirection))stepRaf=requestAnimationFrame(pumpFrameStep);
+}
+function startFrameStep(key,direction){
+  if(!meta||stepKey===key)return;
+  if(playing||previewBuffering)stop();
+  stepKey=key;stepDirection=direction;stepAfter=performance.now()+200;
+  // A real press is retained even if the decoder or GPU is currently busy.
+  stepTaps.push(direction);
+  shortcutNotice(direction<0?"Previous frame":"Next frame");
+  scheduleFrameStep();
+}
+let mapBytes,
+  mapWad,
+  mapSky,
+  mapManifest,
+  mapAsset,
+  matchMapCrc = false,
+  mode3d = false,
+  chase = false,
+  view3d,
+  viewRequest = 0,
+  preparing3d = false,
+  modelLoading = false,
+  drawing3d = null,
+  renderDirty = false,
+  drawScheduled = false,
+  submittedFrame = null,
+  renderSize = null,
+  renderScaleDpr = 0,
+  submittedSize = null;
+function updateSprayControls(){
+  const slot=Number($("sprayPlayer").value);
+  const ready=!!view3d&&matchMapCrc;
+  $("sprayArchive").disabled=!ready||!sprayInventory.hashes.length;
+  $("sprayWad").disabled=!ready||!(slot>=1&&slot<=32);
+  $("sprayClear").disabled=!ready||!manualSprays.has(slot);
+}
+function updateSprayRoster(rows){
+  const signature=JSON.stringify(rows.map(p=>[p.slot,p.name]));
+  if(signature!==sprayRosterSignature){
+    sprayRosterSignature=signature;
+    const select=$("sprayPlayer"),old=select.value;
+    select.replaceChildren(new Option("Select slot",""));
+    for(const p of rows)if(p.slot>=1&&p.slot<=32)select.add(new Option(p.slot+" · "+(p.name||"Player"),String(p.slot)));
+    if(rows.some(p=>String(p.slot)===old))select.value=old;
+  }
+  updateSprayControls();
+}
+function spraySummary(){
+  const {count,hashes}=sprayInventory;
+  return count.toLocaleString()+" recorded spray placements · "+hashes.length+" original logo digests";
+}
+async function reapplyLocalSprays(instance){
+  if(view3d!==instance)return;
+  if(sprayArchiveBytes&&sprayInventory.hashes.length){
+    const res=await instance.importSprayArchive(sprayArchiveBytes,sprayInventory.hashes);
+    if(view3d===instance)$("sprayStatus").textContent=spraySummary()+" · recovered "+res.matched+"/"+res.requested;
+  }
+  for(const [slot,bytes] of manualSprays){
+    if(view3d!==instance)return;
+    await instance.importSprayWad(slot,bytes);
+  }
+}
+function dispose3d() {
+  try {
+    view3d?.free();
+  } catch {}
+  view3d = null;
+  drawing3d = null;
+  renderDirty = false;
+  submittedFrame = renderSize = submittedSize = null;
+  delete $("view3d").dataset.renderedModels;
+  delete $("view3d").dataset.replayFrameTime;
+  delete $("view3d").dataset.viewAnimation;
+  delete $("view3d").dataset.viewAnimationSource;
+  delete $("view3d").dataset.viewAnimationEventTime;
+  delete $("view3d").dataset.cameraPose;
+  delete $("view3d").dataset.samples;
+  delete $("view3d").dataset.renderWidth;
+  delete $("view3d").dataset.renderHeight;
+  delete $("view3d").dataset.backend;
+  delete $("view3d").dataset.thread;
+  delete $("view3d").dataset.renderMs;
+  $("cameraInfo").textContent = "";
+  modelLoading = false;
+  updateSprayControls();
+  const old = $("canvas3d");
+  old.replaceWith(old.cloneNode(false));
+}
+function reset3d() {
+  viewRequest++;
+  mode3d = false;
+  preparing3d = false;
+  modelLoading = false;
+  dispose3d();
+  $("view3d").hidden = true;
+  $("canvas").hidden = false;
+  $("view2").setAttribute("aria-pressed", "true");
+  $("view3").setAttribute("aria-pressed", "false");
+  $("view3").disabled = true;
+  $("chase").hidden = true;
+  $("xrayToggle").hidden=true;
+  $("lighting").hidden = true;
+  $("hudModeLabel").hidden = true;
+  $("scopeStyleLabel").hidden = true;
+  $("handLabel").hidden = true;
+  $("classicPlayerLabel").hidden = true;
+  $("viewer").dataset.hudMode = "broadcast";
+  $("radarBox").hidden = true;
+  $("observedPlayer").hidden = true;
+  setControl($("reset"), "users", "All players", "Escape");
+  $("noFrame").hidden = true;
+  mapBytes = null;
+  exampleSky = null;
+  mapWad = null;
+  mapSky = null;
+  mapManifest = null;
+  mapAsset = null;
+  matchMapCrc = false;
+}
+function setMode3d(value) {
+  mode3d = value;
+  renderSize = null;
+  $("view3d").hidden = !value;
+  $("canvas").hidden = value;
+  $("view2").setAttribute("aria-pressed", String(!value));
+  $("view3").setAttribute("aria-pressed", String(value));
+  $("chase").hidden = !value;
+  $("xrayToggle").hidden = !value;
+  $("lighting").hidden = !value;
+  $("hudModeLabel").hidden = !value;
+  $("scopeStyleLabel").hidden = !value;
+  $("handLabel").hidden = !value;
+  applyHudMode();
+  setControl($("reset"), value ? "target" : "users", value ? (meta?.hltv === false ? "Recorded POV" : "Auto follow") : "All players", "Escape");
+  draw();
+  if (!value && playing && requestedTime !== time) request();
+}
+function resize3d() {
+  const c = $("canvas3d"), dpr = devicePixelRatio || 1;
+  if (renderSize && renderScaleDpr === dpr) return renderSize;
+  const width = Math.max(1, c.clientWidth), height = Math.max(1, c.clientHeight);
+  // One uniform render scale: independent width/height clamps stretch the
+  // image on ultrawide monitors and when the fullscreen overlay reduces height.
+  const scale = Math.min(dpr, 1.5, 1920 / width, 1080 / height);
+  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+  // The HUD is a separate 2D layer: keep its text and thin lines sharp on
+  // high-density phones without increasing the expensive 3D GPU render size.
+  const compact = width <= 700 || width <= 1000 && height <= 480;
+  const hudScale = compact ? Math.min(dpr, 2, 1920 / width, 1080 / height) : scale;
+  const hudSize = { width: Math.max(1, Math.round(width * hudScale)), height: Math.max(1, Math.round(height * hudScale)) };
+  if (view3d?.thread !== "worker") {
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+  }
+  $("view3d").dataset.renderWidth = String(w);
+  $("view3d").dataset.renderHeight = String(h);
+  renderScaleDpr = dpr;
+  return renderSize = { width: w, height: h, hudSize, cssWidth: width, cssHeight: height };
+}
+async function open3d(forcedThread) {
+  if (!mapBytes || !meta || preparing3d) return;
+  if (view3d) {
+    setMode3d(true);
+    return;
+  }
+  const token = ++viewRequest,
+    gen = generation;
+  preparing3d = true;
+  $("view3").disabled = true;
+  try {
+    status("Loading Rust 3D renderer and map textures…");
+    const api = await import("./view3d.js");
+    const wad =
+      mapWad ||
+      (/^maps\/[a-z0-9_-]+\.wad$/i.test(mapAsset?.wad || "")
+        ? await api.fetchAsset(mapManifest, mapAsset.wad).catch(() => null)
+        : null);
+    if (token !== viewRequest || gen !== generation) return;
+    mapWad = wad;
+    void loadScopeSprite(mapManifest).then(loaded=>{if(loaded&&mode3d) schedule3d();});
+    const c = $("canvas3d");
+    $("view3d").hidden = false;
+    $("canvas").hidden = true;
+    resize3d();
+    let timeout;
+    const creating = api.createView(
+      c,
+      meta.map,
+      mapBytes,
+      mapWad,
+      frame?.lighting?.skyName || mapSky,
+      mapManifest,
+      $("gpuBackend").value,
+      forcedThread === "main" ? "main" : $("renderThread").value,
+      $("antiAlias").value === "off" ? 1 : 4,
+      exampleSky,
+    );
+    creating.then(
+      (r) => {
+        if (token !== viewRequest || gen !== generation)
+          try {
+            r.free();
+          } catch {}
+      },
+      () => {},
+    );
+    let result;
+    try {
+      result = await Promise.race([
+        creating,
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () =>
+              reject(
+                Error("3D renderer preparation timed out. Use 2D or retry."),
+              ),
+            45000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (token !== viewRequest || gen !== generation) {
+      return;
+    }
+    view3d = result;
+    $("view3d").dataset.backend = view3d.backend;
+    $("view3d").dataset.thread = view3d.thread;
+    $("view3d").dataset.samples = String(view3d.samples);
+    view3d.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
+    view3d.visibility(Number($("visibility3d").value));
+    view3d.shadowLift(Number($("shadowLift3d").value));
+    view3d.hand($("rightHand").value === "right");
+    // Preload recorded transient sprite/fragment assets as soon as 3D opens.
+    // Short-lived effects may otherwise expire before the next network download.
+    modelLoading = true;
+    const instance = view3d;
+    void instance.loadModels(frame?.players || [], frame?.entities || [],
+      () => view3d === instance, effectAssets.slice(0, 192))
+      .then(async changed => { if (view3d === instance) {await reapplyLocalSprays(instance);if(changed||manualSprays.size||sprayArchiveBytes)schedule3d();} })
+      .catch(e => console.warn("Effect asset loading failed:", e.message))
+      .finally(() => { if (view3d === instance) { modelLoading = false; schedule3d(); } });
+    setMode3d(true);
+    updateSprayControls();
+    status(
+      "3D ready · " +
+        (view3d.backend === "webgpu" ? "WebGPU" : "WebGL 2") +
+        (view3d.thread === "worker" ? " worker" : " main thread") +
+        (view3d.samples > 1 ? " · 4× MSAA" : " · AA off") +
+        " · " +
+        (matchMapCrc
+          ? "BSP geometry CRC matches recording."
+          : "Map revision not confirmed; dynamic brush transforms disabled."),
+    );
+  } catch (e) {
+    if (token === viewRequest) {
+      viewRequest++;
+      preparing3d = false;
+      dispose3d();
+      setMode3d(false);
+      $("view3").disabled = !mapBytes;
+      status("3D unavailable: " + String(e.message || e));
+    }
+  } finally {
+    if (token === viewRequest) {
+      preparing3d = false;
+      $("view3").disabled = !mapBytes;
+    }
+  }
+}
+// Local POV recordings include their actual refdef even when the local
+// player entity is omitted. Do not silently substitute another player's eyes.
+function followTarget(snapshot, slot, third = false) {
+  const local = snapshot?.pov;
+  if (
+    !third &&
+    local &&
+    (!slot || slot === local.slot) &&
+    Array.isArray(local.origin) &&
+    Array.isArray(local.angles)
+  ) {
+    const cameraSlot=recordedCameraPlayer(local);
+    const actor = snapshot.players?.find((p) => p.slot === cameraSlot);
+    const identity = snapshot.roster?.find((p) => p.slot === cameraSlot);
+    const own=cameraSlot===local.slot;
+    return {
+      ...actor,
+      slot: cameraSlot??0,
+      name: actor?.name || identity?.name || (own?"Recorded POV":"Recorded spectator camera"),
+      origin: local.origin,
+      angles: local.angles,
+      health: own?(local.health ?? actor?.health ?? null):(actor?.health??null),
+      weapon: cameraSlot?local.viewModel?.replace(/^models\/v_/, "models/p_") || actor?.weapon || null:null,
+      viewModel: cameraSlot?local.viewModel:null,
+      fov: local.fov ?? actor?.fov ?? 90,
+      solid: own?(local.health > 0 ? 2 : 0):(actor?.solid??(cameraSlot?2:0)),
+      pov: true,
+    };
+  }
+  if(meta?.hltv&&snapshot)return resolveHltvFollow(snapshot,slot,timeline.at(snapshot.time).teams,third);
+  return slot
+    ? snapshot?.players?.find((p) => p.slot === slot)
+    : snapshot?.players?.[0];
+}
+function observedTarget(snapshot,slot,third){
+  if(directorEnabled&&directorView&&snapshot===frame)return {...directorView,slot:0,name:"Recorded director camera",solid:0,health:null};
+  return followTarget(snapshot,slot,third);
+}
+function setDirectorEnabled(value,manual=true){
+  if(manual)directorTouched=true;
+  const enabled=!!value&&!!meta?.hltv&&director.available;
+  if(enabled&&!directorEnabled)manualChase=chase;
+  if(!enabled&&directorEnabled){chase=manualChase;$("chase").setAttribute("aria-pressed",String(chase));}
+  directorEnabled=enabled;$("directorFollow").checked=directorEnabled;
+  $("directorAuto").setAttribute("aria-pressed",String(directorEnabled));
+  if(!directorEnabled)directorView=null;
+}
+function updateDirector(){
+  const controls=$("directorStatus"),banner=$("directorIndicator");
+  const now=frame?.time??time,players=frame?.players||[],state=director.at(now);
+  let name="",target=null;
+  if(directorEnabled&&frame){
+    directorView=director.cameraAt(now,[...players,...(frame.entities||[])]);
+    target=director.playerAt(now,players);
+    selected=directorView?0:target??0;
+    chase=!!directorView||director.chaseAt(now);
+    if($("chase").getAttribute("aria-pressed")!==String(chase))$("chase").setAttribute("aria-pressed",String(chase));
+    name=directorView?(directorView.source==="recordedDirectorCut"?"Recorded camera":"Recorded waypoint path"):
+      target!==null?(players.find(p=>p.slot===target)?.name||("Player "+target)):(state.event?"Recorded target unavailable · auto follow":"Waiting for recorded target · auto follow");
+  }else directorView=null;
+  const scale=directorRate?state.scale:1;
+  const data={directorTarget:target==null?"":String(target),directorEvent:state.event?.kind||"",recordedScale:String(state.scale),effectiveRate:String(speed*scale),spectators:state.spectators==null?"":String(state.spectators)};
+  for(const [key,value] of Object.entries(data))if(controls.dataset[key]!==value)controls.dataset[key]=value;
+  const detail=[state.event?state.event.kind:"No recorded target",state.spectators==null?null:state.spectators.toLocaleString()+" recorded spectators",director.scales.length?"Recorded rate "+state.scale+"×":null].filter(Boolean).join(" · ");
+  if(controls.textContent!==detail)controls.textContent=detail;
+  const hidden=!(directorEnabled||directorRate&&state.scale!==1);
+  if(banner.hidden!==hidden)banner.hidden=hidden;
+  const title=[directorEnabled?"Director · "+name:null,directorRate&&state.scale!==1?"Recorded "+state.scale+"×":null].filter(Boolean).join(" · ");
+  if(banner.textContent!==title)banner.textContent=title;
+}
+async function render3d() {
+  if (!view3d || !mode3d || !frame) return;
+  if (drawing3d) {
+    renderDirty = true;
+    return;
+  }
+  const instance = view3d,
+    snapshot = frame,
+    slot = selected,
+    recordedDirector=directorEnabled?directorView:null,
+    third = chase||!!recordedDirector;
+  const chosen = observedTarget(snapshot, slot, third);
+  const size = resize3d();
+  // Release the waiting snapshot when it is actually consumed. The decoder
+  // may prepare one more while the GPU is busy, not an unbounded stream of
+  // intermediary snapshots which will never be shown.
+  submittedFrame = snapshot;
+  if (playing && requestedTime !== time) request();
+  if ($("noFrame").hidden !== !!chosen) $("noFrame").hidden = !!chosen;
+  if (!chosen) {
+    // The old framebuffer must not be presented as the newly selected time.
+    // The opaque no-frame cover remains until a recorded camera is available.
+    delete $("view3d").dataset.cameraPose;
+    delete $("view3d").dataset.viewAnimation;
+    delete $("view3d").dataset.renderedModels;
+    delete $("view3d").dataset.replayFrameTime;
+    delete $("view3d").dataset.viewAnimationSource;
+    delete $("view3d").dataset.viewAnimationEventTime;
+    drawClassicAim($("hudAim"), null, size.hudSize, snapshot.time, [], true);
+    return;
+  }
+  const hudState=timeline.at(snapshot.time);
+  // Timeline maps may advance while awaiting a worker render. Snapshot just
+  // the overlay data needed by this submitted frame before that await.
+  const bomb=hudState.bomb, trailTeams={...hudState.teams},
+    actionProgress=third?null:progressAt(hudState,chosen.slot,snapshot.time);
+  const localVisual=localVisualAt(hudState,meta,chosen,third);
+  const nvgLight=localNightVisionLight(localVisual,snapshot);
+  const xrayAim={enabled:xrayAimFocusEnabled(chosen,third,hudMode==="clean"),
+    css:[size.cssWidth,size.cssHeight],center:[Math.floor(size.hudSize.width/2)/size.hudSize.width,Math.floor(size.hudSize.height/2)/size.hudSize.height]};
+  const prediction=meta?.hltv===false&&chosen.pov&&chosen.slot===meta.localSlot&&!third
+    ?localPredictionPose(snapshot.pov,latestEvent(localPredictionIndex,chosen.slot,snapshot.time),snapshot.time):null;
+  drawing3d = instance;
+  renderDirty = false;
+  try {
+    const { count, animation, camera, ms } = await instance.render(
+      { ...snapshot, pov:prediction?.pov??snapshot.pov, effects:nvgLight?[nvgLight,...(snapshot.effects||[])]:snapshot.effects, matchMapCrc, replayXray:xrayEnabled&&hudMode!=="clean",replayXrayAim:xrayAim,replayBob,replayFlash,replayPunch,replayEstimatedDecals,directorCamera:recordedDirector },
+      chosen.pov?slot:chosen.slot,
+      third,
+      submittedSize?.width===size.width&&submittedSize?.height===size.height?undefined:size,
+    );
+    if (view3d !== instance || !mode3d) return;
+    submittedSize=size;
+    $("view3d").dataset.renderedModels = String(count);
+    $("view3d").dataset.replayFrameTime = String(snapshot.time);
+    $("view3d").dataset.renderMs = String(ms);
+    $("view3d").dataset.viewAnimation = JSON.stringify(animation);
+    const renderData=$("view3d").dataset;
+    delete renderData.viewAnimationSource;delete renderData.viewAnimationEventTime;
+    if(camera?.recorded&&animation&&prediction&&animation.sequence===prediction.pov?.weaponAnimation){
+      renderData.viewAnimationSource=prediction.source;
+      if(prediction.eventTime!==null)renderData.viewAnimationEventTime=String(prediction.eventTime);
+    }
+    if(camera?.knifeView&&animation&&!camera.recorded){renderData.viewAnimationSource=camera.knifeView.source;renderData.viewAnimationEventTime=String(camera.knifeView.time);}
+    $("view3d").dataset.cameraPose = JSON.stringify(camera);
+    const markers=[...(camera?.effectMarkers || snapshot.effects || []),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])];
+    if (!$("radarBox").hidden)
+      radar.draw($("radarCanvas"), radarActors(snapshot), chosen.slot, true, {
+        origin: chosen.pov&&chosen.slot===snapshot.pov?.slot&&recordedCameraPlayer(snapshot.pov)===chosen.slot?(snapshot.pov.simulationOrigin??chosen.origin):chosen.origin,
+        angles: chosen.angles,
+      },markers,snapshot.entities||[],snapshot.time);
+    const hud=$("hudAim");
+    drawClassicAim(hud,chosen,size.hudSize,snapshot.time,clientIndex.get(chosen.slot)||[],third||hudMode==="clean",scopeStyle,localVisual,hudMode==="classic",safeArea=>{
+      delete hud.dataset.progress;delete hud.dataset.flashAlpha;delete hud.dataset.flashSource;delete hud.dataset.xrayActors;delete hud.dataset.grenadeTrailSegments;
+      const displayedFlash=snapshot.flash?.slot===chosen.slot?snapshot.flash:camera?.estimatedFlash;
+      drawFlash(hud,displayedFlash,chosen,third);
+      $("flashEstimate").hidden=!(displayedFlash?.estimated&&displayedFlash.alpha>0&&!third);
+      if(hudMode!=="clean"){
+        drawGrenadeTrails(hud,camera,trailTeams,grenadeTrailsEnabled);
+        drawXray(hud,camera,snapshot.players||[],xrayEnabled,safeArea,xrayAimFocusEnabled(chosen,third,hudMode==="clean"));
+        if(!third)drawActionProgress(hud,actionProgress);
+      }
+    });
+    const cameraLabel=(recordedDirector?"Director · ":third?"Chase · ":chosen.pov?"Recorded POV · ":"Follow · ")+chosen.name;
+    if($("cameraInfo").textContent!==cameraLabel)$("cameraInfo").textContent=cameraLabel;
+  } catch (e) {
+    if (view3d === instance) {
+      setMode3d(false);
+      status("3D rendering stopped: " + String(e.message || e));
+      const retryMain = instance.thread === "worker";
+      dispose3d();
+      if (retryMain) void open3d("main");
+    }
+  } finally {
+    if (drawing3d === instance) {
+      drawing3d = null;
+      if (renderDirty && view3d === instance && mode3d) schedule3d();
+    }
+  }
+  if (view3d === instance && !modelLoading && mode3d) {
+    modelLoading = true;
+    instance
+      .loadModels(
+        [...(snapshot.players || []), ...(chosen.pov ? [chosen] : [])],
+        snapshot.entities || [],
+        () => view3d === instance, snapshot.effects || [],
+      )
+      .then((changed) => {
+        if (view3d === instance && changed) schedule3d();
+      })
+      .catch((e) => console.warn("Model loading failed:", e.message))
+      .finally(() => {
+        if (view3d === instance) modelLoading = false;
+      });
+  }
+}
+function schedule3d() {
+  if (!mode3d || !view3d || !frame) return;
+  if (drawing3d) { renderDirty = true; return; }
+  if (drawScheduled) return;
+  drawScheduled = true;
+  const next = (now) => {
+    if (!mode3d || !view3d || !frame) { drawScheduled = false; return; }
+    if (
+      playing &&
+      fpsLimit &&
+      lastRenderedAt &&
+      now - lastRenderedAt < 1000 / fpsLimit - 0.8
+    ) {
+      requestAnimationFrame(next);
+      return;
+    }
+    drawScheduled = false;
+    lastRenderedAt = now;
+    render3d();
+  };
+  requestAnimationFrame(next);
+}
+
+function clock(t) {
+  t = Math.max(0, Math.floor(t || 0));
+  return (
+    String(Math.floor(t / 60)).padStart(2, "0") +
+    ":" +
+    String(t % 60).padStart(2, "0")
+  );
+}
+function status(s) {
+  $("status").textContent = s;$("status").title=s;
+}
+function setExamplesExpanded(expanded){
+  $("examplesSection").dataset.expanded=String(expanded);$("examplesToggle").setAttribute("aria-expanded",String(expanded));$("examplesToggle").textContent=expanded?"Hide examples ▴":"Examples ▾";
+}
+function setToolbarExpanded(expanded){
+  $("replayToolbar").dataset.expanded=String(expanded);$("mobileMore").setAttribute("aria-expanded",String(expanded));$("mobileMore").textContent=expanded?"Less ▴":"More ▾";
+  if(!expanded)for(const id of ["lighting","audioSettings"]){$(id).open=false;}
+}
+function setPlayerReady(ready){
+  $("replayMain").dataset.replayReady=String(ready);setExamplesExpanded(!ready);setToolbarExpanded(!ready);updateShareButton();
+}
+function updateShareButton(){
+  const button=$("shareMoment");if(!button)return;
+  button.hidden=!(examplePlan&&meta&&!manualMap&&!previewActive);button.disabled=button.hidden;
+}
+function clearExampleUrl(){const url=new URL(location.href);for(const k of ["example","t","slot","paused","clock"])url.searchParams.delete(k);history.replaceState(null,"",url);}
+if($("shareMoment")){
+  $("shareMoment").onclick=()=>{
+    if(!examplePlan||!meta||manualMap)return;stop();
+    const target=observedTarget(frame,selected,chase||!!directorView);const slot=target?.slot||null;
+    const link=examplePositionUrl(location.href,examplePlan.example.id,{elapsed:Math.max(0,time-meta.start),slot,autoplay:false,playbackClock:meta.start!==meta.rawStart});if(!link)return;
+    $("shareLinkValue").value=link.href;$("shareLinkStatus").textContent="Public example only; the local file is never uploaded. The link opens paused at this moment.";
+    $("shareLinkDialog").showModal();$("shareLinkValue").focus();$("shareLinkValue").select();
+  };
+  $("shareLinkCopy").onclick=async()=>{try{await navigator.clipboard.writeText($("shareLinkValue").value);$("shareLinkStatus").textContent="Link copied.";}catch{$("shareLinkValue").focus();$("shareLinkValue").select();$("shareLinkStatus").textContent="Select and copy the link.";}};
+  $("shareLinkClose").onclick=()=>$("shareLinkDialog").close();
+}
+function setReplayHeader(meta,events=[]){
+  const mode=replayHeaderMode(meta,events);$("viewer").dataset.headerMode=mode;$("povHeader").hidden=mode!=="pov";
+  if(mode==="pov"){$("povMap").textContent=meta.map;$("povElapsed").textContent="00:00";$("povDuration").textContent="/ "+clock(meta.end-meta.start);}
+}
+$("examplesToggle").onclick=()=>setExamplesExpanded($("examplesSection").dataset.expanded!=="true");
+$("mobileMore").onclick=()=>setToolbarExpanded($("replayToolbar").dataset.expanded!=="true");
+function stop() {
+  audioWarmGeneration++;audioWarming=false;
+  previewBuffering=false;
+  audio.stop(time);
+  playing = false;
+  if(playbackTick!==null){cancelAnimationFrame(playbackTick);playbackTick=null;}
+  // Present the exact paused clock even if the last playback sample was
+  // coalesced under render backpressure.
+  if(meta&&frame&&requestedTime!==time)request();
+  setControl($("play"), "play", "Play", "Space");
+}
+function clear() {
+  resetRosterDamage();
+  playerActions.update(null,null,null);
+  cancelFrameStep();
+  recordedSettingsEvidence=null;
+  updateRecordedSettings(null,null,null,null);
+  examplePlan?.assetController.abort();examplePlan=null;exampleSky=null;
+  if($("shareLinkDialog")?.open)$("shareLinkDialog").close();
+  reset3d();
+  stop();
+  meta = null;previewActive=false;previewBuffering=false;$("previewNotice").hidden=true;
+  setPlayerReady(false);setReplayHeader(null);$("viewer").dataset.soloPov="false";
+  frame = null;
+  events = [];
+  effectAssets = [];
+  sprayInventory={count:0,hashes:[]};sprayArchiveBytes=null;manualSprays.clear();sprayRosterSignature="";
+  $("sprayPlayer").replaceChildren(new Option("Select slot",""));$("sprayStatus").textContent="No DEM loaded.";
+  $("sprayArchive").value=$("sprayWad").value="";
+  updateSprayControls();
+  inspector.reset();
+  $("bulletMarks").disabled=true;$("bulletMarksHint").textContent="Requires checksum-matching BSP";
+  timeline = new HudTimeline();
+  director=new DirectorTimeline();directorEnabled=directorRate=false;directorView=null;lastDirectorScale=1;manualChase=false;directorTouched=false;
+  $("directorAuto").hidden=$("directorAuto").disabled=true;$("directorAuto").setAttribute("aria-pressed","false");
+  $("directorFollow").checked=$("directorTimescale").checked=false;$("directorFollow").disabled=$("directorTimescale").disabled=true;$("directorIndicator").hidden=true;$("directorStatus").textContent="No director data loaded.";
+  clientIndex = new Map();
+  localPredictionIndex = new Map();
+  knifeIndex = new Map();
+  rosterSignature = feedSignature = playerSignature = "";
+  keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";scoreboardHeld=scoreboardPinned=false;showScoreboard();
+  audio.setEvents([]);
+  audio.setCatalog(null);inspector.setCatalog(null);
+  $("soundToggle").disabled = true;
+  polys = [];
+  radar.setMap();
+  selected = 0;
+  pending = false;
+  urgentFrame = false;
+  requestedTime = NaN;
+  manualMap = false;
+  $("markers").replaceChildren();
+  timelineZoom.setBounds(0,0);
+  $("rosterT").replaceChildren();
+  $("rosterCT").replaceChildren();
+  $("feed").replaceChildren();
+  $("scoreT").textContent = $("scoreCT").textContent = "—";
+  $("mapname").textContent = "NO MAP";
+  $("clock").textContent = "00:00";
+  $("roundClock").textContent = "ROUND —";
+  $("empty").hidden = false;
+  for (const id of ["seek", "play", "prev", "next", "prevRound", "nextRound"])
+    $(id).disabled = true;
+  draw();
+}
+function restart() {
+  worker?.terminate();
+  worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+  const current=worker,gen=generation;
+  worker.onmessage = ({ data: m }) => {if(worker===current&&gen===generation)receive(m);};
+  worker.onerror = (e) => {if(worker!==current||gen!==generation)return;
+    if(previewActive)clear();
+    status("Decoder error: "+(e.message||"Browser memory may be exhausted."));
+    clearTimeout(timer);
+    $("progress").hidden = $("cancel").hidden = true;
+    current.terminate();
+  };
+}
+function armDecodeWatchdog(gen){
+  clearTimeout(timer);
+  timer=setTimeout(()=>{
+    if(gen!==generation)return;
+    ++generation;worker?.terminate();clear();
+    status("Decoder stopped responding. Reload the page or try a smaller demo.");
+    $("progress").hidden=$("cancel").hidden=true;
+  },DEM_INACTIVITY_MS);
+}
+function decode(file, example=null,position=null) {
+  if (!file) return;
+  exampleFetch?.abort();exampleFetch=null;
+  if(!example&&new URL(location.href).searchParams.has("example"))clearExampleUrl();
+  if (file.size > MAX_DEM_BYTES) {
+    status("DEM exceeds the "+DEM_LIMIT_LABEL+" limit.");
+    return;
+  }
+  const gen = ++generation;
+  clear();
+  if(example)examplePlan={example,gen,ready:false,started:false,position,autoplay:position?.autoplay!==false,assetController:new AbortController()};
+  restart();
+  $("progress").removeAttribute("value");$("cancel").textContent="Cancel decoding";
+  $("empty").textContent = "Decoding local demo…";
+  $("progress").hidden = $("cancel").hidden = false;
+  status("Reading " + file.name);
+  armDecodeWatchdog(gen);
+  try{worker.postMessage({kind:"load",file,preview:!example&&file.size>=16*1024*1024});}
+  catch(e){clearTimeout(timer);worker?.terminate();$("progress").hidden=$("cancel").hidden=true;status("Could not read DEM: "+String(e.message||e));}
+
+}
+function receive(m) {
+  if (m.kind === "progress") {
+    armDecodeWatchdog(generation);
+    if(m.phase==="reading"){
+      $("progress").max=m.total;$("progress").value=m.read;
+      status("Reading DEM · "+readableMiB(m.read)+" / "+readableMiB(m.total));
+    }else{
+      $("progress").removeAttribute("value");
+      status(m.phase==="preparing"?"Preparing playback data…":"Decoding "+Number(m.meta?.frames||0).toLocaleString()+" entity frames…");
+      if(previewActive&&!previewBuffering)$("previewNotice").textContent="Preview · "+Number(m.meta?.frames||0).toLocaleString()+" frames decoded";
+    }
+    return;
+  }
+  if (m.kind === "error") {
+    if (m.operation === "frame"||m.operation==="step") {pending=false;cancelFrameStep();}
+    if (m.operation === "load") {
+      if(previewActive){clear();previewActive=false;}
+      clearTimeout(timer);
+      $("progress").hidden = $("cancel").hidden = true;
+      $("empty").textContent = "Unable to decode demo.";
+      worker?.terminate();
+    }
+    status(m.message);
+    return;
+  }
+  if(m.kind==="protocolOccurrences"){inspector.receive(m);return;}
+  if(m.kind==="resourceReceipt"){inspector.receiveResource(m);return;}
+  if(m.kind==="snapshot"||m.kind==="baselineReceipt"){inspector.receiveSnapshot(m);return;}
+  if(m.kind==="clientReceipt"){inspector.receiveClientReceipt(m);return;}
+  if (m.kind === "loaded"||m.kind==="preview") {
+    cancelFrameStep();
+    recordedSettingsEvidence=m.recordedSettings??null;
+    const partial=m.kind==="preview",upgrading=previewActive,oldTime=time,oldSelected=selected;
+    const resume=upgrading&&previewBuffering;
+    previewActive=partial;previewBuffering=false;
+    $("previewNotice").hidden=!partial;$("previewNotice").textContent="Preview · decoding remaining demo";
+    if(!partial){clearTimeout(timer);$("progress").hidden=$("cancel").hidden=true;}
+    // Keep the original decoder clock for event/pose lookup and older links,
+    // but present only the actual recorded Playback section to POV viewers.
+    const rawStart=m.meta.start;
+    const start=!m.meta.hltv&&Number.isFinite(m.meta.playbackStart)&&m.meta.playbackStart>=rawStart&&m.meta.playbackStart<m.meta.end?m.meta.playbackStart:rawStart;
+    meta={...m.meta,rawStart,start};
+    if(!upgrading&&!meta.hltv)selected=meta.localSlot??0;
+    if(!partial)inspector.load(m.inventory||[],meta,m.wireSummary);
+    effectAssets = m.effectAssets || [];
+    sprayInventory=m.sprayInventory||{count:0,hashes:[]};
+    $("sprayStatus").textContent=spraySummary();
+    updateSprayControls();
+    events = [...m.events,...(m.localHudEvents||[])].sort((a, b) => a.time - b.time);
+    timeline = new HudTimeline(events);setReplayHeader(meta,m.events);if(!upgrading)setPlayerReady(true);if(fullscreenActive())fullscreenControlsAwake();
+    director=new DirectorTimeline(m.directorEvents||[]);
+    const directorAvailable=!!meta.hltv&&director.available;
+    $("directorFollow").disabled=!directorAvailable;$("directorAuto").hidden=$("directorAuto").disabled=!directorAvailable;
+    $("directorTimescale").disabled=!director.scales.length;
+    if(!directorTouched&&directorAvailable&&director.hasExplicitTrack(meta.start)&&!Number.isInteger(examplePlan?.position?.slot))setDirectorEnabled(true,false);
+    else if(!directorAvailable)setDirectorEnabled(false,false);
+    clientIndex = eventIndex(m.clientEvents || []);
+    knifeIndex=knifeCueIndex(m.sounds||[]);
+    localPredictionIndex=eventIndex((m.clientEvents||[]).filter(e=>e.source==="recordedLocalPrediction"));
+    rosterSignature = feedSignature = playerSignature = "";
+    keySlots.clear();currentRows=[];scoreboardAllRows=[];scoreboardSignature="";
+    if(!upgrading)scoreboardHeld=scoreboardPinned=false;showScoreboard();
+    $("prevRound").disabled = $("nextRound").disabled = !timeline.rounds.length;
+    const sample=examplePlan?.example;
+    if(sample&&sample.map!==meta.map){status("Public example map mismatch.");examplePlan.assetController.abort();examplePlan=null;}
+    time=upgrading?Math.max(meta.start,Math.min(meta.end,oldTime)):sample&&examplePlan?Math.max(meta.start,Math.min(meta.end,Number.isFinite(examplePlan.position?.elapsed)?(examplePlan.position.playbackClock?meta.start:meta.rawStart)+examplePlan.position.elapsed:sample.startAt??meta.start)):meta.start;
+    if(upgrading)selected=oldSelected;
+    else if(examplePlan)selected=meta.hltv?(examplePlan.position?.slot??sample.slot??0):(meta.localSlot??sample.slot??0);
+    updateShareButton();
+    audio.setEvents(m.sounds || [], time);
+    $("soundToggle").disabled = false;
+    for (const id of ["seek", "play", "prev", "next"]) $(id).disabled = false;
+    $("seek").min = meta.start;
+    $("seek").step = "any";
+    $("seek").max = meta.end;
+    timelineZoom.setBounds(meta.start,meta.end,upgrading);
+    $("seek").value = time;
+    $("mapname").textContent = meta.map;
+    $("empty").hidden = true;
+    status(
+      meta.frames.toLocaleString() +
+        " recorded entity frames · " +
+        (meta.hltv ? "HLTV" : "POV"),
+    );
+    const f = document.createDocumentFragment(),rail=$("markers");
+    const percent=t=>100*(t-meta.start)/Math.max(.001,meta.end-meta.start)+"%";
+    const span=(start,end)=>100*(end-start)/Math.max(.001,meta.end-meta.start)+"%";
+    const roundSpans=replayTimelineSegments(timeline,meta.start,meta.end);
+    rail.dataset.segmented=String(roundSpans.length>0);
+    for(const round of roundSpans){
+      const segment=document.createElement("span");
+      segment.className="timeline-round";
+      segment.dataset.result=round.result||"unknown";
+      segment.style.left=percent(round.start);segment.style.width=span(round.start,round.end);
+      segment.dataset.reason=round.reason??"pending";segment.title=roundOutcomeTitle(round);
+      segment.setAttribute("role","img");segment.setAttribute("aria-label",segment.title);
+      const label=document.createElement("span");label.className="timeline-round-label";label.textContent=round.number===null?"–":String(round.number);
+      if(round.result)label.append(roundOutcomeGlyph(round.reason));
+      segment.append(label);
+      f.append(segment);
+    }
+    const plants=bombPlantMarkers(events,timeline.rounds);
+    for(const e of plants){
+      if(e.time<meta.start||e.time>meta.end)continue;
+      const recordedEnd=timeline.rounds.find(r=>r.time>=e.time)?.time;
+      // A restart is also a real end to the countdown. Never invent a fuse length.
+      const restart=events.find(r=>r.kind==="roundOutcome"&&r.result==="RESTART"&&r.time>=e.time)?.time;
+      const nextPlant=plants.find(r=>r.time>e.time)?.time;
+      const end=Math.min(meta.end,recordedEnd??Infinity,restart??Infinity,nextPlant??Infinity);
+      if(!e.postRound&&end>e.time){
+        const shade=document.createElement("button");shade.type="button";shade.className="timeline-bomb-phase";
+        shade.style.left=percent(e.time);shade.style.width=span(e.time,end);shade.title="Bomb planted · "+clock(e.time-meta.start);
+        shade.setAttribute("aria-label",shade.title);shade.dataset.time=String(e.time);
+        shade.addEventListener("click",()=>{stop();seek(e.time);});
+        f.append(shade);
+      }
+    }
+    for (const e of timeline.deaths.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
+      const mark = document.createElement("span");
+      mark.className = "marker kill-marker";
+      mark.dataset.team=timeline.at(e.time).teams[e.killer]||"UNKNOWN";
+      mark.style.left=percent(e.time);mark.title="Kill · "+clock(e.time-meta.start);
+      f.append(mark);
+    }
+    if(!roundSpans.length)for (const e of timeline.rounds.filter(e=>e.time>=meta.start&&e.time<=meta.end)) {
+      const mark = document.createElement("span");
+      mark.className = "marker round-marker";mark.style.left=percent(e.time);
+      mark.title = e.result + " · " + clock(e.time - meta.start);f.append(mark);
+    }
+    for(const e of [...director.scales.filter((e,i,a)=>i===0||e.scale!==a[i-1].scale),...director.targets.filter(e=>["CAMERA","CAMPATH","WAYPOINTS"].includes(e.kind))]){
+      if(e.time<meta.start||e.time>meta.end)continue;
+      const mark=document.createElement("span");mark.className="marker director-marker";
+      mark.style.left=percent(e.time);
+      mark.title=(e.kind==="TIMESCALE"?"Recorded speed "+e.scale+"×":"Recorded director "+e.kind)+" · "+clock(e.time-meta.start);
+      f.append(mark);
+    }
+    rail.replaceChildren(f);
+    if(upgrading){
+      // Do not reload the player or jump back to time zero. Ignore any
+      // queued prefix frame and rebuild the exact final map-dependent index.
+      frame=null;pending=false;drawnReq=req+1;
+      if(!partial&&mapBytes&&polys.length){const bytes=mapBytes.slice(0);worker.postMessage({kind:"map",bytes,source:manualMap?"local":sample?.bsp?"example":"stock"},[bytes]);}
+      if(resume){playing=true;last=performance.now();setControl($("play"),"pause","Pause","Space");ensurePlaybackTick();}
+    }
+    seek(time);
+    if(!upgrading)loadStock(meta.map, generation);
+    return;
+  }
+  if (m.kind === "map") {
+    polys = m.map.polygons;
+    radar.setMap(polys, m.map.sites || [],m.map.landmarks||[],m.map.playable);
+    mapSky = m.map.sky;
+    matchMapCrc = !!meta?.mapCrc && m.map.mapCrc === meta.mapCrc;
+    updateSprayControls();
+    const marks=m.surfaceMarks||{available:false,count:0};
+    $("bulletMarks").disabled=!marks.available;
+    $("bulletMarksHint").textContent=marks.available?marks.count.toLocaleString()+" estimated placements"+(Number.isFinite(marks.metalImpactCount)?" · "+marks.metalImpactCount.toLocaleString()+" estimated metal impacts":""):"Requires checksum-matching BSP";
+    if(examplePlan&&examplePlan.gen===generation)examplePlan.ready=true;
+    // The map-dependent visual state changed even when paused at the same time.
+    frame=null;request();
+    $("view3").disabled = !mapBytes;
+    draw();
+    status(
+      m.source === "stock"
+        ? "Stock map loaded; exact historical revision not guaranteed."
+        : m.source==="example"?"Public example map loaded.":"Local BSP loaded.",
+    );
+    return;
+  }
+  if (m.kind === "frame") {
+    if(m.stepEpoch!==undefined&&m.stepEpoch!==stepEpoch){
+      // A seek/play/load superseded this operation. Do not move its clock.
+      if(m.request===req){pending=false;request();}
+      return;
+    }
+    pending = false;
+    if(m.stepEpoch!==undefined){
+      if(m.stepTime===time&&stepDirection===m.stepDirection&&!stepTaps.length)releaseFrameStep();
+      time=requestedTime=m.stepTime;
+      updateReplayClock();
+    }
+    if (m.request >= drawnReq) {
+      drawnReq = m.request;
+      const changed = !frame || frame.time !== m.frame.time;
+      frame = changed ? m.frame : frame;
+      if(examplePlan&&!examplePlan.positionValidated&&frame){
+        examplePlan.positionValidated=true;
+        if(selected&&frame.pov?.slot!==selected&&!frame.players?.some(p=>p.slot===selected)){
+          examplePlan.slotUnavailable=Number.isInteger(examplePlan.position?.slot);selected=0;
+        }
+      }
+      if (changed) {
+        updateHUD();
+        updateAudioListener();
+        draw();
+      }
+      if(examplePlan?.ready&&!examplePlan.started&&frame){
+        const plan=examplePlan;plan.started=true;
+        void open3d().then(()=>{if(examplePlan===plan&&generation===plan.gen){if(plan.autoplay!==false&&!playing)toggle();if(plan.slotUnavailable)shortcutNotice("Player unavailable at this time · auto follow");if(innerWidth<800)$("viewer").scrollIntoView({block:"start",behavior:"instant"});}});
+      }
+    }
+    if (urgentFrame || requestedTime !== time) request();
+  }
+}
+async function loadStock(name, gen) {
+  if (!/^[a-z0-9_-]+$/i.test(name)) return;
+  try {
+    const manifest = await fetch(assetRoot + "manifest.json").then((r) =>
+      r.ok ? r.json() : Promise.reject(Error("catalog unavailable")),
+    );
+    if (gen !== generation) return;
+    audio.setCatalog(manifest);inspector.setCatalog(manifest);
+    mapManifest = manifest;
+    const plan=examplePlan,example=plan?.example;
+    if(example?.bsp&&example.map===name&&plan.gen===gen){
+      status("Loading public example map…");
+      const signal=plan.assetController.signal;
+      const [bytes,sky,wads]=await Promise.all([
+        fetchPinned(example.bsp,{signal}),
+        Promise.all((example.sky||[]).map(file=>fetchPinned(file,{signal}))).catch(()=>null),
+        Promise.all((example.wads||[]).map(file=>fetchPinned(file,{signal})))
+      ]);
+      if(gen!==generation||manualMap||examplePlan!==plan)return;
+      mapBytes=bytes.buffer.slice(0);exampleSky=sky?.length===6?sky:null;
+      mapWad=wads.length?mergeExampleWads(wads):null;
+      worker.postMessage({kind:"map",bytes:bytes.buffer,source:"example"},[bytes.buffer]);return;
+    }
+    const map = manifest.maps[name.toLowerCase()];
+    if (!map || !/^maps\/[a-z0-9_-]+\.bsp$/i.test(map.bsp)) {
+      if (gen === generation && !manualMap)
+        status("Custom map: add the exact BSP for a map background.");
+      return;
+    }
+    const bytes = await fetch(assetRoot + map.bsp).then((r) =>
+      r.ok ? r.arrayBuffer() : Promise.reject(Error("map unavailable")),
+    );
+    const hash = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    )
+      .map((v) => v.toString(16).padStart(2, "0"))
+      .join("");
+    if (hash !== map.sha256) throw Error("Map hash mismatch");
+    if (gen !== generation || manualMap) return;
+    mapBytes = bytes.slice(0);
+    mapManifest = manifest;
+    mapAsset = map;
+    worker.postMessage({ kind: "map", bytes, source: "stock" }, [bytes]);
+  } catch (e) {
+    if (gen === generation && !manualMap)
+      status("Map unavailable. Add a local BSP. " + e.message);
+  }
+}
+function request() {
+  if (!meta || pending) return;
+  // Manual seeks, pause and map invalidations remain exact. Backpressure
+  // applies only to intermediate playback samples on a ready 3D renderer.
+  if (!urgentFrame && playing && mode3d && view3d && frame && submittedFrame!==frame) return;
+  if (!urgentFrame && frame && requestedTime===time) return;
+  urgentFrame = false;
+  pending = true;
+  requestedTime = time;
+  worker.postMessage({ kind: "frame", time, request: ++req });
+}
+function seek(t, continuous = false) {
+  if (!meta) return;
+  if(!continuous)resetRosterDamage();
+  if(!continuous)cancelFrameStep();
+  time = Math.max(meta.start, Math.min(meta.end, t));
+  if(!continuous){
+    urgentFrame = true;
+    audio.stop(time);
+    if(previewBuffering&&time<meta.end){previewBuffering=false;playing=true;last=performance.now();$("previewNotice").textContent="Preview · decoding remaining demo";ensurePlaybackTick();}
+  }
+  updateReplayClock(continuous);
+  request();
+}
+function updateReplayClock(continuous=false){
+  if(Number($("seek").value)!==time)$("seek").value = time;
+  timelineZoom.playhead(time,continuous);
+  const elapsed=clock(time-meta.start), label=elapsed+" / "+clock(meta.end-meta.start);
+  if($("time").textContent!==label)$("time").textContent=label;
+  if($("clock").textContent!==elapsed)$("clock").textContent=elapsed;
+}
+function effectiveRadarSize() {
+  return radarSize === "auto" ? (compactRadarLayout.matches ? "off" : "small") : radarSize;
+}
+function applyHudMode() {
+  const size = effectiveRadarSize();
+  $("viewer").dataset.hudMode = mode3d ? hudMode : "broadcast";
+  $("classicPlayerLabel").hidden = !mode3d || hudMode !== "classic";
+  $("classicTarget").hidden = !mode3d || hudMode !== "classic";
+  $("radarBox").hidden = !mode3d || hudMode === "clean" || size === "off";
+  $("radarBox").dataset.size = size;
+  $("viewer").dataset.radar = mode3d && hudMode !== "clean" ? size : "off";
+  $("viewer").dataset.rosterMode = rosterMode;
+  $("observedPlayer").hidden = !mode3d || hudMode !== "broadcast";
+}
+function choosePlayer(slot) {
+  setDirectorEnabled(false);
+  selected = slot;
+  updateAudioListener();
+  updateHUD();
+  draw();
+}
+// Damage is a presentation-only effect on the existing health strip.
+const reducedRosterMotion=matchMedia("(prefers-reduced-motion: reduce)");
+let rosterDamageCards=new WeakMap(),rosterDamageClock=null,rosterDamageSkipThrough=0;
+function resetRosterDamage(){
+  rosterDamageClock=null;rosterDamageSkipThrough=req+1;
+  for(const trail of document.querySelectorAll(".roster .damage-trail"))trail.getAnimations().forEach(a=>a.cancel());
+  rosterDamageCards=new WeakMap();
+  rosterSignature="";
+}
+function rosterDamageContinuous(now){
+  const previous=rosterDamageClock;rosterDamageClock=now;
+  let reset=previous===null||now<previous||now-previous>.75;
+  const slots=new Set();
+  if(!reset&&now>previous){
+    // Visit only newly crossed messages, not the whole DEM for each player.
+    const events=timeline.events;let lo=0,hi=events.length;
+    while(lo<hi){const middle=(lo+hi)>>1;if(events[middle].time<=previous)lo=middle+1;else hi=middle;}
+    for(let i=lo;i<events.length&&events[i].time<=now;i++){
+      const e=events[i];
+      if(e.kind==="health"){
+        if(e.slot===0)reset=true;
+        else if(Number.isInteger(e.slot)&&e.slot>0)slots.add(e.slot);
+      }
+      if(e.kind==="roundOutcome"&&e.result==="RESTART")reset=true;
+    }
+    reset ||= timeline.roundStarts.some(r=>r.time>previous&&r.time<=now);
+  }
+  if(reset&&previous!==null){
+    for(const trail of document.querySelectorAll(".roster .damage-trail"))trail.getAnimations().forEach(a=>a.cancel());
+    rosterDamageCards=new WeakMap();rosterSignature="";
+  }
+  const enabled=!reset&&playing&&now>previous&&drawnReq>rosterDamageSkipThrough&&!reducedRosterMotion.matches;
+  return {enabled,slots};
+}
+function updateRosterDamage(card,p,animate,recordedPov){
+  const health=Number.isFinite(p.health)?Math.max(0,Math.min(100,p.health)):null;
+  const identity=p.identity+":"+p.name+":"+p.team,loss=p.observedHealthLoss??0;
+  let trail=card.querySelector(".damage-trail");
+  if(!trail){
+    trail=document.createElement("span");trail.className="damage-trail";trail.setAttribute("aria-hidden","true");card.append(trail);
+  }
+  const old=rosterDamageCards.get(card);
+  if(old&&old.identity===identity&&old.health===health&&old.loss===loss)return;
+  const hp=(health??0)/100;
+  const fromHp=(old?.health??0)/100;
+  // A broadcast reset (slot 0) isn't individual damage evidence. Likewise
+  // a new identity, unknown health or a heal establishes a new baseline.
+  const damage=animate.enabled&&old?.identity===identity&&old.health!==null&&health!==null&&health<old.health&&
+    (animate.slots.has(p.slot)||recordedPov);
+  let from=fromHp;
+  if(damage&&old.animation?.playState==="running"){
+    const transform=getComputedStyle(trail).transform;
+    if(transform!=="none")from=Math.max(from,new DOMMatrixReadOnly(transform).a);
+  }
+  old?.animation?.cancel();
+  trail.style.transform="scaleX(0)";
+  const animation=damage?trail.animate([
+    {transform:"scaleX("+from+")",offset:0},
+    {transform:"scaleX("+from+")",offset:.14},
+    {transform:"scaleX("+hp+")",offset:1}
+  ],{duration:480,easing:"ease-out"}):null;
+  rosterDamageCards.set(card,{health,identity,loss,animation});
+}
+function updateHUD() {
+  if (!meta || !frame) return;
+  updateDirector();
+  const now = frame.time ?? time,
+    players = frame.players || [];
+  const state=timeline.at(now);
+  scoreboardState=state;
+  const {
+    teams,
+    scores,
+    stats,
+    health,
+    accounts,
+    fov,
+    attrs,
+    deaths,
+    roundEnd,
+  } = state;
+  const setText = (id, text) => {
+    text = String(text);
+    if ($(id).textContent !== text) $(id).textContent = text;
+  };
+  setText("scoreT", scores.TERRORIST ?? "—");
+  setText("scoreCT", scores.CT ?? "—");
+  setText(
+    "roundClock",
+    state.timerShown===false?(state.bomb?.planted?"C4":"—:—"):roundEnd !== null ? clock(roundEnd - now) : "—:—",
+  );
+  const completed=Number.isFinite(scores.CT)&&Number.isFinite(scores.TERRORIST)&&scores.CT>=0&&scores.TERRORIST>=0?scores.CT+scores.TERRORIST:null;
+  const activeRound=(roundEnd!==null&&roundEnd>now)||state.bomb?.planted;
+  setText("roundNumber",completed===null||completed===0&&!activeRound?"Round —":"Round "+(completed+(activeRound?1:0)));
+  if($("viewer").dataset.headerMode==="pov"){setText("povElapsed",clock(now-meta.start));setText("povDuration","/ "+clock(meta.end-meta.start));}
+  const visible = new Map();
+  for (const p of players) {
+    p.team = teams[p.slot] || "UNKNOWN";
+    const local = frame.pov?.slot === p.slot ? frame.pov : null;
+    p.health = health[p.slot] ?? local?.health ?? null;
+    p.location=state.locations[p.slot]??null;p.spectating=state.spectating[p.slot]??null;p.statusIcons=state.statusIcons[p.slot]??null;
+    p.fov = local?.fov ?? fov[p.slot] ?? 90;
+    p.account = accounts[p.slot] ?? null;
+    p.flags = attrs[p.slot] ?? null;
+    const recordedEvent=latestEvent(clientIndex,p.slot,now);
+    p.viewEvent=p.weapon?.toLowerCase()==="models/p_knife.mdl"?knifeViewEvent(knifeIndex,p.slot,now,recordedEvent):recordedEvent;
+    visible.set(p.slot, p);
+  }
+  // An HLTV frame can omit dead/occluded entities, but the historical userinfo
+  // still identifies roster members. Keep their row without fabricating a pose.
+  const roster = new Map((frame.roster || []).map((p) => [p.slot, p]));
+  if(!frame.roster?.length||!meta.hltv)for (const p of players) roster.set(p.slot,p);
+  if(frame.pov&&!roster.has(frame.pov.slot))roster.set(frame.pov.slot,{slot:frame.pov.slot,name:"Recorded POV"});
+  const allRows = [...roster.values()]
+    .map((p) => {
+      const v = visible.get(p.slot),equipment=equipmentAt(state,p.slot);
+      return {
+        slot: p.slot,
+        name: p.name,
+        team: teams[p.slot] || "UNKNOWN",
+        visible: !!v || frame.pov?.slot===p.slot,
+        health:
+          health[p.slot] ??
+          (frame.pov?.slot === p.slot && recordedCameraPlayer(frame.pov)===p.slot ? frame.pov.health : null) ??
+          null,
+        account: accounts[p.slot] ?? null,
+        flags: attrs[p.slot] ?? null,
+        weapon: equipment.activeSource==="clientdata_t"&&equipment.weaponId===0?null:(frame.pov?.slot===p.slot && recordedCameraPlayer(frame.pov)===p.slot ? frame.pov.viewModel?.replace(/^models\/v_/,"models/p_") : null) ?? v?.weapon ?? equipment.weaponName ?? null,
+        ...equipment,
+        flashAlpha:frame.flash?.slot===p.slot?frame.flash.alpha:0,
+        kills: stats[p.slot]?.kills ?? null,
+        deaths: stats[p.slot]?.deaths ?? null,
+        combat:state.combat[p.slot]??null,
+        network:state.network[p.slot]??null,
+        location:state.locations[p.slot]??null,spectating:state.spectating[p.slot]??null,damageReceived:state.damageReceived[p.slot]??null,observedHealthLoss:state.observedHealthLoss[p.slot]??null,
+        identity:state.identities[p.slot]?`u${state.identities[p.slot]}`:`s${p.slot}`,
+      };
+    })
+    .sort((a, b) => a.slot - b.slot);
+  const soloPov=String(!meta.hltv&&!!frame.pov&&allRows.length===1&&allRows[0].slot===frame.pov.slot);
+  if($("viewer").dataset.soloPov!==soloPov)$("viewer").dataset.soloPov=soloPov;
+  const rows=allRows.filter(p=>["TERRORIST","CT"].includes(p.team));
+  scoreboardAllRows=allRows.filter(p=>p.team!=="SPECTATOR");
+  keySlots=assignObserverKeys(rows);
+  currentRows=rows;
+  updateSprayRoster(scoreboardAllRows);
+  for(const p of players){const row=rows.find(r=>r.slot===p.slot);p.hotkey=row?.hotkey??null;p.flashAlpha=row?.flashAlpha||0;}
+  if(selected&&!frame.pov&& !roster.has(selected))selected=0;
+  const followed = observedTarget(frame, selected, chase);
+  updateRecordedSettings(meta,recordedSettingsEvidence,frame,followed,state.fov[followed?.slot]);
+  playerActions.update(meta,frame,followed,chase||!!directorView);
+  const displayedSlot=followed?.slot??0;
+  const alive=p=>p.flags!=null?!(p.flags&1):p.health!=null?p.health>0:null;
+  for(const [team,id] of [["CT","aliveCT"],["TERRORIST","aliveT"]]){
+    const members=rows.filter(p=>p.team===team);
+    const values=members.map(alive);
+    if($(id))setText(id,values.some(v=>v===null)?"—":values.filter(Boolean).length);
+  }
+  updateScoreboard();
+  const animateRosterDamage=rosterDamageContinuous(now);
+  const signature = JSON.stringify([displayedSlot, rows.map(p=>[p.slot,p.identity,p.observedHealthLoss,p.team,p.name,p.flags,p.visible,p.health,p.hotkey,p.location,p.spectating,p.weapon,p.activeSource,p.armor>0,p.helmet,p.inventory,Number(p.flashAlpha)>10,p.account,p.kills,p.deaths])]);
+  if (signature !== rosterSignature) {
+    rosterSignature = signature;
+    for (const [team, id] of [
+      ["TERRORIST", "rosterT"],
+      ["CT", "rosterCT"],
+    ]) {
+      const root = $(id),
+        existing = new Map(
+          [...root.children].map((el) => [Number(el.dataset.slot), el]),
+        );
+      const keep = [];
+      for (const p of rows.filter((p) => p.team === team)) {
+        let b = existing.get(p.slot);
+        if (!b) {
+          b = document.createElement("button");
+          b.dataset.slot = p.slot;
+          for (const name of ["slot", "name", "stat", "detail"]) {
+            const span = document.createElement("span");
+            span.className = name;
+            b.append(span);
+          }
+          b.onclick = () => choosePlayer(Number(b.dataset.slot));
+        }
+        b.className =
+          "player" +
+          (p.slot === displayedSlot ? " selected" : "") +
+          (p.flags !== null && p.flags & 1 ? " absent" : "") +
+          (!p.visible ? " not-recorded" : "");
+        b.style.setProperty("--team", team === "CT" ? "var(--ct)" : "var(--t)");
+        b.disabled = !p.visible;
+        b.title = p.visible ? p.name : "Not recorded in this frame";
+        b.children[0].textContent=p.hotkey??"·";
+        b.children[1].textContent=p.name;
+        b.children[2].textContent=p.health===null?"—":String(p.health);
+        b.children[2].setAttribute("aria-label",p.health===null?"Health not recorded":"HP "+p.health);
+        renderPlayerDetails(b.children[3],p);
+        b.title=p.name+(p.location?" · "+p.location:"")+(p.spectating?" · Spectating":"")+(p.visible?"":" · Not recorded in this frame");
+        b.style.setProperty(
+          "--hp",
+          p.health === null ? "0%" : Math.max(0, Math.min(100, p.health)) + "%",
+        );
+        updateRosterDamage(b,p,animateRosterDamage,health[p.slot]==null&&frame.pov?.slot===p.slot);
+        keep.push(b);
+      }
+      // Move only changed nodes, preserving keyboard focus and the user's scroll.
+      let cursor = root.firstChild;
+      for (const b of keep) {
+        if (b !== cursor) root.insertBefore(b, cursor);
+        cursor = b.nextSibling;
+      }
+      const set = new Set(keep);
+      for (const n of [...root.children]) if (!set.has(n)) n.remove();
+    }
+  }
+  const options = rows.filter((p) => p.visible),
+    optionSignature = JSON.stringify(options.map((p) => [p.slot, p.name]));
+  if (optionSignature !== playerSignature) {
+    playerSignature = optionSignature;
+    const auto = document.createElement("option");
+    auto.value = "0";
+    auto.textContent = "Auto follow";
+    $("classicPlayer").replaceChildren(
+      auto,
+      ...options.map((p) => {
+        const o = document.createElement("option");
+        o.value = p.slot;
+        o.textContent = p.name;
+        return o;
+      }),
+    );
+  }
+  const displaySelection=selected?displayedSlot:0;
+  if($("classicPlayer").value!==String(displaySelection))$("classicPlayer").value = String(displaySelection);
+  const localOnly =
+    frame.pov &&
+    (!selected || selected === frame.pov.slot) &&
+    !visible.has(frame.pov.slot);
+  if($("chase").disabled!==!!localOnly)$("chase").disabled = !!localOnly;
+  if (localOnly) {
+    chase = false;
+    $("chase").setAttribute("aria-pressed", "false");
+  }
+  const followedStats = followed ? stats[followed.slot] : null;
+  const followedEquipment=followed?equipmentAt(state,followed.slot):null;
+  // HUD names and packet equipment must not mutate the recorded render target.
+  const followedDetails=followed?{...followed,...followedEquipment,weapon:followedEquipment.activeSource==="clientdata_t"&&followedEquipment.weaponId===0?null:followed.weapon??followedEquipment.weaponName,health:health[followed.slot]??followed.health,location:state.locations[followed.slot]??null,statusIcons:state.statusIcons[followed.slot]??null,localVisual:localVisualAt(state,meta,followed,chase)}:null;
+  setText("observedName", followed?.name || "No player recorded");
+  renderFollowDetails($("observedStats"),followedDetails,followedStats);
+  setText(
+    "classicTarget",
+    followed
+      ? followed.name +
+          (followedDetails?.health != null ? " (" + followedDetails.health + ")" : "")
+      : "No recorded target",
+  );
+  const deathSignature = JSON.stringify(deaths);
+  if (deathSignature !== feedSignature) {
+    feedSignature = deathSignature;
+    $("feed").replaceChildren(
+      ...deaths.map((e) => {
+        const el = document.createElement("div");
+        el.className = "kill";
+        const part = (text, team) => {
+          const s = document.createElement("span");
+          s.textContent = text;
+          s.className = team === "CT" ? "ct" : team === "TERRORIST" ? "t" : "";
+          return s;
+        };
+        const name = (slot) => roster.get(slot)?.name || "Player " + slot;
+        el.append(
+          part(
+            e.killer ? e.killerName || name(e.killer) : "World",
+            teams[e.killer],
+          ),
+        );
+        const weapon = document.createElement("span");
+        weapon.className = "death-weapon";
+        appendKillWeapon(weapon, e.weapon, e.headshot);
+        el.append(weapon);
+        el.append(part(e.victimName || name(e.victim), teams[e.victim]));
+        return el;
+      }),
+    );
+  }
+}
+function draw() {
+  playerActions.refreshLayout();
+  if (mode3d) {
+    schedule3d();
+    return;
+  }
+  const bomb=frame?timeline.at(frame.time).bomb:null;
+  radar.draw(canvas, radarActors(frame), observedTarget(frame,selected,chase)?.slot??0,false,null,[...(frame?.effects||[]),...(bomb?[{kind:"bomb",origin:bomb.origin,planted:bomb.planted,time:bomb.time}]:[])],frame?.entities||[],frame?.time??0);
+}
+function updateAudioListener() {
+  const p = observedTarget(frame, selected, chase);
+  const positions = new Map(
+    [...(frame?.entities || []), ...(frame?.players || [])].map((e) => [
+      e.slot,
+      e.origin,
+    ]),
+  );
+  audio.updateListener(p, positions);
+}
+function toggle() {
+  if (!meta) return;
+  cancelFrameStep();
+  if(previewBuffering){stop();$("previewNotice").textContent="Preview · decoding remaining demo";return;}
+  if (playing) {
+    stop();
+    return;
+  }
+  playing = true;
+  updateAudioListener();
+  if (playing && time >= meta.end) {
+    if(previewActive){playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";setControl($("play"),"pause","Pause","Space");return;}
+    seek(meta.start);
+  }
+  setControl($("play"), playing ? "pause" : "play", playing ? "Pause" : "Play", "Space");
+  const token=++audioWarmGeneration;audioWarming=audio.enabled;
+  if(audioWarming)void audio.warmStart(time).catch(()=>{}).finally(()=>{if(token===audioWarmGeneration){audioWarming=false;last=performance.now();}});
+  last = performance.now();
+  ensurePlaybackTick();
+}
+function ensurePlaybackTick(){
+  if(playing&&playbackTick===null)playbackTick=requestAnimationFrame(tick);
+}
+function tick(t) {
+  playbackTick=null;
+  if (playing && meta && !audioWarming) {
+    const dt = Math.min(0.25, (t - last) / 1000);
+    const scale=directorRate?director.at(time).scale:1,rate=speed*scale;
+    if(scale!==lastDirectorScale){audio.stop(time);lastDirectorScale=scale;}
+    const target=Math.min(meta.end,directorRate?director.advance(time,dt,speed):time+dt*speed);
+    const boundary=directorRate?director.nextScale(time):Infinity;
+    audio.schedule(Math.min(meta.end,target+0.1*rate,boundary-0.000001),rate,time);
+    seek(target, true);
+    if(time>=meta.end){
+      if(previewActive){audio.stop(time);playing=false;previewBuffering=true;$("previewNotice").textContent="Buffering · waiting for decoded frames";}
+      else stop();
+    }
+  }
+  last = t;
+  ensurePlaybackTick();
+}
+function jump(direction, round = false) {
+  if (!meta) return;
+  const kills = round ? (timeline.roundStarts.length?timeline.roundStarts:timeline.rounds) : timeline.deaths;
+  const e =
+    direction > 0
+      ? kills.find((e) => e.time > time + 0.25)
+      : kills.findLast((e) => e.time < time - 0.25);
+  if (e) seek(e.time);
+}
+async function openExample(example,position=null){
+  if(!example)return;
+  exampleFetch?.abort();
+  ++generation;worker?.terminate();clearTimeout(timer);clear();
+  const controller=new AbortController();exampleFetch=controller;
+  stop();$("progress").hidden=$("cancel").hidden=false;
+  $("cancel").textContent="Cancel download";$("progress").max=example.demo.bytes;$("progress").value=0;
+  const link=examplePositionUrl(location.href,example.id,position||{});history.replaceState(null,"",link);
+  status("Downloading "+example.label+"…");
+  let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},90000);
+  try{
+    const bytes=await fetchExampleDemo(example.demo,{signal:controller.signal,onExtract:()=>{if(exampleFetch===controller){status("Unpacking "+example.label+"…");$("progress").removeAttribute("value");}},onProgress:(done,total)=>{
+      if(exampleFetch!==controller)return;
+      $("progress").value=done;
+      status("Downloading "+example.label+" · "+Math.round(done/total*100)+"%");
+    }});
+    if(exampleFetch!==controller)return;
+    exampleFetch=null;
+    history.replaceState(null,"",link);
+    $("progress").removeAttribute("value");
+    decode(new File([bytes],example.filename,{type:"application/octet-stream"}),example,position);
+  }catch(e){
+    if(exampleFetch!==controller)return;exampleFetch=null;
+    $("progress").hidden=$("cancel").hidden=true;
+    status(timedOut?"Public example download timed out. Try again.":e.name==="AbortError"?"Example download cancelled.":"Public example unavailable: "+e.message+". Use Open demo or try another example.");
+  }finally{clearTimeout(timeout);}
+}
+function installExamples(){
+  const root=$("examplesList"),filter=$("examplesFilter"),count=$("examplesCount");
+  for(const example of examples){
+    const card=document.createElement("div");card.className="example-card";card.dataset.search=(example.label+" "+example.detail+" "+example.map).toLowerCase();
+    const link=document.createElement("a");link.className="example-open";link.href="?example="+encodeURIComponent(example.id);link.dataset.example=example.id;
+    const icon=document.createElement("span");icon.className="example-play";icon.setAttribute("aria-hidden","true");
+    const title=document.createElement("span");title.className="example-title";
+    const name=document.createElement("strong"),detail=document.createElement("small");name.textContent=example.label;detail.textContent=example.detail+" · "+(example.demo.bytes/1048576).toFixed(1)+" MiB"+(example.demo.entry?" ZIP":"");
+    title.append(name,detail);link.append(icon,title);
+    link.addEventListener("click",e=>{if(e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();void openExample(example);});
+    const source=document.createElement("a");source.className="example-source";source.href=example.source;source.target="_blank";source.rel="noopener noreferrer";source.textContent="Source";source.title="Public source: "+example.label;source.setAttribute("aria-label",source.title);
+    card.append(link,source);root.append(card);
+  }
+  const updateFilter=()=>{
+    const query=filter.value.trim().toLowerCase();let shown=0;
+    for(const card of root.children){card.hidden=!!query&&!card.dataset.search.includes(query);if(!card.hidden)shown++;}
+    count.textContent=shown+" of "+examples.length+" recordings";
+  };
+  filter.addEventListener("input",updateFilter);updateFilter();
+  const position=readExampleLink(location.search);
+  if(position)void openExample(position.example,position);
+}
+$("demo").onchange = (e) => {const file=e.target.files[0];e.target.value="";decode(file);};
+$("bsp").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (!meta) {
+    status("Open a demo first.");
+    return;
+  }
+  if (file.size > 64 * 1024 * 1024) {
+    status("BSP exceeds 64 MiB.");
+    return;
+  }
+  const oldManifest = mapManifest;
+  reset3d();
+  mapManifest = oldManifest;
+  manualMap = true;updateShareButton();
+  const token = viewRequest,
+    gen = generation;
+  const bytes = await file.arrayBuffer();
+  if (token !== viewRequest || gen !== generation) return;
+  mapBytes = bytes.slice(0);
+  worker.postMessage({ kind: "map", bytes, source: "local" }, [bytes]);
+};
+$("sprayPlayer").onchange=updateSprayControls;
+$("sprayArchive").onchange=async e=>{
+  const file=e.target.files[0],instance=view3d,gen=generation;
+  e.target.value="";
+  if(!file||!instance||!sprayInventory.hashes.length)return;
+  if(file.size>128*1024*1024){$("sprayStatus").textContent="HPAK exceeds 128 MiB.";return;}
+  try{
+    const bytes=await file.arrayBuffer();
+    if(instance!==view3d||gen!==generation)return;
+    const result=await instance.importSprayArchive(bytes,sprayInventory.hashes);
+    if(instance!==view3d||gen!==generation)return;
+    sprayArchiveBytes=bytes;
+    $("sprayStatus").textContent=spraySummary()+" · recovered "+result.matched+"/"+result.requested+" digest-matched logos";
+    draw();
+  }catch(err){$("sprayStatus").textContent="HPAK not loaded: "+String(err.message||err);}
+};
+$("sprayWad").onchange=async e=>{
+  const file=e.target.files[0],instance=view3d,gen=generation,slot=Number($("sprayPlayer").value);
+  e.target.value="";
+  if(!file||!instance||!(slot>=1&&slot<=32))return;
+  if(file.size<1024||file.size>20480){$("sprayStatus").textContent="Expected a 1–20 KiB GoldSrc tempdecal.wad.";return;}
+  try{
+    const bytes=await file.arrayBuffer();
+    if(instance!==view3d||gen!==generation)return;
+    const result=await instance.importSprayWad(slot,bytes);
+    if(instance!==view3d||gen!==generation)return;
+    manualSprays.set(slot,bytes);
+    $("sprayStatus").textContent="Manual slot "+slot+" logo: "+result.width+"×"+result.height+" (not verified)";
+    updateSprayControls();draw();
+  }catch(err){$("sprayStatus").textContent="Spray not loaded: "+String(err.message||err);}
+};
+$("sprayClear").onclick=async()=>{
+  const slot=Number($("sprayPlayer").value),instance=view3d;
+  if(!manualSprays.has(slot)||!instance)return;
+  await instance.removeSprayWad(slot);
+  if(instance!==view3d)return;
+  manualSprays.delete(slot);
+  $("sprayStatus").textContent=spraySummary();updateSprayControls();draw();
+};
+$("wad").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file || !mapBytes) return;
+  if (file.size > 64 * 1024 * 1024) {
+    status("WAD exceeds 64 MiB.");
+    return;
+  }
+  const was3d = mode3d;
+  const token = ++viewRequest,
+    gen = generation;
+  dispose3d();
+  preparing3d = false;
+  modelLoading = false;
+  setMode3d(false);
+  const bytes = await file.arrayBuffer();
+  if (token !== viewRequest || gen !== generation) return;
+  mapWad = bytes;
+  $("view3").disabled = false;
+  if (was3d) open3d();
+  else status("Local WAD loaded.");
+};
+$("view2").onclick = () => {
+  if(examplePlan){examplePlan.autoplay=false;if(!examplePlan.started)examplePlan.started=true;}
+  if (preparing3d) {
+    viewRequest++;
+    preparing3d = false;
+    dispose3d();
+    $("view3").disabled = !mapBytes;
+  }
+  setMode3d(false);
+};
+$("view3").onclick = open3d;
+for (const id of ["gamma3d", "brightness3d", "visibility3d", "shadowLift3d"])
+  $(id).oninput = () => {
+    $("gammaValue").value = Number($("gamma3d").value).toFixed(1);
+    $("brightnessValue").value = Number($("brightness3d").value).toFixed(1);
+    $("visibilityValue").value = $("visibility3d").value;
+    $("shadowLiftValue").value = Math.round(Number($("shadowLift3d").value)*100)+"%";
+    view3d?.gamma(Number($("gamma3d").value), Number($("brightness3d").value));
+    view3d?.visibility(Number($("visibility3d").value));
+    view3d?.shadowLift(Number($("shadowLift3d").value));
+    schedule3d();
+  };
+$("chase").onclick = () => {
+  setDirectorEnabled(false);
+  chase = !chase;
+  updateDirector();
+  $("chase").setAttribute("aria-pressed", String(chase));
+  schedule3d();
+};
+$("cancel").onclick = () => {
+  if(exampleFetch){exampleFetch.abort();exampleFetch=null;$("progress").hidden=$("cancel").hidden=true;clearExampleUrl();status("Example download cancelled.");return;}
+  ++generation;
+  worker?.terminate();
+  clearTimeout(timer);
+  clear();
+  $("progress").hidden = $("cancel").hidden = true;
+  status("Decoding cancelled.");
+  $("empty").textContent = "Open a demo to watch recorded players.";
+};
+$("play").onclick = toggle;
+$("seek").oninput = (e) => seek(Number(e.target.value));
+$("speed").onchange = (e) => {
+  audio.stop(time);
+  speed = Number(e.target.value);updateDirector();
+};
+$("soundToggle").onclick = () => audio.setEnabled(!audio.enabled, time);
+$("soundVolume").oninput = (e) => audio.setVolume(Number(e.target.value));
+$("soundQuality").onchange=e=>audio.setQuality(e.target.value);
+$("prev").onclick = () => jump(-1);
+$("next").onclick = () => jump(1);
+$("prevRound").onclick = () => jump(-1, true);
+$("nextRound").onclick = () => jump(1, true);
+$("radarGeometry").onchange=(e)=>{radar.setGeometryMode(e.target.value);draw();};
+$("radarSize").onchange = (e) => {
+  radarSize = e.target.value;
+  applyHudMode();
+  draw();
+};
+compactRadarLayout.addEventListener("change", () => {
+  if (radarSize !== "auto") return;
+  applyHudMode();
+  draw();
+});
+$("rosterMode").onchange = (e) => {
+  rosterMode = e.target.value;
+  applyHudMode();
+};
+$("barsSize").onchange = (e) => {
+  $("viewer").style.setProperty("--bar-scale", e.target.value);
+};
+try {
+  const saved=localStorage.getItem("replay.fpsLimit");
+  if(["0","30","60","120"].includes(saved)){$("fpsLimit").value=saved;fpsLimit=Number(saved);}
+}catch{}
+$("fpsLimit").onchange = (e) => {
+  fpsLimit = Number(e.target.value);
+  lastRenderedAt = 0;
+  try{localStorage.setItem("replay.fpsLimit",String(fpsLimit));}catch{}
+};
+$("gpuBackend").onchange = $("renderThread").onchange = $("antiAlias").onchange = () => {
+  if (!mode3d) return;
+  dispose3d();
+  setMode3d(false);
+  void open3d();
+};
+$("rightHand").onchange = (e) => {
+  view3d?.hand(e.target.value === "right");
+  draw();
+};
+function toggleDirector(value){
+  setDirectorEnabled(value);
+  if(meta&&frame){updateHUD();updateAudioListener();draw();}
+  shortcutToggle("Auto Director",directorEnabled);
+}
+$("directorFollow").onchange=e=>toggleDirector(e.target.checked);
+$("directorAuto").onclick=()=>toggleDirector(!directorEnabled);
+$("directorTimescale").onchange=e=>{directorRate=e.target.checked;lastDirectorScale=directorRate?director.at(time).scale:1;audio.stop(time);updateDirector();shortcutToggle("Recorded slow motion",directorRate);};
+$("flashMode").onchange=(e)=>{replayFlash=e.target.value==="estimated";$("flashEstimate").hidden=true;draw();};
+$("cameraPunch").onchange=(e)=>{replayPunch=e.target.value==="on";draw();};
+$("weaponBob").onchange=(e)=>{replayBob=e.target.value==="on";draw();};
+$("bulletMarks").onchange=(e)=>{replayEstimatedDecals=e.target.value==="estimated";draw();};
+$("scopeStyle").onchange=(e)=>{scopeStyle=e.target.value;draw();};
+$("hudMode").onchange = (e) => {
+  hudMode = e.target.value;
+  applyHudMode();
+  draw();
+};
+$("classicPlayer").onchange = (e) => choosePlayer(Number(e.target.value));
+function applyLightingPreset(gamma, brightness, visibility, lift) {
+  $("gamma3d").value = gamma;
+  $("brightness3d").value = brightness;
+  $("visibility3d").value = visibility;
+  $("shadowLift3d").value = lift;
+  $("gamma3d").oninput();
+}
+$("lightingReset").onclick = () => applyLightingPreset("2.7","1.5","48",".75");
+$("lightingNative").onclick = () => applyLightingPreset("2.2","1.0","0","0");
+$("reset").onclick = () => {
+  setDirectorEnabled(false);
+  selected = 0;
+  updateAudioListener();
+  updateHUD();
+  draw();
+};
+let fullscreenPending=false;
+const fullscreenControls=$("viewer").querySelector(".controls");
+let fullscreenIdleTimer,fullscreenPointerHeld=false,fullscreenPointerOverControls=false;
+const fullscreenActive=()=>document.fullscreenElement===$("viewer")||$("viewer").classList.contains("immersive");
+function controlsBusy(){
+  return fullscreenPointerHeld||fullscreenPointerOverControls||
+    !!fullscreenControls.querySelector(":focus-visible,details[open]")||
+    !!$("viewer").querySelector("dialog[open]")||!$("shortcutHelp").hidden;
+}
+function fullscreenControlsAwake(){
+  clearTimeout(fullscreenIdleTimer);
+  const viewer=$("viewer");
+  viewer.dataset.controlsIdle="false";fullscreenControls.inert=false;
+  if(!fullscreenActive()||!meta)return;
+  fullscreenIdleTimer=setTimeout(function idle(){
+    if(!fullscreenActive()||!meta)return;
+    if(controlsBusy()){fullscreenIdleTimer=setTimeout(idle,500);return;}
+    viewer.dataset.controlsIdle="true";fullscreenControls.inert=true;
+  },2500);
+}
+function fullscreenModeChanged(){
+  fullscreenPointerHeld=fullscreenPointerOverControls=false;
+  fullscreenControlsAwake();
+  setControl($("fullscreen"),fullscreenActive()?"exitFullscreen":"fullscreen",fullscreenActive()?"Exit fullscreen":"Fullscreen","F");
+}
+const viewerPointer=$("viewer");
+viewerPointer.addEventListener("pointermove",e=>{
+  if(!fullscreenActive())return;
+  fullscreenPointerOverControls=e.pointerType==="mouse"&&fullscreenControls.contains(e.target);
+  fullscreenControlsAwake();
+},{passive:true});
+viewerPointer.addEventListener("pointerdown",e=>{
+  if(!fullscreenActive())return;
+  fullscreenPointerHeld=true;fullscreenPointerOverControls=e.pointerType==="mouse"&&fullscreenControls.contains(e.target);fullscreenControlsAwake();
+},{passive:true});
+for(const event of ["pointerup","pointercancel"])window.addEventListener(event,()=>{
+  if(fullscreenPointerHeld){fullscreenPointerHeld=false;if(fullscreenActive())fullscreenControlsAwake();}
+},{passive:true});
+viewerPointer.addEventListener("pointerleave",()=>{fullscreenPointerOverControls=false;if(fullscreenActive())fullscreenControlsAwake();});
+viewerPointer.addEventListener("focusin",()=>{if(fullscreenActive())fullscreenControlsAwake();});
+viewerPointer.addEventListener("wheel",()=>{if(fullscreenActive())fullscreenControlsAwake();},{passive:true});
+window.addEventListener("blur",()=>{fullscreenPointerHeld=fullscreenPointerOverControls=false;if(fullscreenActive())fullscreenControlsAwake();});
+document.addEventListener("keydown",e=>{if(fullscreenActive()&&(e.key==="Tab"||e.key==="Escape"))fullscreenControlsAwake();},true);
+new ResizeObserver(()=>viewerPointer.style.setProperty("--hud-controls",fullscreenControls.offsetHeight+"px")).observe(fullscreenControls);
+function setImmersive(enabled){
+  $("viewer").classList.toggle("immersive",enabled);document.body.classList.toggle("replay-immersive",enabled);
+  fullscreenModeChanged();
+  draw();if(meta)shortcutToggle("Immersive view",enabled);
+}
+$("fullscreen").onclick=async()=>{
+  const viewer=$("viewer");if(fullscreenPending)return;
+  if(viewer.classList.contains("immersive")){setImmersive(false);return;}
+  if(document.fullscreenElement){try{await document.exitFullscreen();}catch{}return;}
+  fullscreenPending=true;
+  try{if(typeof viewer.requestFullscreen==="function"){try{await viewer.requestFullscreen();if(document.fullscreenElement===viewer)return;}catch{}}setImmersive(true);}
+  finally{fullscreenPending=false;}
+};
+const scoreboardRoundCache=new WeakMap();
+function updateScoreboard(){
+  const target=$("scoreboardRows"),table=$("scoreboard");if(!target||!table||table.hidden)return;
+  const rows=scoreboardAllRows.slice().sort((a,b)=>(a.team==="CT"?0:a.team==="TERRORIST"?1:2)-(b.team==="CT"?0:b.team==="TERRORIST"?1:2)||(b.kills??-1)-(a.kills??-1)||a.slot-b.slot);
+  const s=scoreboardState||{},opponents=rows.filter(p=>p.team==="TERRORIST"),weapons=[...new Set(rows.flatMap(p=>Object.keys(s.weaponKills?.[p.identity]||{})))].sort((a,b)=>rows.reduce((n,p)=>n+(s.weaponKills?.[p.identity]?.[b]||0)-(s.weaponKills?.[p.identity]?.[a]||0),0)).slice(0,12);
+  let roundData=scoreboardRoundCache.get(timeline);
+  if(!roundData){roundData={segments:replayTimelineSegments(timeline,meta.start,meta.end).filter(r=>r.result&&r.number!=null),restarts:timeline.events.filter(e=>e.kind==="roundOutcome"&&e.result==="RESTART").map(e=>e.time)};scoreboardRoundCache.set(timeline,roundData);}
+  const lastRestart=roundData.restarts.findLast(t=>t<=time)??-Infinity;
+  const roundHistory=roundData.segments.filter(r=>r.end<=time&&r.end>lastRestart);
+  const signature=JSON.stringify([scoreboardTab,rows,s.duels,s.weaponKills,roundHistory,s.scores]);if(signature===scoreboardSignature)return;scoreboardSignature=signature;
+  const columns={match:["Player","HP","Armor","Equipment","Clip","Money","K / Frags","D","A","+/−","K/D Ratio","ADR","HS%"],combat:["Player","Recorded kills","Deaths","Headshots","HS %","Teamkills","Suicides","Ping","Loss","ADR","Recorded damage taken","Observed HP lost","Location","Observer"],duels:["CT / opponent",...opponents.map(p=>p.name)],weapons:["Player",...weapons,"Total recorded kills"],economy:["Player","Money","Armor","Weapon","Clip","Reserve","Gear"]}[scoreboardTab];
+  $("scoreboardColumns").replaceChildren(...columns.map(label=>{const th=document.createElement("th");th.scope="col";th.textContent=label;return th;}));
+  const missing=meta?.hltv
+    ?"This HLTV recording does not identify per-player armor, magazine counts, or damage dealt. — means not recorded."
+    :"Armor and clip are available only for the recorded POV when transmitted. ADR requires attacker-attributed damage, which these messages do not provide.";
+  $("scoreboardHint").textContent={match:missing,combat:"Observed HP lost sums decreases in reported health, not damage dealt; it can miss losses between reports. ADR requires attacker-attributed damage.",duels:"Kills for each CT against each T, followed by the reverse count. Recorded DeathMsg only.",weapons:"Kills grouped by the weapon explicitly recorded in DeathMsg, not inferred hits.",economy:missing+" Held weapon is not a full inventory."}[scoreboardTab];
+  const rounds=document.createElement("div");rounds.id="scoreboardRounds";rounds.className="scoreboard-rounds";rounds.setAttribute("aria-label","Recorded round outcomes");rounds.replaceChildren(...roundHistory.map(r=>{const b=document.createElement("button");b.type="button";b.className=r.result==="CT"?"ct":r.result==="TERRORIST"?"t":"draw";b.textContent=String(r.number);b.append(roundOutcomeGlyph(r.reason));b.dataset.reason=r.reason??"unknown";b.title=roundOutcomeTitle(r);b.setAttribute("aria-label",b.title);b.onclick=()=>seek(r.end);return b;}));
+  const playerRow=p=>{
+    const row=document.createElement("tr");row.className="scoreboard-player-row "+(p.team==="CT"?"ct":p.team==="TERRORIST"?"t":"");
+    const ratio=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)&&p.deaths>0?(p.kills/p.deaths).toFixed(2):"—";
+    const label=(p.hotkey!=null?p.hotkey+" · ":"")+p.name,c=p.combat,delta=Number.isFinite(p.kills)&&Number.isFinite(p.deaths)?p.kills-p.deaths:null, cash=p.account==null?"—":"$"+p.account.toLocaleString("en-US"),hs=c?.kills>0?(100*c.headshots/c.kills).toFixed(0)+"%":"—";
+    const weaponName=p.weapon?.replace(/^models\/p_/,"").replace(/\.mdl$/,"")??"—";
+    const noMagazine=["knife","hegrenade","flashbang","smokegrenade","c4"].includes(weaponName)||p.clipSource&&p.clip===null;
+    const clipLabel=p.clip??(noMagazine?"N/A":"—");
+    const data=scoreboardTab==="match"?[label,p.health??"—",p.armor??"—",weaponName,clipLabel,cash,p.kills??"—",p.deaths??"—","—",delta===null?"—":(delta>0?"+":"")+delta,ratio,"—",hs]:scoreboardTab==="combat"?[label,c?.kills??"—",c?.deaths??"—",c?.headshots??"—",hs,c?.teamkills??"—",c?.suicides??"—",p.network?.ping??"—",p.network?.loss==null?"—":p.network.loss+"%","—",p.damageReceived?.health??"—",p.observedHealthLoss??"—",p.location||"—",p.spectating==null?"—":p.spectating?"Spectating":"Player"]:scoreboardTab==="duels"?[label,...opponents.map(o=>`${s.duels?.[p.identity+":"+o.identity]??0} : ${s.duels?.[o.identity+":"+p.identity]??0}`)]:scoreboardTab==="weapons"?[label,...weapons.map(w=>s.weaponKills?.[p.identity]?.[w]??0),c?.kills??0]:[label,cash,p.armor??"—",weaponName,clipLabel,p.ammo??"—",[p.flags&2?"C4":"",p.flags&8?"Kit":""].filter(Boolean).join(" · ")||"—"];
+    for(let i=0;i<data.length;i++){const td=document.createElement("td");td.textContent=data[i];if(i===0){td.className="scoreboard-player";td.title=p.name;}if(columns[i]==="Money")td.className="scoreboard-money";if((columns[i]==="Weapon"||columns[i]==="Equipment")&&p.weapon){td.replaceChildren(weaponGlyph(p.weapon,true));for(const item of p.inventory||[]){if(item!==p.weapon&&!p.weapon.endsWith('/p_'+item+'.mdl'))td.append(weaponGlyph(item,true));}if(p.flags&2)td.append(weaponGlyph("c4",true));if(p.flags&8)td.append(weaponGlyph("defuser",true));}if(columns[i]==="Clip")td.title=p.clipSource?"Recorded "+p.clipSource:noMagazine?"This weapon has no magazine":"Clip not recorded by this demo";if(columns[i]==="Armor")td.title=p.armor==null?"Armor not recorded for this player":"Recorded Battery";if(columns[i]==="Observed HP lost")td.title="Sum of decreases between individual reported health values since last recorded restart; includes non-combat losses and can miss unobserved damage.";if(columns[i]==="Reserve")td.title=p.ammoSource?"Recorded "+p.ammoSource:"Reserve not recorded";if(columns[i]==="ADR")td.title="Attacker-attributed damage not recorded";row.append(td);}
+    return row;
+  };
+  const grouped=[];
+  const roundRow=document.createElement("tr"),roundCell=document.createElement("td");
+  roundRow.className="scoreboard-round-row";roundCell.colSpan=columns.length;roundCell.append(rounds);roundRow.append(roundCell);
+  let roundsPlaced=false;
+  for(const [team,name] of [["CT","Counter-Terrorists"],["TERRORIST","Terrorists"],["UNKNOWN","Unassigned"]]){
+    if(scoreboardTab==="duels"&&team!=="CT")continue;
+    const members=rows.filter(p=>team==="UNKNOWN"?!["CT","TERRORIST"].includes(p.team):p.team===team);if(!members.length)continue;
+    const row=document.createElement("tr"),th=document.createElement("th");row.className="scoreboard-team "+(team==="CT"?"ct":team==="TERRORIST"?"t":"");th.colSpan=columns.length;const score=document.createElement("strong");score.textContent=s.scores?.[team]??"—";th.append(score,document.createTextNode("  "+name));row.append(th);grouped.push(row,...members.map(playerRow));
+    if(team==="CT"&&roundHistory.length){grouped.push(roundRow);roundsPlaced=true;}
+  }
+  if(!roundsPlaced&&roundHistory.length)grouped.push(roundRow);
+  target.replaceChildren(...grouped);
+}
+for(const tab of document.querySelectorAll("[data-score-tab]"))tab.addEventListener("click",()=>{scoreboardPinned=true;scoreboardTab=tab.dataset.scoreTab;for(const b of document.querySelectorAll("[data-score-tab]"))b.setAttribute("aria-selected",String(b===tab));scoreboardSignature="";showScoreboard();});
+$("scoreboardClose").onclick=()=>{scoreboardPinned=scoreboardHeld=false;showScoreboard();};
+function showScoreboard(){
+  const el=$("scoreboard");if(!el)return;
+  el.hidden=!(scoreboardHeld||scoreboardPinned);
+  $("scoreboardToggle")?.setAttribute("aria-pressed",String(!el.hidden));
+  if(!el.hidden){scoreboardSignature="";updateScoreboard();}
+}
+if($("scoreboardToggle"))$("scoreboardToggle").onclick=()=>{scoreboardPinned=!scoreboardPinned;showScoreboard();};
+if($("xrayToggle"))$("xrayToggle").onclick=()=>{xrayEnabled=!xrayEnabled;$("xrayToggle").setAttribute("aria-pressed",String(xrayEnabled));draw();};
+const shortcuts=[
+ ["Space","Play / pause"],["← / →","Seek ±5 seconds"],["J / L","Seek ±15 seconds"],[", / .","Previous / next recorded frame (hold to scrub)"],["Q / E","Slower / faster"],["[ / ]","Previous / next round"],["R","Restart current round"],["N / Shift+N","Next / previous kill"],["End","End of recording"],["1–0","Choose player"],["↑ / ↓","Adjacent available player"],["C","Chase / first-person camera"],["D","Toggle Auto Director"],["V","3D / 2D"],["F","Fullscreen"],["Tab","Match scoreboard"],["X","Player outlines"],["G","Grenade trails"],["B","Radar"],["H","HUD panels"],["P","Player key labels"],["K","Observed player actions"],["M","Sound"],["?","Keyboard shortcuts"],["Esc","Close panel / immersive view / auto follow"]
+];
+$("shortcutGrid").replaceChildren(...shortcuts.map(([key,label])=>{const row=document.createElement("div"),k=document.createElement("kbd"),span=document.createElement("span");k.textContent=key;span.textContent=label;row.append(k,span);return row;}));
+function showHelp(value){$("shortcutHelp").hidden=!value;$("helpToggle").setAttribute("aria-pressed",String(value));if(value)$("helpClose").focus();}
+$("helpToggle").onclick=()=>showHelp($("shortcutHelp").hidden);$("helpClose").onclick=()=>showHelp(false);
+$("trailsToggle").onclick=()=>{grenadeTrailsEnabled=!grenadeTrailsEnabled;$("trailsToggle").setAttribute("aria-pressed",String(grenadeTrailsEnabled));draw();};
+let shortcutToastTimer;
+function shortcutNotice(label){
+  const el=$("shortcutToast");clearTimeout(shortcutToastTimer);
+  el.textContent=label;el.hidden=false;
+  shortcutToastTimer=setTimeout(()=>{el.hidden=true;},1300);
+}
+function shortcutToggle(label,value){shortcutNotice(label+(value?" on":" off"));}
+function playerNotice(){const player=currentRows.find(p=>p.slot===selected);shortcutNotice(player?player.name:"Auto follow");}
+function isTextControl(e){return e.target?.matches?.("input,textarea,select,[contenteditable=true]");}
+function speedStep(dir){const el=$("speed"),i=Math.max(0,Math.min(el.options.length-1,el.selectedIndex+dir));el.selectedIndex=i;el.dispatchEvent(new Event('change'));}
+function nextPlayer(dir){const rows=currentRows.filter(p=>p.visible);if(!rows.length)return;const i=rows.findIndex(p=>p.slot===selected);choosePlayer(rows[(i<0?(dir>0?0:rows.length-1):(i+dir+rows.length)%rows.length)].slot);}
+document.addEventListener("keydown", (e) => {
+  if(inspector.open||e.ctrlKey||e.altKey||e.metaKey||isTextControl(e))return;
+  const key=e.key.toLowerCase();
+  if(key==="?"||key==="f1"){e.preventDefault();showHelp($("shortcutHelp").hidden);shortcutToggle("Help",!$("shortcutHelp").hidden);return;}
+  if(!$("shortcutHelp").hidden){if(key==="escape"){e.preventDefault();showHelp(false);shortcutNotice("Help closed");}return;}
+  if(key==="tab"&&meta&&!e.shiftKey){e.preventDefault();scoreboardHeld=true;showScoreboard();if(!e.repeat)shortcutNotice("Scoreboard");return;}
+  if(key==="escape"){
+    if(scoreboardPinned||scoreboardHeld){scoreboardPinned=scoreboardHeld=false;showScoreboard();shortcutNotice("Scoreboard closed");return;}
+    if($("viewer").classList.contains("immersive")){e.preventDefault();setImmersive(false);return;}
+    if(!document.fullscreenElement){setDirectorEnabled(false);selected=0;updateAudioListener();updateHUD();draw();shortcutNotice("Auto follow");}
+    return;
+  }
+  if(!meta)return;
+  if(e.code==="Space"){e.preventDefault();if(!e.repeat){toggle();shortcutNotice(playing?"Play":"Paused");}return;}
+  if(key==="arrowleft"||key==="arrowright"){e.preventDefault();const delta=(key==="arrowleft"?-5:5)*(e.shiftKey?0.2:1);seek(time+delta);shortcutNotice((delta>0?"+":"−")+Math.abs(delta)+" s");return;}
+  if(key==="j"||key==="l"){e.preventDefault();seek(time+(key==="j"?-15:15));shortcutNotice(key==="j"?"−15 s":"+15 s");return;}
+  if(key===","||key==="."||!e.shiftKey&&["Comma","Period"].includes(e.code)){
+    // Physical comma/period are Б/Ю on a Russian keyboard. B stays radar;
+    // Shift+comma/period still selects playback speed on English layouts.
+    e.preventDefault();if(!e.repeat)startFrameStep(e.code||key,e.code==="Comma"||key===","?-1:1);return;
+  }
+  if(key==="q"||key==="e"||key==="<"||key===">"){e.preventDefault();speedStep(key==="q"||key==="<"?-1:1);shortcutNotice("Speed "+speed+"×");return;}
+  if(key==="arrowup"||key==="arrowdown"){e.preventDefault();nextPlayer(key==="arrowup"?-1:1);playerNotice();return;}
+  if(key==="[") {e.preventDefault();jump(-1,true);shortcutNotice("Previous round");return;}
+  if(key==="]") {e.preventDefault();jump(1,true);shortcutNotice("Next round");return;}
+  if(key==="r"){e.preventDefault();const start=timeline.roundStarts.findLast(r=>r.time<=time);seek(start?.time??meta.start);shortcutNotice("Restart round");return;}
+  if(key==="n"){e.preventDefault();jump(e.shiftKey?-1:1);shortcutNotice(e.shiftKey?"Previous kill":"Next kill");return;}
+  if(key==="end"){e.preventDefault();seek(meta.end);shortcutNotice("End of recording");return;}
+  if(key==="f"){e.preventDefault();$("fullscreen").click();return;}
+  if(key==="v"){e.preventDefault();if(mode3d){$("view2").click();shortcutNotice("2D overview");}else if(!$("view3").disabled){shortcutNotice("Loading 3D…");void Promise.resolve(open3d()).then(()=>shortcutNotice(mode3d?"3D view":"3D unavailable"));}else shortcutNotice("3D unavailable");return;}
+  if(key==="d"){e.preventDefault();if(!$("directorAuto").disabled)toggleDirector(!directorEnabled);else shortcutNotice("No recorded director");return;}
+  if(key==="c"&&mode3d){e.preventDefault();$("chase").click();shortcutNotice(chase?"Chase camera":"First-person camera");return;}
+  if(key==="m"){e.preventDefault();$("soundToggle").click();shortcutNotice($("soundToggle").disabled?"Sound unavailable":audio.enabled?"Sound on":"Sound off");return;}
+  if(key==="x"){e.preventDefault();$("xrayToggle")?.click();shortcutToggle("X-ray",xrayEnabled);return;}
+  if(key==="g"){e.preventDefault();$("trailsToggle").click();shortcutToggle("Grenade trails",grenadeTrailsEnabled);return;}
+  if(key==="b"){e.preventDefault();$("radarSize").value=effectiveRadarSize()==="off"?(compactRadarLayout.matches?"large":"small"):"off";$("radarSize").dispatchEvent(new Event("change"));shortcutToggle("Radar",effectiveRadarSize()!=="off");return;}
+  if(key==="k"){e.preventDefault();shortcutToggle("Player actions",playerActions.toggle());return;}
+  if(key==="p"){e.preventDefault();const hidden=$("viewer").classList.toggle("hide-player-keys");shortcutToggle("Player keys",!hidden);return;}
+  if(key==="h"){e.preventDefault();$("hudMode").value=hudMode==="clean"?"broadcast":"clean";$("hudMode").dispatchEvent(new Event("change"));shortcutToggle("HUD",hudMode!=="clean");return;}
+  if(/^[0-9]$/.test(key)&&keySlots.has(key)){
+    e.preventDefault();const slot=keySlots.get(key);if(currentRows.some(p=>p.slot===slot&&p.visible)){choosePlayer(slot);playerNotice();}else shortcutNotice("Player unavailable");
+  }
+});
+document.addEventListener("keyup",e=>{releaseFrameStep(e.code||e.key);if(e.key==="Tab"){scoreboardHeld=false;showScoreboard();}});
+window.addEventListener("blur",()=>{releaseFrameStep();scoreboardHeld=false;showScoreboard();});
+document.addEventListener("fullscreenchange",()=>{fullscreenModeChanged();draw();if(meta)shortcutToggle("Fullscreen",!!document.fullscreenElement);});
+new ResizeObserver(draw).observe(canvas);
+new ResizeObserver(() => {
+  renderSize = null;
+  if (mode3d) schedule3d();
+}).observe($("view3d"));
+document.addEventListener("dragover", (e) => {
+  if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+});
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer?.files[0];
+  if (f?.name.toLowerCase().endsWith(".dem")) decode(f);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden){releaseFrameStep();if(playing)stop();}
+});
+restart();
+
+installExamples();

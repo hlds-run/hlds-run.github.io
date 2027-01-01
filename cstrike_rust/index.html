@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Replay Lab | HLDS.run</title>
+    <link rel="stylesheet" href="./releases/c92d86893246cfee8afff4bc/style.css" />
+  </head>
+  <body>
+    <main id="replayMain" data-replay-ready="false">
+      <header>
+        <div>
+          <div class="brand">HLDS.RUN / <span>GOLDSRC TOOLS</span></div>
+          <h1>Replay Lab</h1>
+          <p>
+            Watch, analyze and create Counter-Strike 1.6 replays. Your demo stays on this
+            device.
+          </p>
+        </div>
+        <a href="https://github.com/hlds-run/replay-lab">GitHub ↗</a>
+      </header>
+      <section class="import">
+        <label class="file"
+          ><span>Open demo</span
+          ><input id="demo" type="file" accept=".dem" /></label
+        ><button id="cancel" hidden>Cancel decoding</button
+        ><span id="status" role="status"
+          >Drop a protocol 5 / 48 DEM to start.</span
+        ><progress id="progress" hidden></progress>
+      </section>
+      <section class="examples" id="examplesSection" data-expanded="true" aria-label="Public demo examples">
+        <div class="examples-heading"><strong>Try an example</strong><small id="examplesCount">Public recordings</small><button id="examplesToggle" type="button" aria-expanded="true" aria-controls="examplesList">Hide examples</button></div>
+        <div class="examples-filter"><input type="search" id="examplesFilter" aria-label="Filter demo examples" placeholder="Find a map or mode (HLTV, POV, KZ)" autocomplete="off"></div>
+        <div id="examplesList" class="examples-list"></div>
+      </section>
+      <section class="viewer" aria-label="Replay viewer" id="viewer">
+        <div class="scoreline">
+          <div id="demoMetaAnchor" class="demo-meta-anchor" hidden>
+            <button type="button" class="demo-type-badge" data-demo-type-badge aria-controls="demoMetaPopup" hidden></button>
+            <button type="button" id="demoMetaInfo" aria-label="Recording details" aria-controls="demoMetaPopup" aria-expanded="false" hidden>i</button>
+            <section id="demoMetaPopup" class="demo-meta-popup" aria-label="Recording details" hidden>
+              <strong>Recording details</strong><dl></dl>
+              <small>Average entity samples on the recorded timeline, not the server tickrate or current rendering FPS.</small>
+            </section>
+          </div>
+          <div class="team ct"><span class="team-label">Counter-Terrorists</span><strong id="scoreCT">—</strong></div>
+          <div class="stage"><strong id="roundClock">—:—</strong><small class="stage-meta"><span id="roundNumber">Round —</span><span id="bombBadgeIcon" hidden></span></small><span id="mapname" class="sr-only">NO MAP</span><span id="clock" class="sr-only">00:00</span></div>
+          <div class="team t"><strong id="scoreT">—</strong><span class="team-label">Terrorists</span></div>
+          <div id="bombClockTrack" class="bomb-clock-track" hidden><span id="bombClockFill"></span><span id="bombActionTick" hidden></span></div><div id="bombAction" class="bomb-action" hidden><span id="bombActionIcon"></span><span id="bombActionName"></span><strong id="bombActionTime"></strong><small id="bombActionMargin"></small><span class="bomb-action-track"><span id="bombActionFill"></span></span></div><div class="alive-panel"><span class="alive-caption">Players alive</span><div><span id="aliveCT" class="alive-count ct" aria-label="Counter-Terrorists alive">—</span><span>vs</span><span id="aliveT" class="alive-count t" aria-label="Terrorists alive">—</span></div></div>
+          <div id="povHeader" class="pov-header" hidden aria-label="Recorded point of view"><div class="pov-header-label"><strong id="povMap">—</strong><small>Recorded view</small></div><div class="pov-header-clock"><strong id="povElapsed">00:00</strong><small id="povDuration">/ 00:00</small></div></div>
+        </div>
+        <div class="replay-stage">
+        <div class="field">
+          <div id="previewNotice" class="preview-notice" hidden role="status">Preview · decoding remaining demo</div>
+          <div id="directorIndicator" class="director-indicator" hidden></div>
+          <canvas id="canvas" aria-label="Top-down replay map"></canvas>
+          <div id="mapViewportControls" role="group" aria-label="2D map camera">
+            <button type="button" data-map-minus aria-label="Zoom out map" title="Zoom out">−</button>
+            <button type="button" data-map-fit aria-label="Fit entire map" title="Fit map (double-click the map)">1×</button>
+            <button type="button" data-map-plus aria-label="Zoom in map" title="Zoom in">+</button>
+            <label title="Center the selected player. Pan or wheel to return to manual navigation."><input type="checkbox" data-map-follow /> Follow player</label>
+          </div>
+          <div id="view3d" hidden>
+            <canvas id="canvas3d" aria-label="Textured 3D replay"></canvas>
+            <div class="viewport-zoom" id="viewportZoom" role="group" aria-label="Observer magnification">
+              <button type="button" data-zoom-increase title="Increase observer magnification" aria-label="Increase observer magnification">+</button>
+              <button type="button" data-zoom-reset title="Observer zoom · click to reset, or double-click the 3D world">1×</button>
+              <button type="button" data-zoom-decrease title="Decrease observer magnification" aria-label="Decrease observer magnification">−</button>
+            </div>
+            <div id="freeCameraHint" hidden><strong>Free camera</strong><span class="fly-desktop-hint">WASD · Q/E down/up · Shift boost · Drag to look · C / O: exit</span><span class="fly-touch-hint">Drag to look · hold a direction to fly</span></div>
+            <div id="freeCameraPad" role="group" aria-label="Free camera movement" hidden>
+              <button type="button" data-fly-key="KeyW" aria-label="Fly forward">↑</button><button type="button" data-fly-key="KeyQ" aria-label="Fly down">↓ Z</button><button type="button" data-fly-key="KeyE" aria-label="Fly up">↑ Z</button>
+              <button type="button" data-fly-key="KeyA" aria-label="Fly left">←</button><button type="button" data-fly-key="KeyS" aria-label="Fly backward">↓</button><button type="button" data-fly-key="KeyD" aria-label="Fly right">→</button>
+            </div>
+            <div id="mapMeasure" class="map-measure" hidden role="group" aria-label="Map measurement">
+              <div class="map-measure-controls"><button type="button" data-measure-mode="points" title="Distance between two points">1–2</button><button type="button" data-measure-mode="normal" title="Perpendicular to selected surface">⊥</button><button type="button" data-measure-clear>Clear</button><button type="button" data-measure-close aria-label="Close measurement">×</button></div>
+              <span data-measure-status role="status"></span><strong data-measure-result></strong><small data-measure-source></small>
+            </div>
+            <canvas id="hudUnderlay" aria-hidden="true"></canvas>
+            <canvas id="hudAim" aria-hidden="true"></canvas>
+            <span id="flashEstimate" class="flash-estimate" hidden>Estimated flash</span>
+            <div id="classicTarget" hidden></div>
+            <div id="radarBox" hidden>
+              <canvas
+                id="radarCanvas"
+                title="Click a visible player marker to follow"
+                aria-label="Live recorded player positions; click a player to follow"
+              ></canvas>
+            </div>
+            <div id="cameraInfo" class="sr-only" role="status"></div>
+            <div id="noFrame" hidden>No recorded player at this time.</div>
+          </div>
+          <div id="feed" aria-live="off"></div>
+          <div id="recordedChat" class="recorded-chat" aria-label="Recorded chat" hidden></div>
+          <section id="chatHistory" class="chat-history" role="region" aria-label="Recorded chat history" hidden>
+            <div class="chat-history-head"><strong>Recorded chat</strong><small id="chatHistoryStatus"></small><button type="button" id="chatHistoryClose" aria-label="Close chat history">×</button></div>
+            <div class="chat-history-tools">
+              <select id="chatHistoryScope" aria-label="Chat history scope"><option value="past">Up to playhead</option><option value="all">All recorded</option></select>
+              <button type="button" id="chatHistoryOlder" aria-label="Older messages">‹ Older</button>
+              <button type="button" id="chatHistoryNewer" aria-label="Newer messages">Newer ›</button>
+              <button type="button" id="chatHistoryLatest" aria-label="Latest messages">Latest</button>
+            </div>
+            <div id="chatHistoryList" class="chat-history-scroll" aria-label="Recorded messages, scroll for older lines" tabindex="0"></div>
+            <div class="chat-history-foot">Read only · click a timestamp to seek <span>· Dimmed = after playhead</span></div>
+          </section>
+          <div id="recordedHudText" class="recorded-hud-text" aria-label="Recorded HUD messages" hidden></div>
+          <div id="shortcutToast" class="shortcut-toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+          <div id="empty">Open a demo to watch recorded players.</div>
+        </div>
+        <div class="spectator-deck" aria-label="Observer player panels">
+            <div id="observedPlayer" hidden>
+              <div id="observedStats"><div id="observedName"></div></div>
+              <section id="povAnalysis" class="pov-analysis" aria-label="POV analysis" hidden>
+                <div class="pov-analysis-head"><strong>POV analysis</strong><small data-pov-value="status"></small></div>
+                <div class="pov-analysis-content">
+                  <div class="pov-analysis-actions"><span data-pov-value="actions"></span><code data-pov-value="mask"></code></div>
+                  <div class="pov-analysis-grid">
+                    <div><small title="Horizontal recorded simulation velocity, interpolated between adjacent compatible samples.">Speed</small><b data-pov-value="speed">—</b></div><div><small>Vertical</small><b data-pov-value="vertical">—</b></div><div><small>Movement</small><b data-pov-value="ground">—</b></div>
+                    <div><small>Forward / side / up</small><b data-pov-value="movement">—</b></div><div><small>Command</small><b data-pov-value="command">—</b></div><div><small>FOV</small><b data-pov-value="fov">—</b></div>
+                    <div><small>Input pitch / yaw</small><b data-pov-value="inputAngles">—</b></div><div><small title="Recorded view angles, interpolated between adjacent compatible samples.">Camera pitch / yaw</small><b data-pov-value="camera">—</b></div><div><small>Punch pitch / yaw</small><b data-pov-value="punch">—</b></div>
+                    <div><small>Viewmodel</small><b data-pov-value="weapon">—</b></div><div><small>Impulse / select</small><b data-pov-value="selection">—</b></div><div><small>Last received damage</small><b data-pov-value="hit" title="Recorded health / armor loss. Bearing is relative to the current camera and does not identify an attacker.">—</b></div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          <div class="roster left" id="rosterCT"></div>
+          <div class="roster right" id="rosterT"></div>
+        </div>
+          <div id="scoreboard" class="scoreboard" hidden aria-label="Match scoreboard" role="region">
+            <div class="scoreboard-panel">
+              <div class="scoreboard-heading"><strong>Match scoreboard</strong><small>Recorded statistics only</small></div>
+              <div class="scoreboard-tabs" role="tablist" aria-label="Statistics views"><button type="button" data-score-tab="match" role="tab" aria-selected="true">Score</button><button type="button" data-score-tab="combat" role="tab" aria-selected="false">Details</button><button type="button" data-score-tab="duels" role="tab" aria-selected="false">Duels</button><button type="button" data-score-tab="weapons" role="tab" aria-selected="false">Weapons</button><button type="button" data-score-tab="economy" role="tab" aria-selected="false">Economy</button><button type="button" id="scoreboardClose" aria-label="Close scoreboard">×</button></div>
+              <div id="scoreboardHint" class="scoreboard-hint">— means the recording does not contain this statistic.</div>
+              <div class="scoreboard-scroll"><table>
+                <thead><tr id="scoreboardColumns"></tr></thead>
+                <tbody id="scoreboardRows"></tbody>
+              </table></div>
+            </div>
+          </div>
+          <div id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden><div class="shortcut-panel"><h2>Keyboard shortcuts</h2><div id="shortcutGrid" class="shortcut-grid"></div><button id="helpClose">Close <kbd>Esc</kbd></button></div></div>
+          <dialog id="protocolDialog" aria-labelledby="protocolTitle">
+            <div class="protocol-heading"><div><h2 id="protocolTitle">Event inspector</h2><p id="protocolSummary"></p><p id="protocolCoverage"></p></div><button id="protocolClose" aria-label="Close event inspector">×</button></div>
+            <details class="protocol-note" id="protocolNote"><summary>Coverage and clock help</summary><p>Counts reflect framed records in this DEM. Expand an occurrence to inspect safe typed fields. Where several records share a timestamp and cannot be individually matched, they are grouped. Partial = some recorded fields decoded; Counted = times/counts only; Excluded = content intentionally omitted. Categories overlap. Demo file records have a separate clock; only explicitly associated playback events can be used to seek.</p></details>
+            <div class="protocol-filters" id="protocolFilters"><label>Type <select id="protocolGroup"><option value="">All</option><option>Service</option><option>User</option><option>Client event</option><option>Temp entity</option><option>Demo record</option><option>Director</option><option>Entity snapshot</option></select></label><label>Filter <input id="protocolFilter" type="search" placeholder="Message name or ID"></label><button id="protocolCurrentSnapshot" type="button" disabled>Inspect current frame</button></div>
+            <div class="protocol-body" id="protocolBody">
+              <div class="protocol-list"><table><thead><tr><th>Message</th><th>Count</th><th>Coverage</th></tr></thead><tbody id="protocolRows"></tbody></table></div>
+              <section class="protocol-detail" aria-label="Recorded occurrences"><h3 id="protocolSelected">Select a message</h3><p id="protocolOccurrenceSummary"></p><div id="protocolOccurrences"></div><div class="protocol-pagination"><button id="protocolPrev" disabled>‹ Previous</button><button id="protocolNext" disabled>Next ›</button><button id="protocolExport" disabled>Export JSON</button></div></section>
+            </div>
+            <section id="protocolSnapshotView" hidden aria-label="Stored entity snapshot">
+              <div class="snapshot-toolbar"><button id="snapshotBack" type="button">‹ Events</button><button id="snapshotPreviousFrame" type="button">‹ Frame</button><button id="snapshotNextFrame" type="button">Frame ›</button><button id="snapshotSeek" type="button">Seek here</button></div>
+              <h3 id="snapshotHeading"></h3><p id="snapshotSource" class="protocol-field-note"></p>
+              <div class="snapshot-mode" role="group" aria-label="Entity data view"><button id="snapshotStateMode" type="button" aria-pressed="true">Decoded state</button><button id="snapshotWireMode" type="button" aria-pressed="false">Packet delta</button></div>
+              <p id="snapshotNote" class="protocol-field-note">Stored decoded entity state from the registered schemas. It can contain inherited or recompressed values; it is not the original packet delta mask or the interpolated render.</p>
+              <div class="snapshot-filter"><label for="snapshotFilter">Entity</label><input id="snapshotFilter" type="search" placeholder="ID, model or type" maxlength="128" autocomplete="off"><span id="snapshotPageSummary" role="status"></span></div>
+              <div class="snapshot-content"><div id="snapshotRows"></div><details id="snapshotSchemas" class="snapshot-entity" hidden><summary>Registered delta schema fields</summary><pre id="snapshotSchemaFields"></pre></details></div>
+              <div class="protocol-pagination"><button id="snapshotPreviousPage" type="button">‹ Entities</button><button id="snapshotNextPage" type="button">Entities ›</button><button id="snapshotExport" type="button">Export JSON</button></div>
+            </section>
+            <section id="protocolResourceView" hidden aria-label="Original resource list">
+              <div class="snapshot-toolbar"><button id="resourceBack" type="button">‹ Events</button></div>
+              <h3 id="resourceHeading"></h3><p id="resourceSource" class="protocol-field-note"></p>
+              <p class="protocol-field-note">Original list indices, resource types, sizes and flags. Validated names and recognized game-effect references are shown; arbitrary names, custom hashes and reserved contents remain omitted. Stock catalog presence is not proof of an exact historical asset. This view does not download assets.</p>
+              <div class="snapshot-filter"><label for="resourceFilter">Resource</label><input id="resourceFilter" type="search" placeholder="Name, type, index or #list index" maxlength="128" autocomplete="off"><span id="resourceSummary" role="status"></span></div>
+              <div class="snapshot-content"><div id="resourceRows"></div><details id="resourceConsistency" class="snapshot-entity" hidden><summary id="resourceConsistencyTitle">Original consistency entries</summary><pre id="resourceConsistencyFields"></pre></details></div>
+              <div class="protocol-pagination"><button id="resourcePrevious" type="button">‹ Resources</button><button id="resourceNext" type="button">Resources ›</button><button id="resourceExport" type="button">Export JSON</button></div>
+            </section>
+          </dialog>
+          <dialog id="shareLinkDialog" aria-label="Share replay moment" class="share-dialog"><h3>Share replay moment</h3><p id="shareLinkStatus" role="status"></p><input id="shareLinkValue" type="url" readonly aria-label="Public example link"><div class="protocol-pagination"><button id="shareLinkCopy" type="button">Copy link</button><button id="shareLinkClose" type="button">Close</button></div></dialog>
+        </div>
+        <div class="controls">
+          <div id="timelineZoomInfo" class="timeline-zoom-info" hidden><span id="timelineZoomLabel"></span><button id="timelineZoomReset" type="button" aria-label="Reset timeline zoom">Reset zoom</button></div>
+          <div id="movementTechniqueLegend" class="movement-technique-legend" aria-label="KZ movement technique filters" hidden></div>
+          <div id="timelineViewport" tabindex="0" aria-label="Replay timeline. Click or drag to seek, wheel or pinch to zoom, two-finger or horizontal scroll to pan. Plus, minus, or zero to reset.">
+            <div id="timelineContent">
+              <div id="timelineRail" data-active="false">
+                <div id="markers" aria-label="Recorded kill, round, bomb plant and director markers"></div>
+                <input id="seek" type="range" min="0" max="0" step=".1" value="0" aria-label="Replay timeline" disabled />
+                <div id="timelinePlayhead" aria-hidden="true"></div>
+                <span id="timelineCursorTime" aria-hidden="true" hidden></span>
+              </div>
+            </div>
+          </div>
+          <div id="roundPreview" class="round-preview" role="region" aria-label="Round events" hidden></div>
+          <div class="toolbar" id="replayToolbar" data-expanded="true">
+            <button id="play" disabled>▶ Play</button
+            ><button id="prev" disabled aria-label="Previous kill">
+              ‹ Kill</button
+            ><button id="next" disabled aria-label="Next kill">Kill ›</button
+            ><button
+              id="prevRound"
+              disabled
+              aria-label="Previous round outcome"
+            >
+              ‹ Round
+            </button>
+            <button id="nextRound" disabled aria-label="Next round outcome">
+              Round ›</button
+            ><span id="time">00:00 / 00:00</span
+            ><label
+               class="speed-label">Speed
+              <select id="speed" aria-label="Playback speed">
+                <option value=".125">1/8</option>
+                <option value=".25">1/4</option>
+                <option value=".5">1/2</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+                <option value="8">8×</option></select
+              ></label
+            >
+            <div class="view-switch" role="group" aria-label="Replay view">
+              <button id="view2" aria-pressed="true">2D</button>
+              <button id="view3" disabled aria-pressed="false">3D</button>
+            </div>
+            <button id="chase" hidden aria-pressed="false">Cycle camera</button>
+            <button type="button" id="photoToggle" hidden disabled aria-pressed="false">Photo mode</button>
+            <button type="button" id="freeCameraToggle" hidden aria-pressed="false">Free camera</button>
+            <button id="directorAuto" type="button" hidden disabled aria-pressed="false" aria-keyshortcuts="A" title="Follow recorded camera targets (A). Selecting a player switches to manual.">Auto Director</button>
+            <button id="xrayToggle" hidden aria-pressed="false" aria-label="X-Ray">X-Ray</button>
+            <div id="aimReviewControls" role="group" aria-label="Aim review" hidden>
+              <label title="Use recorded pre-shake local POV angles and simulated eye; disable added HLTV recoil and camera bob. Recorded HLTV model angles may already contain server punch; raw input is unavailable."><input id="noRecoil" type="checkbox" /> No Recoil</label>
+              <label title="Freeze the crosshair at its resting size; recorded shot spread and impacts remain unchanged."><input id="noSpread" type="checkbox" /> No Spread</label>
+            </div>
+            <details id="observerSettings">
+              <summary>Observer</summary>
+              <div class="settings-popover">
+                <label title="Optional precomputed 4× map textures; never runs AI during playback.">HD Textures <select id="hdTextures" aria-label="HD textures" disabled><option value="original" selected>Original</option><option value="hd">HD (4×)</option></select></label>
+                <small id="hdTexturesStatus" class="muted" role="status">Open a checksum-matching map in 3D.</small>
+                <label class="file secondary" title="Local, optional HD pack. Never uploaded."><span>Choose local texture pack (.hdpack)</span><input id="hdTextureFile" type="file" accept=".hdpack" /></label>
+                <button id="hdTextureClear" type="button" disabled>Use built-in texture pack</button>
+              <div class="director-controls">
+                <label title="Follow recorded director target changes or camera cuts; player choice overrides it."><span>Follow director</span><input id="directorFollow" type="checkbox" disabled /></label>
+                <label title="Apply recorded svc_timescale in addition to the selected playback speed."><span>Recorded slow motion</span><input id="directorTimescale" type="checkbox" disabled /></label>
+                <small id="directorStatus">No director data loaded.</small>
+              </div>
+              <div class="observer-advanced">
+                <label title="Show recorded player chat and radio text">Chat messages <input id="chatMessagesToggle" type="checkbox" checked /></label>
+                <label title="Show recorded center prints and HUD messages">HUD messages <input id="hudMessagesToggle" type="checkbox" checked /></label>
+                <label id="povAnalysisSetting" hidden title="Original POV client input and movement analysis (I)">POV analysis <input id="povAnalysisToggle" type="checkbox" /></label>
+                <label id="gpuLabel"
+              >Renderer
+              <select id="gpuBackend" aria-label="3D renderer">
+                <option value="auto">Auto (WebGPU → WebGL 2)</option>
+                <option value="webgpu">WebGPU</option>
+                <option value="webgl2">WebGL 2</option>
+              </select>
+            </label>
+                <div id="firstPersonFovSetting" class="fov-setting" title="Observer-only horizontal reference FOV for unzoomed first-person cameras. Recorded scopes, chase and free cameras are unchanged.">
+                  <label for="firstPersonFov">First-person FOV <output id="firstPersonFovValue" for="firstPersonFov">Recorded</output></label>
+                  <div class="fov-slider-row"><input id="firstPersonFov" type="range" min="20" max="179" step="1" value="90" aria-valuetext="Recorded" /><button type="button" id="firstPersonFovReset" aria-label="Restore recorded FOV" title="Restore recorded FOV">Recorded</button></div>
+                </div>
+                <label id="handLabel" hidden
+              >Hand
+              <select id="rightHand" aria-label="View model hand">
+                <option value="right">Right</option>
+                <option value="left">Left</option>
+              </select></label
+            >
+                <label id="hudModeLabel" hidden
+              >HUD
+              <select id="hudMode" aria-label="HUD layout">
+                <option value="broadcast">Broadcast</option>
+                <option value="classic">Classic spectator</option>
+                <option value="clean">Clean</option>
+              </select>
+            </label>
+                <label title="Estimated marks and metal impact sparks are visual projections of recorded client events onto matching static map surfaces, not exact recorded impacts.">Bullet marks / impacts <select id="bulletMarks" aria-label="Bullet mark fidelity" disabled><option value="estimated">Recorded + estimated</option><option value="recorded">Recorded only</option></select></label>
+                <small id="bulletMarksHint" class="muted">Requires checksum-matching BSP</small>
+                <label title="HLTV does not record per-player ScreenFade. Visual estimates use recorded deployment events and replay poses.">Flash effect <select id="flashMode" aria-label="Flash effect fidelity"><option value="estimated">Recorded + visual estimate</option><option value="recorded">Recorded only</option></select></label>
+                <label title="Show a fading trajectory with tiny dots at recorded viewing samples, not physical mouse input. First-person only; local POV uses refdef, HLTV uses recorded model angles.">Aim history <input id="aimHistoryToggle" type="checkbox" /></label>
+                <label title="Duration in replay milliseconds">Aim history (ms) <input id="aimHistoryMs" type="number" min="100" max="1500" step="50" value="500" disabled /></label>
+                <small id="aimHistoryStatus" class="muted">Off</small>
+                <label title="Off uses recorded pre-shake local POV angles and a stable simulated eye when available. It disables optional HLTV camera recoil and bob. Raw mouse input is not recorded.">Camera recoil <select id="cameraPunch" aria-label="Camera recoil"><option value="on">On</option><option value="off">Off</option></select></label>
+                <label title="Estimated pre-punch marker, supported for AK47 only between uniquely matched consecutive HLTV shots. Requires No Recoil. Does not alter recorded camera or input history; no extrapolation after last shot.">HLTV recoil estimate <input id="hltvRecoilEstimateToggle" type="checkbox" disabled /></label>
+                <small class="muted" id="hltvRecoilEstimateStatus">Off</small>
+                <label title="Freeze the visual crosshair gap and opacity at the resting weapon value. The DEM's actual shots and impacts remain unchanged.">No Spread <input id="noSpreadSetting" type="checkbox" /></label>
+                <label title="Mark recorded spatial sound sources in first-person 3D, including through geometry. Not an audibility simulation. (Z)">Sound ESP <input id="soundEspToggle" type="checkbox" aria-keyshortcuts="Z" /></label>
+                <label title="Observer-only view direction from recorded poses. Requires a checksum-matching map; not gunfire or hit prediction.">View direction rays <input id="gazeBeams" type="checkbox" /></label>
+                <label>Weapon motion <select id="weaponBob" aria-label="Weapon bob" title="Stable disables reconstructed motion. Recorded POV camera positions remain original."><option value="off" selected>Stable</option><option value="on">Original bob</option></select></label>
+                <label id="scopeStyleLabel" hidden>Scope <select id="scopeStyle" aria-label="Sniper scope reticle"><option value="vector">Clean HD</option><option value="stock">Original sprite</option></select></label>
+                <label id="classicPlayerLabel" hidden
+              >Player
+              <select id="classicPlayer" aria-label="Spectator target"></select>
+            </label>
+                <div class="local-resources">
+                  <button id="localResourcesToggle" aria-expanded="false" aria-controls="localMapResources" aria-label="Local map resources">Local map resources</button>
+                  <div class="local-resource-buttons" id="localMapResources" hidden>
+                    <label class="file secondary"><span>Add BSP map</span><input id="bsp" type="file" accept=".bsp" /></label>
+                    <label class="file secondary"><span>Add WAD</span><input id="wad" type="file" accept=".wad" /></label>
+                    <div class="spray-import">
+                      <small id="sprayStatus">No DEM loaded.</small>
+                      <label class="file secondary" title="Local custom.hpk: match only digests recorded in this DEM."><span>Recover recorded sprays (.hpk)</span><input id="sprayArchive" type="file" accept=".hpk" disabled></label>
+                      <label>Manual spray slot <select id="sprayPlayer" aria-label="Manual spray player slot"><option value="">Select slot</option></select></label>
+                      <label class="file secondary" title="Unverified visual replacement for all recorded sprays in this player slot."><span>Add tempdecal.wad</span><input id="sprayWad" type="file" accept=".wad" disabled></label>
+                      <button id="sprayClear" disabled>Remove manual spray</button>
+                      <small>Local files only. Original logos require matching recorded digests; manual replacements are not verified.</small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <label id="renderThreadLabel"
+                >Render thread
+                <select id="renderThread" aria-label="Render thread">
+                  <option value="auto">Auto</option>
+                  <option value="main">Main thread</option>
+                </select>
+              </label>
+
+              <label
+                >Radar
+                <select id="radarSize" aria-label="Radar display mode">
+                  <option value="auto" selected>Auto</option>
+                  <option value="off">Off</option>
+                  <option value="small">Compact</option>
+                  <option value="large">Full</option>
+                </select></label
+              >
+                <label title="Estimated horizontal maximum from recorded positional sounds; distance attenuation only, not actual hearing, occlusion or masking.">Sound reach (estimated) <input id="radarSoundRange" type="checkbox" /></label>
+                <label>Overview geometry <select id="radarGeometry" aria-label="Overview geometry"><option value="playable">Playable floors</option><option value="all">All surfaces</option></select></label>
+              <label
+                >Roster
+                <select id="rosterMode" aria-label="Roster display">
+                  <option value="full">Full</option>
+                  <option value="compact">Compact</option>
+                  <option value="off">Off</option>
+                </select></label
+              >
+              <label
+                >Bar size
+                <select id="barsSize" aria-label="Roster bar size">
+                  <option value=".7">70%</option>
+                  <option value=".85">85%</option>
+                  <option value="1" selected>100%</option>
+                  <option value="1.2">120%</option>
+                </select></label
+              >
+              <label
+                >FPS limit
+                <select id="fpsLimit" aria-label="Rendering frame rate">
+                  <option value="30">30</option>
+                  <option value="60">60</option>
+                  <option value="120">120</option>
+                  <option value="0" selected>Off</option>
+                </select></label
+              >
+                          </div>
+            </details>
+            <details id="lighting" hidden>
+              <summary>Lighting</summary>
+              <div class="settings-popover">
+              <label>Anti-aliasing <select id="antiAlias" aria-label="Anti-aliasing"><option value="auto" selected>4× MSAA (Auto)</option><option value="off">Off</option></select></label>
+              <label
+                >Gamma <output id="gammaValue" for="gamma3d">2.7</output>
+                <input
+                  id="gamma3d"
+                  type="range"
+                  min="1.8"
+                  max="3"
+                  step=".1"
+                  value="2.7" /></label
+              ><label
+                >Brightness
+                <output id="brightnessValue" for="brightness3d">1.5</output>
+                <input
+                  id="brightness3d"
+                  type="range"
+                  min="0"
+                  max="2"
+                  step=".1"
+                  value="1.5" /></label
+              ><label
+                >Minimum model light
+                <output id="visibilityValue" for="visibility3d">48</output>
+                <input
+                  id="visibility3d"
+                  type="range"
+                  min="0"
+                  max="128"
+                  step="8"
+                  value="48"
+              /></label>
+              <label title="Lift baked shadows while preserving full light and texture detail. Zero uses the native lightmap curve.">
+                Shadow lift <output id="shadowLiftValue" for="shadowLift3d">75%</output>
+                <input id="shadowLift3d" type="range" min="0" max="1" step=".05" value=".75" />
+              </label>
+              <button id="lightingReset" title="Brighter replay defaults">Reset lighting</button>
+              <button id="lightingNative" title="Native replay lighting: no shadow lift or minimum model lighting">Native lighting</button>
+                          </div>
+            </details>
+            <details id="audioSettings">
+              <summary>Sound effects</summary>
+              <div class="settings-popover">
+              <button id="soundToggle" aria-pressed="true" disabled>
+                Sound on
+              </button>
+              <label
+                >Volume
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step=".05"
+                  value=".55"
+                  id="soundVolume"
+                  aria-label="Sound volume"
+              /></label>
+              <label title="Player radio calls, including Fire in the hole">Radio calls <input id="radioCallsToggle" type="checkbox" checked /></label>
+              <label title="Round and objective voice announcements">Round announcements <input id="announcementsToggle" type="checkbox" checked /></label>
+              <label>Mix <select id="soundQuality" aria-label="Sound quality"><option value="enhanced" selected>Enhanced clarity</option><option value="classic">Classic mix</option></select></label>
+              <small>Effects play at the device rate. Enhanced clarity balances footstep and ladder midrange; Classic keeps the neutral mix. Source bandwidth is not reconstructed.</small>
+              <label>HD Sounds <select id="hdSoundSource" aria-label="Sound asset source"><option value="original" selected>Original</option><option value="local" disabled>Local HD pack</option></select></label>
+              <div class="local-resource-buttons"><button type="button" id="hdSoundFolderButton">Import folder</button><button type="button" id="hdSoundFilesButton">Import WAVs</button></div>
+              <input type="file" id="hdSoundFolder" webkitdirectory multiple hidden aria-label="Choose local sound pack folder" />
+              <input type="file" id="hdSoundFiles" accept=".wav,audio/wav" multiple hidden aria-label="Choose local sound effect WAV files" />
+              <small>Use your own compatible stock-named, mono PCM16 WAV effects (32–96 kHz). Missing files fall back to original. Local only, no upload. Music and ambience are not imported.</small>
+              <small id="hdSoundPackStatus" role="status">No local pack imported.</small>
+              <button type="button" id="hdSoundClear" disabled>Remove local pack</button>
+              <small id="soundStatus" role="status">Open a demo</small>
+                          </div>
+            </details>
+            <button id="protocolToggle" disabled>Events</button>
+            <button id="shareMoment" type="button" hidden disabled aria-label="Share moment">Share</button>
+            <button id="chatHistoryToggle" type="button" aria-label="Chat history" aria-controls="chatHistory" aria-expanded="false" disabled>Chat</button>
+            <button id="scoreboardToggle" aria-pressed="false" aria-label="Scoreboard">Scoreboard</button>
+            <button id="trailsToggle" aria-label="Grenade trails" aria-pressed="true">Trails</button><button id="helpToggle" aria-label="Keyboard shortcuts">?</button><button id="reset">All players</button
+            ><button id="fullscreen">Fullscreen</button><button id="mobileMore" type="button" aria-controls="replayToolbar" aria-expanded="true">Less</button>
+          </div>
+        </div>
+      </section>
+      <div class="note">
+        <strong>Experimental GoldSrc replay.</strong> 3D uses the original Rust
+        renderer with recorded map lighting, model sequences, interpolated
+        transforms, gait reconstruction and recorded client-event weapon
+        animation and effects. Broadcast and classic spectator HUDs show only
+        recorded values; the original client RNG, exact scope graphic,
+        client-only animation and effects, voice/music and live HLTV are not yet
+        reproduced. Stock assets load on demand; older or custom maps may
+        differ. Add matching BSP and WAD locally.
+      </div>
+      <p class="keys">
+        Space play/pause · ←/→ seek 5s · N/Shift+N next/previous kill · [ / ] rounds · 1–0 select player · ? shortcuts
+      </p>
+      <footer>
+        MIT-licensed upstream by moondev10. No game sound files or executable
+        game assets are bundled.
+      </footer>
+    </main>
+    <script type="module">
+const target=new URL("/replay-lab/",location.origin);
+target.search=location.search; target.hash=location.hash;
+// During a Pages rename, retain a functional fallback until the canonical
+// project responds. Once live, forward all existing shared demo parameters.
+try {
+ const response=await fetch(new URL("/replay-lab/?compat-check=1",location.origin),{cache:"no-store",signal:AbortSignal.timeout(3500)});
+ const html=response.ok?await response.text():"";
+ if(html.includes("<title>Replay Lab | HLDS.run</title>")&&html.includes("releases/"))location.replace(target.href);
+ else await import("./releases/c92d86893246cfee8afff4bc/app.js");
+} catch { await import("./releases/c92d86893246cfee8afff4bc/app.js"); }
+</script>
+  </body>
+</html>

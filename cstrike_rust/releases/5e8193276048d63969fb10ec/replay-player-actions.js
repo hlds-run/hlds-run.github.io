@@ -1,0 +1,79 @@
+// Display conventional game-action names, not the recorder's physical binds.
+// HLTV provides movement poses, not the client's command buttons.
+const BUTTONS={W:3,A:9,S:4,D:10,Space:1,Ctrl:2,M1:0,M2:11,E:5,R:13};
+export function playerActionState(meta,frame,player,third=false){
+ const unavailable={source:"unavailable",label:"No recorded input",keys:{},fire:false};
+ if(!meta||!frame||!player||!player.slot)return unavailable;
+ const local=frame.pov;
+ if(!meta.hltv&&!third&&player.pov&&player.slot===meta.localSlot&&local?.slot===meta.localSlot&&Number.isInteger(local.usercmd?.buttons)){
+  const mask=local.usercmd.buttons;
+  return {source:"recorded",label:"Recorded actions",keys:Object.fromEntries(Object.entries(BUTTONS).map(([k,b])=>[k,!!(mask&(1<<b))])),fire:false};
+ }
+ if(!meta.hltv||player.solid===0)return unavailable;
+ const vector=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
+ // Gait velocity is reconstructed from recorded entity positions when the
+ // server omits its raw velocity. Either can describe motion, never a press.
+ const raw=vector(player.velocity)?player.velocity:null;
+ const gait=vector(player.gait?.viewVelocity)?player.gait.viewVelocity:null;
+ const v=raw&&Math.hypot(raw[0],raw[1])>1?raw:gait??raw;
+ const yaw=player.angles?.[1],keys={};
+ if(v&&Number.isFinite(yaw)){
+  const a=yaw*Math.PI/180,forward=v[0]*Math.cos(a)+v[1]*Math.sin(a),right=v[0]*Math.sin(a)-v[1]*Math.cos(a);
+  const limit=Math.max(25,Math.hypot(v[0],v[1])*.22);
+  Object.assign(keys,{W:forward>limit,S:forward<-limit,D:right>limit,A:right<-limit});
+ }
+ if(player.hull===0||player.hull===1)keys.Ctrl=player.hull===1;
+ const event=player.viewEvent,age=frame.time-event?.time;
+ const fire=event?.fire===true&&Number.isFinite(age)&&age>=0&&age<=.18;
+ if(!Object.keys(keys).length&&!fire)return unavailable;
+ return {source:"estimated",label:"Estimated movement",keys,fire};
+}
+export function createPlayerActions(){
+ let enabled=false,checkbox,overlay,label,fire,keys={},last="",latest=null;
+ const make=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n;};
+ function ensure(){
+  if(overlay)return true;
+  const settings=document.querySelector("#observerSettings .observer-advanced"),field=document.querySelector("#viewer .field");
+  if(!settings||!field)return false;
+  const line=make("label","","Player actions");
+  line.title="Show recorded POV buttons or clearly estimated HLTV movement (K). Conventional labels, not physical binds.";
+  checkbox=make("input");checkbox.type="checkbox";checkbox.id="playerActionsToggle";line.append(checkbox);settings.prepend(line);
+  overlay=make("div","player-actions");overlay.id="playerActions";overlay.hidden=true;overlay.setAttribute("aria-label","Observed player game actions");
+  label=make("div","player-actions-source");
+  const grid=make("div","player-actions-grid");
+  for(const name of ["W","A","S","D","Ctrl","Space","M1","M2","E","R"]){
+   const el=make("kbd","player-action-key",name);el.dataset.action=name;el.setAttribute("aria-label",name==="M1"?"Primary attack":name==="M2"?"Secondary attack":name);
+   keys[name]=el;grid.append(el);
+  }
+  fire=make("span","player-actions-fire","Recorded fire event");fire.hidden=true;
+  overlay.append(label,grid,fire);field.append(overlay);
+  checkbox.addEventListener("change",()=>{enabled=checkbox.checked;draw();});
+  return true;
+ }
+ function draw(){
+  if(!ensure())return;
+  const card=document.querySelector("#observedPlayer"),viewer=document.querySelector("#viewer"),field=viewer?.querySelector(".field");
+  const visible=enabled&&!!latest?.[0]&&!!latest?.[1]&&viewer?.dataset.hudMode!=="clean";
+  overlay.hidden=!visible;
+  if(!visible){last="";return;}
+  // In broadcast mode, reserve a real row in the observed player's card.
+  // Classic/2D use a compact lower-right floating box, avoiding the reticle.
+  const inside=card&&!card.hidden;
+  const parent=inside?card:field;if(parent&&overlay.parentElement!==parent)parent.append(overlay);
+  overlay.classList.toggle("in-observed-card",!!inside);
+  const state=playerActionState(...latest),sig=JSON.stringify(state);
+  if(sig===last)return;last=sig;
+  overlay.dataset.source=state.source;label.textContent=state.label;
+  overlay.title=state.source==="recorded"?"Exact recorded action flags; key labels are conventional.":state.source==="estimated"?"Direction estimated from motion; Ctrl from the recorded hull. Jump, physical keys and attack buttons are unknown.":"No original input recorded for this player.";
+  for(const [name,element] of Object.entries(keys)){
+   const active=state.keys[name];element.dataset.state=active===undefined?"unknown":active?"active":"inactive";
+  }
+  fire.hidden=!state.fire;
+ }
+ return {
+  update(meta,frame,player,third=false){latest=[meta,frame,player,third];draw();},
+  refreshLayout(){draw();},
+  toggle(){enabled=!enabled;ensure();if(checkbox)checkbox.checked=enabled;draw();return enabled;},
+  get enabled(){return enabled;},
+ };
+}
